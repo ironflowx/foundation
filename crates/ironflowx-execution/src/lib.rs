@@ -21,7 +21,8 @@ use std::num::NonZeroU32;
 use std::ops::RangeInclusive;
 
 use ironflowx_core::limits::{
-    MAX_DATA_BYTES, MAX_FUNCTION_NAME_BYTES, MAX_STEP_INPUT_BYTES, MAX_STEP_NAME_BYTES,
+    MAX_DATA_BYTES, MAX_ERROR_CODE_BYTES, MAX_ERROR_MESSAGE_BYTES, MAX_FUNCTION_NAME_BYTES,
+    MAX_STEP_INPUT_BYTES, MAX_STEP_NAME_BYTES,
 };
 use ironflowx_core::{Emitter, EventId, IncarnationToken, Lease, RunId, SequencedTime, Timestamp};
 /// The types this crate's API names from event rules, so a caller needs no `ironflowx-events`.
@@ -335,9 +336,10 @@ pub enum Entry {
         error: RunError,
         due_at: Timestamp,
     },
-    /// Counts the last body failure, before the `RunFailed` that records its error and ends it.
-    BodyFailed {
+    /// Resets lost leases and counts a body failure when applicable, before `RunFailed`.
+    TerminalFailureReported {
         run: RunId,
+        body: bool,
     },
     RunCompleted(RunCompleted),
     RunFailed(RunFailed),
@@ -584,8 +586,8 @@ pub trait ExecutionTables {
     /// Records a reported failure, counts it, and queues the run for its absolute due time.
     fn retry(&mut self, run: RunId, error: &RunError, due_at: Timestamp)
     -> Result<(), Self::Error>;
-    /// Counts a final failure of the body and resets the lost leases in a row.
-    fn fail_body(&mut self, run: RunId) -> Result<(), Self::Error>;
+    /// Resets consecutive lost leases; counts one failure for a body report.
+    fn terminal_failure_reported(&mut self, run: RunId, body: bool) -> Result<(), Self::Error>;
     /// The run is completed with `output`, ended `at`.
     fn complete_run(&mut self, run: RunId, output: &[u8], at: Timestamp)
     -> Result<(), Self::Error>;
@@ -1355,8 +1357,10 @@ impl<'a> Failure<'a> {
         retry_after_seconds: Option<u32>,
     ) -> Result<Self, Error<E>> {
         if let Some(code) = code {
-            if !(1..=128).contains(&code.len()) || code.contains('\0') {
-                return Err(invalid("an error code is 1 to 128 bytes with no NUL"));
+            if !(1..=MAX_ERROR_CODE_BYTES).contains(&code.len()) || code.contains('\0') {
+                return Err(invalid(format!(
+                    "an error code is 1 to {MAX_ERROR_CODE_BYTES} bytes with no NUL"
+                )));
             }
             if code.starts_with("ironflowx.") {
                 return Err(invalid(
@@ -1364,8 +1368,10 @@ impl<'a> Failure<'a> {
                 ));
             }
         }
-        if !(1..=8192).contains(&message.len()) || message.contains('\0') {
-            return Err(invalid("an error message is 1 to 8192 bytes with no NUL"));
+        if !(1..=MAX_ERROR_MESSAGE_BYTES).contains(&message.len()) || message.contains('\0') {
+            return Err(invalid(format!(
+                "an error message is 1 to {MAX_ERROR_MESSAGE_BYTES} bytes with no NUL"
+            )));
         }
         let retry_after_seconds = retry_after_seconds.unwrap_or(0);
         if !MAX_DELAY_SECONDS.contains(&retry_after_seconds) && retry_after_seconds != 0 {
@@ -1463,7 +1469,7 @@ fn report_run<V: ExecutionView>(
         }
         Status::Running => {}
     }
-    match failure {
+    let (error, body) = match failure {
         RunFailure::Step(position) => {
             let error = if position == 0 {
                 None
@@ -1471,7 +1477,7 @@ fn report_run<V: ExecutionView>(
                 begun_step(view, run, position)?.and_then(|step| step.error)
             }
             .ok_or_else(|| invalid(format!("step {position} has no recorded failure")))?;
-            end_failed(run, error, Outcome::RunEnded)
+            (error, false)
         }
         RunFailure::Body(failure) => {
             let error = failure.error(None);
@@ -1481,13 +1487,14 @@ fn report_run<V: ExecutionView>(
             {
                 return queue_retry(run, error, due_at);
             }
-            let mut decision = end_failed(run, error, Outcome::RunEnded)?;
-            decision
-                .entries
-                .insert(0, Entry::BodyFailed { run: run.id });
-            Ok(decision)
+            (error, true)
         }
-    }
+    };
+    let mut decision = end_failed(run, error, Outcome::RunEnded)?;
+    decision
+        .entries
+        .insert(0, Entry::TerminalFailureReported { run: run.id, body });
+    Ok(decision)
 }
 
 fn retry_due<V: ExecutionView>(
@@ -1730,7 +1737,9 @@ pub fn fold<T: ExecutionTables>(
             error,
         } => tables.fail_step(*run, *position, error),
         Entry::RetryScheduled { run, error, due_at } => tables.retry(*run, error, *due_at),
-        Entry::BodyFailed { run } => tables.fail_body(*run),
+        Entry::TerminalFailureReported { run, body } => {
+            tables.terminal_failure_reported(*run, *body)
+        }
         Entry::RunCompleted(completed) => {
             tables.complete_run(completed.run, &completed.output, time)
         }

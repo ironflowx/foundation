@@ -1030,13 +1030,24 @@ async fn fail_run_refuses_each_incompatible_field_even_when_set_to_its_default()
         assert_eq!(f.run(&id).await, before);
     }
     let req = FailRunRequest {
-        lease,
+        lease: lease.clone(),
         ..FailRunRequest::default()
     };
     let err = f.engine.fail_run(&f.executor, req).await.unwrap_err();
     assert_eq!(
         (err.kind, err.message.as_str()),
         (ErrorKind::Invalid, "fail run needs failed_step or message")
+    );
+    assert_eq!(f.run(&id).await, before);
+    let req = FailRunRequest {
+        lease,
+        failed_step: Some(0),
+        ..FailRunRequest::default()
+    };
+    let err = f.engine.fail_run(&f.executor, req).await.unwrap_err();
+    assert_eq!(
+        (err.kind, err.message.as_str()),
+        (ErrorKind::Invalid, "step 0 has no recorded failure")
     );
     assert_eq!(f.run(&id).await, before);
     f.engine.close().await;
@@ -1189,4 +1200,57 @@ async fn a_retried_execution_only_repeats_its_retry_or_a_recorded_step_outcome()
         );
         f.engine.close().await;
     }
+}
+
+#[tokio::test]
+async fn ending_with_a_recorded_step_failure_resets_lost_leases() {
+    use ironflowx_proto::{FailRunResponse, FailStepResponse};
+
+    let f = fixture().await;
+    let id = f.start().await;
+    f.run(&id).await;
+    let lease = f.claim().await.to_string();
+    f.call("begin", &f.executor, &lease).await.unwrap();
+    let req = FailStepRequest {
+        lease,
+        position: 1,
+        message: "payment refused".into(),
+        final_failure: true,
+        ..FailStepRequest::default()
+    };
+    let FailStepResponse::Failed { error } = f.engine.fail_step(&f.executor, req).await.unwrap()
+    else {
+        panic!("a recorded failure");
+    };
+    f.run(&id).await;
+    f.clock.step(61_000);
+    let lease = f.claim_as(&f.other).await.unwrap();
+    let before = f.run(&id).await;
+    assert_eq!((before.execution, before.lost_leases), (2, 1));
+
+    let req = FailRunRequest {
+        lease: lease.to_string(),
+        failed_step: Some(1),
+        ..FailRunRequest::default()
+    };
+    let expected = ironflowx_proto::RunEnd {
+        run_id: lease.run,
+        status: RunStatus::Failed,
+        error: Some(error),
+    };
+    assert_eq!(
+        f.engine.fail_run(&f.other, req).await.unwrap(),
+        FailRunResponse::Ended(expected.clone())
+    );
+    let after = f.run(&id).await;
+    assert_eq!(
+        (
+            after.status,
+            after.error,
+            after.lost_leases,
+            after.body_failures
+        ),
+        (expected.status, expected.error, 0, 0)
+    );
+    f.engine.close().await;
 }

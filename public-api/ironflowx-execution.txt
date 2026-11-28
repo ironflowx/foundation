@@ -71,8 +71,6 @@ impl core::fmt::Debug for ironflowx_execution::Command
 pub fn ironflowx_execution::Command::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for ironflowx_execution::Command
 pub enum ironflowx_execution::Entry
-pub ironflowx_execution::Entry::BodyFailed
-pub ironflowx_execution::Entry::BodyFailed::run: ironflowx_core::id::RunId
 pub ironflowx_execution::Entry::Claimed
 pub ironflowx_execution::Entry::Claimed::execution: u32
 pub ironflowx_execution::Entry::Claimed::lease_until: ironflowx_core::time::Timestamp
@@ -113,6 +111,9 @@ pub ironflowx_execution::Entry::StepFailed
 pub ironflowx_execution::Entry::StepFailed::error: ironflowx_execution::RunError
 pub ironflowx_execution::Entry::StepFailed::position: u32
 pub ironflowx_execution::Entry::StepFailed::run: ironflowx_core::id::RunId
+pub ironflowx_execution::Entry::TerminalFailureReported
+pub ironflowx_execution::Entry::TerminalFailureReported::body: bool
+pub ironflowx_execution::Entry::TerminalFailureReported::run: ironflowx_core::id::RunId
 impl core::clone::Clone for ironflowx_execution::Entry
 pub fn ironflowx_execution::Entry::clone(&self) -> Self
 impl core::cmp::Eq for ironflowx_execution::Entry
@@ -409,7 +410,6 @@ pub fn ironflowx_execution::ExecutionTables::claim(&mut self, ironflowx_core::id
 pub fn ironflowx_execution::ExecutionTables::complete_run(&mut self, ironflowx_core::id::RunId, &[u8], ironflowx_core::time::Timestamp) -> core::result::Result<(), Self::Error>
 pub fn ironflowx_execution::ExecutionTables::complete_step(&mut self, ironflowx_core::id::RunId, u32, &[u8]) -> core::result::Result<(), Self::Error>
 pub fn ironflowx_execution::ExecutionTables::create_run(&mut self, &ironflowx_execution::Run) -> core::result::Result<(), Self::Error>
-pub fn ironflowx_execution::ExecutionTables::fail_body(&mut self, ironflowx_core::id::RunId) -> core::result::Result<(), Self::Error>
 pub fn ironflowx_execution::ExecutionTables::fail_run(&mut self, ironflowx_core::id::RunId, &ironflowx_execution::RunError, ironflowx_core::time::Timestamp) -> core::result::Result<(), Self::Error>
 pub fn ironflowx_execution::ExecutionTables::fail_step(&mut self, ironflowx_core::id::RunId, u32, &ironflowx_execution::RunError) -> core::result::Result<(), Self::Error>
 pub fn ironflowx_execution::ExecutionTables::lose_lease(&mut self, ironflowx_core::id::RunId, u32) -> core::result::Result<(), Self::Error>
@@ -417,6 +417,7 @@ pub fn ironflowx_execution::ExecutionTables::put_function(&mut self, &ironflowx_
 pub fn ironflowx_execution::ExecutionTables::release(&mut self, ironflowx_core::id::RunId, ironflowx_core::time::Timestamp) -> core::result::Result<(), Self::Error>
 pub fn ironflowx_execution::ExecutionTables::renew(&mut self, ironflowx_core::id::RunId, ironflowx_core::time::Timestamp) -> core::result::Result<(), Self::Error>
 pub fn ironflowx_execution::ExecutionTables::retry(&mut self, ironflowx_core::id::RunId, &ironflowx_execution::RunError, ironflowx_core::time::Timestamp) -> core::result::Result<(), Self::Error>
+pub fn ironflowx_execution::ExecutionTables::terminal_failure_reported(&mut self, ironflowx_core::id::RunId, bool) -> core::result::Result<(), Self::Error>
 pub trait ironflowx_execution::ExecutionView
 pub type ironflowx_execution::ExecutionView::Error
 pub fn ironflowx_execution::ExecutionView::claimable(&self, &[(alloc::string::String, alloc::string::String)], ironflowx_core::time::Timestamp, ironflowx_core::time::Timestamp, u32) -> core::result::Result<core::option::Option<ironflowx_execution::Run>, Self::Error>

@@ -2379,8 +2379,8 @@ async fn failed_first_execution(w: &mut Runs) {
     answers_ended(w).await;
     let run = w.run().await;
     assert_eq!(
-        (run.execution, run.body_failures, run.error),
-        (1, 1, Some(report_error(None)))
+        (run.status, run.execution, run.body_failures, run.error),
+        (RunStatus::Failed, 1, 1, Some(report_error(None)))
     );
 }
 
@@ -2570,7 +2570,14 @@ async fn execution_that(w: &mut Runs, did: String) {
             r#"failed step 1 "pay" with a final failure"#,
         ) => assert_eq!(error, &report_error(Some((1, "pay")))),
         (LeaseAnswer::Ended(end), "completed the run") => {
-            assert_eq!(end.status, RunStatus::Completed)
+            assert_eq!(
+                *end,
+                RunEnd {
+                    run_id: w.run_id.as_ref().unwrap().parse().unwrap(),
+                    status: RunStatus::Completed,
+                    error: None
+                }
+            );
         }
         (LeaseAnswer::RunFailed(FailRunResponse::Retry { .. }), "failed the run to be retried") => {
         }
@@ -2668,6 +2675,9 @@ async fn already_completed(w: &mut Runs) {
         w.end(0, Some(b"1".to_vec())).await.status,
         RunStatus::Completed
     );
+    w.before = Some(w.run().await);
+    w.end_event = Some(w.only_event().await);
+    w.clock.step(1);
 }
 
 #[when("it completes the run with output 2")]
@@ -2695,11 +2705,14 @@ fn answered_completed_end(w: &mut Runs) {
 #[then("the run reads as completed with output 1, and has one end event")]
 async fn completed_once(w: &mut Runs) {
     let run = w.run().await;
+    assert_eq!(Some(&run), w.before.as_ref());
     assert_eq!(
         (run.status, run.output, run.body_failures),
         (RunStatus::Completed, Some(b"1".to_vec()), 0)
     );
-    assert_eq!(w.only_event().await.name, "ironflowx.run.completed");
+    let event = w.only_event().await;
+    assert_eq!(event.name, "ironflowx.run.completed");
+    assert_eq!(Some(&event), w.end_event.as_ref());
 }
 
 #[when(regex = r#"^the execution fails step 1 "pay" with code "([^"]+)"$"#)]

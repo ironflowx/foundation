@@ -571,9 +571,11 @@ impl ExecutionTables for Tables<'_> {
         )?)
     }
 
-    fn fail_body(&mut self, run: RunId) -> rusqlite::Result<()> {
+    fn terminal_failure_reported(&mut self, run: RunId, body: bool) -> rusqlite::Result<()> {
         // One row by the run's primary key.
-        one(self.0.execute(COUNT_BODY_FAILURE, [run.to_string()])?)
+        one(self
+            .0
+            .execute(RECORD_TERMINAL_REPORT, params![run.to_string(), body])?)
     }
 
     fn complete_run(&mut self, run: RunId, output: &[u8], at: Timestamp) -> rusqlite::Result<()> {
@@ -607,7 +609,7 @@ const RETRY_RUN: &str = "UPDATE runs SET status = 'queued', due_at = ?2, lease_u
     retry_target = ?3, body_failures = body_failures + ?4, lost_leases = 0, error_code = ?5,
     error_message = ?6, error_step_position = ?7, error_step_name = ?8
     WHERE id = ?1 AND status = 'running'";
-const COUNT_BODY_FAILURE: &str = "UPDATE runs SET body_failures = body_failures + 1,
+const RECORD_TERMINAL_REPORT: &str = "UPDATE runs SET body_failures = body_failures + ?2,
     lost_leases = 0 WHERE id = ?1 AND status = 'running'";
 
 /// The longest lease, in milliseconds: past an open by that much, no lease is protected by it.
@@ -999,7 +1001,7 @@ mod retry_plan {
                 "SEARCH runs USING INDEX sqlite_autoindex_runs_1 (id=?)",
             ),
             (
-                COUNT_BODY_FAILURE,
+                RECORD_TERMINAL_REPORT,
                 "SEARCH runs USING INDEX sqlite_autoindex_runs_1 (id=?)",
             ),
         ] {

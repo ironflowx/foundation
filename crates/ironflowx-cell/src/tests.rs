@@ -2832,7 +2832,7 @@ fn the_fold_refuses_an_entry_the_store_does_not_follow() {
 /// second one and is not begun again; each such entry fails its transaction and changes nothing.
 #[test]
 fn the_fold_refuses_a_second_outcome_for_a_step() {
-    use ironflowx_execution::{Command, Entry, RunError, StepRef};
+    use ironflowx_execution::{Command, Entry, ExecutionView as _, RunError, StepRef};
     let dir = tempfile::tempdir().unwrap();
     let clock = clock();
     let ledger = Ledger::open_blocking(dir.path(), new_env_ref(), clock.clone()).unwrap();
@@ -2936,34 +2936,35 @@ fn the_fold_refuses_a_second_outcome_for_a_step() {
     });
     let mut conn = ledger.store.lock().unwrap();
     let applied = crate::store::applied(&conn).unwrap();
-    type StepRow = (u32, Option<Vec<u8>>, Option<String>, Option<String>);
+    type StepRow = (u32, Option<Vec<u8>>, Option<String>, Option<String>, u32);
     // The run_id prefix of the steps' primary key orders only this run's rows, at most 1000.
     let steps = |conn: &rusqlite::Connection| -> Vec<StepRow> {
         let mut rows = conn
             .prepare(
-                "SELECT execution, output, error_code, error_message FROM steps
+                "SELECT execution, output, error_code, error_message, failures FROM steps
                  WHERE run_id = ?1 ORDER BY position",
             )
             .unwrap();
         rows.query_map([run.to_string()], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         })
         .unwrap()
         .collect::<rusqlite::Result<_>>()
         .unwrap()
     };
     let before = steps(&conn);
+    let before_run = ReadStore(&conn).run(run).unwrap().unwrap();
     let unknown = Some("ironflowx.unknown_outcome".to_owned());
     assert_eq!(
         before,
         [
-            (1, Some(b"1".to_vec()), None, None),
+            (1, Some(b"1".to_vec()), None, None, 0),
             (1, None, unknown, Some(
                 r#"step 2 "s2" is once, and an earlier execution began it with no outcome recorded"#
                     .into()
-            )),
-            (2, None, None, Some("the executor's final failure".into())),
-            (2, None, None, None)
+            ), 0),
+            (2, None, None, Some("the executor's final failure".into()), 1),
+            (2, None, None, None, 0)
         ]
     );
     let time = Timestamp::from_millis(T);
@@ -2985,7 +2986,12 @@ fn the_fold_refuses_a_second_outcome_for_a_step() {
             Entry::StepFailed {
                 run,
                 position,
+                error: error.clone(),
+            },
+            Entry::RetryScheduled {
+                run,
                 error,
+                due_at: Timestamp::from_millis(T + 5_000),
             },
             Entry::StepBegan {
                 run,
@@ -3008,6 +3014,11 @@ fn the_fold_refuses_a_second_outcome_for_a_step() {
             assert!(folded.is_err(), "{entry:?}");
             assert_eq!(crate::store::applied(&conn).unwrap(), applied, "{entry:?}");
             assert_eq!(steps(&conn), before, "{entry:?}");
+            assert_eq!(
+                ReadStore(&conn).run(run).unwrap().unwrap(),
+                before_run,
+                "{entry:?}"
+            );
         }
     }
     // An open step is begun again only under its own name.
@@ -4131,7 +4142,8 @@ entry_kinds! {
     Entry::StepFailed { error, .. } if error.code.is_none() => 14 at step 34,
     Entry::StepFailed { .. } => 12 at step 27,
     Entry::RetryScheduled { .. } => 16 at step 31,
-    Entry::BodyFailed { .. } => 17 at step 35,
+    Entry::TerminalFailureReported { body: true, .. } => 17 at step 35,
+    Entry::TerminalFailureReported { body: false, .. } => 18 at step 40,
 }
 
 /// The kinds of the entries of the log's last record, events as 0, in order.
@@ -4200,7 +4212,7 @@ async fn a_restart_after_a_record_of_each_entry_kind_keeps_or_rebuilds_its_read_
     // The triggered run is claimed at step 11, then loses ten 10 s leases, the tenth failing it.
     // A third run, from step 22, leaves a once step open, so its next execution's begin fails
     // the step (step 27) and a begin under another name fails the run, naming the step (28).
-    for i in 0..36 {
+    for i in 0..41 {
         let step = match i {
             0 => Step::Emit("a"),
             1 => Step::Execute(put("charge", "v1", &["order.placed"])),
@@ -4229,8 +4241,8 @@ async fn a_restart_after_a_record_of_each_entry_kind_keeps_or_rebuilds_its_read_
             10 | 25 => Step::Execute(Command::Release {
                 lease: lease.clone(),
             }),
-            22 | 29 => Step::Execute(start("charge")),
-            23 | 26 | 30 => Step::Execute(claim_for(10)),
+            22 | 29 | 36 => Step::Execute(start("charge")),
+            23 | 26 | 30 | 37 => Step::Execute(claim_for(10)),
             31 | 35 => Step::Execute(Command::FailRun {
                 lease: lease.clone(),
                 failed_step: None,
@@ -4243,7 +4255,7 @@ async fn a_restart_after_a_record_of_each_entry_kind_keeps_or_rebuilds_its_read_
                 clock.step(2_000);
                 Step::Execute(claim_for(10))
             }
-            34 => Step::Execute(Command::FailStep {
+            34 | 39 => Step::Execute(Command::FailStep {
                 lease: lease.clone(),
                 position: 1,
                 code: None,
@@ -4251,12 +4263,20 @@ async fn a_restart_after_a_record_of_each_entry_kind_keeps_or_rebuilds_its_read_
                 final_failure: true,
                 retry_after_seconds: None,
             }),
-            24 | 27 | 28 | 33 => Step::Execute(Command::BeginStep {
+            24 | 27 | 28 | 33 | 38 => Step::Execute(Command::BeginStep {
                 lease: lease.clone(),
                 position: 1,
                 name: if i == 28 { "other" } else { "email" }.into(),
                 once: true,
                 input: None,
+            }),
+            40 => Step::Execute(Command::FailRun {
+                lease: lease.clone(),
+                failed_step: Some(1),
+                code: None,
+                message: None,
+                final_failure: None,
+                retry_after_seconds: None,
             }),
             _ => {
                 if i > 11 {
@@ -4634,6 +4654,43 @@ async fn the_log_keeps_each_report_with_its_error_time_and_execution() {
         assert_eq!(read.body_failures, u32::from(execution >= 3));
         clock.step(10_000);
     }
+    let release = Command::Release {
+        lease: format!("{id}.4"),
+    };
+    execute(&ledger, release).await.unwrap();
+    ledger.get_run(&id).await.unwrap();
+    let lease = claimed_lease(&ledger, 10).await.unwrap();
+    let terminal_claim_at = ironflowx_core::Clock::now(&clock);
+    assert_eq!((lease.run, lease.execution), (run, 5));
+    clock.step(25);
+    let terminal_at = Timestamp::from_millis(terminal_claim_at.as_millis() + 25);
+    let code = "terminal";
+    let message = "payment could not finish";
+    let terminal = Command::FailRun {
+        lease: lease.to_string(),
+        failed_step: None,
+        code: Some(code.into()),
+        message: Some(message.into()),
+        final_failure: Some(true),
+        retry_after_seconds: None,
+    };
+    assert_eq!(
+        execute(&ledger, terminal).await.unwrap(),
+        Answer::RunEnded(ironflowx_execution::RunEnd {
+            run,
+            status: ironflowx_execution::Status::Failed,
+            error: Some(RunError {
+                code: Some(code.into()),
+                message: message.into(),
+                step: None
+            }),
+        }),
+    );
+    let read = ledger.get_run(&id).await.unwrap();
+    assert_eq!(
+        (read.execution, read.ended_at, read.body_failures),
+        (5, Some(terminal_at), 2)
+    );
     ledger.close().await;
     let (records, _) = log_records(dir.path());
     let mut records = records.into_iter().filter_map(|record| match record {
@@ -4660,6 +4717,44 @@ async fn the_log_keeps_each_report_with_its_error_time_and_execution() {
             "only a run's end emits an event"
         );
     }
+    let taking = records.next().expect("the release");
+    assert_eq!(taking.execution, [Entry::Released { run }]);
+    let taking = records.next().expect("the fifth claim");
+    assert_eq!(taking.record.time, terminal_claim_at);
+    assert_eq!(
+        taking.execution,
+        [Entry::Claimed {
+            run,
+            execution: 5,
+            lease_until: Timestamp::from_millis(terminal_claim_at.as_millis() + 10_000),
+        }],
+    );
+    let terminal = records.next().expect("the terminal failure");
+    assert!(records.next().is_none(), "the terminal record is last");
+    assert_eq!(terminal.record.time, terminal_at);
+    let [count, failure] = terminal.execution.as_slice() else {
+        panic!("a count and a run failure: {terminal:?}");
+    };
+    assert_eq!(*count, Entry::TerminalFailureReported { run, body: true });
+    let mut written = Vec::new();
+    ironflowx_execution::encode(failure, &mut written);
+    // Kind 10 followed by its run ID, code and message, each a length-prefixed string.
+    let mut expected = vec![10];
+    for field in [&*id, code, message] {
+        expected.extend_from_slice(&u32::try_from(field.len()).unwrap().to_le_bytes());
+        expected.extend_from_slice(field.as_bytes());
+    }
+    assert_eq!(written, expected);
+    let [event] = terminal.record.events.as_slice() else {
+        panic!("one end event: {terminal:?}");
+    };
+    let data = format!(
+        r#"{{"run_id":"{run}","function":"charge","code":"v1","error":{{"code":"{code}","message":"{message}"}}}}"#
+    );
+    assert_eq!(
+        (event.name.as_str(), event.data.as_slice()),
+        ("ironflowx.run.failed", data.as_bytes())
+    );
 }
 
 #[tokio::test]
@@ -4699,4 +4794,76 @@ async fn an_error_code_without_a_message_is_a_store_failure() {
         assert!(view.step(run, 1).is_err());
     }
     ledger.close().await;
+}
+
+#[tokio::test]
+async fn a_reported_retry_resets_lost_leases() {
+    use ironflowx_execution::{Command, Outcome as Answer};
+    for step in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = clock();
+        let env = new_env_ref();
+        let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+        execute(&ledger, put("charge", "v1", &[])).await.unwrap();
+        let run = started(&ledger, "charge").await;
+        let id = run.to_string();
+        ledger.get_run(&id).await.unwrap();
+        for execution in 1..=10 {
+            let lease = claimed_lease(&ledger, 10).await.unwrap();
+            assert_eq!((lease.run, lease.execution), (run, execution));
+            if execution < 10 {
+                clock.step(10_000);
+            }
+        }
+        assert_eq!(ledger.get_run(&id).await.unwrap().lost_leases, 9);
+        let lease = format!("{id}.10");
+        let report = if step {
+            execute(
+                &ledger,
+                Command::BeginStep {
+                    lease: lease.clone(),
+                    position: 1,
+                    name: "pay".into(),
+                    once: false,
+                    input: None,
+                },
+            )
+            .await
+            .unwrap();
+            Command::FailStep {
+                lease,
+                position: 1,
+                code: None,
+                message: "later".into(),
+                final_failure: false,
+                retry_after_seconds: Some(2),
+            }
+        } else {
+            Command::FailRun {
+                lease,
+                failed_step: None,
+                code: None,
+                message: Some("later".into()),
+                final_failure: None,
+                retry_after_seconds: Some(2),
+            }
+        };
+        let due_at = Timestamp::from_millis(T + 92_000);
+        assert_eq!(
+            execute(&ledger, report).await.unwrap(),
+            Answer::Retried { due_at }
+        );
+        let queued = ledger.get_run(&id).await.unwrap();
+        assert_eq!(queued.lost_leases, 0, "step report: {step}");
+        ledger.close().await;
+        std::fs::remove_file(dir.path().join("read.db")).unwrap();
+        let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+        assert_eq!(ledger.get_run(&id).await.unwrap(), queued);
+        clock.step(2_000);
+        assert_eq!(claimed_lease(&ledger, 10).await.unwrap().execution, 11);
+        clock.step(10_000);
+        assert_eq!(claimed_lease(&ledger, 10).await.unwrap().execution, 12);
+        assert_eq!(ledger.get_run(&id).await.unwrap().lost_leases, 1);
+        ledger.close().await;
+    }
 }

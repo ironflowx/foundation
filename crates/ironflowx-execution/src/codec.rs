@@ -27,6 +27,7 @@ const STEP_FAILED_WITHOUT_CODE: u8 = 14;
 const RUN_FAILED_WITHOUT_CODE: u8 = 15;
 const RETRY_SCHEDULED: u8 = 16;
 const BODY_FAILED: u8 = 17;
+const STEP_FAILURE_REPORTED: u8 = 18;
 
 /// Appends `entry` to `out`, led by its kind byte.
 pub fn encode(Stored(entry): &Stored, out: &mut Vec<u8>) {
@@ -162,8 +163,12 @@ pub fn encode(Stored(entry): &Stored, out: &mut Vec<u8>) {
             e.optional_step(error);
             e.time(*due_at);
         }
-        Entry::BodyFailed { run } => {
-            e.byte(BODY_FAILED);
+        Entry::TerminalFailureReported { run, body } => {
+            e.byte(if *body {
+                BODY_FAILED
+            } else {
+                STEP_FAILURE_REPORTED
+            });
             e.run(*run);
         }
     }
@@ -335,7 +340,10 @@ pub fn decode(bytes: &mut &[u8]) -> Option<Stored> {
                 due_at: d.time()?,
             }
         }
-        BODY_FAILED => Entry::BodyFailed { run: d.run()? },
+        kind @ (BODY_FAILED | STEP_FAILURE_REPORTED) => Entry::TerminalFailureReported {
+            run: d.run()?,
+            body: kind == BODY_FAILED,
+        },
         _ => return None,
     };
     Some(Stored(entry))

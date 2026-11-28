@@ -245,10 +245,10 @@ impl ExecutionTables for Store {
         Ok(())
     }
 
-    fn fail_body(&mut self, run: RunId) -> Result<(), String> {
+    fn terminal_failure_reported(&mut self, run: RunId, body: bool) -> Result<(), String> {
         let r = self.runs.get_mut(&run.to_string()).unwrap();
         assert_eq!(r.status, Status::Running);
-        r.body_failures += 1;
+        r.body_failures += u32::from(body);
         r.lost_leases = 0;
         Ok(())
     }
@@ -2908,8 +2908,22 @@ fn a_final_failure_without_a_code_is_a_recorded_step_outcome() {
 
 #[test]
 fn the_retry_uses_one_supplied_draw_and_replays_without_another() {
-    for (draw, delay) in [(0, 900), (32_768, 1_000), (u16::MAX, 1_099)] {
+    for (first_delay_seconds, draw, delay) in [
+        (None, 0, 900),
+        (None, 32_768, 1_000),
+        (None, u16::MAX, 1_099),
+        (Some(301), 32_768, 301_000),
+    ] {
         let (mut store, lease) = claimed();
+        store
+            .outcome(
+                Command::PutFunction(Definition {
+                    first_delay_seconds,
+                    ..definition()
+                }),
+                &key(1),
+            )
+            .unwrap();
         let cmd = Command::FailRun {
             lease: lease.to_string(),
             failed_step: None,

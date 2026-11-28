@@ -27,3 +27,7 @@ pub const MAX_FUNCTION_NAME_BYTES: usize = 128;
 pub const MAX_STEP_NAME_BYTES: usize = 256;
 /// A step's input, as sent. Its output, and a run's, take [`MAX_DATA_BYTES`].
 pub const MAX_STEP_INPUT_BYTES: usize = 65_536;
+/// A reported failure's code, when supplied.
+pub const MAX_ERROR_CODE_BYTES: usize = 128;
+/// A reported failure's message.
+pub const MAX_ERROR_MESSAGE_BYTES: usize = 8_192;
