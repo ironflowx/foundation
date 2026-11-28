@@ -132,8 +132,9 @@ message RunSummary {
   optional string step = 12;
   // Leases lost in a row without progress; the tenth fails the run.
   uint32 lost_leases = 13 [json_name = "lost_leases"];
-  // The last error's code, once one is recorded; its message is in the run.
-  optional string error_code = 14 [json_name = "error_code"];
+  // The last error, once one is recorded: its code and the step it names, with no message,
+  // which is in the run.
+  RunError error = 14;
   optional google.protobuf.Timestamp ended_at = 15 [json_name = "ended_at"];
 }
 
@@ -141,6 +142,14 @@ message RunSummary {
 message RunError {
   string code = 1;
   string message = 2;
+  // The step it is about: of a step's failure, or of a step-order mismatch.
+  StepRef step = 3;
+}
+
+// A step, as an error names it.
+message StepRef {
+  uint32 position = 1;
+  string name = 2;
 }
 
 // A run that has ended, as an answer names it.
@@ -148,4 +157,6 @@ message RunEnd {
   string run_id = 1 [json_name = "run_id"];
   // "completed", "failed".
   string status = 2;
+  // The run's last error, as GetRun reads it.
+  RunError error = 3;
 }

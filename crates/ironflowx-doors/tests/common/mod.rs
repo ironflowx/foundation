@@ -15,9 +15,9 @@ use ironflowx_proto::{
     EmitBatchResponse, EmitRequest, EmitResponse, Environment, Event, EventPage, Function,
     FunctionPage, GetEventRequest, GetFunctionRequest, GetRunRequest, HeartbeatRequest,
     HeartbeatResponse, KeyInfo, KeyPage, KeyStatus, ListEnvironmentsRequest, ListEventsRequest,
-    ListFunctionsRequest, ListKeysRequest, ListRunsRequest, OpError, Operations,
+    ListFunctionsRequest, ListKeysRequest, ListRunsRequest, ListedError, OpError, Operations,
     PutFunctionRequest, PutFunctionResponse, ReleaseRunRequest, RevokeKeyRequest, Run, RunEnd,
-    RunError, RunPage, RunStatus, RunSummary, StartRunRequest, StartRunResponse, Whoami,
+    RunError, RunPage, RunStatus, RunSummary, StartRunRequest, StartRunResponse, StepRef, Whoami,
     WhoamiRequest,
 };
 use tokio::net::TcpListener;
@@ -222,7 +222,13 @@ pub fn run_page() -> RunPage {
         steps: 1_000,
         step: Some("réserve\u{1}".into()),
         lost_leases: u32::MAX,
-        error_code: Some("ironflowx.executor_lost".into()),
+        error: Some(ListedError {
+            code: "ironflowx.step_order".into(),
+            step: Some(StepRef {
+                position: u32::MAX,
+                name: "réserve\u{1}".into(),
+            }),
+        }),
         ended_at: Some(Timestamp::from_millis(1_700_000_000_006)),
     };
     let triggered = RunSummary {
@@ -232,7 +238,7 @@ pub fn run_page() -> RunPage {
         due_at: None,
         lease_until: None,
         step: None,
-        error_code: None,
+        error: None,
         ended_at: None,
         execution: 0,
         steps: 0,
@@ -261,10 +267,7 @@ pub fn run() -> Run {
         step: Some("réserve\u{1}".into()),
         lost_leases: u32::MAX,
         output: Some(METADATA.into()),
-        error: Some(RunError {
-            code: "ironflowx.executor_lost".into(),
-            message: "lost\u{1} ✗".into(),
-        }),
+        error: Some(error()),
         ended_at: Some(Timestamp::from_millis(1_700_000_000_006)),
         event_id: None,
     }
@@ -335,10 +338,23 @@ pub fn step_output() -> CompleteStepResponse {
     }
 }
 
+/// An error that names a step, every field set.
+pub fn error() -> RunError {
+    RunError {
+        code: "ironflowx.step_order".into(),
+        message: "lost\u{1} ✗".into(),
+        step: Some(StepRef {
+            position: u32::MAX,
+            name: "réserve\u{1}".into(),
+        }),
+    }
+}
+
 pub fn run_end() -> RunEnd {
     RunEnd {
         run_id: run_id(),
         status: RunStatus::Failed,
+        error: Some(error()),
     }
 }
 

@@ -4,6 +4,8 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+mod json_docs;
+
 use ironflowx_cell::ManualClock;
 use ironflowx_core::{ErrorKind, Lease, Scope, Timestamp};
 use ironflowx_operations::Engine;
@@ -554,6 +556,145 @@ async fn a_listed_function_is_what_get_function_reads() {
     f.engine.close().await;
 }
 
+fn read_db(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.file_name().is_some_and(|n| n == "read.db") {
+            return Some(path);
+        }
+        if path.is_dir()
+            && let Some(found) = read_db(&path)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// RUN-3: a recorded output is answered byte for byte to every later call about its step: a
+/// second completion of it, a begin by a later execution, and the same after the read store is
+/// rebuilt from the log. Over 100 generated documents.
+#[tokio::test]
+async fn every_later_answer_returns_a_recorded_output_byte_for_byte() {
+    use ironflowx_proto::{BeginStepResponse, CompleteStepResponse};
+    let f = fixture().await;
+    let mut docs = json_docs::Gen::new();
+    let mut recorded = Vec::new();
+    let begin = |lease: &Lease| BeginStepRequest {
+        lease: lease.to_string(),
+        position: 1,
+        name: "s".into(),
+        ..BeginStepRequest::default()
+    };
+    let complete = |lease: &Lease, output: &[u8]| CompleteStepRequest {
+        lease: lease.to_string(),
+        position: 1,
+        output: Some(output.to_vec()),
+    };
+    for _ in 0..100 {
+        let doc = docs.document().into_bytes();
+        let run = f.start().await;
+        // A claim reads the store as it is; a read of the run waits for every acknowledged fold.
+        f.run(&run).await;
+        let lease = f.claim().await;
+        let begun = f.engine.begin_step(&f.executor, begin(&lease)).await;
+        assert_eq!(begun, Ok(BeginStepResponse::Run { attempt: 1 }));
+        let output = CompleteStepResponse::Completed {
+            output: doc.clone(),
+        };
+        let first = f
+            .engine
+            .complete_step(&f.executor, complete(&lease, &doc))
+            .await;
+        assert_eq!(
+            first.as_ref(),
+            Ok(&output),
+            "{}",
+            String::from_utf8_lossy(&doc)
+        );
+        let second = f
+            .engine
+            .complete_step(&f.executor, complete(&lease, b"0"))
+            .await;
+        assert_eq!(second, Ok(output));
+        let release = ReleaseRunRequest {
+            lease: lease.to_string(),
+        };
+        f.engine.release_run(&f.executor, release).await.unwrap();
+        f.run(&run).await;
+        let lease = f.claim().await;
+        let replayed = f.engine.begin_step(&f.executor, begin(&lease)).await;
+        let completed = BeginStepResponse::Completed {
+            output: doc.clone(),
+        };
+        assert_eq!(replayed, Ok(completed));
+        assert_eq!(lease.run.to_string(), run);
+        // Held, so the next claim takes the next run.
+        recorded.push((lease, doc));
+    }
+    let Fixture {
+        engine,
+        executor,
+        clock,
+        _dir: dir,
+        ..
+    } = f;
+    engine.close().await;
+    std::fs::remove_file(read_db(dir.path()).expect("a read store")).unwrap();
+    let engine = Engine::open(dir.path(), clock, None).await.unwrap().engine;
+    for (lease, doc) in recorded {
+        let replayed = engine.begin_step(&executor, begin(&lease)).await;
+        assert_eq!(replayed, Ok(BeginStepResponse::Completed { output: doc }));
+    }
+    engine.close().await;
+}
+
+/// A step an earlier execution left open is recorded, in the read store, as begun by the
+/// execution that begins it again: that one may complete it.
+#[tokio::test]
+async fn a_step_begun_again_is_the_new_executions_in_the_read_store() {
+    use ironflowx_proto::{BeginStepResponse, CompleteStepResponse};
+    let f = fixture().await;
+    let run = f.start().await;
+    // A claim reads the store as it is; a read of the run waits for every acknowledged fold.
+    f.run(&run).await;
+    let first = f.claim().await;
+    let begin = |lease: &Lease| BeginStepRequest {
+        lease: lease.to_string(),
+        position: 1,
+        name: "pay".into(),
+        ..BeginStepRequest::default()
+    };
+    f.engine
+        .begin_step(&f.executor, begin(&first))
+        .await
+        .unwrap();
+    let release = ReleaseRunRequest {
+        lease: first.to_string(),
+    };
+    f.engine.release_run(&f.executor, release).await.unwrap();
+    f.run(&run).await;
+    let second = f.claim().await;
+    for _ in 0..2 {
+        let begun = f.engine.begin_step(&f.executor, begin(&second)).await;
+        assert_eq!(begun, Ok(BeginStepResponse::Run { attempt: 1 }));
+    }
+    let read = f.run(&run).await;
+    assert_eq!(
+        (read.execution, read.steps, read.step.as_deref()),
+        (2, 1, Some("pay"))
+    );
+    let req = CompleteStepRequest {
+        lease: second.to_string(),
+        position: 1,
+        output: Some(b"1".to_vec()),
+    };
+    let completed = f.engine.complete_step(&f.executor, req).await;
+    let output = b"1".to_vec();
+    assert_eq!(completed, Ok(CompleteStepResponse::Completed { output }));
+    f.engine.close().await;
+}
+
 /// TEN-6 extended, D101: a run an event creates names the event, has no input, and is created by
 /// the emit's key; its claim carries the event whole, as `GetEvent` reads it. A started run's claim
 /// carries its input and no event.
@@ -765,4 +906,195 @@ async fn a_list_of_runs_by_what_names_nothing_is_empty_and_a_bad_cursor_is_inval
     assert_eq!(rest.next, None);
     f.engine.close().await;
     other.engine.close().await;
+}
+
+async fn claim_pair(f: &Fixture, pair: &str, lease_seconds: u32) -> Option<String> {
+    let req = ClaimRunRequest {
+        functions: vec![pair.into()],
+        lease_seconds: Some(lease_seconds),
+        wait_seconds: Some(0),
+    };
+    let claim = f.engine.claim_run(&f.admin, req).await.unwrap();
+    claim.map(|c| c.lease.to_string())
+}
+
+/// A list through the engine shows each field of a run as `GetRun` does, on runs whose fields
+/// differ from their defaults, a failure's code and step among them, and each status filter lists
+/// its own runs (Fable and Astra, review round 2).
+#[tokio::test]
+async fn a_list_through_the_engine_shows_every_field_and_filters_by_each_status() {
+    let f = fixture().await;
+    for name in ["refund", "notify"] {
+        let put = PutFunctionRequest {
+            name: name.into(),
+            code: "v1".into(),
+            ..PutFunctionRequest::default()
+        };
+        f.engine.put_function(&f.admin, put).await.unwrap();
+    }
+    let start = |function: &str| StartRunRequest {
+        function: function.into(),
+        ..StartRunRequest::default()
+    };
+    let begin = |lease: &str, name: &str| BeginStepRequest {
+        lease: lease.into(),
+        position: 1,
+        name: name.into(),
+        ..BeginStepRequest::default()
+    };
+    // "refund": failed by ten lost leases, an error that names no step.
+    let lost = f.engine.start_run(&f.admin, start("refund")).await.unwrap();
+    assert!(claim_pair(&f, "refund@v1", 10).await.is_some());
+    for n in 1..=10 {
+        f.clock.step(10_000);
+        let taken = claim_pair(&f, "refund@v1", 10).await;
+        assert_eq!(taken.is_some(), n < 10, "claim {n}");
+    }
+    // "notify": failed by a step asked for under another name, an error that names step 1.
+    let order = f.engine.start_run(&f.admin, start("notify")).await.unwrap();
+    let lease = claim_pair(&f, "notify@v1", 60).await.unwrap();
+    f.engine
+        .begin_step(&f.admin, begin(&lease, "pay"))
+        .await
+        .unwrap();
+    let req = CompleteStepRequest {
+        lease: lease.clone(),
+        position: 1,
+        output: Some(b"1".to_vec()),
+    };
+    f.engine.complete_step(&f.admin, req).await.unwrap();
+    f.engine
+        .begin_step(&f.admin, begin(&lease, "other"))
+        .await
+        .unwrap();
+    // "charge": running in its second execution, one lost lease, step 1 open.
+    let running = f.engine.start_run(&f.admin, start("charge")).await.unwrap();
+    assert!(claim_pair(&f, "charge@v1", 10).await.is_some());
+    f.clock.step(10_000);
+    let lease = claim_pair(&f, "charge@v1", 60).await.unwrap();
+    f.engine
+        .begin_step(&f.admin, begin(&lease, "pay"))
+        .await
+        .unwrap();
+    let queued = f.engine.start_run(&f.admin, start("charge")).await.unwrap();
+    for (status, expected) in [
+        (RunStatus::Failed, vec![order.run_id, lost.run_id]),
+        (RunStatus::Running, vec![running.run_id]),
+        (RunStatus::Queued, vec![queued.run_id]),
+        (RunStatus::Completed, vec![]),
+    ] {
+        let req = ListRunsRequest {
+            status: Some(status),
+            ..ListRunsRequest::default()
+        };
+        let page = f.engine.list_runs(&f.admin, req).await.unwrap();
+        let ids: Vec<_> = page.runs.iter().map(|r| r.run_id).collect();
+        assert_eq!(ids, expected, "{status:?}");
+    }
+    let page = list(&f, ListRunsRequest::default()).await.unwrap();
+    let ids: Vec<_> = page.runs.iter().map(|r| r.run_id).collect();
+    let created = [queued.run_id, running.run_id, order.run_id, lost.run_id];
+    assert_eq!(ids, created);
+    for listed in &page.runs {
+        let req = GetRunRequest {
+            run_id: listed.run_id.to_string(),
+        };
+        let r = f.engine.get_run(&f.admin, req).await.unwrap();
+        let summary = ironflowx_proto::RunSummary {
+            run_id: r.run_id,
+            function: r.function,
+            code: r.code,
+            status: r.status,
+            event_id: r.event_id,
+            created_at: r.created_at,
+            created_by: r.created_by,
+            due_at: r.due_at,
+            execution: r.execution,
+            lease_until: r.lease_until,
+            steps: r.steps,
+            step: r.step,
+            lost_leases: r.lost_leases,
+            error: r.error.map(|e| ironflowx_proto::ListedError {
+                code: e.code,
+                step: e.step,
+            }),
+            ended_at: r.ended_at,
+        };
+        assert_eq!(*listed, summary);
+    }
+    // What each run's fields hold, so a field the mapping swaps or drops is seen.
+    let charge = &page.runs[1];
+    assert_eq!(
+        (
+            charge.execution,
+            charge.steps,
+            charge.lost_leases,
+            charge.step.as_deref()
+        ),
+        (2, 1, 1, Some("pay"))
+    );
+    assert!(charge.lease_until.is_some() && charge.due_at.is_none());
+    let error = |n: usize| {
+        let e = page.runs[n].error.as_ref().expect("an error");
+        (
+            e.code.as_str(),
+            e.step.as_ref().map(|s| (s.position, s.name.as_str())),
+        )
+    };
+    assert_eq!(error(2), ("ironflowx.step_order", Some((1, "pay"))));
+    assert_eq!(error(3), ("ironflowx.executor_lost", None));
+    f.engine.close().await;
+}
+
+/// 50 starts racing with one key, of two functions in turn: one run, of the function that won;
+/// its other starts are duplicates of it, and the other function's are conflicts. 20 rounds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn fifty_keyed_starts_race_for_one_run() {
+    let f = fixture().await;
+    let put = PutFunctionRequest {
+        name: "refund".into(),
+        code: "v1".into(),
+        ..PutFunctionRequest::default()
+    };
+    f.engine.put_function(&f.admin, put).await.unwrap();
+    let engine = Arc::new(f.engine);
+    for round in 0..20 {
+        let key = format!("k-{round}");
+        let mut racing = tokio::task::JoinSet::new();
+        for i in 0..50 {
+            let (engine, key) = (engine.clone(), key.clone());
+            racing.spawn(async move {
+                let cx = engine.embedder_call(&format!("racer-{i}")).unwrap();
+                let function = if i % 2 == 0 { "charge" } else { "refund" };
+                let req = StartRunRequest {
+                    function: function.into(),
+                    input: None,
+                    idempotency_key: Some(key),
+                };
+                (function, engine.start_run(&cx, req).await)
+            });
+        }
+        let answers = racing.join_all().await;
+        let fresh: Vec<_> = answers
+            .iter()
+            .filter(|(_, a)| a.as_ref().is_ok_and(|a| !a.duplicate))
+            .collect();
+        assert_eq!(fresh.len(), 1, "round {round}: {answers:?}");
+        let (winner, first) = (fresh[0].0, fresh[0].1.as_ref().unwrap().run_id);
+        for (function, answer) in &answers {
+            match answer {
+                Ok(a) => assert_eq!((*function, a.run_id), (winner, first)),
+                Err(e) => {
+                    assert_ne!(*function, winner);
+                    assert_eq!(e.kind, ErrorKind::Conflict);
+                }
+            }
+        }
+        let all = ListRunsRequest {
+            limit: std::num::NonZeroU32::new(200),
+            ..ListRunsRequest::default()
+        };
+        let page = engine.list_runs(&f.admin, all).await.unwrap();
+        assert_eq!(page.runs.len(), round + 1, "round {round}");
+    }
 }

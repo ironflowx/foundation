@@ -473,7 +473,7 @@ fn the_whole_proto_generates() {
             .to_owned()
     };
     let begin = line("executions begin-step");
-    let shapes = r#"\"oneOf\":[{\"required\":[\"run\"]},{\"required\":[\"completed\"]},{\"required\":[\"ended\"]}]"#;
+    let shapes = r#"\"oneOf\":[{\"required\":[\"run\"]},{\"required\":[\"completed\"]},{\"required\":[\"ended\"]},{\"required\":[\"failed\"]}]"#;
     assert!(begin.contains(shapes), "{begin}");
     assert!(
         begin.contains(
@@ -483,9 +483,22 @@ fn the_whole_proto_generates() {
     );
     let complete = line("executions complete-step");
     assert!(
-        complete.contains(r#"\"oneOf\":[{\"required\":[\"completed\"]}]"#),
+        complete
+            .contains(r#"\"oneOf\":[{\"required\":[\"completed\"]},{\"required\":[\"failed\"]}]"#),
         "{complete}"
     );
+    // A step's recorded failure always holds its error, as its recorded output holds its output.
+    for path in ["executions begin-step", "executions complete-step"] {
+        let line = line(path);
+        let start = line.find(", output: ").unwrap() + ", output: ".len();
+        let literal = &line[start..line.find(", example: ").unwrap()];
+        let text: String = serde_json::from_str(literal).unwrap();
+        let schema: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let failed = &schema["properties"]["failed"];
+        assert_eq!(failed["required"], serde_json::json!(["error"]), "{path}");
+        let completed = &schema["properties"]["completed"]["required"];
+        assert_eq!(completed, &serde_json::json!(["output"]), "{path}");
+    }
     // A page's limit is at least 1, as the wire mapping reads it.
     for list in ["events list", "keys list", "functions list", "runs list"] {
         let limit = r#"\"limit\":{\"maximum\":4294967295,\"minimum\":1,\"type\":\"integer\"}"#;
@@ -503,6 +516,12 @@ fn the_whole_proto_generates() {
     // A listed run's ID is a run ID, as `GetRun`'s is.
     let run_id = r#"\"run_id\":{\"pattern\":\"^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$\",\"type\":\"string\"}"#;
     assert!(runs.contains(run_id), "{runs}");
+    // A listed run's event ID is an event ID, unlike the filter's, and its creation time is always
+    // there, as the client reads it.
+    let event_id = run_id.replace("run_id", "event_id");
+    assert!(runs.contains(&event_id), "{runs}");
+    let required = r#"\"required\":[\"run_id\",\"function\",\"code\",\"status\",\"created_at\",\"created_by\""#;
+    assert!(runs.contains(required), "{runs}");
     let filter = r#"\"cursor\":{\"type\":\"string\"},\"event_id\":{\"type\":\"string\"}"#;
     assert!(runs.contains(filter), "{runs}");
     // A start's input is JSON text, and its key a string.

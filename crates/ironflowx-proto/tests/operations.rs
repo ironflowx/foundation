@@ -207,6 +207,7 @@ impl Operations for Fixed {
         Ok(RunEnd {
             run_id: lease.run,
             status: RunStatus::Completed,
+            error: None,
         })
     }
 

@@ -289,6 +289,7 @@ fn domain_property(field: &FieldDescriptor, mut schema: Value) -> Value {
         | "ironflowx.v1.StartRunResponse.run_id"
         | "ironflowx.v1.Run.run_id"
         | "ironflowx.v1.RunSummary.run_id"
+        | "ironflowx.v1.RunSummary.event_id"
         | "ironflowx.v1.RunEnd.run_id"
         | "ironflowx.v1.Claim.run_id" => {
             schema["pattern"] =
@@ -372,8 +373,10 @@ fn always_printed(field: &FieldDescriptor) -> bool {
                 | "ironflowx.v1.PutFunctionResponse.function"
                 | "ironflowx.v1.Function.put_at"
                 | "ironflowx.v1.Run.created_at"
+                | "ironflowx.v1.RunSummary.created_at"
                 | "ironflowx.v1.Claim.lease_until"
                 | "ironflowx.v1.StepCompleted.output"
+                | "ironflowx.v1.StepFailed.error"
                 | "ironflowx.v1.Ended.run"
                 | "ironflowx.v1.CompleteRunResponse.ended"
                 | "ironflowx.v1.Renewed.lease_until"

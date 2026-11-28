@@ -6,8 +6,9 @@ use ironflowx_core::limits::{MAX_DATA_BYTES, MAX_IDEMPOTENCY_KEY_BYTES};
 use ironflowx_core::{Emitter, ErrorKind, EventId, Lease, RunId, SequencedTime, Timestamp};
 use ironflowx_execution::{
     Begun, Command, Decision, Definition, Draws, Entry, Error, Event, ExecutionTables,
-    ExecutionView, Function, Origin, Outcome, Refusal, Run, RunEnd, RunError, RunFilter, RunPage,
-    RunSummary, Status, Step, claim_pairs, decide, decode, encode, fold, list_runs,
+    ExecutionView, Function, ListedError, Origin, Outcome, Refusal, Run, RunEnd, RunError,
+    RunFilter, RunPage, RunSummary, Status, Step, StepRef, claim_pairs, decide, decode, encode,
+    fold, list_runs,
 };
 
 const T: i64 = 1_800_000_000_000;
@@ -45,7 +46,10 @@ fn summary(r: &Run) -> RunSummary {
         lost_leases: r.lost_leases,
         steps: r.steps,
         step: r.step.clone(),
-        error_code: r.error.as_ref().map(|e| e.code.clone()),
+        error: r.error.as_ref().map(|e| ListedError {
+            code: e.code.clone(),
+            step: e.step.clone(),
+        }),
         ended_at: r.ended_at,
     }
 }
@@ -225,7 +229,18 @@ impl ExecutionTables for Store {
 
     fn begin_step(&mut self, run: RunId, step: &Step) -> Result<(), String> {
         let key = (run.to_string(), step.position);
-        assert!(self.steps.insert(key, step.clone()).is_none(), "begun once");
+        if let Some(begun) = self.steps.get_mut(&key) {
+            // Begun again: open, and only its execution changes.
+            if begun.resolved() || begun.name != step.name {
+                return Err(format!(
+                    "step {} has an outcome or another name",
+                    step.position
+                ));
+            }
+            begun.execution = step.execution;
+        } else {
+            self.steps.insert(key, step.clone());
+        }
         let r = self.runs.get_mut(&run.to_string()).unwrap();
         r.steps = step.position;
         r.step = Some(step.name.clone());
@@ -234,11 +249,26 @@ impl ExecutionTables for Store {
 
     fn complete_step(&mut self, run: RunId, position: u32, output: &[u8]) -> Result<(), String> {
         let step = self.steps.get_mut(&(run.to_string(), position)).unwrap();
-        assert!(step.output.is_none(), "one outcome");
+        if step.resolved() {
+            return Err(format!("step {position} has an outcome"));
+        }
         step.output = Some(output.to_vec());
         let r = self.runs.get_mut(&run.to_string()).unwrap();
         r.step = None;
         r.lost_leases = 0;
+        Ok(())
+    }
+
+    fn fail_step(&mut self, run: RunId, position: u32, error: &RunError) -> Result<(), String> {
+        let step = self.steps.get_mut(&(run.to_string(), position)).unwrap();
+        if step.resolved() {
+            return Err(format!("step {position} has an outcome"));
+        }
+        step.error = Some(error.clone());
+        let r = self.runs.get_mut(&run.to_string()).unwrap();
+        r.step = None;
+        r.lost_leases = 0;
+        r.error = Some(error.clone());
         Ok(())
     }
 
@@ -416,7 +446,8 @@ fn a_run_is_put_started_claimed_stepped_and_completed() {
         outcome,
         Outcome::RunEnded(RunEnd {
             run: run.id,
-            status: Status::Completed
+            status: Status::Completed,
+            error: None,
         })
     );
     assert!(matches!(entries.as_slice(), [Entry::RunCompleted(c)] if c.run() == run.id));
@@ -443,6 +474,7 @@ fn an_ended_run_appends_nothing() {
     let end = RunEnd {
         run,
         status: Status::Completed,
+        error: None,
     };
     for (cmd, answer) in [
         (complete(&lease, 1), Outcome::RunEnded(end.clone())),
@@ -606,8 +638,6 @@ fn a_step_answers_by_its_position() {
         assert_eq!(outcome, answer, "{cmd:?}");
     }
     invalid(&mut s, begin(&lease, 3, "c"));
-    // Rows that fail the run once #224 lands answer `Invalid` until then, appending nothing.
-    invalid(&mut s, begin(&lease, 1, "renamed"));
     let next = s.outcome(begin(&lease, 2, "b"), &key(1)).unwrap();
     assert_eq!(next, Outcome::StepBegun(Begun::Run { attempt: 1 }));
 }
@@ -671,6 +701,7 @@ fn an_output_follows_the_event_data_rules() {
     let end = RunEnd {
         run,
         status: Status::Completed,
+        error: None,
     };
     assert_eq!(ended, Ok(Outcome::RunEnded(end)));
     assert_eq!(s.runs.values().next().unwrap().output, Some(largest));
@@ -895,6 +926,52 @@ fn entries_round_trip() {
             .into_parts()
             .1,
     );
+    // A once step's unknown outcome, then a step-order failure, which names its step.
+    let (mut s, lease) = claimed();
+    let lease = lease.to_string();
+    s.outcome(begin_with(&lease, 1, "email", true, None), &key(1))
+        .unwrap();
+    let lease = again(&mut s, &lease);
+    for cmd in [begin(&lease, 1, "email"), begin(&lease, 1, "pay")] {
+        entries.extend(s.run_cmd(cmd, &key(1)).unwrap().into_parts().1);
+    }
+    let kinds: Vec<_> = entries
+        .iter()
+        .map(|e| {
+            let mut bytes = Vec::new();
+            encode(&e.clone().into(), &mut bytes);
+            bytes[0]
+        })
+        .collect();
+    assert!(kinds.ends_with(&[12, 7, 13]), "the new kinds: {kinds:?}");
+    // Any `Stored` encodes: a step's failure that names no step reads back as it was.
+    let (run, position) = (the_run(&s).id, 1);
+    let error = RunError {
+        code: "e".into(),
+        message: String::new(),
+        step: None,
+    };
+    entries.push(Entry::StepFailed {
+        run,
+        position,
+        error: error.clone(),
+    });
+    // Its presence byte is 0 or 1: a 2 there, with a step after it, does not decode.
+    let mut bytes = Vec::new();
+    let failed = Entry::StepFailed {
+        run,
+        position,
+        error: RunError {
+            step: step_ref(1, "s"),
+            ..error
+        },
+    };
+    encode(&failed.into(), &mut bytes);
+    // The step's position (4 bytes) and name (4 bytes and "s") follow the presence byte.
+    let presence = bytes.len() - 9 - 1;
+    assert_eq!(bytes[presence], 1);
+    bytes[presence] = 2;
+    assert_eq!(decode(&mut bytes.as_slice()), None, "a presence byte of 2");
     for entry in entries {
         let mut bytes = Vec::new();
         encode(&entry.clone().into(), &mut bytes);
@@ -906,6 +983,200 @@ fn entries_round_trip() {
         }
     }
     assert_eq!(decode(&mut [0u8].as_slice()), None, "kind 0 is an event's");
+}
+
+/// Length-prefixed, as the codec writes a field.
+fn field(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&u32::try_from(bytes.len()).unwrap().to_le_bytes());
+    out.extend_from_slice(bytes);
+}
+
+/// Every kind a log may already hold (1 to 11, as 0.4's earlier slices wrote them) decodes from
+/// its bytes, laid out here by hand, and to the entry it was.
+#[test]
+fn every_kind_on_main_decodes_from_its_bytes() {
+    let (mut s, lease) = claimed();
+    let lease = lease.to_string();
+    let mut entries = Vec::new();
+    for cmd in [
+        begin_with(&lease, 1, "r", true, Some(b"[]")),
+        complete_step(&lease, 1, b"7"),
+        complete(&lease, 1),
+    ] {
+        entries.extend(s.run_cmd(cmd, &key(1)).unwrap().into_parts().1);
+    }
+    let (mut s, lease) = claimed();
+    for cmd in [
+        heartbeat(&[&lease.to_string()]),
+        release(&lease.to_string()),
+        claim(&["charge@v1"]),
+    ] {
+        entries.extend(s.run_cmd(cmd, &key(1)).unwrap().into_parts().1);
+    }
+    let (mut s, _) = lost(9);
+    s.time += 60_000;
+    let claimed_again = s.run_cmd(claim(&["charge@v1"]), &key(2)).unwrap();
+    entries.extend(claimed_again.into_parts().1);
+    let run = the_run(&claimed().0).id.to_string();
+    let run = run.as_bytes();
+    let u32s = |n: u32| n.to_le_bytes();
+    let mut wanted: Vec<Vec<u8>> = Vec::new();
+    // 1: a function put, its triggers counted, each policy field present or not.
+    let mut b = vec![1];
+    field(&mut b, b"charge");
+    field(&mut b, b"v1");
+    b.extend_from_slice(&u32s(1));
+    field(&mut b, b"a");
+    b.extend_from_slice(&[1, 3, 0, 0, 0, 0, 0]);
+    wanted.push(b);
+    let put = Entry::FunctionPut(Definition {
+        triggers: vec!["a".into()],
+        max_attempts: Some(3),
+        ..definition()
+    });
+    // 2: a run created, with its sequence as eight bytes.
+    let mut b = vec![2];
+    field(&mut b, run);
+    b.extend_from_slice(&1u64.to_le_bytes());
+    field(&mut b, b"charge");
+    field(&mut b, b"v1");
+    field(&mut b, b"null");
+    wanted.push(b);
+    let created = Entry::RunCreated {
+        run: run_id(run),
+        sequence: 1,
+        function: "charge".into(),
+        code: "v1".into(),
+        origin: Origin::Input(b"null".to_vec()),
+    };
+    let mut decoded = Vec::new();
+    for bytes in &wanted {
+        let mut rest = bytes.as_slice();
+        decoded.push(decode(&mut rest).expect("an entry"));
+        assert!(rest.is_empty());
+    }
+    for (entry, bytes) in [put.clone(), created.clone()].iter().zip(&wanted) {
+        let mut written = Vec::new();
+        encode(&entry.clone().into(), &mut written);
+        assert_eq!(&written, bytes, "kind {} is written as before", bytes[0]);
+    }
+    assert_eq!(decoded, [put, created]);
+    // 11: a run an event created, as #221 wrote it: kind 2's fields, the event's ID for the input.
+    let event = "0190b5f0-0000-7000-8000-000000000009";
+    let mut b = vec![11];
+    field(&mut b, run);
+    b.extend_from_slice(&1u64.to_le_bytes());
+    field(&mut b, b"charge");
+    field(&mut b, b"v1");
+    field(&mut b, event.as_bytes());
+    let triggered = Entry::RunCreated {
+        run: run_id(run),
+        sequence: 1,
+        function: "charge".into(),
+        code: "v1".into(),
+        origin: Origin::Event(event.parse().unwrap()),
+    };
+    let mut written = Vec::new();
+    encode(&triggered.clone().into(), &mut written);
+    assert_eq!(written, b, "kind 11 is written as before");
+    assert_eq!(decode(&mut b.as_slice()), Some(triggered.into()));
+    let mut seen = Vec::new();
+    // 3 to 10: each as its slice wrote it, beside the entry `decide` makes now.
+    for entry in entries {
+        let mut bytes = Vec::new();
+        encode(&entry.clone().into(), &mut bytes);
+        let mut b = vec![kind_on_main(&entry)];
+        field(&mut b, run_text(&entry).as_bytes());
+        match &entry {
+            Entry::Claimed {
+                execution,
+                lease_until,
+                ..
+            } => {
+                b.extend_from_slice(&u32s(*execution));
+                b.extend_from_slice(&lease_until.as_millis().to_le_bytes());
+            }
+            Entry::StepBegan {
+                position,
+                name,
+                once,
+                input,
+                execution,
+                ..
+            } => {
+                b.extend_from_slice(&u32s(*position));
+                field(&mut b, name.as_bytes());
+                b.push(u8::from(*once));
+                match input {
+                    None => b.push(0),
+                    Some(input) => {
+                        b.push(1);
+                        field(&mut b, input);
+                    }
+                }
+                b.extend_from_slice(&u32s(*execution));
+            }
+            Entry::StepCompleted {
+                position, output, ..
+            } => {
+                b.extend_from_slice(&u32s(*position));
+                field(&mut b, output);
+            }
+            Entry::RunCompleted(c) => field(&mut b, c.output()),
+            Entry::LeaseRenewed { lease_until, .. } => {
+                b.extend_from_slice(&lease_until.as_millis().to_le_bytes());
+            }
+            Entry::LeaseLost { lost_leases, .. } => b.extend_from_slice(&u32s(*lost_leases)),
+            Entry::Released { .. } => {}
+            Entry::RunFailed(f) => {
+                field(&mut b, f.error().code.as_bytes());
+                field(&mut b, f.error().message.as_bytes());
+            }
+            other => panic!("not a kind of 3 to 10: {other:?}"),
+        }
+        let kind = b[0];
+        seen.push(kind);
+        assert_eq!(bytes, b, "kind {kind} is written as before");
+        let mut rest = b.as_slice();
+        assert_eq!(decode(&mut rest).expect("an entry"), entry, "kind {kind}");
+        assert!(rest.is_empty());
+    }
+    seen.sort_unstable();
+    seen.dedup();
+    assert_eq!(seen, (3..=10).collect::<Vec<u8>>(), "every kind of 3 to 10");
+}
+
+/// Each kind as 0.4's first slices numbered it, apart from the encoder under test.
+fn kind_on_main(entry: &Entry) -> u8 {
+    match entry {
+        Entry::Claimed { .. } => 3,
+        Entry::StepBegan { .. } => 4,
+        Entry::StepCompleted { .. } => 5,
+        Entry::RunCompleted(_) => 6,
+        Entry::LeaseRenewed { .. } => 7,
+        Entry::LeaseLost { .. } => 8,
+        Entry::Released { .. } => 9,
+        Entry::RunFailed(_) => 10,
+        other => panic!("not a kind of 3 to 10: {other:?}"),
+    }
+}
+
+fn run_id(text: &[u8]) -> RunId {
+    std::str::from_utf8(text).unwrap().parse().unwrap()
+}
+
+fn run_text(entry: &Entry) -> String {
+    match entry {
+        Entry::Claimed { run, .. }
+        | Entry::StepBegan { run, .. }
+        | Entry::StepCompleted { run, .. }
+        | Entry::LeaseRenewed { run, .. }
+        | Entry::LeaseLost { run, .. }
+        | Entry::Released { run } => run.to_string(),
+        Entry::RunCompleted(c) => c.run().to_string(),
+        Entry::RunFailed(f) => f.run().to_string(),
+        other => panic!("no run here: {other:?}"),
+    }
 }
 
 /// A run created with an input is kind 2, byte for byte as before events created runs, so a
@@ -1007,36 +1278,386 @@ fn a_saturated_deadline_is_not_shortened_by_a_heartbeat() {
     }
 }
 
-/// The Steps rows that fail the run once #224 lands answer `Invalid` here, and append nothing:
-/// `CompleteRun` with fewer steps than were begun, and a begin past 1,000 steps; and `CompleteRun`
-/// with more steps than were begun, the last one recorded.
+/// A run whose code handled a step's failure completes with that failure as its last error:
+/// `ended` says so as `GetRun` does, and the same again when the call is repeated.
 #[test]
-fn rows_that_will_fail_the_run_are_invalid_until_then() {
+fn a_completed_run_answers_its_last_error_as_it_reads() {
+    let (mut s, first) = claimed();
+    let first = first.to_string();
+    s.outcome(begin_with(&first, 1, "email", true, None), &key(1))
+        .unwrap();
+    let lease = again(&mut s, &first);
+    let Outcome::StepBegun(Begun::Failed { error }) =
+        s.outcome(begin(&lease, 1, "email"), &key(1)).unwrap()
+    else {
+        panic!("an unknown outcome");
+    };
+    let end = RunEnd {
+        run: the_run(&s).id,
+        status: Status::Completed,
+        error: Some(error),
+    };
+    let first_answer = s.outcome(complete(&lease, 1), &key(1)).unwrap();
+    assert_eq!(first_answer, Outcome::RunEnded(end.clone()));
+    assert_eq!(the_run(&s).error, end.error);
+    let (again, entries, _) = s
+        .run_cmd(complete(&lease, 1), &key(1))
+        .unwrap()
+        .into_parts();
+    assert_eq!((again, entries), (Outcome::RunEnded(end), Vec::new()));
+}
+
+/// A begin with every field.
+fn begin_with(lease: &str, position: u32, name: &str, once: bool, input: Option<&[u8]>) -> Command {
+    Command::BeginStep {
+        lease: lease.to_owned(),
+        position,
+        name: name.to_owned(),
+        once,
+        input: input.map(<[u8]>::to_vec),
+    }
+}
+
+/// Key 1 releases the run of `lease` and claims it again: the next execution's lease.
+fn again(s: &mut Store, lease: &str) -> String {
+    s.outcome(release(lease), &key(1)).unwrap();
+    let Outcome::Claimed(Some(claim)) = s.outcome(claim(&["charge@v1"]), &key(1)).unwrap() else {
+        panic!("a released run is due");
+    };
+    claim.lease.to_string()
+}
+
+fn step_ref(position: u32, name: &str) -> Option<StepRef> {
+    Some(StepRef {
+        position,
+        name: name.into(),
+    })
+}
+
+/// A call that ended the run with the engine's `error`: one record of its failure and its event
+/// (RUN-2), and the run failed with it, at the record's time.
+fn fails_run(s: &mut Store, cmd: Command, error: &RunError) -> Outcome {
+    let (outcome, entries, events) = s.run_cmd(cmd.clone(), &key(1)).unwrap().into_parts();
+    let [Entry::RunFailed(failed)] = entries.as_slice() else {
+        panic!("one failure: {entries:?}");
+    };
+    assert_eq!(failed.error(), error, "{cmd:?}");
+    let [event] = events.as_slice() else {
+        panic!("the failure comes with its event (RUN-2): {events:?}");
+    };
+    let run = the_run(s);
+    let (name, data) = engine_event_parts(event);
+    // Quotes are the only character these messages hold that JSON escapes.
+    let json = |s: &str| format!("\"{}\"", s.replace('"', "\\\""));
+    let expected = format!(
+        r#"{{"run_id":"{}","function":"charge","code":"v1","error":{{"code":{},"message":{}}}}}"#,
+        run.id,
+        json(&error.code),
+        json(&error.message)
+    );
+    assert_eq!((name.as_str(), data), ("ironflowx.run.failed", expected));
+    assert_eq!(
+        (run.status, run.error.as_ref(), run.lease_until),
+        (Status::Failed, Some(error), None)
+    );
+    assert_eq!(run.ended_at, Some(Timestamp::from_millis(s.time)));
+    outcome
+}
+
+/// An engine event's name and data, read from what it prints: its fields are private (RUN-14).
+fn engine_event_parts(event: &ironflowx_execution::EngineEmit) -> (String, String) {
+    let shown = format!("{event:?}");
+    let name = shown.split('"').nth(1).expect("a name").to_owned();
+    let bytes = shown
+        .split('[')
+        .nth(1)
+        .expect("data")
+        .split(']')
+        .next()
+        .unwrap();
+    let data: Vec<u8> = bytes.split(", ").map(|b| b.parse().unwrap()).collect();
+    (name, String::from_utf8(data).unwrap())
+}
+
+fn failed_end(s: &Store, error: &RunError) -> RunEnd {
+    RunEnd {
+        run: the_run(s).id,
+        status: Status::Failed,
+        error: Some(error.clone()),
+    }
+}
+
+/// RUN-4, D110: a begin that names another step than the one recorded at its position fails the
+/// run with `ironflowx.step_order`, naming the position and both names, whether that step is
+/// recorded or open; the name is compared before the outcome is read.
+#[test]
+fn a_changed_step_order_fails_the_run_naming_both_steps() {
+    for open in [false, true] {
+        let (mut s, lease) = claimed();
+        let lease = lease.to_string();
+        s.outcome(begin(&lease, 1, "reserve"), &key(1)).unwrap();
+        if !open {
+            s.outcome(complete_step(&lease, 1, b"1"), &key(1)).unwrap();
+        }
+        let error = RunError {
+            code: "ironflowx.step_order".into(),
+            message: r#"step 1 is "reserve", not "pay""#.into(),
+            step: step_ref(1, "reserve"),
+        };
+        let ended = fails_run(&mut s, begin(&lease, 1, "pay"), &error);
+        let end = failed_end(&s, &error);
+        assert_eq!(
+            ended,
+            Outcome::StepBegun(Begun::Ended(end.clone())),
+            "{open}"
+        );
+        // Ended once (RUN-2): the same call again answers it, appending nothing.
+        let (again, entries, events) = s
+            .run_cmd(begin(&lease, 1, "pay"), &key(1))
+            .unwrap()
+            .into_parts();
+        assert_eq!(
+            (again, entries, events),
+            (
+                Outcome::StepBegun(Begun::Ended(end)),
+                Vec::new(),
+                Vec::new()
+            )
+        );
+    }
+}
+
+/// D110: `CompleteRun` checks its `steps` count before the open step. More steps than begun is
+/// `Invalid`, even with a step open; fewer fails the run with `ironflowx.step_order`, naming the
+/// first step the code did not ask for, recorded or open (EXE-015, EXE-045); as many, with the last
+/// open, is `Invalid`.
+#[test]
+fn complete_run_checks_its_steps_before_the_open_step() {
+    for open in [false, true] {
+        let (mut s, lease) = claimed();
+        let lease = lease.to_string();
+        s.outcome(begin(&lease, 1, "reserve"), &key(1)).unwrap();
+        s.outcome(complete_step(&lease, 1, b"1"), &key(1)).unwrap();
+        s.outcome(begin(&lease, 2, "pay"), &key(1)).unwrap();
+        if !open {
+            s.outcome(complete_step(&lease, 2, b"2"), &key(1)).unwrap();
+        }
+        let lease = again(&mut s, &lease);
+        let before = s.runs.clone();
+        let refused = s.outcome(complete(&lease, 3), &key(1)).unwrap_err();
+        let fewer = "the run has begun 2 steps, fewer than 3";
+        assert_eq!(
+            (refused.kind(), refused.message()),
+            (ErrorKind::Invalid, fewer),
+            "{open}"
+        );
+        if open {
+            let refused = s.outcome(complete(&lease, 2), &key(1)).unwrap_err();
+            assert_eq!(refused.message(), "step 2 is open");
+        }
+        assert_eq!(s.runs, before, "{open}");
+        let error = RunError {
+            code: "ironflowx.step_order".into(),
+            message: r#"the code completed after 1 steps, but step 2 "pay" was begun"#.into(),
+            step: step_ref(2, "pay"),
+        };
+        let ended = fails_run(&mut s, complete(&lease, 1), &error);
+        assert_eq!(ended, Outcome::RunEnded(failed_end(&s, &error)), "{open}");
+    }
+}
+
+/// `CompleteRun` short of the steps begun names the first step it did not ask for: of three
+/// begun, after one, step 2.
+#[test]
+fn complete_run_names_the_first_step_it_skipped() {
+    let (mut s, lease) = claimed();
+    let lease = lease.to_string();
+    for (p, name) in [(1, "a"), (2, "b"), (3, "c")] {
+        s.outcome(begin(&lease, p, name), &key(1)).unwrap();
+        s.outcome(complete_step(&lease, p, b"1"), &key(1)).unwrap();
+    }
+    let error = RunError {
+        code: "ironflowx.step_order".into(),
+        message: r#"the code completed after 1 steps, but step 2 "b" was begun"#.into(),
+        step: step_ref(2, "b"),
+    };
+    let ended = fails_run(&mut s, complete(&lease, 1), &error);
+    assert_eq!(ended, Outcome::RunEnded(failed_end(&s, &error)));
+}
+
+/// Step 1,001 fails the run with `ironflowx.too_many_steps`, which names no step; until then a
+/// `CompleteRun` past the steps begun is `Invalid` and appends nothing.
+#[test]
+fn a_run_has_at_most_1000_steps() {
     let (mut s, lease) = claimed();
     let lease = lease.to_string();
     for p in 1..=1_000 {
         s.outcome(begin(&lease, p, "s"), &key(1)).unwrap();
+        if p == 1_000 {
+            // One step at a time is checked before the most steps.
+            let refused = s.outcome(begin(&lease, 1_001, "s"), &key(1)).unwrap_err();
+            let open = "one step at a time: step 1000 is open";
+            assert_eq!(
+                (refused.kind(), refused.message()),
+                (ErrorKind::Invalid, open)
+            );
+        }
         s.outcome(complete_step(&lease, p, b"1"), &key(1)).unwrap();
     }
     let before = s.runs.clone();
-    for cmd in [
-        begin(&lease, 1_001, "one-more"),
-        complete(&lease, 999),
-        complete(&lease, 1_001),
-    ] {
-        let refused = s.outcome(cmd.clone(), &key(1)).unwrap_err();
-        assert_eq!(refused.kind(), ErrorKind::Invalid, "{cmd:?}");
-    }
+    let refused = s.outcome(complete(&lease, 1_001), &key(1)).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Invalid);
     assert_eq!(s.runs, before);
+    let error = RunError {
+        code: "ironflowx.too_many_steps".into(),
+        message: "a run has at most 1000 steps".into(),
+        step: None,
+    };
+    let ended = fails_run(&mut s, begin(&lease, 1_001, "one-more"), &error);
+    assert_eq!(
+        ended,
+        Outcome::StepBegun(Begun::Ended(failed_end(&s, &error)))
+    );
     assert_eq!(s.steps.len(), 1_000);
-    let end = s.outcome(complete(&lease, 1_000), &key(1));
-    assert!(matches!(
-        end,
-        Ok(Outcome::RunEnded(RunEnd {
-            status: Status::Completed,
-            ..
-        }))
-    ));
+}
+
+/// A step an earlier execution began and left open runs again: the begin is recorded for this
+/// execution, which renews its lease and may then complete it. Its name, `once` and input stay
+/// those of its first begin, whatever the later begin sends.
+#[test]
+fn a_step_left_open_by_an_earlier_execution_runs_again_as_first_begun() {
+    let (mut s, first) = claimed();
+    let first = first.to_string();
+    s.outcome(
+        begin_with(&first, 1, "reserve", false, Some(b"[1]")),
+        &key(1),
+    )
+    .unwrap();
+    let lease = again(&mut s, &first);
+    s.time += 1_000;
+    let (outcome, entries, _) = s
+        .run_cmd(
+            begin_with(&lease, 1, "reserve", true, Some(b"[2]")),
+            &key(1),
+        )
+        .unwrap()
+        .into_parts();
+    assert_eq!(outcome, Outcome::StepBegun(Begun::Run { attempt: 1 }));
+    let run = the_run(&s);
+    let renewed = Timestamp::from_millis(s.time + 60_000);
+    assert_eq!(
+        entries,
+        vec![
+            Entry::StepBegan {
+                run: run.id,
+                position: 1,
+                name: "reserve".into(),
+                once: false,
+                input: Some(b"[1]".to_vec()),
+                execution: 2,
+            },
+            Entry::LeaseRenewed {
+                run: run.id,
+                lease_until: renewed,
+            },
+        ]
+    );
+    let step = s.step(run.id, 1).unwrap();
+    assert_eq!(
+        (step.once, step.input.as_deref(), step.execution),
+        (false, Some(&b"[1]"[..]), 2)
+    );
+    assert_eq!((run.steps, run.step.as_deref()), (1, Some("reserve")));
+    // Now open in this execution: again it runs, appending nothing.
+    let (outcome, entries, _) = s
+        .run_cmd(begin(&lease, 1, "reserve"), &key(1))
+        .unwrap()
+        .into_parts();
+    assert_eq!(
+        (outcome, entries),
+        (Outcome::StepBegun(Begun::Run { attempt: 1 }), Vec::new())
+    );
+    let completed = s.outcome(complete_step(&lease, 1, b"9"), &key(1)).unwrap();
+    assert_eq!(
+        completed,
+        Outcome::StepCompleted {
+            output: b"9".to_vec()
+        }
+    );
+}
+
+/// RUN-5, D93: a `once` step an earlier execution began and left open is not begun again: it is
+/// failed with `ironflowx.unknown_outcome`, its recorded outcome and the run's last error, and the
+/// execution goes on. Its `once` is its first begin's. Every later answer for it is that failure,
+/// appending nothing; a completion of it too, as the first outcome stands (RUN-3).
+#[test]
+fn a_once_step_left_open_fails_with_an_unknown_outcome() {
+    let (mut s, first) = claimed();
+    let first = first.to_string();
+    s.outcome(begin_with(&first, 1, "email", true, None), &key(1))
+        .unwrap();
+    // Sent again by the execution that began it, it runs, appending nothing (D109).
+    let (again_by_it, entries, events) = s
+        .run_cmd(begin_with(&first, 1, "email", true, None), &key(1))
+        .unwrap()
+        .into_parts();
+    let runs = Outcome::StepBegun(Begun::Run { attempt: 1 });
+    assert_eq!(
+        (again_by_it, entries, events),
+        (runs, Vec::new(), Vec::new())
+    );
+    let lease = again(&mut s, &first);
+    let error = RunError {
+        code: "ironflowx.unknown_outcome".into(),
+        message:
+            r#"step 1 "email" is once, and an earlier execution began it with no outcome recorded"#
+                .into(),
+        step: step_ref(1, "email"),
+    };
+    let failed = Outcome::StepBegun(Begun::Failed {
+        error: error.clone(),
+    });
+    let (outcome, entries, events) = s
+        .run_cmd(begin_with(&lease, 1, "email", false, None), &key(1))
+        .unwrap()
+        .into_parts();
+    let run = the_run(&s);
+    assert_eq!(outcome, failed);
+    assert!(events.is_empty());
+    assert_eq!(
+        entries,
+        vec![
+            Entry::StepFailed {
+                run: run.id,
+                position: 1,
+                error: error.clone(),
+            },
+            Entry::LeaseRenewed {
+                run: run.id,
+                lease_until: Timestamp::from_millis(s.time + 60_000),
+            },
+        ]
+    );
+    assert_eq!(
+        (run.status, run.step, run.error.as_ref()),
+        (Status::Running, None, Some(&error))
+    );
+    assert_eq!(s.step(run.id, 1).unwrap().error.as_ref(), Some(&error));
+    let next = s.outcome(begin(&lease, 2, "check"), &key(1)).unwrap();
+    assert_eq!(next, Outcome::StepBegun(Begun::Run { attempt: 1 }));
+    let lease = again(&mut s, &lease);
+    for (cmd, answer) in [
+        (begin_with(&lease, 1, "email", true, None), failed),
+        (
+            complete_step(&lease, 1, b"1"),
+            Outcome::StepFailed {
+                error: error.clone(),
+            },
+        ),
+    ] {
+        let (outcome, entries, _) = s.run_cmd(cmd.clone(), &key(1)).unwrap().into_parts();
+        assert_eq!((outcome, entries), (answer, Vec::new()), "{cmd:?}");
+    }
 }
 
 /// The edges no other test reaches: 10 triggers are taken; a claim's lease runs the length it
@@ -2034,13 +2655,14 @@ fn the_tenth_lost_lease_fails_the_run_and_the_claim_goes_on() {
     let error = RunError {
         code: "ironflowx.executor_lost".into(),
         message: "the run lost 10 leases in a row without progress".into(),
+        step: None,
     };
     assert_eq!(failed.error(), &error);
     assert_eq!(events.len(), 1, "the failure comes with its event (RUN-2)");
     let run = s.runs[&failing.id.to_string()].clone();
     assert_eq!(
         (run.status, run.execution, run.lost_leases, run.error),
-        (Status::Failed, 10, 10, Some(error))
+        (Status::Failed, 10, 10, Some(error.clone()))
     );
     assert_eq!(
         (run.ended_at, run.lease_until),
@@ -2053,6 +2675,7 @@ fn the_tenth_lost_lease_fails_the_run_and_the_claim_goes_on() {
     let end = RunEnd {
         run: failing.id,
         status: Status::Failed,
+        error: Some(error),
     };
     assert_eq!(ended, Outcome::StepBegun(Begun::Ended(end)));
 
@@ -2439,6 +3062,8 @@ fn the_edges_of_a_run_input_and_a_start_key() {
         start_with("charge", None, Some(&"k".repeat(MAX_IDEMPOTENCY_KEY_BYTES))),
         start_with("charge", None, Some("k")),
         start_with("charge", None, Some("ключ")),
+        // Bytes, not characters: 128 two-byte characters fit.
+        start_with("charge", None, Some(&"é".repeat(128))),
     ];
     for cmd in taken {
         s.outcome(cmd.clone(), &key(1))
@@ -2468,6 +3093,10 @@ fn the_edges_of_a_run_input_and_a_start_key() {
             key_rule,
         ),
         (start_with("charge", None, Some("k\0")), key_rule),
+        (
+            start_with("charge", None, Some(&format!("{}x", "é".repeat(128)))),
+            key_rule,
+        ),
     ];
     for (cmd, message) in refused {
         let r = s.outcome(cmd.clone(), &key(1)).unwrap_err();
@@ -2512,9 +3141,9 @@ fn a_failed_read_of_a_start_key_is_the_stores_error() {
     assert!(matches!(decided, Err(Error::Store(_))), "{decided:?}");
 }
 
-/// A start key reads back as it was written: kind 12, its key, then its run, whose ID must parse.
+/// A start key reads back as it was written: kind 14, its key, then its run, whose ID must parse.
 #[test]
-fn a_start_key_is_kind_12() {
+fn a_start_key_is_kind_14() {
     let run: RunId = "0190b5f0-0000-7000-8000-000000000123".parse().unwrap();
     let entry = Entry::StartKey {
         key: "k-1".into(),
@@ -2522,7 +3151,7 @@ fn a_start_key_is_kind_12() {
     };
     let mut bytes = Vec::new();
     encode(&entry.clone().into(), &mut bytes);
-    let mut expected = vec![12];
+    let mut expected = vec![14];
     for field in [&b"k-1"[..], run.to_string().as_bytes()] {
         expected.extend_from_slice(&u32::try_from(field.len()).unwrap().to_le_bytes());
         expected.extend_from_slice(field);

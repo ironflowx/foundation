@@ -81,13 +81,13 @@ Feature: Running a function step by step
     Then the engine answers completed, with {"id":  9007199254740993} byte for byte
     And beginning step 2 "pay" answers run
 
-  @EXE-011 @release-0.4 @pending
+  @EXE-011 @release-0.4
   Scenario: A step left open runs again in the next execution
     Given an execution began step 1 "reserve" and released its run
     When another execution begins step 1 "reserve"
     Then the engine answers run
 
-  @EXE-012 @release-0.4 @pending
+  @EXE-012 @release-0.4
   Scenario: One name may be used for many steps
     When an execution completes steps 1, 2 and 3, each named "fetch", with outputs 10, 20 and 30
     And another execution replays them
@@ -100,21 +100,21 @@ Feature: Running a function step by step
     And it fails step 1
     Then both answers are completed with output 1
 
-  @EXE-014 @release-0.4 @pending
+  @EXE-014 @release-0.4
   Scenario: A changed step order fails the run at once
     Given an execution completed steps 1 "reserve" and 2 "pay" and released its run
     When another execution begins step 1 "pay"
     Then the engine answers ended
     And the run reads as failed with "ironflowx.step_order", naming position 1, "reserve" and "pay"
 
-  @EXE-015 @release-0.4 @pending
+  @EXE-015 @release-0.4
   Scenario: Code that skips a recorded step cannot complete
     Given an execution completed steps 1 "reserve" and 2 "pay" and released its run
     When another execution replays step 1 and completes the run after 1 step
     Then the engine answers ended
     And the run reads as failed with "ironflowx.step_order"
 
-  @EXE-016 @release-0.4 @pending
+  @EXE-016 @release-0.4
   Scenario: One step at a time
     Given an execution began step 1 "reserve"
     When it begins step 2 "pay"
@@ -122,7 +122,7 @@ Feature: Running a function step by step
     And completing the run is refused as invalid
     And completing step 1 with output 1 is answered completed
 
-  @EXE-017 @release-0.4 @pending
+  @EXE-017 @release-0.4
   Scenario Outline: A position outside the run is refused
     Given an execution completed step 1 "reserve"
     When it <call>
@@ -133,9 +133,13 @@ Feature: Running a function step by step
       | begins step 0 "x"      |
       | begins step 3 "x"      |
       | completes step 2       |
+
+    @pending
+    Examples:
+      | call                   |
       | fails step 2           |
 
-  @EXE-018 @release-0.4 @pending
+  @EXE-018 @release-0.4
   Scenario: A once step that may have run is not begun again
     Given an execution began step 1 "email" as once and released its run
     When another execution begins step 1 "email"
@@ -258,7 +262,7 @@ Feature: Running a function step by step
     When it heartbeats both
     Then run 1 is renewed and run 2 is a conflict
 
-  @EXE-034 @release-0.4 @local @pending
+  @EXE-034 @release-0.4 @local
   Scenario: A lapsed lease is claimed by another executor and spends no attempt
     Given function "charge" with 1 attempt
     And the executor claimed a run with a 10 second lease and began step 1 "pay"
@@ -360,14 +364,14 @@ Feature: Running a function step by step
       | the run | built: JSON of 524,289 bytes         |
       | the run | built: text that is not JSON         |
 
-  @EXE-044 @release-0.4 @pending
+  @EXE-044 @release-0.4
   Scenario: A run has at most 1,000 steps
     Given an execution completed 1,000 steps
     When it begins step 1001 "one-more"
     Then the engine answers ended
     And the run reads as failed with "ironflowx.too_many_steps"
 
-  @EXE-045 @release-0.4 @pending
+  @EXE-045 @release-0.4
   Scenario: Code that skips a step left open cannot complete
     Given an execution completed step 1 "reserve", began step 2 "pay" and released its run
     When another execution replays step 1 and completes the run after 1 step

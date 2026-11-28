@@ -723,8 +723,8 @@ pub struct RunSummary {
     pub step: Option<String>,
     /// Leases lost in a row without progress; the tenth fails the run.
     pub lost_leases: u32,
-    /// The last error's code, once one is recorded.
-    pub error_code: Option<String>,
+    /// The last error, once one is recorded: its code and the step it names.
+    pub error: Option<ListedError>,
     pub ended_at: Option<Timestamp>,
 }
 
@@ -775,6 +775,22 @@ pub struct Run {
 pub struct RunError {
     pub code: String,
     pub message: String,
+    /// The step it is about: of a step's failure, or of a step-order mismatch.
+    pub step: Option<StepRef>,
+}
+
+/// A run's error as a list shows it: its code and the step it names, without its message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedError {
+    pub code: String,
+    pub step: Option<StepRef>,
+}
+
+/// A step, as an error names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepRef {
+    pub position: u32,
+    pub name: String,
 }
 
 /// A claim: the functions it takes a run of, as `name@code`, and the lease it asks for.
@@ -824,6 +840,8 @@ pub enum BeginStepResponse {
     Run { attempt: u32 },
     /// The step's recorded output, byte for byte: do not do the work.
     Completed { output: Vec<u8> },
+    /// The step's recorded failure: do not do the work; the code sees the error.
+    Failed { error: RunError },
     /// The run has ended: stop.
     Ended(RunEnd),
 }
@@ -833,6 +851,8 @@ pub enum BeginStepResponse {
 pub struct RunEnd {
     pub run_id: RunId,
     pub status: RunStatus,
+    /// The run's last error, as `get_run` reads it.
+    pub error: Option<RunError>,
 }
 
 /// A step's output.
@@ -849,6 +869,8 @@ pub struct CompleteStepRequest {
 pub enum CompleteStepResponse {
     /// The step's recorded output: this one, or the first one reported.
     Completed { output: Vec<u8> },
+    /// The step's recorded failure, which came first.
+    Failed { error: RunError },
 }
 
 /// A run's completion.

@@ -1,9 +1,10 @@
 //! An entry's encoding in a record: its kind byte, then its fields, binary and length-prefixed, as
-//! the ledger encodes an event. Kind 0 is the ledger's own, an event (D112).
+//! the ledger encodes an event. Kind 0 is the ledger's own, an event (D112). A kind's fields never
+//! change once a log may hold it: a new field is a new kind, and the old one still decodes.
 
 use ironflowx_core::{RunId, Timestamp};
 
-use crate::{Definition, Entry, Origin, RunCompleted, RunError, RunFailed, Stored};
+use crate::{Definition, Entry, Origin, RunCompleted, RunError, RunFailed, StepRef, Stored};
 
 const FUNCTION_PUT: u8 = 1;
 const RUN_CREATED: u8 = 2;
@@ -14,11 +15,16 @@ const RUN_COMPLETED: u8 = 6;
 const LEASE_RENEWED: u8 = 7;
 const LEASE_LOST: u8 = 8;
 const RELEASED: u8 = 9;
+/// A run's failure whose error names no step.
 const RUN_FAILED: u8 = 10;
 /// A run an event created: kind 2's fields with its event's ID in place of an input, so a run
 /// created with an input keeps the encoding kind 2 had before events created runs.
 const RUN_TRIGGERED: u8 = 11;
-const START_KEY: u8 = 12;
+const STEP_FAILED: u8 = 12;
+/// A run's failure whose error names a step.
+const RUN_FAILED_AT_STEP: u8 = 13;
+/// A start's idempotency key and the run it names.
+const START_KEY: u8 = 14;
 
 /// Appends `entry` to `out`, led by its kind byte.
 pub fn encode(Stored(entry): &Stored, out: &mut Vec<u8>) {
@@ -117,11 +123,28 @@ pub fn encode(Stored(entry): &Stored, out: &mut Vec<u8>) {
             e.run(*run);
             e.bytes(output);
         }
-        Entry::RunFailed(RunFailed { run, error }) => {
-            e.byte(RUN_FAILED);
+        Entry::StepFailed {
+            run,
+            position,
+            error,
+        } => {
+            e.byte(STEP_FAILED);
             e.run(*run);
-            e.bytes(error.code.as_bytes());
-            e.bytes(error.message.as_bytes());
+            e.u32(*position);
+            e.error(error);
+            // Whether a step follows: the error's own, which `decide` always names.
+            e.byte(u8::from(error.step.is_some()));
+            e.step(error);
+        }
+        Entry::RunFailed(RunFailed { run, error }) => {
+            e.byte(if error.step.is_some() {
+                RUN_FAILED_AT_STEP
+            } else {
+                RUN_FAILED
+            });
+            e.run(*run);
+            e.error(error);
+            e.step(error);
         }
         Entry::StartKey { key, run } => {
             e.byte(START_KEY);
@@ -169,6 +192,20 @@ impl Enc<'_> {
 
     fn time(&mut self, t: Timestamp) {
         self.0.extend_from_slice(&t.as_millis().to_le_bytes());
+    }
+
+    fn error(&mut self, error: &RunError) {
+        self.bytes(error.code.as_bytes());
+        self.bytes(error.message.as_bytes());
+    }
+
+    /// The step's position and name, if the error names one: the kind, or a byte before, says
+    /// whether it does.
+    fn step(&mut self, error: &RunError) {
+        if let Some(step) = &error.step {
+            self.u32(step.position);
+            self.bytes(step.name.as_bytes());
+        }
     }
 }
 
@@ -247,11 +284,29 @@ pub fn decode(bytes: &mut &[u8]) -> Option<Stored> {
         }),
         RUN_FAILED => Entry::RunFailed(RunFailed {
             run: d.run()?,
-            error: RunError {
-                code: d.text()?,
-                message: d.text()?,
-            },
+            error: d.error(false)?,
         }),
+        RUN_FAILED_AT_STEP => Entry::RunFailed(RunFailed {
+            run: d.run()?,
+            error: d.error(true)?,
+        }),
+        STEP_FAILED => Entry::StepFailed {
+            run: d.run()?,
+            position: d.u32()?,
+            error: {
+                let (code, message) = (d.text()?, d.text()?);
+                let at_step = match d.byte()? {
+                    0 => false,
+                    1 => true,
+                    _ => return None,
+                };
+                RunError {
+                    code,
+                    message,
+                    step: d.step(at_step)?,
+                }
+            },
+        },
         START_KEY => Entry::StartKey {
             key: d.text()?,
             run: d.run()?,
@@ -304,5 +359,23 @@ impl<'a> Dec<'a, '_> {
     fn time(&mut self) -> Option<Timestamp> {
         self.take()
             .map(|b| Timestamp::from_millis(i64::from_le_bytes(b)))
+    }
+
+    fn error(&mut self, at_step: bool) -> Option<RunError> {
+        Some(RunError {
+            code: self.text()?,
+            message: self.text()?,
+            step: self.step(at_step)?,
+        })
+    }
+
+    fn step(&mut self, at_step: bool) -> Option<Option<StepRef>> {
+        if !at_step {
+            return Some(None);
+        }
+        Some(Some(StepRef {
+            position: self.u32()?,
+            name: self.text()?,
+        }))
     }
 }

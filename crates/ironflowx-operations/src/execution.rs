@@ -9,8 +9,8 @@ use ironflowx_execution::{
 use ironflowx_proto::{
     BeginStepRequest, BeginStepResponse, Claim, ClaimRunRequest, CompleteRunRequest,
     CompleteStepRequest, CompleteStepResponse, Function, HeartbeatRequest, HeartbeatResponse,
-    ListRunsRequest, PutFunctionRequest, PutFunctionResponse, ReleaseRunRequest, Run, RunEnd,
-    RunError, RunStatus, RunSummary, StartRunRequest, StartRunResponse,
+    ListRunsRequest, ListedError, PutFunctionRequest, PutFunctionResponse, ReleaseRunRequest, Run,
+    RunEnd, RunError, RunStatus, RunSummary, StartRunRequest, StartRunResponse, StepRef,
 };
 
 use crate::events::refused;
@@ -157,15 +157,21 @@ pub(crate) fn begin_answer(o: execution::Outcome) -> BeginStepResponse {
     match begun {
         Begun::Run { attempt } => BeginStepResponse::Run { attempt },
         Begun::Completed { output } => BeginStepResponse::Completed { output },
+        Begun::Failed { error } => BeginStepResponse::Failed {
+            error: self::error(error),
+        },
         Begun::Ended(end) => BeginStepResponse::Ended(self::end(end)),
     }
 }
 
 pub(crate) fn complete_step_answer(o: execution::Outcome) -> CompleteStepResponse {
-    let execution::Outcome::StepCompleted { output } = o else {
-        unreachable!("a step's completion answers StepCompleted: {o:?}")
-    };
-    CompleteStepResponse::Completed { output }
+    match o {
+        execution::Outcome::StepCompleted { output } => CompleteStepResponse::Completed { output },
+        execution::Outcome::StepFailed { error } => CompleteStepResponse::Failed {
+            error: self::error(error),
+        },
+        o => unreachable!("a step's completion answers its step's outcome: {o:?}"),
+    }
 }
 
 pub(crate) fn complete_answer(o: execution::Outcome) -> RunEnd {
@@ -196,6 +202,18 @@ fn end(end: execution::RunEnd) -> RunEnd {
     RunEnd {
         run_id: end.run,
         status: status(end.status),
+        error: end.error.map(error),
+    }
+}
+
+fn error(e: execution::RunError) -> RunError {
+    RunError {
+        code: e.code,
+        message: e.message,
+        step: e.step.map(|s| StepRef {
+            position: s.position,
+            name: s.name,
+        }),
     }
 }
 
@@ -237,7 +255,13 @@ pub(crate) fn summary(r: execution::RunSummary) -> RunSummary {
         steps: r.steps,
         step: r.step,
         lost_leases: r.lost_leases,
-        error_code: r.error_code,
+        error: r.error.map(|e| ListedError {
+            code: e.code,
+            step: e.step.map(|s| StepRef {
+                position: s.position,
+                name: s.name,
+            }),
+        }),
         ended_at: r.ended_at,
     }
 }
@@ -262,10 +286,7 @@ pub(crate) fn run(r: execution::Run) -> Run {
         step: r.step,
         lost_leases: r.lost_leases,
         output: r.output,
-        error: r.error.map(|e| RunError {
-            code: e.code,
-            message: e.message,
-        }),
+        error: r.error.map(error),
         ended_at: r.ended_at,
         event_id,
     }

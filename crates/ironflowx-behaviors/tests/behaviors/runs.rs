@@ -18,8 +18,8 @@ use ironflowx_proto::{
     CompleteStepRequest, CompleteStepResponse, CreateKeyRequest, EmitBatchRequest, EmitRequest,
     EmitResponse, GetFunctionRequest, GetRunRequest, HeartbeatRequest, HeartbeatResponse,
     ListEventsRequest, ListFunctionsRequest, ListRunsRequest, OpError, Operations,
-    PutFunctionRequest, PutFunctionResponse, ReleaseRunRequest, Run, RunStatus, RunSummary,
-    StartRunRequest, StartRunResponse, WhoamiRequest,
+    PutFunctionRequest, PutFunctionResponse, ReleaseRunRequest, Run, RunError, RunStatus,
+    RunSummary, StartRunRequest, StartRunResponse, StepRef, WhoamiRequest,
 };
 use tempfile::TempDir;
 
@@ -29,8 +29,8 @@ use super::adapter::{Adapter, SERVED, runs_remotely};
 /// example; and how many are pending, on the engine and through the door.
 pub const FUNCTION_RUNS: (usize, usize) = (44, 44);
 pub const FUNCTION_PENDING: (usize, usize) = (2, 2);
-pub const EXECUTION_RUNS: (usize, usize) = (30, 21);
-pub const EXECUTION_PENDING: (usize, usize) = (52, 47);
+pub const EXECUTION_RUNS: (usize, usize) = (42, 32);
+pub const EXECUTION_PENDING: (usize, usize) = (40, 36);
 
 const T: i64 = 1_800_000_000_000;
 
@@ -73,6 +73,8 @@ pub struct Runs {
     before: Option<Run>,
     /// What the last begin, step completion or heartbeat answered.
     begun: Option<BeginStepResponse>,
+    /// What each begin of a replay answered, in order.
+    replayed: Vec<BeginStepResponse>,
     completed: Option<CompleteStepResponse>,
     beat: Option<HeartbeatResponse>,
     /// The runs of the last claims, in order.
@@ -169,6 +171,7 @@ impl Runs {
             leases: Vec::new(),
             before: None,
             begun: None,
+            replayed: Vec::new(),
             completed: None,
             beat: None,
             claimed: Vec::new(),
@@ -282,6 +285,8 @@ impl Runs {
 
     /// The executor claims the scenario's run: its lease.
     async fn claim_it(&mut self) {
+        // A claim reads the store as it is; a read of the run waits for every acknowledged fold.
+        self.run().await;
         let claim = self.claim(&self.executor(), &["charge@v1"]).await.unwrap();
         let claim = claim.expect("a due run");
         assert_eq!(Some(claim.lease.run.to_string()), self.run_id);
@@ -305,6 +310,33 @@ impl Runs {
             self.executor = Some(self.create(scopes("execute")).await);
         }
         self.claim(&self.executor(), pairs).await.unwrap()
+    }
+
+    /// Another executor claims the scenario's run, as execution `execution`: its lease, which is
+    /// the scenario's from then on.
+    async fn another_execution(&mut self, execution: u32) -> String {
+        let another = self.another().await;
+        // As in `claim_it`: the release, or the start, folded before the claim reads.
+        self.run().await;
+        let claim = self.claim(&another, &["charge@v1"]).await.unwrap();
+        let claim = claim.expect("the run is due");
+        assert_eq!(claim.lease.execution, execution);
+        let lease = claim.lease.to_string();
+        self.lease = Some(lease.clone());
+        lease
+    }
+
+    /// The executor begins step `position` and completes it with `output`.
+    async fn completes(&self, position: u32, name: &str, output: &[u8]) {
+        let (cx, lease) = (self.executor(), self.lease.clone().unwrap());
+        let begun = self.begin(&cx, &lease, position, name).await;
+        assert_eq!(begun, BeginStepResponse::Run { attempt: 1 }, "{position}");
+        let req = CompleteStepRequest {
+            lease,
+            position,
+            output: Some(output.to_vec()),
+        };
+        self.ops().complete_step(&cx, req).await.unwrap();
     }
 
     /// The builder emits `req`, which must be taken: its answer.
@@ -1090,15 +1122,11 @@ async fn completed_and_released(w: &mut Runs, output: String) {
     w.release(&cx, &lease).await.unwrap();
 }
 
-#[when(regex = r#"^another execution begins step 1 "reserve"$"#)]
-async fn another_begins(w: &mut Runs) {
+#[when(regex = r#"^another execution begins step (\d+) "([^"]+)"$"#)]
+async fn another_begins(w: &mut Runs, position: u32, name: String) {
+    let lease = w.another_execution(2).await;
     let another = w.another().await;
-    let claim = w.claim(&another, &["charge@v1"]).await.unwrap();
-    let claim = claim.expect("the released run is due");
-    assert_eq!(claim.lease.execution, 2);
-    let lease = claim.lease.to_string();
-    w.begun = Some(w.begin(&another, &lease, 1, "reserve").await);
-    w.lease = Some(lease);
+    w.begun = Some(w.begin(&another, &lease, position, &name).await);
 }
 
 #[then(regex = r"^the engine answers completed, with (.+) byte for byte$")]
@@ -1108,11 +1136,246 @@ fn answers_recorded(w: &mut Runs, output: String) {
     assert_eq!(begun, &BeginStepResponse::Completed { output });
 }
 
-#[then(regex = r#"^beginning step 2 "pay" answers run$"#)]
-async fn step_2_runs(w: &mut Runs) {
+#[then(regex = r#"^beginning step (\d+) "([^"]+)" answers run$"#)]
+async fn next_step_runs(w: &mut Runs, position: u32, name: String) {
     let (cx, lease) = (w.another().await, w.lease.clone().unwrap());
-    let begun = w.begin(&cx, &lease, 2, "pay").await;
+    let begun = w.begin(&cx, &lease, position, &name).await;
     assert_eq!(begun, BeginStepResponse::Run { attempt: 1 });
+}
+
+#[given(regex = r#"^an execution began step 1 "([^"]+)"( as once)?( and released its run)?$"#)]
+async fn began(w: &mut Runs, name: String, once: String, released: String) {
+    w.start().await;
+    w.claim_it().await;
+    let (cx, lease) = (w.executor(), w.lease.clone().unwrap());
+    let req = BeginStepRequest {
+        lease: lease.clone(),
+        position: 1,
+        name,
+        once: !once.is_empty(),
+        input: None,
+    };
+    let begun = w.ops().begin_step(&cx, req).await.unwrap();
+    assert_eq!(begun, BeginStepResponse::Run { attempt: 1 });
+    if !released.is_empty() {
+        w.release(&cx, &lease).await.unwrap();
+    }
+}
+
+#[given(regex = r#"^an execution completed step 1 "reserve"$"#)]
+async fn completed_one(w: &mut Runs) {
+    w.start().await;
+    w.claim_it().await;
+    w.completes(1, "reserve", b"1").await;
+}
+
+#[given(regex = r#"^an execution completed steps 1 "reserve" and 2 "pay" and released its run$"#)]
+async fn completed_two(w: &mut Runs) {
+    w.start().await;
+    w.claim_it().await;
+    w.completes(1, "reserve", b"1").await;
+    w.completes(2, "pay", b"2").await;
+    let lease = w.lease.clone().unwrap();
+    w.release(&w.executor(), &lease).await.unwrap();
+}
+
+#[given(
+    regex = r#"^an execution completed step 1 "reserve", began step 2 "pay" and released its run$"#
+)]
+async fn completed_one_began_two(w: &mut Runs) {
+    w.start().await;
+    w.claim_it().await;
+    w.completes(1, "reserve", b"1").await;
+    let lease = w.lease.clone().unwrap();
+    let begun = w.begin(&w.executor(), &lease, 2, "pay").await;
+    assert_eq!(begun, BeginStepResponse::Run { attempt: 1 });
+    w.release(&w.executor(), &lease).await.unwrap();
+}
+
+#[given("an execution completed 1,000 steps")]
+async fn completed_1000(w: &mut Runs) {
+    w.start().await;
+    w.claim_it().await;
+    for p in 1..=1_000 {
+        w.completes(p, "s", b"1").await;
+    }
+}
+
+#[when(
+    regex = r#"^an execution completes steps 1, 2 and 3, each named "fetch", with outputs 10, 20 and 30$"#
+)]
+async fn completes_three(w: &mut Runs) {
+    w.start().await;
+    w.claim_it().await;
+    for (p, output) in [(1, b"10"), (2, b"20"), (3, b"30")] {
+        w.completes(p, "fetch", output).await;
+    }
+}
+
+#[when("another execution replays them")]
+async fn replays_three(w: &mut Runs) {
+    let lease = w.lease.clone().unwrap();
+    w.release(&w.executor(), &lease).await.unwrap();
+    let lease = w.another_execution(2).await;
+    let another = w.another().await;
+    w.replayed.clear();
+    for p in 1..=3 {
+        let begun = w.begin(&another, &lease, p, "fetch").await;
+        w.replayed.push(begun);
+    }
+}
+
+#[then("it is answered 10, 20 and 30")]
+fn answered_three(w: &mut Runs) {
+    let outputs: [&[u8]; 3] = [b"10", b"20", b"30"];
+    let answers: Vec<_> = outputs
+        .iter()
+        .map(|o| BeginStepResponse::Completed { output: o.to_vec() })
+        .collect();
+    assert_eq!(w.replayed, answers);
+}
+
+#[when(regex = r#"^it begins step (\d+) "([^"]*)"$"#)]
+async fn it_begins(w: &mut Runs, position: u32, name: String) {
+    let (cx, lease) = (w.executor(), w.lease.clone().unwrap());
+    let req = BeginStepRequest {
+        lease,
+        position,
+        name,
+        ..BeginStepRequest::default()
+    };
+    let begun = w.ops().begin_step(&cx, req).await;
+    w.begun = begun.as_ref().ok().cloned();
+    w.outcome = Some(begun.map(drop));
+}
+
+#[when(regex = r"^it completes step (\d+)$")]
+async fn it_completes_step(w: &mut Runs, position: u32) {
+    let (cx, lease) = (w.executor(), w.lease.clone().unwrap());
+    let req = CompleteStepRequest {
+        lease,
+        position,
+        output: Some(b"1".to_vec()),
+    };
+    w.outcome = Some(w.ops().complete_step(&cx, req).await.map(drop));
+}
+
+#[then("completing the run is refused as invalid")]
+async fn completing_invalid(w: &mut Runs) {
+    let (cx, lease) = (w.executor(), w.lease.clone().unwrap());
+    let req = CompleteRunRequest {
+        lease,
+        steps: 1,
+        output: None,
+    };
+    let e = w.ops().complete_run(&cx, req).await.unwrap_err();
+    assert_eq!(
+        (e.kind, e.message.as_str()),
+        (ErrorKind::Invalid, "step 1 is open")
+    );
+}
+
+#[then("completing step 1 with output 1 is answered completed")]
+async fn completing_step_1(w: &mut Runs) {
+    let (cx, lease) = (w.executor(), w.lease.clone().unwrap());
+    let req = CompleteStepRequest {
+        lease,
+        position: 1,
+        output: Some(b"1".to_vec()),
+    };
+    let completed = w.ops().complete_step(&cx, req).await.unwrap();
+    let output = b"1".to_vec();
+    assert_eq!(completed, CompleteStepResponse::Completed { output });
+}
+
+#[when("another execution replays step 1 and completes the run after 1 step")]
+async fn replays_one_and_completes(w: &mut Runs) {
+    let lease = w.another_execution(2).await;
+    let another = w.another().await;
+    let begun = w.begin(&another, &lease, 1, "reserve").await;
+    let output = b"1".to_vec();
+    assert_eq!(begun, BeginStepResponse::Completed { output });
+    let req = CompleteRunRequest {
+        lease,
+        steps: 1,
+        output: None,
+    };
+    let end = w.ops().complete_run(&another, req).await.unwrap();
+    w.begun = Some(BeginStepResponse::Ended(end));
+}
+
+#[then("the engine answers run")]
+fn answers_run(w: &mut Runs) {
+    assert_eq!(w.begun, Some(BeginStepResponse::Run { attempt: 1 }));
+}
+
+/// `ended` carries the run's ID, its status and its error, as the run reads.
+#[then("the engine answers ended")]
+async fn answers_ended(w: &mut Runs) {
+    let run = w.run().await;
+    let Some(BeginStepResponse::Ended(end)) = w.begun.clone() else {
+        panic!("ended: {:?}", w.begun);
+    };
+    assert_eq!(
+        (end.run_id, end.status, end.error),
+        (run.run_id, RunStatus::Failed, run.error)
+    );
+}
+
+#[then(regex = r#"^the run reads as failed with "(ironflowx\.(?:step_order|too_many_steps))"$"#)]
+async fn failed_with(w: &mut Runs, code: String) {
+    let run = w.run().await;
+    let error = run.error.expect("an error");
+    assert_eq!((run.status, error.code), (RunStatus::Failed, code));
+    assert_eq!((run.lease_until, run.ended_at), (None, Some(w.clock.now())));
+}
+
+#[then(
+    regex = r#"^the run reads as failed with "ironflowx.step_order", naming position 1, "reserve" and "pay"$"#
+)]
+async fn failed_naming_both(w: &mut Runs) {
+    let run = w.run().await;
+    let error = RunError {
+        code: "ironflowx.step_order".into(),
+        message: r#"step 1 is "reserve", not "pay""#.into(),
+        step: Some(StepRef {
+            position: 1,
+            name: "reserve".into(),
+        }),
+    };
+    assert_eq!((run.status, run.error), (RunStatus::Failed, Some(error)));
+}
+
+#[then(regex = r#"^the engine answers failed with "ironflowx.unknown_outcome"$"#)]
+fn answers_unknown_outcome(w: &mut Runs) {
+    let error = RunError {
+        code: "ironflowx.unknown_outcome".into(),
+        message:
+            r#"step 1 "email" is once, and an earlier execution began it with no outcome recorded"#
+                .into(),
+        step: Some(StepRef {
+            position: 1,
+            name: "email".into(),
+        }),
+    };
+    assert_eq!(w.begun, Some(BeginStepResponse::Failed { error }));
+}
+
+#[then("a third execution, after a release, is answered the same failure for step 1")]
+async fn third_execution(w: &mut Runs) {
+    let another = w.another().await;
+    let lease = w.lease.clone().unwrap();
+    w.release(&another, &lease).await.unwrap();
+    let lease = w.another_execution(3).await;
+    let req = BeginStepRequest {
+        lease,
+        position: 1,
+        name: "email".into(),
+        once: true,
+        input: None,
+    };
+    let begun = w.ops().begin_step(&another, req).await.unwrap();
+    assert_eq!(Some(begun), w.begun);
 }
 
 #[given(regex = r#"^runs 1, 2 and 3 of "charge" were started in that order$"#)]
@@ -1265,6 +1528,8 @@ async fn reads_running(w: &mut Runs) {
 #[given(regex = r#"^an execution of a 10 second lease began step 1 "pay"$"#)]
 async fn ten_second_lease_began(w: &mut Runs) {
     w.start().await;
+    // As in `claim_it`: the start folded before the claim reads.
+    w.run().await;
     let claim = w.claim_for(&w.executor(), &["charge@v1"], Some(10)).await;
     let lease = claim.unwrap().expect("a due run").lease.to_string();
     let begun = w.begin(&w.executor(), &lease, 1, "pay").await;
@@ -1472,6 +1737,53 @@ async fn new_deadline(w: &mut Runs) {
     );
 }
 
+#[given(regex = r#"^function "charge" with (\d+) attempts?$"#)]
+async fn charge_attempts(w: &mut Runs, attempts: u32) {
+    let req = PutFunctionRequest {
+        name: "charge".into(),
+        code: "v1".into(),
+        max_attempts: Some(attempts),
+        ..PutFunctionRequest::default()
+    };
+    w.put_def(req).await.unwrap();
+}
+
+#[given(regex = r#"^the executor claimed a run with a 10 second lease and began step 1 "pay"$"#)]
+async fn claimed_ten_and_began(w: &mut Runs) {
+    ten_second_lease_began(w).await;
+}
+
+#[when("10 seconds pass and another executor claims")]
+async fn lapses_and_another_claims(w: &mut Runs) {
+    w.clock.step(10_000);
+    w.another_claims().await;
+}
+
+#[then(r#"it gets that run, execution 2, and beginning step 1 "pay" answers run"#)]
+async fn gets_it_and_runs(w: &mut Runs) {
+    gets_it(w);
+    let claim = w.claim.clone().unwrap().unwrap().unwrap();
+    let lease = claim.lease.to_string();
+    let another = w.another().await;
+    let begun = w.begin(&another, &lease, 1, "pay").await;
+    assert_eq!(begun, BeginStepResponse::Run { attempt: 1 });
+}
+
+/// "Spends no attempt" reads that no error is recorded; attempts are counted from #225.
+#[then("the run reads as having lost 1 lease")]
+async fn lost_one(w: &mut Runs) {
+    let run = w.run().await;
+    assert_eq!(
+        (
+            run.lost_leases,
+            run.execution,
+            run.error,
+            run.step.as_deref()
+        ),
+        (1, 2, None, Some("pay"))
+    );
+}
+
 #[given("the executor claimed a run and released it")]
 async fn claimed_and_released(w: &mut Runs) {
     w.start().await;
@@ -1548,7 +1860,7 @@ impl Runs {
     }
 
     /// Every run `req` lists, page by page, 2 at a time: each page but the last full and with
-    /// `next`, the last without it, and at most 10 pages.
+    /// `next`, the last without it, every page after the first not empty, and at most 10 pages.
     async fn list_all(&mut self, mut req: ListRunsRequest) -> Vec<RunSummary> {
         let builder = self.builder().await;
         req.limit = std::num::NonZeroU32::new(2);
@@ -1556,6 +1868,11 @@ impl Runs {
         for _ in 0..10 {
             let page = self.ops().list_runs(&builder, req.clone()).await.unwrap();
             let len = page.runs.len();
+            // A page reached by a cursor holds a run: a full last page carries none.
+            assert!(
+                req.cursor.is_none() || len > 0,
+                "an empty page after a cursor"
+            );
             runs.extend(page.runs);
             match page.next {
                 Some(next) => {
@@ -1844,7 +2161,10 @@ async fn pages_match(w: &mut Runs) {
             steps: r.steps,
             step: r.step,
             lost_leases: r.lost_leases,
-            error_code: r.error.map(|e| e.code),
+            error: r.error.map(|e| ironflowx_proto::ListedError {
+                code: e.code,
+                step: e.step,
+            }),
             ended_at: r.ended_at,
         };
         assert_eq!(*listed, summary);
