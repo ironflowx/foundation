@@ -45,7 +45,7 @@ message Run {
   string code = 3;
   // "queued", "running", "completed", "failed".
   string status = 4;
-  // The run's input, JSON text.
+  // A started run's input, JSON text. Absent for a run an event created.
   optional string input = 5 [(ironflowx.v1.json_text) = true];
   google.protobuf.Timestamp created_at = 6 [json_name = "created_at"];
   // "key:<key ID>", or "embedder:<name>".
@@ -67,6 +67,8 @@ message Run {
   uint32 lost_leases = 15 [json_name = "lost_leases"];
   // The last error, once one is recorded.
   RunError error = 16;
+  // The ID of the event that created the run. Absent for a started run.
+  optional string event_id = 17 [json_name = "event_id"];
 }
 
 // A run's error. A code that begins with "ironflowx." is the engine's own.

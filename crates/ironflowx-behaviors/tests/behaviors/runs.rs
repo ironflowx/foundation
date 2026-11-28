@@ -15,10 +15,10 @@ use ironflowx_core::{Clock, ErrorKind, Lease, Scope, Secret, Timestamp};
 use ironflowx_operations::Engine;
 use ironflowx_proto::{
     BeginStepRequest, BeginStepResponse, Call, Claim, ClaimRunRequest, CompleteRunRequest,
-    CompleteStepRequest, CompleteStepResponse, CreateKeyRequest, EmitRequest, GetFunctionRequest,
-    GetRunRequest, HeartbeatRequest, HeartbeatResponse, ListFunctionsRequest, OpError, Operations,
-    PutFunctionRequest, PutFunctionResponse, ReleaseRunRequest, Run, RunError, RunStatus,
-    StartRunRequest, StepRef, WhoamiRequest,
+    CompleteStepRequest, CompleteStepResponse, CreateKeyRequest, EmitBatchRequest, EmitRequest,
+    EmitResponse, GetFunctionRequest, GetRunRequest, HeartbeatRequest, HeartbeatResponse,
+    ListFunctionsRequest, OpError, Operations, PutFunctionRequest, PutFunctionResponse,
+    ReleaseRunRequest, Run, RunError, RunStatus, StartRunRequest, StepRef, WhoamiRequest,
 };
 use tempfile::TempDir;
 
@@ -26,8 +26,8 @@ use super::adapter::{Adapter, SERVED, runs_remotely};
 
 /// How many cases of each file pass on the engine, and through the door, an outline once per
 /// example; and how many are pending, on the engine and through the door.
-pub const FUNCTION_RUNS: (usize, usize) = (29, 29);
-pub const FUNCTION_PENDING: (usize, usize) = (17, 17);
+pub const FUNCTION_RUNS: (usize, usize) = (33, 33);
+pub const FUNCTION_PENDING: (usize, usize) = (13, 13);
 pub const EXECUTION_RUNS: (usize, usize) = (38, 30);
 pub const EXECUTION_PENDING: (usize, usize) = (44, 38);
 
@@ -84,6 +84,10 @@ pub struct Runs {
     told: Arc<Mutex<Option<Sender<()>>>>,
     /// How the last call ended.
     outcome: Option<Result<(), OpError>>,
+    /// What the scenario's emits answered, an emit or each event a batch stored, in order; and the
+    /// last emit sent.
+    emitted: Vec<EmitResponse>,
+    sent: Option<EmitRequest>,
 }
 
 impl fmt::Debug for Runs {
@@ -167,6 +171,8 @@ impl Runs {
             waiting: false,
             told: Arc::default(),
             outcome: None,
+            emitted: Vec::new(),
+            sent: None,
         }
     }
 
@@ -316,6 +322,25 @@ impl Runs {
             output: Some(output.to_vec()),
         };
         self.ops().complete_step(&cx, req).await.unwrap();
+    }
+
+    /// The builder emits `req`, which must be taken: its answer.
+    async fn emit(&mut self, req: EmitRequest) -> EmitResponse {
+        let builder = self.builder().await;
+        self.sent = Some(req.clone());
+        let emitted = self.ops().emit(&builder, req).await.unwrap();
+        self.emitted.push(emitted.clone());
+        emitted
+    }
+
+    /// The runs of "charge@v1", claimed without waiting until a claim is empty, in claim order.
+    async fn claim_all(&mut self) -> Vec<Claim> {
+        let mut claims = Vec::new();
+        while let Some(claim) = self.executor_claims(&["charge@v1"]).await {
+            claims.push(claim);
+            assert!(claims.len() <= 10, "the claims end");
+        }
+        claims
     }
 
     fn refused(&self, kind: ErrorKind) -> &OpError {
@@ -509,7 +534,7 @@ async fn got_v2(w: &mut Runs) {
     );
 }
 
-/// No run of either label is due. It cannot fail before events create runs (#221).
+/// No run of either label is due: an emit created none, and neither did a put.
 #[then(regex = r#"^"charge" has no run$"#)]
 async fn no_run(w: &mut Runs) {
     assert_eq!(w.executor_claims(&["charge@v1", "charge@v2"]).await, None);
@@ -755,6 +780,175 @@ fn permission_denied(w: &mut Runs, scope: String) {
     assert_eq!(e.message, format!("missing scope: {scope}"));
     let hint = e.hint.as_deref().unwrap_or_default();
     assert!(hint.contains(&format!("scope {scope}")), "{hint}");
+}
+
+// ---- Triggers ----
+
+/// A put of "charge" at code "v1", triggered by `event`.
+fn triggered_by(event: &str) -> PutFunctionRequest {
+    PutFunctionRequest {
+        name: "charge".into(),
+        code: "v1".into(),
+        triggers: vec![event.into()],
+        ..PutFunctionRequest::default()
+    }
+}
+
+#[given(regex = r#"^function "charge" is triggered by "order.placed"$"#)]
+async fn charge_triggered(w: &mut Runs) {
+    assert!(
+        w.put_def(triggered_by("order.placed"))
+            .await
+            .unwrap()
+            .changed
+    );
+}
+
+#[when(regex = r#"^the builder puts function "charge" triggered by "order.placed"$"#)]
+async fn puts_charge_triggered(w: &mut Runs) {
+    assert!(
+        w.put_def(triggered_by("order.placed"))
+            .await
+            .unwrap()
+            .changed
+    );
+}
+
+fn keyed(key: &str) -> EmitRequest {
+    EmitRequest {
+        name: "order.placed".into(),
+        data: None,
+        metadata: None,
+        version: None,
+        idempotency_key: Some(key.into()),
+    }
+}
+
+#[given(regex = r#"^a client emitted "order.placed"$"#)]
+async fn emitted(w: &mut Runs) {
+    let req = EmitRequest {
+        idempotency_key: None,
+        ..keyed("")
+    };
+    assert!(!w.emit(req).await.duplicate);
+}
+
+#[given(regex = r#"^a client emitted "order.placed" with idempotency key "k-1"$"#)]
+async fn emitted_keyed(w: &mut Runs) {
+    assert!(!w.emit(keyed("k-1")).await.duplicate);
+}
+
+#[when(regex = r#"^the client emits "order.placed" with idempotency key "k-1" again$"#)]
+async fn emits_keyed_again(w: &mut Runs) {
+    w.emit(keyed("k-1")).await;
+}
+
+#[then("the answer is a duplicate")]
+fn duplicate(w: &mut Runs) {
+    let [first, again] = w.emitted.as_slice() else {
+        panic!("two emits: {:?}", w.emitted);
+    };
+    assert!(again.duplicate);
+    assert_eq!(again.event_id, first.event_id);
+}
+
+#[then(regex = r#"^"charge" has 1 run$"#)]
+async fn one_run(w: &mut Runs) {
+    let claims = w.claim_all().await;
+    assert_eq!(claims.len(), 1, "{claims:?}");
+}
+
+#[when(
+    regex = r#"^a client emits a batch of "order.placed", an invalid event, and "order.placed"$"#
+)]
+async fn emits_batch(w: &mut Runs) {
+    let builder = w.builder().await;
+    let item = |name: &str| EmitRequest {
+        name: name.into(),
+        ..keyed("")
+    };
+    let req = EmitBatchRequest {
+        items: vec![
+            EmitRequest {
+                idempotency_key: None,
+                ..item("order.placed")
+            },
+            EmitRequest {
+                idempotency_key: None,
+                ..item("order..placed")
+            },
+            EmitRequest {
+                idempotency_key: None,
+                ..item("order.placed")
+            },
+        ],
+    };
+    let answer = w.ops().emit_batch(&builder, req).await.unwrap();
+    let [first, refused, last] = answer.items.as_slice() else {
+        panic!("three items: {answer:?}");
+    };
+    assert_eq!(
+        refused.as_ref().map_err(|e| e.kind),
+        Err(ErrorKind::Invalid)
+    );
+    for item in [first, last] {
+        let item = item.as_ref().unwrap();
+        assert!(!item.duplicate);
+        w.emitted.push(item.clone());
+    }
+}
+
+#[then(regex = r#"^"charge" has 2 runs, one for each stored event$"#)]
+async fn two_runs(w: &mut Runs) {
+    let claims = w.claim_all().await;
+    let events: Vec<_> = claims
+        .iter()
+        .map(|c| c.event.as_ref().expect("a triggered run's event").event_id)
+        .collect();
+    let stored: Vec<_> = w.emitted.iter().map(|e| e.event_id).collect();
+    assert_eq!(events, stored);
+}
+
+#[given(
+    regex = r#"^a client emitted "order.placed" with data (.+), metadata (.+), version 3 and idempotency key "k-1"$"#
+)]
+async fn emitted_whole(w: &mut Runs, data: String, metadata: String) {
+    let req = EmitRequest {
+        data: Some(data.into_bytes()),
+        metadata: Some(metadata.into_bytes()),
+        version: Some(3),
+        ..keyed("k-1")
+    };
+    assert!(!w.emit(req).await.duplicate);
+}
+
+#[when(regex = r#"^an executor claims a run of "charge"$"#)]
+async fn claims_charge(w: &mut Runs) {
+    let claim = w.executor_claims(&["charge@v1"]).await;
+    w.claim = Some(Ok(claim));
+}
+
+#[then(
+    "the claim holds that event, with its ID, data as sent, metadata, version, key, time and emitter"
+)]
+async fn claim_holds_event(w: &mut Runs) {
+    let claim = w.claim.clone().expect("a claim").unwrap().expect("a run");
+    let event = claim.event.expect("the event");
+    let sent = w.sent.clone().expect("an emit");
+    let builder = w.builder().await;
+    let me = w.ops().whoami(&builder, WhoamiRequest {}).await.unwrap();
+    assert_eq!(event.event_id, w.emitted[0].event_id);
+    assert_eq!(event.name, sent.name);
+    assert_eq!(Some(event.data), sent.data, "byte for byte");
+    assert_eq!(event.metadata, sent.metadata);
+    assert_eq!(Some(event.version), sent.version);
+    assert_eq!(event.idempotency_key, sent.idempotency_key);
+    assert_eq!(event.time, Timestamp::from_millis(T));
+    assert_eq!(
+        event.emitted_by.to_string(),
+        format!("key:{}", me.key_id.expect("a key's call"))
+    );
+    assert_eq!(claim.input, None, "a triggered run has no input");
 }
 
 // ---- Claiming ----

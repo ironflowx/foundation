@@ -675,7 +675,7 @@ pub struct Run {
     /// The function's code label when the run was created.
     pub code: String,
     pub status: RunStatus,
-    /// JSON text.
+    /// A started run's input, JSON text; `None` for a run an event created.
     pub input: Option<Vec<u8>>,
     pub created_at: Timestamp,
     pub created_by: Emitter,
@@ -696,6 +696,8 @@ pub struct Run {
     /// The last error, once one is recorded.
     pub error: Option<RunError>,
     pub ended_at: Option<Timestamp>,
+    /// The event that created the run; `None` for a started run, which has its input.
+    pub event_id: Option<EventId>,
 }
 
 /// A run's error. A code that begins with `ironflowx.` is the engine's own.
@@ -732,11 +734,13 @@ pub struct Claim {
     pub lease: Lease,
     pub function: String,
     pub code: String,
-    /// JSON text.
+    /// A started run's input, JSON text; `None` for a run an event created.
     pub input: Option<Vec<u8>>,
     pub lease_until: Timestamp,
     /// A third of the lease's length.
     pub renew_after_seconds: u32,
+    /// The event that created the run, whole; `None` for a started run.
+    pub event: Option<Event>,
 }
 
 /// A question about a step of a claimed run.

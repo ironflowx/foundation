@@ -52,6 +52,10 @@ pub enum Submission {
 
 /// What a submission committed, or would have: the answer of the rule module that decided it.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "an answer, moved once; a claim carries its run's whole event"
+)]
 pub enum Outcome {
     /// One outcome per item, in input order.
     Events(Vec<ItemOutcome>),
@@ -769,21 +773,29 @@ impl Writer {
         };
         let view = ReadStore(&conn);
         let fresh = &mut std::iter::repeat_with(new_event_id);
+        let draws = Draws {
+            run_ids: &mut std::iter::repeat_with(new_run_id),
+        };
         let decision = match sub {
             Submission::Events(sub) => {
                 ironflowx_events::decide(&view, sub, SequencedTime::from_event_clock(now), fresh)
-                    .map(|d| {
-                        let entries = d.record.map(|record| Entries {
-                            record,
-                            execution: Vec::new(),
-                        });
-                        (Outcome::Events(d.outcome), entries)
+                    .and_then(|d| {
+                        // The runs its new events create commit in its record (D100).
+                        let entries = d
+                            .record
+                            .map(|record| {
+                                let runs =
+                                    ironflowx_execution::trigger(&view, &record.events, draws)?;
+                                Ok(Entries {
+                                    record,
+                                    execution: runs.into_iter().map(Into::into).collect(),
+                                })
+                            })
+                            .transpose()?;
+                        Ok((Outcome::Events(d.outcome), entries))
                     })
             }
             Submission::Execution(cmd) => {
-                let draws = Draws {
-                    run_ids: &mut std::iter::repeat_with(new_run_id),
-                };
                 let at = SequencedTime::from_event_clock(now);
                 ironflowx_execution::decide(&view, cmd, by, at, draws).and_then(|d| {
                     let (outcome, execution, emits) = d.into_parts();
@@ -862,7 +874,9 @@ fn append(
                 payload,
             }],
         })
-        // Every other append error cannot happen by construction: a fault all the same.
+        // Every other append error cannot happen by construction, on a store within the caps: a
+        // fault all the same. Over a name's cap, a log of a pre-caps development build only, an
+        // emit's record can pass the append cap (architecture.md, "Functions").
         .map_err(|_: AppendError| SubmitError::Unavailable)?;
     match pending.wait() {
         Ok(mut c) => Ok(c.records.remove(0)),

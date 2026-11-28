@@ -11,9 +11,9 @@ use ironflowx_core::{ErrorKind, Lease, Scope, Timestamp};
 use ironflowx_operations::Engine;
 use ironflowx_proto::{
     BeginStepRequest, Call, ClaimRunRequest, CompleteRunRequest, CompleteStepRequest,
-    CreateKeyRequest, GetRunRequest, HeartbeatRequest, ListEventsRequest, ListFunctionsRequest,
-    OpError, Operations, PutFunctionRequest, ReleaseRunRequest, Run, RunStatus, StartRunRequest,
-    WhoamiRequest,
+    CreateKeyRequest, EmitRequest, GetEventRequest, GetRunRequest, HeartbeatRequest,
+    ListEventsRequest, ListFunctionsRequest, OpError, Operations, PutFunctionRequest,
+    ReleaseRunRequest, Run, RunStatus, StartRunRequest, WhoamiRequest,
 };
 
 const T: i64 = 1_800_000_000_000;
@@ -446,6 +446,7 @@ async fn a_started_run_reads_back_queued() {
     let me = f.engine.whoami(&f.admin, WhoamiRequest {}).await.unwrap();
     assert_eq!(run.status, RunStatus::Queued);
     assert_eq!(run.input.as_deref(), Some(b"null".as_slice()));
+    assert_eq!(run.event_id, None, "a started run has no event");
     assert_eq!(run.due_at, Some(Timestamp::from_millis(T)));
     assert_eq!(
         run.created_by.to_string(),
@@ -683,4 +684,66 @@ async fn a_step_begun_again_is_the_new_executions_in_the_read_store() {
     let output = b"1".to_vec();
     assert_eq!(completed, Ok(CompleteStepResponse::Completed { output }));
     f.engine.close().await;
+}
+
+/// TEN-6 extended, D101: a run an event creates names the event, has no input, and is created by
+/// the emit's key; its claim carries the event whole, as `GetEvent` reads it. A started run's claim
+/// carries its input and no event.
+#[tokio::test]
+async fn a_run_an_event_creates_names_it_and_is_created_by_the_emits_key() {
+    let f = fixture().await;
+    let started = f.start().await;
+    let started_claim = f
+        .engine
+        .claim_run(&f.executor, claim_req())
+        .await
+        .unwrap()
+        .expect("the started run");
+    assert_eq!(started_claim.lease.run.to_string(), started);
+    assert_eq!(
+        (started_claim.input.as_deref(), started_claim.event),
+        (Some(b"null".as_slice()), None)
+    );
+    let put = PutFunctionRequest {
+        name: "charge".into(),
+        code: "v1".into(),
+        triggers: vec!["order.placed".into()],
+        ..PutFunctionRequest::default()
+    };
+    f.engine.put_function(&f.admin, put).await.unwrap();
+    let emit = EmitRequest {
+        name: "order.placed".into(),
+        data: Some(br#"{"id":  12345678901234567890}"#.to_vec()),
+        metadata: Some(br#"{"trace":"t-1"}"#.to_vec()),
+        version: Some(3),
+        idempotency_key: Some("k-1".into()),
+    };
+    let emitted = f.engine.emit(&f.admin, emit).await.unwrap();
+    let req = GetEventRequest {
+        event_id: emitted.event_id.to_string(),
+    };
+    let event = f.engine.get_event(&f.admin, req).await.unwrap();
+    let claim = f
+        .engine
+        .claim_run(&f.executor, claim_req())
+        .await
+        .unwrap()
+        .expect("the event's run");
+    assert_eq!((claim.input, claim.event), (None, Some(event)));
+    let run = f.run(&claim.lease.run.to_string()).await;
+    let me = f.engine.whoami(&f.admin, WhoamiRequest {}).await.unwrap();
+    assert_eq!((run.event_id, run.input), (Some(emitted.event_id), None));
+    assert_eq!(
+        run.created_by.to_string(),
+        format!("key:{}", me.key_id.expect("a key's call"))
+    );
+    f.engine.close().await;
+}
+
+fn claim_req() -> ClaimRunRequest {
+    ClaimRunRequest {
+        functions: vec!["charge@v1".into()],
+        wait_seconds: Some(0),
+        ..ClaimRunRequest::default()
+    }
 }

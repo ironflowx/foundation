@@ -9,9 +9,9 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
 use common::{
-    CREATED, DATA, KEY, KINDS, METADATA, batch, begun, claim, created, emitted, environments,
-    event, event_page, function, function_page, key_page, put, released, renewed, run, run_end,
-    serve, serving, started, step_output, whoami,
+    CREATED, DATA, KEY, KINDS, METADATA, TRIGGERED, batch, begun, claim, created, emitted,
+    environments, event, event_page, function, function_page, key_page, put, released, renewed,
+    run, run_end, serve, serving, started, step_output, triggered_claim, triggered_run, whoami,
 };
 use ironflowx_core::{Address, ErrorKind, Scope, Secret, Timestamp};
 use ironflowx_doors::Slot;
@@ -1421,4 +1421,23 @@ async fn a_call_ends_by_its_timeout() {
     let asked = tokio::time::timeout(late, asked).await;
     let (_open, head) = asked.expect("a call").unwrap();
     assert!(head.contains("\r\nconnect-timeout-ms: 250\r\n"), "{head}");
+}
+
+/// A run an event created, and its claim, cross whole too: the event's ID, or the whole event, in
+/// place of the input, which `each_operation_crosses_to_the_engine_and_back` carries.
+#[tokio::test]
+async fn a_triggered_run_and_its_claim_cross_whole() {
+    let (addr, _operations) = serving(Ok(whoami())).await;
+    let client = Client::new(&format!("http://{addr}")).unwrap();
+    let cx = call(KEY);
+    let req = GetRunRequest {
+        run_id: TRIGGERED.into(),
+    };
+    assert_eq!(client.get_run(&cx, req).await, Ok(triggered_run()));
+    let req = ClaimRunRequest {
+        functions: vec![TRIGGERED.into()],
+        lease_seconds: None,
+        wait_seconds: Some(0),
+    };
+    assert_eq!(client.claim_run(&cx, req).await, Ok(triggered_claim()));
 }

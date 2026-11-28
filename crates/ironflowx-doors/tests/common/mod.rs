@@ -223,6 +223,7 @@ pub fn run() -> Run {
         output: Some(METADATA.into()),
         error: Some(error()),
         ended_at: Some(Timestamp::from_millis(1_700_000_000_006)),
+        event_id: None,
     }
 }
 
@@ -255,6 +256,27 @@ pub fn claim() -> Option<Claim> {
         input: Some(DATA.into()),
         lease_until: Timestamp::from_millis(1_700_000_000_007),
         renew_after_seconds: 20,
+        event: None,
+    })
+}
+
+/// What `get_run` and `claim_run` answer when asked for the run an event created: `run()` and
+/// `claim()` with the event in place of the input.
+pub const TRIGGERED: &str = "triggered@v1";
+
+pub fn triggered_run() -> Run {
+    Run {
+        input: None,
+        event_id: Some(EVENT_ID.parse().unwrap()),
+        ..run()
+    }
+}
+
+pub fn triggered_claim() -> Option<Claim> {
+    claim().map(|c| Claim {
+        input: None,
+        event: Some(event()),
+        ..c
     })
 }
 
@@ -421,11 +443,19 @@ impl Operations for Recording {
     }
 
     async fn get_run(&self, cx: &Call, req: GetRunRequest) -> Result<Run, OpError> {
-        self.record(cx, req).await.map(|_| run())
+        let triggered = req.run_id == TRIGGERED;
+        let answer = if triggered { triggered_run() } else { run() };
+        self.record(cx, req).await.map(|_| answer)
     }
 
     async fn claim_run(&self, cx: &Call, req: ClaimRunRequest) -> Result<Option<Claim>, OpError> {
-        self.record(cx, req).await.map(|_| claim())
+        let triggered = req.functions == [TRIGGERED];
+        let answer = if triggered {
+            triggered_claim()
+        } else {
+            claim()
+        };
+        self.record(cx, req).await.map(|_| answer)
     }
 
     async fn begin_step(
