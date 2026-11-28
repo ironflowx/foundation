@@ -4053,6 +4053,8 @@ async fn a_run_the_read_store_cannot_list_fails_the_list() {
             Err(ReadError::Unavailable),
             "{why}"
         );
+        // The ledger has failed, not only the list (Sol, post-round-2 check).
+        assert_eq!(ledger.state(), LedgerState::Unavailable, "{why}");
         ledger.close().await;
     }
 }
