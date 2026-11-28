@@ -2456,6 +2456,12 @@ fn the_claim_query_takes_the_earliest_due_then_the_first_created() {
     let at = |millis| claimable_after(&conn, &pairs, millis, opened);
     assert_eq!(at(T + 10_249), [id(2), id(3), id(4)]);
     assert_eq!(at(T + 10_250), [id(2), id(3), id(4), id(1)]);
+    // A deadline the longest lease past the open is read by the ordered branch, one a millisecond
+    // short of it by the sorted one: either way the run is taken, once, in its place.
+    for opened in [T + 300 - 900_000, T + 301 - 900_000] {
+        let all = claimable_after(&conn, &pairs, T + 1_000, opened);
+        assert_eq!(all, [id(2), id(3), id(4), id(1)], "opened at {opened}");
+    }
     // An open before the deadline less the lease's length leaves the deadline the later.
     assert_eq!(
         claimable_after(&conn, &pairs, T + 300, T - 9_700),
@@ -2469,11 +2475,13 @@ fn the_claim_query_takes_the_earliest_due_then_the_first_created() {
     drop(ledger);
 }
 
-/// The claim's query reads through its indexes, two branches per pair, whatever the ended runs and
-/// however many runs are due: SQLite's plan for it scans no table, for one pair and for two. A
-/// queued branch reads its index in order with no sort, so its limit stops it; a running branch
-/// reads its index up to the deadline, so it sorts only lapsed leases, by when each may be taken
-/// (Opening); then the few rows the branches return are sorted to merge them.
+/// The claim's query reads through its indexes, three branches per pair, whatever the ended runs
+/// and however many runs are due: SQLite's plan for it scans no table, for one pair and for two.
+/// The queued branch, and the running branch of deadlines at least the longest lease past the
+/// open, read their index in order with no sort, so their limit stops them; the running branch of
+/// deadlines before that reads its index up to its bound, so it sorts only those lapsed leases, by
+/// when each may be taken (Opening); then the few rows the branches return are sorted to merge
+/// them.
 #[test]
 fn the_claim_query_scans_no_table() {
     let dir = tempfile::tempdir().unwrap();
@@ -2482,7 +2490,8 @@ fn the_claim_query_scans_no_table() {
     for pairs in [1, 2] {
         let sql = crate::store::claim_sql(pairs);
         let mut plan = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
-        let mut values: Vec<rusqlite::types::Value> = vec![T.into(), 0.into(), 1.into(), T.into()];
+        let mut values: Vec<rusqlite::types::Value> =
+            vec![T.into(), 0.into(), 1.into(), T.into(), (T + 900_000).into()];
         values.extend((0..pairs * 2).map(|i| format!("p{i}").into()));
         let steps: Vec<String> = plan
             .query_map(rusqlite::params_from_iter(values), |r| r.get(3))
@@ -2491,15 +2500,18 @@ fn the_claim_query_scans_no_table() {
             .unwrap();
         let steps = steps.join("; ");
         assert!(!steps.contains("SCAN runs"), "{steps}");
-        let due = "USING INDEX runs_due (function=? AND code=? AND status=? AND due_at<?)";
-        let lapsed =
-            "USING INDEX runs_lapse (function=? AND code=? AND status=? AND lease_until<?)";
-        assert_eq!(steps.matches(due).count(), pairs, "{steps}");
-        assert_eq!(steps.matches(lapsed).count(), pairs, "{steps}");
-        assert_eq!(steps.matches("SEARCH runs").count(), 2 * pairs, "{steps}");
-        let unsorted = format!("{due}; SCAN (subquery");
-        assert_eq!(steps.matches(&unsorted).count(), pairs, "{steps}");
-        let sorted = format!("{lapsed}; USE TEMP B-TREE FOR ORDER BY; SCAN (subquery");
+        let index = |index, bound| {
+            format!("USING INDEX {index} (function=? AND code=? AND status=? AND {bound})")
+        };
+        let due = index("runs_due", "due_at<?");
+        let late = index("runs_lapse", "lease_until>? AND lease_until<?");
+        let near = index("runs_lapse", "lease_until<?");
+        assert_eq!(steps.matches("SEARCH runs").count(), 3 * pairs, "{steps}");
+        for unsorted in [&due, &late] {
+            let unsorted = format!("{unsorted}; SCAN (subquery");
+            assert_eq!(steps.matches(&unsorted).count(), pairs, "{steps}");
+        }
+        let sorted = format!("{near}; USE TEMP B-TREE FOR ORDER BY; SCAN (subquery");
         assert_eq!(steps.matches(&sorted).count(), pairs, "{steps}");
     }
     drop(conn);

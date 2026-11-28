@@ -524,12 +524,11 @@ impl ExecutionTables for Tables<'_> {
     }
 }
 
-/// The claim's query of `pairs` pairs: ?1 is the time, ?2 how many to skip, ?3 one more, ?4 the
-/// open's time, and the pairs take ?5 on. Two branches per pair, one per index, so none reads an
-/// ended run: a queued run is due at its due time, read in its index's order and no further than
-/// the claim can go; a running one at the later of its deadline and the open's time plus its
-/// lease's length (Opening), read by its index up to its deadline, so only lapsed leases are
-/// sorted. `due` follows the columns `row_run` reads.
+/// The longest lease, in milliseconds: past an open by that much, no lease is protected by it.
+fn longest_lease() -> i64 {
+    i64::from(ironflowx_execution::MAX_LEASE_SECONDS) * 1_000
+}
+
 /// When a running run may be taken by a ledger opened at the parameter `opened`: the later of its
 /// deadline and the open's time plus its lease's length, that sum saturating as a deadline does,
 /// so SQLite never makes it a REAL.
@@ -540,6 +539,14 @@ fn may_take(opened: &str) -> String {
     )
 }
 
+/// The claim's query of `pairs` pairs: ?1 is the time, ?2 how many to skip, ?3 one more, ?4 the
+/// open's time, ?5 that time plus the longest lease, and the pairs take ?6 on. Three branches per
+/// pair, each through an index, so none reads an ended run. A queued run is due at its due time;
+/// a running one at the later of its deadline and the open's time plus its lease's length
+/// (Opening). A deadline at or past ?5 is that later time already, so that branch, as the queued
+/// one, is read in its index's order and no further than the claim can go; only deadlines before
+/// ?5, leases set near or before the open, are read up to the time and sorted. `due` follows the
+/// columns `row_run` reads.
 pub(crate) fn claim_sql(pairs: usize) -> String {
     let branch = |name: usize, status: &str, reached: &str, due: &str| {
         let code = name + 1;
@@ -549,15 +556,20 @@ pub(crate) fn claim_sql(pairs: usize) -> String {
              ORDER BY {due}, sequence LIMIT ?3)"
         )
     };
-    // The deadline bounds the index read; the later of the two decides.
     let protected = may_take("?4");
-    let lapsed = format!("lease_until <= ?1 AND {protected} <= ?1");
+    let near = format!("lease_until < ?5 AND lease_until <= ?1 AND {protected} <= ?1");
     let branches: Vec<_> = (0..pairs)
         .flat_map(|i| {
-            let name = 2 * i + 5;
+            let name = 2 * i + 6;
             [
                 branch(name, "queued", "due_at <= ?1", "due_at"),
-                branch(name, "running", &lapsed, &protected),
+                branch(
+                    name,
+                    "running",
+                    "lease_until >= ?5 AND lease_until <= ?1",
+                    "lease_until",
+                ),
+                branch(name, "running", &near, &protected),
             ]
         })
         .collect();
@@ -776,8 +788,9 @@ impl ExecutionView for ReadStore<'_> {
         }
         let sql = claim_sql(pairs.len());
         let (millis, opened) = (now.as_millis(), opened.as_millis());
+        let near = opened.saturating_add(longest_lease());
         let more = skip.saturating_add(1);
-        let mut values: Vec<&dyn ToSql> = vec![&millis, &skip, &more, &opened];
+        let mut values: Vec<&dyn ToSql> = vec![&millis, &skip, &more, &opened, &near];
         for (name, code) in pairs {
             values.push(name);
             values.push(code);
@@ -821,8 +834,7 @@ impl ReadStore<'_> {
         let pairs_sql: Vec<_> = (0..pairs.len()).map(pair).collect();
         let sql = format!("SELECT MIN(d) FROM ({})", pairs_sql.join(" UNION ALL "));
         let opened = opened.as_millis();
-        let longest = i64::from(ironflowx_execution::MAX_LEASE_SECONDS) * 1_000;
-        let near = opened.saturating_add(longest);
+        let near = opened.saturating_add(longest_lease());
         let mut values: Vec<&dyn ToSql> = vec![&opened, &near];
         for (name, code) in pairs {
             values.push(name);

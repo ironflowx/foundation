@@ -229,7 +229,8 @@ impl Ledger {
     ///
     /// # Panics
     ///
-    /// Outside a tokio runtime, or on one that has shut down.
+    /// Outside a tokio runtime, or on one that has shut down; or if `clock` panics, which the open
+    /// reads once for its open time.
     pub async fn open(
         dir: &Path,
         env: EnvRef,
@@ -238,7 +239,7 @@ impl Ledger {
         let dir = dir.to_owned();
         tokio::task::spawn_blocking(move || Self::open_blocking(&dir, env, clock))
             .await
-            .expect("open does not panic")
+            .expect("open panics only if its clock does")
     }
 
     /// As [`Ledger::open`], on this thread and outside a runtime too.
