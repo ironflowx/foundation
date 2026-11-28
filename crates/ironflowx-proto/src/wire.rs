@@ -804,6 +804,7 @@ impl From<crate::Run> for Run {
             step: r.step,
             output: r.output.map(stored_text),
             ended_at: r.ended_at.map(sent_time).into(),
+            event_id: r.event_id.map(|id| id.to_string()),
             lost_leases: r.lost_leases,
             error: r
                 .error
@@ -818,11 +819,21 @@ impl From<crate::Run> for Run {
     }
 }
 
+/// A run was created by an event or with an input: it carries exactly one of the two.
+fn one_origin<E, I>(event: Option<&E>, input: Option<&I>) -> Result<(), Undecodable> {
+    if event.is_some() == input.is_some() {
+        return Err(Undecodable);
+    }
+    Ok(())
+}
+
+/// It names its event or carries its input, not both and not neither.
 impl TryFrom<Run> for crate::Run {
     type Error = Undecodable;
 
     fn try_from(r: Run) -> Result<Self, Undecodable> {
         let time = |t: Option<WireTime>| t.map(read_time).transpose();
+        one_origin(r.event_id.as_ref(), r.input.as_ref())?;
         Ok(Self {
             run_id: r.run_id.parse().map_err(|_| Undecodable)?,
             function: r.function,
@@ -843,6 +854,10 @@ impl TryFrom<Run> for crate::Run {
                 message: e.message,
             }),
             ended_at: time(r.ended_at.into_option())?,
+            event_id: r
+                .event_id
+                .map(|id| id.parse().map_err(|_| Undecodable))
+                .transpose()?,
         })
     }
 }
@@ -900,12 +915,14 @@ impl From<crate::Claim> for Claim {
             input: c.input.map(stored_text),
             lease_until: Some(sent_time(c.lease_until)).into(),
             renew_after_seconds: c.renew_after_seconds,
+            event: c.event.map(Event::from).into(),
             ..Self::default()
         }
     }
 }
 
-/// The lease, the run ID and the execution number agree.
+/// The lease, the run ID and the execution number agree, and it carries the run's event or its
+/// input, not both and not neither.
 impl TryFrom<Claim> for crate::Claim {
     type Error = Undecodable;
 
@@ -914,6 +931,7 @@ impl TryFrom<Claim> for crate::Claim {
         if lease.run.to_string() != c.run_id || lease.execution != c.execution {
             return Err(Undecodable);
         }
+        one_origin(c.event.as_option(), c.input.as_ref())?;
         Ok(Self {
             lease,
             function: c.function,
@@ -921,6 +939,7 @@ impl TryFrom<Claim> for crate::Claim {
             input: c.input.map(String::into_bytes),
             lease_until: read_time(c.lease_until.into_option().ok_or(Undecodable)?)?,
             renew_after_seconds: c.renew_after_seconds,
+            event: c.event.into_option().map(TryInto::try_into).transpose()?,
         })
     }
 }

@@ -3,17 +3,18 @@
 use std::collections::BTreeMap;
 
 use ironflowx_core::limits::MAX_DATA_BYTES;
-use ironflowx_core::{Emitter, ErrorKind, Lease, RunId, SequencedTime, Timestamp};
+use ironflowx_core::{Emitter, ErrorKind, EventId, Lease, RunId, SequencedTime, Timestamp};
 use ironflowx_execution::{
-    Begun, Command, Decision, Definition, Draws, Entry, Error, ExecutionTables, ExecutionView,
-    Function, Outcome, Refusal, Run, RunEnd, RunError, Status, Step, claim_pairs, decide, decode,
-    encode, fold,
+    Begun, Command, Decision, Definition, Draws, Entry, Error, Event, ExecutionTables,
+    ExecutionView, Function, Origin, Outcome, Refusal, Run, RunEnd, RunError, Status, Step,
+    claim_pairs, decide, decode, encode, fold,
 };
 
 const T: i64 = 1_800_000_000_000;
 
 #[derive(Default)]
 struct Store {
+    events: BTreeMap<String, Event>,
     functions: BTreeMap<String, Function>,
     runs: BTreeMap<String, Run>,
     steps: BTreeMap<(String, u32), Step>,
@@ -54,6 +55,20 @@ impl ExecutionView for Store {
     fn step(&self, run: RunId, position: u32) -> Result<Step, String> {
         let step = self.steps.get(&(run.to_string(), position)).cloned();
         step.ok_or_else(|| format!("step {position} of {run} is lost"))
+    }
+
+    fn triggered(&self, event: &str) -> Result<Vec<(String, String)>, String> {
+        let triggered = self
+            .functions
+            .values()
+            .filter(|f| f.definition.triggers.iter().any(|t| t == event));
+        let pair = |f: &Function| (f.definition.name.clone(), f.definition.code.clone());
+        Ok(triggered.map(pair).collect())
+    }
+
+    fn run_event(&self, id: EventId) -> Result<Event, String> {
+        let event = self.events.get(&id.to_string()).cloned();
+        event.ok_or_else(|| format!("event {id} is lost"))
     }
 
     fn last_run_sequence(&self) -> Result<u64, String> {
@@ -301,7 +316,8 @@ fn a_run_is_put_started_claimed_stepped_and_completed() {
     let run = s.runs.values().next().unwrap().clone();
     assert_eq!((run.status, run.execution), (Status::Running, 1));
     assert_eq!(
-        run.input, b"null",
+        run.origin,
+        Origin::Input(b"null".to_vec()),
         "a run's input is null until StartRun takes one"
     );
     assert_eq!(run.lease_until, Some(Timestamp::from_millis(T + 60_000)));
@@ -776,6 +792,16 @@ fn entries_round_trip() {
         ..definition()
     });
     entries.push(put);
+    let run: RunId = "0190b5f0-0000-7000-8000-000000000123".parse().unwrap();
+    for origin in [Origin::Input(b"{}".to_vec()), Origin::Event(event_id(9))] {
+        entries.push(Entry::RunCreated {
+            run,
+            sequence: 2,
+            function: "charge".into(),
+            code: "v1".into(),
+            origin,
+        });
+    }
     // A release, a heartbeat's renewal, and a lapsed lease's loss, and the tenth's failure.
     let (mut s, lease) = claimed();
     let lease = lease.to_string();
@@ -801,6 +827,55 @@ fn entries_round_trip() {
         }
     }
     assert_eq!(decode(&mut [0u8].as_slice()), None, "kind 0 is an event's");
+}
+
+/// A run created with an input is kind 2, byte for byte as before events created runs, so a
+/// format-3 log written then reads the same; a run an event created is kind 11, whose event ID must
+/// parse.
+#[test]
+fn a_run_created_reads_as_before_and_a_triggered_one_is_kind_11() {
+    let run: RunId = "0190b5f0-0000-7000-8000-000000000123".parse().unwrap();
+    // Kind 2 as #219 wrote it: run ID, sequence, function, code, then the input.
+    let mut old = vec![2];
+    for field in [run.to_string().as_bytes(), b"charge", b"v1", b"null"] {
+        if field == b"charge" {
+            old.extend_from_slice(&2u64.to_le_bytes());
+        }
+        old.extend_from_slice(&u32::try_from(field.len()).unwrap().to_le_bytes());
+        old.extend_from_slice(field);
+    }
+    let started = Entry::RunCreated {
+        run,
+        sequence: 2,
+        function: "charge".into(),
+        code: "v1".into(),
+        origin: Origin::Input(b"null".to_vec()),
+    };
+    assert_eq!(
+        decode(&mut old.as_slice()).expect("kind 2"),
+        started.clone()
+    );
+    let mut written = Vec::new();
+    encode(&started.into(), &mut written);
+    assert_eq!(written, old, "kind 2 is written as before");
+    let triggered = Entry::RunCreated {
+        run,
+        sequence: 2,
+        function: "charge".into(),
+        code: "v1".into(),
+        origin: Origin::Event(event_id(9)),
+    };
+    let mut bytes = Vec::new();
+    encode(&triggered.into(), &mut bytes);
+    assert_eq!(bytes[0], 11);
+    let mut unparsed = bytes;
+    let last = unparsed.len() - 1;
+    unparsed[last] = b'x';
+    assert_eq!(
+        decode(&mut unparsed.as_slice()),
+        None,
+        "an event ID that does not parse"
+    );
 }
 
 /// A claim as a log written before leases holds it (kind 3: the run, the execution, the deadline)
@@ -1357,8 +1432,16 @@ impl ExecutionView for Failing<'_> {
         self.store.step(run, position)
     }
 
+    fn triggered(&self, event: &str) -> Result<Vec<(String, String)>, String> {
+        self.fail("triggered", self.store.triggered(event))
+    }
+
+    fn run_event(&self, id: EventId) -> Result<Event, String> {
+        self.fail("run_event", self.store.run_event(id))
+    }
+
     fn last_run_sequence(&self) -> Result<u64, String> {
-        self.store.last_run_sequence()
+        self.fail("last_run_sequence", self.store.last_run_sequence())
     }
 
     fn claimable(
@@ -1502,6 +1585,204 @@ fn the_environments_cap_answers_first_then_the_first_full_name() {
             None
         )
     );
+}
+
+fn event_id(n: u16) -> EventId {
+    format!("0190b5f0-0000-7000-8000-{n:012}").parse().unwrap()
+}
+
+/// An event of `name`, stored, as event rules would have stored it.
+fn stored_event(s: &mut Store, n: u16, name: &str) -> ironflowx_execution::NewEvent {
+    let new = ironflowx_execution::NewEvent {
+        sequence: u64::from(n),
+        id: event_id(n),
+        name: name.into(),
+        data: br#"{"n":  1}"#.to_vec(),
+        metadata: Some(b"{}".to_vec()),
+        version: 3,
+        idempotency_key: Some(format!("k-{n}")),
+    };
+    let event = Event {
+        sequence: new.sequence,
+        id: new.id,
+        name: new.name.clone(),
+        data: new.data.clone(),
+        metadata: new.metadata.clone(),
+        version: new.version,
+        idempotency_key: new.idempotency_key.clone(),
+        time: Timestamp::from_millis(s.time),
+        emitted_by: key(2),
+    };
+    s.events.insert(new.id.to_string(), event);
+    new
+}
+
+impl Store {
+    /// Runs `trigger` over `events`, as the ledger does in an emit's decision, and folds the
+    /// runs as attributed to `by`.
+    fn trigger(
+        &mut self,
+        events: &[ironflowx_execution::NewEvent],
+        by: &Emitter,
+    ) -> Result<Vec<Entry>, Refusal> {
+        let drawn = std::cell::Cell::new(self.drawn);
+        let mut ids = std::iter::from_fn(|| {
+            let i = drawn.replace(drawn.get() + 1);
+            Some(
+                format!("0190b5f0-0000-7000-8000-{:012}", i + 100)
+                    .parse()
+                    .unwrap(),
+            )
+        });
+        let draws = Draws { run_ids: &mut ids };
+        let entries = ironflowx_execution::trigger(&*self, events, draws);
+        self.drawn = drawn.get();
+        let entries = entries.map_err(|e| match e {
+            Error::Refused(r) => r,
+            Error::Store(e) => panic!("the store failed: {e}"),
+        })?;
+        for entry in &entries {
+            let time = Timestamp::from_millis(self.time);
+            fold(self, &entry.clone().into(), time, by).unwrap();
+        }
+        Ok(entries)
+    }
+}
+
+/// D100, RUN-6: each new event, in order, creates one run of each function its name triggers, in
+/// function-name order, naming the event, after the last run sequence; a function of another
+/// event, or of none, gets none. The runs are queued, due at once and created by the emit's
+/// attribution (TEN-6).
+#[test]
+fn each_event_creates_a_run_of_each_function_it_triggers_in_name_order() {
+    let mut s = Store {
+        time: T,
+        ..Store::default()
+    };
+    for (name, triggers) in [
+        ("b", &["x"][..]),
+        ("a", &["x", "y"]),
+        ("c", &["y"]),
+        ("d", &[]),
+        ("e", &["z"]),
+    ] {
+        put_def(&mut s, named_fn(name, triggers)).unwrap();
+    }
+    // A run already: sequences go on from it.
+    s.outcome(
+        Command::StartRun {
+            function: "d".into(),
+        },
+        &key(1),
+    )
+    .unwrap();
+    let events = [stored_event(&mut s, 1, "x"), stored_event(&mut s, 2, "y")];
+    let drawn = s.drawn;
+    let entries = s.trigger(&events, &key(2)).unwrap();
+    let made: Vec<_> = entries
+        .iter()
+        .map(|e| match e {
+            Entry::RunCreated {
+                sequence,
+                function,
+                origin,
+                ..
+            } => (*sequence, function.as_str(), origin.clone()),
+            other => panic!("only runs: {other:?}"),
+        })
+        .collect();
+    let of = |n| Origin::Event(event_id(n));
+    assert_eq!(
+        made,
+        [
+            (2, "a", of(1)),
+            (3, "b", of(1)),
+            (4, "a", of(2)),
+            (5, "c", of(2))
+        ]
+    );
+    assert_eq!(s.drawn, drawn + 4, "one run ID per run");
+    let Entry::RunCreated { run, .. } = &entries[0] else {
+        unreachable!()
+    };
+    let run = s.runs.get(&run.to_string()).unwrap();
+    assert_eq!(
+        (run.status, run.due_at, &run.created_by, run.code.as_str()),
+        (
+            Status::Queued,
+            Some(Timestamp::from_millis(T)),
+            &key(2),
+            "v1"
+        )
+    );
+    assert_eq!(s.trigger(&[], &key(2)).unwrap(), Vec::new());
+    assert_eq!(s.drawn, drawn + 4, "no event, no draw");
+}
+
+/// A claim of a run an event created carries the event whole, as stored, in place of an input.
+#[test]
+fn a_claim_of_a_triggered_run_carries_its_event_whole() {
+    let mut s = Store {
+        time: T,
+        ..Store::default()
+    };
+    put_def(&mut s, named_fn("charge", &["order.placed"])).unwrap();
+    let new = stored_event(&mut s, 7, "order.placed");
+    s.trigger(&[new], &key(2)).unwrap();
+    let Outcome::Claimed(Some(claim)) = s.outcome(claim(&["charge@v1"]), &key(1)).unwrap() else {
+        panic!("a claim");
+    };
+    let event = s.events.get(&event_id(7).to_string()).unwrap().clone();
+    assert_eq!(claim.origin, Origin::Event(event));
+}
+
+/// Past the last run sequence, an event's runs are refused before any run ID is drawn.
+#[test]
+fn an_events_runs_past_the_last_sequence_are_refused() {
+    let mut s = Store {
+        time: T,
+        ..Store::default()
+    };
+    put_def(&mut s, named_fn("charge", &["order.placed"])).unwrap();
+    s.outcome(start(), &key(1)).unwrap();
+    s.runs.values_mut().next().unwrap().sequence = u64::MAX;
+    let new = stored_event(&mut s, 1, "order.placed");
+    let drawn = s.drawn;
+    let refused = s.trigger(&[new], &key(2)).unwrap_err();
+    assert_eq!(
+        (refused.kind(), refused.message()),
+        (ErrorKind::Invalid, "run sequences are used up")
+    );
+    assert_eq!(s.drawn, drawn);
+}
+
+/// A read an event's runs, or a claim of one, need that fails is the store's error.
+#[test]
+fn a_failed_read_of_triggers_or_of_a_runs_event_is_the_stores_error() {
+    let mut s = Store {
+        time: T,
+        ..Store::default()
+    };
+    put_def(&mut s, named_fn("charge", &["order.placed"])).unwrap();
+    let new = stored_event(&mut s, 1, "order.placed");
+    for read in ["triggered", "last_run_sequence"] {
+        let view = Failing { store: &s, read };
+        let draws = Draws {
+            run_ids: &mut std::iter::empty(),
+        };
+        let made = ironflowx_execution::trigger(&view, std::slice::from_ref(&new), draws);
+        assert_eq!(made, Err(Error::Store(format!("{read} failed"))));
+    }
+    s.trigger(&[new], &key(2)).unwrap();
+    let view = Failing {
+        store: &s,
+        read: "run_event",
+    };
+    let draws = Draws {
+        run_ids: &mut std::iter::empty(),
+    };
+    let claimed = decide(&view, &claim(&["charge@v1"]), &key(1), now(T), draws);
+    assert_eq!(claimed, Err(Error::Store("run_event failed".into())));
 }
 
 fn heartbeat(leases: &[&str]) -> Command {

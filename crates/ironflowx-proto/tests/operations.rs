@@ -158,6 +158,7 @@ impl Operations for Fixed {
             output: None,
             error: None,
             ended_at: None,
+            event_id: None,
         })
     }
 
@@ -172,6 +173,7 @@ impl Operations for Fixed {
             input: Some(b"null".to_vec()),
             lease_until: Timestamp::from_millis(60_000),
             renew_after_seconds: 20,
+            event: None,
         }))
     }
 

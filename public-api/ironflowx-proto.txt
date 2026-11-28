@@ -125,6 +125,7 @@ impl core::fmt::Debug for ironflowx_proto::Call
 pub fn ironflowx_proto::Call::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct ironflowx_proto::Claim
 pub ironflowx_proto::Claim::code: alloc::string::String
+pub ironflowx_proto::Claim::event: core::option::Option<ironflowx_proto::Event>
 pub ironflowx_proto::Claim::function: alloc::string::String
 pub ironflowx_proto::Claim::input: core::option::Option<alloc::vec::Vec<u8>>
 pub ironflowx_proto::Claim::lease: ironflowx_core::id::Lease
@@ -582,6 +583,7 @@ pub ironflowx_proto::Run::created_by: ironflowx_core::who::Emitter
 pub ironflowx_proto::Run::due_at: core::option::Option<ironflowx_core::time::Timestamp>
 pub ironflowx_proto::Run::ended_at: core::option::Option<ironflowx_core::time::Timestamp>
 pub ironflowx_proto::Run::error: core::option::Option<ironflowx_proto::RunError>
+pub ironflowx_proto::Run::event_id: core::option::Option<ironflowx_core::id::EventId>
 pub ironflowx_proto::Run::execution: u32
 pub ironflowx_proto::Run::function: alloc::string::String
 pub ironflowx_proto::Run::input: core::option::Option<alloc::vec::Vec<u8>>

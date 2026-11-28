@@ -15,7 +15,10 @@ use std::time::{Duration, Instant};
 use claiming::{Claimed, Fixture, Probe, T, claim, fixture, log, receive, unavailable};
 use ironflowx_cell::HostClock;
 use ironflowx_core::{Clock, ErrorKind};
-use ironflowx_proto::{Operations, RevokeKeyRequest, RunStatus, StartRunRequest};
+use ironflowx_proto::{
+    EmitRequest, GetFunctionRequest, Operations, PutFunctionRequest, RevokeKeyRequest, RunStatus,
+    StartRunRequest,
+};
 
 /// RUN-15: 50 claims wait their whole 20 s for a run of a function nobody started. The log is
 /// byte for byte as it was, and the writer never read its clock: no claim was submitted.
@@ -623,5 +626,43 @@ async fn a_claim_that_loses_its_run_at_the_writer_during_a_drain_waits_again() {
     assert_eq!(clock.writer_readings(), written + 2);
     // The loser read once more before it answered.
     assert_eq!(readings.try_iter().count(), 1);
+    f.close().await;
+}
+
+/// RUN-16, D100: a claim already waiting takes the run an emit creates, woken by the emit's commit
+/// and not by a later reading.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_waiting_claim_takes_the_run_an_emit_creates() {
+    let clock = Probe::at(T);
+    let f = fixture(clock.clone()).await;
+    let put = PutFunctionRequest {
+        name: "charge".into(),
+        code: "v1".into(),
+        triggers: vec!["order.placed".into()],
+        ..PutFunctionRequest::default()
+    };
+    f.engine.put_function(&f.admin, put).await.unwrap();
+    // A read waits for the put's fold, so no fold wakes the claim but the emit's.
+    let get = GetFunctionRequest {
+        name: "charge".into(),
+    };
+    f.engine.get_function(&f.admin, get).await.unwrap();
+    let readings = clock.tell_others();
+    let claim = f.spawn_claim(None);
+    // Its admission, and its read: it found nothing and waits.
+    receive(&readings, 2);
+    let sent = Instant::now();
+    let emit = EmitRequest {
+        name: "order.placed".into(),
+        data: None,
+        metadata: None,
+        version: None,
+        idempotency_key: None,
+    };
+    let emitted = f.engine.emit(&f.admin, emit).await.unwrap();
+    let (claimed, at) = claim.await.unwrap();
+    let claimed = claimed.unwrap().expect("the event's run");
+    assert_eq!(claimed.event.map(|e| e.event_id), Some(emitted.event_id));
+    assert!(at - sent < Duration::from_secs(1), "{:?}", at - sent);
     f.close().await;
 }

@@ -109,7 +109,7 @@ Feature: Functions and triggers
     When a client emits "order.placed"
     Then listing runs of that event shows one queued run of "charge" and one of "notify"
 
-  @FUN-011 @release-0.4 @pending
+  @FUN-011 @release-0.4
   Scenario: Emitting an event again by its key creates no run
     Given function "charge" is triggered by "order.placed"
     And a client emitted "order.placed" with idempotency key "k-1"
@@ -117,19 +117,19 @@ Feature: Functions and triggers
     Then the answer is a duplicate
     And "charge" has 1 run
 
-  @FUN-012 @release-0.4 @pending
+  @FUN-012 @release-0.4
   Scenario: A batch creates runs for the events it stored
     Given function "charge" is triggered by "order.placed"
     When a client emits a batch of "order.placed", an invalid event, and "order.placed"
     Then "charge" has 2 runs, one for each stored event
 
-  @FUN-013 @release-0.4 @pending
+  @FUN-013 @release-0.4
   Scenario: A function does not see events from before its trigger
     Given a client emitted "order.placed"
     When the builder puts function "charge" triggered by "order.placed"
     Then "charge" has no run
 
-  @FUN-014 @release-0.4 @pending
+  @FUN-014 @release-0.4
   Scenario: A triggered run's claim carries the whole event
     Given function "charge" is triggered by "order.placed"
     And a client emitted "order.placed" with data {"id": 12345678901234567890}, metadata {"trace": "t-1"}, version 3 and idempotency key "k-1"

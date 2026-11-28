@@ -3,7 +3,7 @@
 
 use ironflowx_core::{RunId, Timestamp};
 
-use crate::{Definition, Entry, RunCompleted, RunError, RunFailed, Stored};
+use crate::{Definition, Entry, Origin, RunCompleted, RunError, RunFailed, Stored};
 
 const FUNCTION_PUT: u8 = 1;
 const RUN_CREATED: u8 = 2;
@@ -15,6 +15,9 @@ const LEASE_RENEWED: u8 = 7;
 const LEASE_LOST: u8 = 8;
 const RELEASED: u8 = 9;
 const RUN_FAILED: u8 = 10;
+/// A run an event created: kind 2's fields with its event's ID in place of an input, so a run
+/// created with an input keeps the encoding kind 2 had before events created runs.
+const RUN_TRIGGERED: u8 = 11;
 
 /// Appends `entry` to `out`, led by its kind byte.
 pub fn encode(Stored(entry): &Stored, out: &mut Vec<u8>) {
@@ -37,14 +40,20 @@ pub fn encode(Stored(entry): &Stored, out: &mut Vec<u8>) {
             sequence,
             function,
             code,
-            input,
+            origin,
         } => {
-            e.byte(RUN_CREATED);
+            e.byte(match origin {
+                Origin::Input(_) => RUN_CREATED,
+                Origin::Event(_) => RUN_TRIGGERED,
+            });
             e.run(*run);
             e.0.extend_from_slice(&sequence.to_le_bytes());
             e.bytes(function.as_bytes());
             e.bytes(code.as_bytes());
-            e.bytes(input);
+            match origin {
+                Origin::Input(input) => e.bytes(input),
+                Origin::Event(id) => e.bytes(id.to_string().as_bytes()),
+            }
         }
         Entry::Claimed {
             run,
@@ -180,12 +189,16 @@ pub fn decode(bytes: &mut &[u8]) -> Option<Stored> {
                 max_delay_seconds: d.opt_u32()?,
             })
         }
-        RUN_CREATED => Entry::RunCreated {
+        kind @ (RUN_CREATED | RUN_TRIGGERED) => Entry::RunCreated {
             run: d.run()?,
             sequence: u64::from_le_bytes(d.take()?),
             function: d.text()?,
             code: d.text()?,
-            input: d.bytes()?.to_vec(),
+            origin: if kind == RUN_CREATED {
+                Origin::Input(d.bytes()?.to_vec())
+            } else {
+                Origin::Event(d.text()?.parse().ok()?)
+            },
         },
         CLAIMED => Entry::Claimed {
             run: d.run()?,

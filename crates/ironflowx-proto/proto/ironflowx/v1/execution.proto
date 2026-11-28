@@ -4,6 +4,7 @@ package ironflowx.v1;
 
 import "google/protobuf/timestamp.proto";
 import "ironflowx/v1/error.proto";
+import "ironflowx/v1/event.proto";
 import "ironflowx/v1/options.proto";
 import "ironflowx/v1/run.proto";
 
@@ -89,11 +90,13 @@ message Claim {
   string function = 3;
   string code = 4;
   uint32 execution = 5;
-  // The run's input, JSON text.
+  // A started run's input, JSON text. Absent for a run an event created.
   optional string input = 6 [(ironflowx.v1.json_text) = true];
   google.protobuf.Timestamp lease_until = 7 [json_name = "lease_until"];
   // A third of the lease's length.
   uint32 renew_after_seconds = 8 [json_name = "renew_after_seconds"];
+  // The event that created the run, whole. Absent for a started run.
+  Event event = 9;
 }
 
 message BeginStepRequest {

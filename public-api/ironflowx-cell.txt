@@ -11,6 +11,7 @@ pub use ironflowx_cell::ExecutionOutcome
 pub use ironflowx_cell::Function
 pub use ironflowx_cell::FunctionPage
 pub use ironflowx_cell::ItemOutcome
+pub use ironflowx_cell::Origin
 pub use ironflowx_cell::Refusal
 pub use ironflowx_cell::Run
 pub use ironflowx_cell::RunEnd
