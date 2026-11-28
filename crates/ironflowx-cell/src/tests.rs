@@ -2773,7 +2773,8 @@ fn the_fold_refuses_an_entry_the_store_does_not_follow() {
 fn the_fold_refuses_a_second_outcome_for_a_step() {
     use ironflowx_execution::{Command, Entry, RunError, StepRef};
     let dir = tempfile::tempdir().unwrap();
-    let ledger = Ledger::open_blocking(dir.path(), new_env_ref(), clock()).unwrap();
+    let clock = clock();
+    let ledger = Ledger::open_blocking(dir.path(), new_env_ref(), clock.clone()).unwrap();
     let rt = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
@@ -2797,9 +2798,11 @@ fn the_fold_refuses_a_second_outcome_for_a_step() {
         };
         execute(&ledger, complete).await.unwrap();
         execute(&ledger, begin(&first, 2, true)).await.unwrap();
-        let release = Command::Release { lease: first };
-        execute(&ledger, release).await.unwrap();
+        // The first lease lapses and another claim takes the run, counting a lost lease.
+        clock.step(60_000);
         claim_of(&ledger, &["charge@v1"]).await.unwrap();
+        let read = ledger.get_run(&run.to_string()).await.unwrap();
+        assert_eq!((read.execution, read.lost_leases), (2, 1));
         // Step 2 is once and was left open: the engine fails it with an unknown outcome.
         let failed = execute(&ledger, begin(&format!("{run}.2"), 2, true)).await;
         let Ok(ironflowx_execution::Outcome::StepBegun(ironflowx_execution::Begun::Failed {
@@ -2808,20 +2811,27 @@ fn the_fold_refuses_a_second_outcome_for_a_step() {
         else {
             panic!("an unknown outcome: {failed:?}");
         };
-        // The step's failure is also the run's last error, naming the step; none is open.
+        // The step's failure is also the run's last error, naming the step; none is open, and
+        // the outcome sets the lost leases back to 0.
         let read = ledger.get_run(&run.to_string()).await.unwrap();
         let error = read.error.expect("the run's error");
         assert_eq!(
-            (error.code.as_str(), error.step, read.step),
+            (error.code.as_str(), error.step, read.step, read.lost_leases),
             (
                 "ironflowx.unknown_outcome",
                 Some(StepRef {
                     position: 2,
                     name: "s2".into()
                 }),
-                None
+                None,
+                0
             )
         );
+        // Step 3 open, begun by this execution.
+        execute(&ledger, begin(&format!("{run}.2"), 3, false))
+            .await
+            .unwrap();
+        ledger.get_run(&run.to_string()).await.unwrap();
         run
     });
     let mut conn = ledger.store.lock().unwrap();
@@ -2837,7 +2847,14 @@ fn the_fold_refuses_a_second_outcome_for_a_step() {
     };
     let before = steps(&conn);
     let unknown = Some("ironflowx.unknown_outcome".to_owned());
-    assert_eq!(before, [(1, Some(b"1".to_vec()), None), (1, None, unknown)]);
+    assert_eq!(
+        before,
+        [
+            (1, Some(b"1".to_vec()), None),
+            (1, None, unknown),
+            (2, None, None)
+        ]
+    );
     let time = Timestamp::from_millis(T);
     for position in [1, 2] {
         let error = RunError {
@@ -2882,6 +2899,26 @@ fn the_fold_refuses_a_second_outcome_for_a_step() {
             assert_eq!(steps(&conn), before, "{entry:?}");
         }
     }
+    // An open step is begun again only under its own name.
+    let renamed = Entry::StepBegan {
+        run,
+        position: 3,
+        name: "other".into(),
+        once: false,
+        input: None,
+        execution: 2,
+    };
+    let entries = Entries {
+        record: ironflowx_events::Record {
+            time,
+            events: vec![],
+        },
+        execution: vec![renamed.into()],
+    };
+    let record = Some((uuid::Uuid::now_v7(), &entries, &emitter()));
+    assert!(crate::store::apply(&mut conn, applied, record, false).is_err());
+    assert_eq!(crate::store::applied(&conn).unwrap(), applied);
+    assert_eq!(steps(&conn), before);
     drop(conn);
     drop(ledger);
 }

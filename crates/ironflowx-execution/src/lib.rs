@@ -382,7 +382,7 @@ pub struct Claim {
 pub struct RunEnd {
     pub run: RunId,
     pub status: Status,
-    /// A failed run's error.
+    /// The run's last error, as [`get_run`] reads it: a failed run's, or a handled step failure's.
     pub error: Option<RunError>,
 }
 
@@ -1254,10 +1254,11 @@ fn complete<V: ExecutionView>(
         function: run.function.clone(),
         code: run.code.clone(),
     });
+    // The run's last error stands, as `GetRun` and a repeat of this call read it.
     let end = RunEnd {
         run: run.id,
         status: Status::Completed,
-        error: None,
+        error: run.error.clone(),
     };
     Ok(Decision {
         outcome: Outcome::RunEnded(end),

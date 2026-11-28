@@ -88,6 +88,6 @@ message RunEnd {
   string run_id = 1 [json_name = "run_id"];
   // "completed", "failed".
   string status = 2;
-  // A failed run's error.
+  // The run's last error, as GetRun reads it.
   RunError error = 3;
 }

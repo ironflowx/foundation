@@ -770,7 +770,7 @@ pub enum BeginStepResponse {
 pub struct RunEnd {
     pub run_id: RunId,
     pub status: RunStatus,
-    /// A failed run's error.
+    /// The run's last error, as `get_run` reads it.
     pub error: Option<RunError>,
 }
 

@@ -473,12 +473,13 @@ impl ExecutionTables for Tables<'_> {
 
     fn begin_step(&mut self, run: RunId, s: &Step) -> rusqlite::Result<()> {
         let id = run.to_string();
-        // Begun again: only the execution changes, and only while the step is open.
+        // Begun again: only the execution changes, only while the step is open, and only under
+        // its name, which the run's open step then keeps.
         one(self.0.execute(
             "INSERT INTO steps (run_id, position, name, once, input, execution)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT (run_id, position) DO UPDATE SET execution = excluded.execution
-             WHERE output IS NULL AND error_code IS NULL",
+             WHERE output IS NULL AND error_code IS NULL AND name = excluded.name",
             params![id, s.position, s.name, s.once, s.input, s.execution],
         )?)?;
         one(self.0.execute(

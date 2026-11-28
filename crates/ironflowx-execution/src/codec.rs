@@ -117,12 +117,13 @@ pub fn encode(Stored(entry): &Stored, out: &mut Vec<u8>) {
             position,
             error,
         } => {
-            // Its kind reads a step back: one written without would not decode.
-            assert!(error.step.is_some(), "a step's failure names its step");
             e.byte(STEP_FAILED);
             e.run(*run);
             e.u32(*position);
             e.error(error);
+            // Whether a step follows: the error's own, which `decide` always names.
+            e.byte(u8::from(error.step.is_some()));
+            e.step(error);
         }
         Entry::RunFailed(RunFailed { run, error }) => {
             e.byte(if error.step.is_some() {
@@ -132,6 +133,7 @@ pub fn encode(Stored(entry): &Stored, out: &mut Vec<u8>) {
             });
             e.run(*run);
             e.error(error);
+            e.step(error);
         }
     }
 }
@@ -176,11 +178,14 @@ impl Enc<'_> {
         self.0.extend_from_slice(&t.as_millis().to_le_bytes());
     }
 
-    /// The code and message, then the step's position and name if it names one: the kind says
-    /// whether it does.
     fn error(&mut self, error: &RunError) {
         self.bytes(error.code.as_bytes());
         self.bytes(error.message.as_bytes());
+    }
+
+    /// The step's position and name, if the error names one: the kind, or a byte before, says
+    /// whether it does.
+    fn step(&mut self, error: &RunError) {
         if let Some(step) = &error.step {
             self.u32(step.position);
             self.bytes(step.name.as_bytes());
@@ -268,7 +273,19 @@ pub fn decode(bytes: &mut &[u8]) -> Option<Stored> {
         STEP_FAILED => Entry::StepFailed {
             run: d.run()?,
             position: d.u32()?,
-            error: d.error(true)?,
+            error: {
+                let (code, message) = (d.text()?, d.text()?);
+                let at_step = match d.byte()? {
+                    0 => false,
+                    1 => true,
+                    _ => return None,
+                };
+                RunError {
+                    code,
+                    message,
+                    step: d.step(at_step)?,
+                }
+            },
         },
         _ => return None,
     };
@@ -321,20 +338,20 @@ impl<'a> Dec<'a, '_> {
     }
 
     fn error(&mut self, at_step: bool) -> Option<RunError> {
-        let code = self.text()?;
-        let message = self.text()?;
-        let step = if at_step {
-            Some(StepRef {
-                position: self.u32()?,
-                name: self.text()?,
-            })
-        } else {
-            None
-        };
         Some(RunError {
-            code,
-            message,
-            step,
+            code: self.text()?,
+            message: self.text()?,
+            step: self.step(at_step)?,
         })
+    }
+
+    fn step(&mut self, at_step: bool) -> Option<Option<StepRef>> {
+        if !at_step {
+            return Some(None);
+        }
+        Some(Some(StepRef {
+            position: self.u32()?,
+            name: self.text()?,
+        }))
     }
 }
