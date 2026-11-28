@@ -588,10 +588,12 @@ fn row_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
             (Some(id), None) => Origin::Event(id.0),
             (None, Some(input)) => Origin::Input(input),
             _ => {
-                return Err(rusqlite::Error::InvalidColumnType(
-                    5,
-                    "input".into(),
-                    Type::Null,
+                let both_or_neither =
+                    "a run holds its input or its event's ID, not both and not neither";
+                return Err(rusqlite::Error::FromSqlConversionFailure(
+                    6,
+                    Type::Text,
+                    both_or_neither.into(),
                 ));
             }
         },

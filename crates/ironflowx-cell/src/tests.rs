@@ -3466,7 +3466,7 @@ async fn a_run_failed_by_lost_leases_creates_no_run() {
         };
         clock.step(10_000);
     }
-    // The tenth loss fails the run, and the claim finds nothing else: no run was created.
+    // The tenth loss fails the run, so the claim finds nothing.
     assert_eq!(
         execute(&ledger, claim()).await.unwrap(),
         Answer::Claimed(None)
@@ -3474,6 +3474,7 @@ async fn a_run_failed_by_lost_leases_creates_no_run() {
     ledger.close().await;
     let entries = last_entries(dir.path());
     assert_eq!(entries.record.events[0].name, "ironflowx.run.failed");
+    // A run created in the failure's record would be a third entry; the claim above cannot see it.
     assert_eq!(
         entries.execution.len(),
         2,
