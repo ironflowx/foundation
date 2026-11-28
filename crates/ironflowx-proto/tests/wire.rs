@@ -1070,3 +1070,26 @@ fn a_failure_codes_presence_keeps_the_old_coded_bytes() {
         assert_eq!(serde_json::to_value(&error).unwrap(), json);
     }
 }
+
+#[test]
+fn failure_retries_require_a_due_time() {
+    use ironflowx_proto::{FailRunResponse, FailStepResponse};
+
+    let due_at = Timestamp::from_millis(1_800_000_002_000);
+    let expected = FailStepResponse::Retry { due_at };
+    let mut reply = wire::FailStepResponse::from(expected.clone());
+    assert_eq!(FailStepResponse::try_from(reply.clone()), Ok(expected));
+    let Some(wire::fail_step_response::Answer::Retry(retry)) = reply.answer.as_mut() else {
+        panic!("a step retry");
+    };
+    retry.due_at = None.into();
+    assert_eq!(FailStepResponse::try_from(reply), Err(Undecodable));
+    let expected = FailRunResponse::Retry { due_at };
+    let mut reply = wire::FailRunResponse::from(expected.clone());
+    assert_eq!(FailRunResponse::try_from(reply.clone()), Ok(expected));
+    let Some(wire::fail_run_response::Answer::Retry(retry)) = reply.answer.as_mut() else {
+        panic!("a body retry");
+    };
+    retry.due_at = None.into();
+    assert_eq!(FailRunResponse::try_from(reply), Err(Undecodable));
+}

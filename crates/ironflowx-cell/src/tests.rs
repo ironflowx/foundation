@@ -850,7 +850,7 @@ fn records_round_trip() {
     let mut trailing = record::genesis(env);
     trailing.push(0);
     assert_eq!(record::decode(&trailing), None);
-    // Execution entries of every kind, after the events, in their order.
+    // Execution entries follow the events in their order.
     let run: ironflowx_core::RunId = "019a8f3c-7e21-7b4a-9c3d-5e6f7a8b9c0e".parse().unwrap();
     let execution = execution_entries(run);
     let entries = Entries {
@@ -862,15 +862,25 @@ fn records_round_trip() {
         panic!("a record of entries decodes: {decoded:?}");
     };
     assert_eq!(back, entries);
-    // An entry of a kind this format does not write: its kind follows the envelope and count.
-    // Kinds 1 to 13 are execution entries; 14 is the first that is none.
-    let mut unknown = events(env.token(), id, &emitter(), &record);
     let empty = ironflowx_events::Record {
         events: vec![],
         ..record
     };
+    let single = Entries {
+        record: empty.clone(),
+        execution: vec![
+            ironflowx_execution::Entry::TerminalFailureReported { run, body: false }.into(),
+        ],
+    };
+    let mut unknown = record::entries(env.token(), id, &emitter(), &single);
     let kind = events(env.token(), id, &emitter(), &empty).len();
-    for byte in [14, 0xFF] {
+    assert_eq!(unknown[kind], 18);
+    let Some(record::Decoded::Entries { entries: back, .. }) = record::decode(&unknown) else {
+        panic!("a terminal report decodes");
+    };
+    assert_eq!(back, single);
+    // Change only the tag of the valid entry. Kind 19 is the next unassigned kind.
+    for byte in [19, 0xFF] {
         unknown[kind] = byte;
         assert_eq!(record::decode(&unknown), None, "kind {byte}");
     }
