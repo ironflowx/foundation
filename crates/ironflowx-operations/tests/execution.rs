@@ -10,8 +10,8 @@ use ironflowx_operations::Engine;
 use ironflowx_proto::{
     BeginStepRequest, Call, ClaimRunRequest, CompleteRunRequest, CompleteStepRequest,
     CreateKeyRequest, EmitRequest, GetEventRequest, GetRunRequest, HeartbeatRequest,
-    ListEventsRequest, ListFunctionsRequest, OpError, Operations, PutFunctionRequest,
-    ReleaseRunRequest, Run, RunStatus, StartRunRequest, WhoamiRequest,
+    ListEventsRequest, ListFunctionsRequest, ListRunsRequest, OpError, Operations,
+    PutFunctionRequest, ReleaseRunRequest, Run, RunStatus, StartRunRequest, WhoamiRequest,
 };
 
 const T: i64 = 1_800_000_000_000;
@@ -614,4 +614,135 @@ fn claim_req() -> ClaimRunRequest {
         wait_seconds: Some(0),
         ..ClaimRunRequest::default()
     }
+}
+
+/// A start through the engine stores its input byte for byte; with a key, a repeat answers the
+/// first run as a duplicate, and another function's start with it is `Conflict`; an input outside
+/// event data's rules is `Invalid` and names its limit.
+#[tokio::test]
+async fn a_start_takes_an_input_and_a_key() {
+    let f = fixture().await;
+    let put = PutFunctionRequest {
+        name: "refund".into(),
+        code: "v1".into(),
+        ..PutFunctionRequest::default()
+    };
+    f.engine.put_function(&f.admin, put).await.unwrap();
+    let start = |function: &str, input: &[u8], key: Option<&str>| StartRunRequest {
+        function: function.into(),
+        input: Some(input.to_vec()),
+        idempotency_key: key.map(str::to_owned),
+    };
+    let first = f
+        .engine
+        .start_run(&f.admin, start("charge", br#"{"order":  7}"#, Some("k-1")))
+        .await
+        .unwrap();
+    assert!(!first.duplicate);
+    let run = f.run(&first.run_id.to_string()).await;
+    assert_eq!(run.input.as_deref(), Some(br#"{"order":  7}"#.as_slice()));
+    let again = f
+        .engine
+        .start_run(&f.admin, start("charge", b"2", Some("k-1")))
+        .await
+        .unwrap();
+    assert_eq!((again.run_id, again.duplicate), (first.run_id, true));
+    let err = f
+        .engine
+        .start_run(&f.admin, start("refund", b"2", Some("k-1")))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (err.kind, err.message.as_str(), err.hint.as_deref()),
+        (
+            ErrorKind::Conflict,
+            "the idempotency key started a run of another function",
+            Some("a start key names one function: start this one with another key"),
+        )
+    );
+    let long = format!("\"{}\"", "a".repeat(524_288 - 1));
+    let err = f
+        .engine
+        .start_run(&f.admin, start("charge", long.as_bytes(), None))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (err.kind, err.message.as_str()),
+        (ErrorKind::Invalid, "run input exceeds 524288 bytes")
+    );
+    f.engine.close().await;
+}
+
+async fn list(fx: &Fixture, req: ListRunsRequest) -> Result<ironflowx_proto::RunPage, OpError> {
+    fx.engine.list_runs(&fx.admin, req).await
+}
+
+/// The Errors row and criterion: `list_runs` with an event ID that does not exist or does not
+/// parse is an empty page, as is a function that does not exist; a cursor that does not decode, or
+/// another incarnation's, is `Invalid`; this engine's own continues the list.
+#[tokio::test]
+async fn a_list_of_runs_by_what_names_nothing_is_empty_and_a_bad_cursor_is_invalid() {
+    let f = fixture().await;
+    let other = fixture().await;
+    for fx in [&f, &other] {
+        for _ in 0..2 {
+            fx.start().await;
+        }
+    }
+    let all = list(&f, ListRunsRequest::default()).await.unwrap();
+    assert_eq!(all.runs.len(), 2);
+    for (event_id, function) in [
+        (Some("0190b5f0-0000-7000-8000-000000000999"), None),
+        (Some("not-an-id"), None),
+        (None, Some("refund")),
+        (None, Some("not a name")),
+    ] {
+        let req = ListRunsRequest {
+            event_id: event_id.map(str::to_owned),
+            function: function.map(str::to_owned),
+            ..ListRunsRequest::default()
+        };
+        let page = list(&f, req).await.unwrap();
+        assert_eq!(
+            (page.runs.len(), page.next),
+            (0, None),
+            "{event_id:?} {function:?}"
+        );
+    }
+    let first = ListRunsRequest {
+        limit: std::num::NonZeroU32::new(1),
+        ..ListRunsRequest::default()
+    };
+    let next = list(&f, first.clone())
+        .await
+        .unwrap()
+        .next
+        .expect("a next page");
+    let foreign = list(&other, first.clone())
+        .await
+        .unwrap()
+        .next
+        .expect("a next page");
+    for cursor in ["not-a-token".to_owned(), foreign] {
+        let req = ListRunsRequest {
+            cursor: Some(cursor.clone()),
+            ..first.clone()
+        };
+        let err = list(&f, req).await.unwrap_err();
+        assert_eq!(
+            (err.kind, err.message.as_str()),
+            (ErrorKind::Invalid, "invalid cursor"),
+            "{cursor}"
+        );
+    }
+    let rest = ListRunsRequest {
+        cursor: Some(next),
+        ..first
+    };
+    let rest = list(&f, rest).await.unwrap();
+    assert_eq!(rest.runs.len(), 1);
+    assert_eq!(rest.runs[0].run_id, all.runs[1].run_id);
+    assert_eq!(rest.next, None);
+    f.engine.close().await;
+    other.engine.close().await;
 }
