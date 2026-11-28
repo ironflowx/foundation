@@ -4966,3 +4966,51 @@ async fn a_repeated_key_waits_for_the_first_starts_fold() {
     assert_eq!(run_ids(&all), [run]);
     ledger.close().await;
 }
+
+/// A run failed by a step asked for under another name is listed with its error's code and the
+/// step it names, before and after a rebuilt read store (Fable, post-round-2 check).
+#[tokio::test]
+async fn a_failure_at_a_step_is_listed_with_its_step_across_a_rebuild() {
+    use ironflowx_execution::{Command, StepRef};
+    let dir = tempfile::tempdir().unwrap();
+    let env = new_env_ref();
+    let ledger = open(dir.path(), env).await;
+    execute(&ledger, put("charge", "v1", &[])).await.unwrap();
+    let run = started(&ledger, "charge").await;
+    let lease = claimed_lease(&ledger, 60)
+        .await
+        .expect("a due run")
+        .to_string();
+    let begin = |name: &str| Command::BeginStep {
+        lease: lease.clone(),
+        position: 1,
+        name: name.into(),
+        once: false,
+        input: None,
+    };
+    execute(&ledger, begin("pay")).await.unwrap();
+    let complete = Command::CompleteStep {
+        lease: lease.clone(),
+        position: 1,
+        output: Some(b"1".to_vec()),
+    };
+    execute(&ledger, complete).await.unwrap();
+    execute(&ledger, begin("other")).await.unwrap();
+    let failed = run_filter(None, Some(crate::Status::Failed), None);
+    let listed = ledger.list_runs(failed.clone(), None, None).await.unwrap();
+    let expected = crate::ListedError {
+        code: "ironflowx.step_order".into(),
+        step: Some(StepRef {
+            position: 1,
+            name: "pay".into(),
+        }),
+    };
+    assert_eq!(run_ids(&listed), [run]);
+    assert_eq!(listed.runs[0].error, Some(expected));
+    ledger.close().await;
+    std::fs::remove_file(dir.path().join("read.db")).unwrap();
+    let ledger = open(dir.path(), env).await;
+    let rebuilt = ledger.list_runs(failed, None, None).await.unwrap();
+    assert_eq!(rebuilt, listed, "rebuilt alike");
+    ledger.close().await;
+}

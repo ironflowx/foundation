@@ -377,8 +377,8 @@ pub fn check_emit(emit: &Emit) -> Result<(), Refusal> {
 }
 
 /// An idempotency key's rules, an event's or, as execution rules check one, a start's: 1 to
-/// [`MAX_IDEMPOTENCY_KEY_BYTES`] bytes with no NUL. `what` names the key in the refusal, which names
-/// the limit too.
+/// [`MAX_IDEMPOTENCY_KEY_BYTES`] bytes with no NUL. `what` names the key in the refusal, which
+/// names the limit too.
 ///
 /// # Errors
 ///

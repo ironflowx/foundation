@@ -7,7 +7,7 @@ use std::sync::Arc;
 mod json_docs;
 
 use ironflowx_cell::ManualClock;
-use ironflowx_core::{ErrorKind, Lease, Scope, Timestamp};
+use ironflowx_core::{Clock, ErrorKind, Lease, Scope, Timestamp};
 use ironflowx_operations::Engine;
 use ironflowx_proto::{
     BeginStepRequest, Call, ClaimRunRequest, CompleteRunRequest, CompleteStepRequest,
@@ -1033,7 +1033,8 @@ async fn a_list_through_the_engine_shows_every_field_and_filters_by_each_status(
         ),
         (2, 1, 1, Some("pay"))
     );
-    assert!(charge.lease_until.is_some() && charge.due_at.is_none());
+    let deadline = Timestamp::from_millis(f.clock.now().as_millis() + 60_000);
+    assert_eq!((charge.lease_until, charge.due_at), (Some(deadline), None));
     let error = |n: usize| {
         let e = page.runs[n].error.as_ref().expect("an error");
         (
