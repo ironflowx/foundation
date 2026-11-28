@@ -923,6 +923,9 @@ fn summary(event: bool) -> ironflowx_proto::RunSummary {
     }
 }
 
+/// A change that spoils a listed run on the wire.
+type Spoil = fn(&mut wire::RunSummary);
+
 /// A page of runs crosses whole, a run with its event's ID or none, and one run that does not
 /// decode spoils the page: none is left out (Astra and Fable, review round 1).
 #[test]
@@ -933,7 +936,7 @@ fn a_page_of_runs_crosses_whole_or_does_not_decode() {
     };
     let sent = wire::ListRunsResponse::from(page.clone());
     assert_eq!(ironflowx_proto::RunPage::try_from(sent), Ok(page));
-    let changes: [(&str, fn(&mut wire::RunSummary)); 9] = [
+    let changes: [(&str, Spoil); 9] = [
         ("run ID", |r| r.run_id = "x".into()),
         ("status", |r| r.status = "done".into()),
         ("event ID", |r| r.event_id = Some("x".into())),

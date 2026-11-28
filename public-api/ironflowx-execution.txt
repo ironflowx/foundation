@@ -418,7 +418,7 @@ pub fn ironflowx_execution::ExecutionView::last_run_sequence(&self) -> core::res
 pub fn ironflowx_execution::ExecutionView::run(&self, ironflowx_core::id::RunId) -> core::result::Result<core::option::Option<ironflowx_execution::Run>, Self::Error>
 pub fn ironflowx_execution::ExecutionView::run_event(&self, ironflowx_core::id::EventId) -> core::result::Result<ironflowx_events::Event, Self::Error>
 pub fn ironflowx_execution::ExecutionView::runs_before(&self, core::option::Option<&str>, core::option::Option<ironflowx_execution::Status>, core::option::Option<ironflowx_core::id::EventId>, core::option::Option<u64>, u32) -> core::result::Result<alloc::vec::Vec<ironflowx_execution::RunSummary>, Self::Error>
-pub fn ironflowx_execution::ExecutionView::started(&self, &str) -> core::result::Result<core::option::Option<ironflowx_execution::Run>, Self::Error>
+pub fn ironflowx_execution::ExecutionView::started(&self, &str) -> core::result::Result<core::option::Option<(ironflowx_core::id::RunId, alloc::string::String)>, Self::Error>
 pub fn ironflowx_execution::ExecutionView::step(&self, ironflowx_core::id::RunId, u32) -> core::result::Result<ironflowx_execution::Step, Self::Error>
 pub fn ironflowx_execution::ExecutionView::triggered(&self, &str) -> core::result::Result<alloc::vec::Vec<(alloc::string::String, alloc::string::String)>, Self::Error>
 pub fn ironflowx_execution::ExecutionView::triggered_by(&self, &str, &str) -> core::result::Result<u64, Self::Error>
