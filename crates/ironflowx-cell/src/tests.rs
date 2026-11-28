@@ -863,14 +863,14 @@ fn records_round_trip() {
     };
     assert_eq!(back, entries);
     // An entry of a kind this format does not write: its kind follows the envelope and count.
-    // Kinds 1 to 11 are execution entries; 12 is the first that is none.
+    // Kinds 1 to 13 are execution entries; 14 is the first that is none.
     let mut unknown = events(env.token(), id, &emitter(), &record);
     let empty = ironflowx_events::Record {
         events: vec![],
         ..record
     };
     let kind = events(env.token(), id, &emitter(), &empty).len();
-    for byte in [12, 0xFF] {
+    for byte in [14, 0xFF] {
         unknown[kind] = byte;
         assert_eq!(record::decode(&unknown), None, "kind {byte}");
     }
