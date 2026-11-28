@@ -2264,6 +2264,8 @@ async fn a_steps_output_sets_the_lost_leases_back_to_0() {
     let id = run.to_string();
     assert_eq!(ledger.get_run(&id).await.unwrap().lost_leases, 1);
     let lease = c.lease.to_string();
+    // A second on, so the begin's renewal is not the claim's own deadline.
+    clock.step(1_000);
     let begin = Command::BeginStep {
         lease: lease.clone(),
         position: 1,
@@ -2275,7 +2277,7 @@ async fn a_steps_output_sets_the_lost_leases_back_to_0() {
     let begun = ledger.get_run(&id).await.unwrap();
     assert_eq!(begun.lost_leases, 1, "a begin is no progress");
     // The begin renewed the second claim's lease by its own length, as the store holds it.
-    let renewed = Timestamp::from_millis(T + 10_000 + 20_000);
+    let renewed = Timestamp::from_millis(T + 10_000 + 1_000 + 20_000);
     assert_eq!(begun.lease_until, Some(renewed));
     let complete = Command::CompleteStep {
         lease,
