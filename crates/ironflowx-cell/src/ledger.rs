@@ -33,6 +33,8 @@ pub struct Ledger {
     writer: Option<thread::JoinHandle<()>>,
     progress: Arc<watch::Sender<Progress>>,
     pub(crate) store: Arc<Mutex<Connection>>,
+    /// The event time of this open: a claim's read delays a running run by it, as the writer does.
+    opened: Timestamp,
     /// Set by `Drop`: the writer takes no further submission.
     stopping: Arc<AtomicBool>,
     #[cfg(any(test, feature = "__fault-points"))]
@@ -227,7 +229,8 @@ impl Ledger {
     ///
     /// # Panics
     ///
-    /// Outside a tokio runtime, or on one that has shut down.
+    /// Outside a tokio runtime, or on one that has shut down; or if `clock` panics, which the open
+    /// reads once for its open time.
     pub async fn open(
         dir: &Path,
         env: EnvRef,
@@ -236,7 +239,7 @@ impl Ledger {
         let dir = dir.to_owned();
         tokio::task::spawn_blocking(move || Self::open_blocking(&dir, env, clock))
             .await
-            .expect("open does not panic")
+            .expect("the open runs, and panics only if its clock does")
     }
 
     /// As [`Ledger::open`], on this thread and outside a runtime too.
@@ -268,6 +271,9 @@ impl Ledger {
         env: EnvRef,
         clock: impl Clock + Send + 'static,
     ) -> Result<Self, OpenError> {
+        // Opening: noted, never written. A lease counts its whole length again from here.
+        let opened = clock.now();
+        let opened = recovered.last_time.map_or(opened, |t| t.max(opened));
         let progress = Arc::new(watch::Sender::new(Progress {
             committed: recovered.watermark,
             applied: recovered.watermark,
@@ -286,6 +292,7 @@ impl Ledger {
             clock: Box::new(clock),
             env,
             last_time: recovered.last_time,
+            opened,
             revision: recovered.revision,
             progress: progress.clone(),
             stopping: stopping.clone(),
@@ -302,6 +309,7 @@ impl Ledger {
             writer: Some(writer),
             progress,
             store,
+            opened,
             stopping,
             #[cfg(any(test, feature = "__fault-points"))]
             faults,
@@ -488,11 +496,11 @@ impl Ledger {
 
     /// How long until a run that `claim` may take is due, by the event clock, in the read store as
     /// it is: zero when one is due now, `None` when no run of its pairs is queued or running (a
-    /// running run is due at its lease's deadline). It waits for no
-    /// fold: a commit it does not see is folded later, and `changes` tells of it. The claim is
-    /// checked as a submission's is. `clock` is the one the ledger was opened with: it is read
-    /// after the snapshot, and the event time is the later of it and the snapshot's last record
-    /// (D7), as a submission's is.
+    /// running run is due at the later of its lease's deadline and this open's time plus the
+    /// lease's length). It waits for no fold: a commit it does not see is folded later, and
+    /// `changes` tells of it. The claim is checked as a submission's is. `clock` is the one the
+    /// ledger was opened with: it is read after the snapshot, and the event time is the later of
+    /// it and the snapshot's last record (D7), as a submission's is.
     ///
     /// # Errors
     ///
@@ -509,9 +517,10 @@ impl Ledger {
     ) -> Result<Option<Duration>, ReadError> {
         let pairs = ironflowx_execution::claim_pairs(claim).map_err(ReadError::Refused)?;
         let progress = self.progress.clone();
+        let opened = self.opened;
         let (due, last) = self
             .query(move |v| {
-                let due = v.earliest_due(&pairs).map_err(Error::Store)?;
+                let due = v.earliest_due(&pairs, opened).map_err(Error::Store)?;
                 // The fold moves it holding the store's lock, which this read holds.
                 Ok((due, progress.borrow().time))
             })
@@ -718,6 +727,8 @@ struct Writer {
     env: EnvRef,
     /// The last committed event time; `None` before the first record.
     last_time: Option<Timestamp>,
+    /// The event time of this open (Opening).
+    opened: Timestamp,
     revision: u64,
     progress: Arc<watch::Sender<Progress>>,
     stopping: Arc<AtomicBool>,
@@ -823,7 +834,8 @@ impl Writer {
             }
             Submission::Execution(cmd) => {
                 let at = SequencedTime::from_event_clock(now);
-                ironflowx_execution::decide(&view, cmd, by, at, draws).and_then(|d| {
+                let opened = SequencedTime::from_event_clock(self.opened);
+                ironflowx_execution::decide(&view, cmd, by, at, opened, draws).and_then(|d| {
                     let (outcome, execution, emits) = d.into_parts();
                     let events = ironflowx_events::sequence(&view, emits, fresh)?;
                     let some = !execution.is_empty() || !events.is_empty();
