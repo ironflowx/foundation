@@ -165,6 +165,12 @@ One durable invocation of a function, created by an event or started directly. I
 **Origin** (of a run):
 What created it: an event, which the run names by ID and its claim carries whole, or a direct start, whose input it holds.
 
+**Start key**:
+A direct start's idempotency key. Start keys are a space of their own, beside events' keys, and each names one run of one function for as long as the run lasts: a start again with it answers that run as a duplicate, and a start of another function with it is a conflict.
+
+**Run summary**:
+A run as a list shows it: without its input, its output or its error's message.
+
 **Executor**:
 Any program that claims runs and performs their code, with a key that holds `execute`.
 
