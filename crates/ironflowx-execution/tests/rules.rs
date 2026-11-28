@@ -768,12 +768,36 @@ fn entries_round_trip() {
     assert_eq!(decode(&mut [0u8].as_slice()), None, "kind 0 is an event's");
 }
 
-/// A run's origin is an input or an event ID, and nothing else reads back: another tag, or an
-/// event ID that does not parse.
+/// A run created with an input is kind 2, byte for byte as before events created runs, so a
+/// format-3 log written then reads the same; a run an event created is kind 7, whose event ID must
+/// parse.
 #[test]
-fn a_run_created_of_no_known_origin_does_not_decode() {
+fn a_run_created_reads_as_before_and_a_triggered_one_is_kind_7() {
     let run: RunId = "0190b5f0-0000-7000-8000-000000000123".parse().unwrap();
-    let created = Entry::RunCreated {
+    // Kind 2 as #219 wrote it: run ID, sequence, function, code, then the input.
+    let mut old = vec![2];
+    for field in [run.to_string().as_bytes(), b"charge", b"v1", b"null"] {
+        if field == b"charge" {
+            old.extend_from_slice(&2u64.to_le_bytes());
+        }
+        old.extend_from_slice(&u32::try_from(field.len()).unwrap().to_le_bytes());
+        old.extend_from_slice(field);
+    }
+    let started = Entry::RunCreated {
+        run,
+        sequence: 2,
+        function: "charge".into(),
+        code: "v1".into(),
+        origin: Origin::Input(b"null".to_vec()),
+    };
+    assert_eq!(
+        decode(&mut old.as_slice()).expect("kind 2"),
+        started.clone()
+    );
+    let mut written = Vec::new();
+    encode(&started.into(), &mut written);
+    assert_eq!(written, old, "kind 2 is written as before");
+    let triggered = Entry::RunCreated {
         run,
         sequence: 2,
         function: "charge".into(),
@@ -781,21 +805,15 @@ fn a_run_created_of_no_known_origin_does_not_decode() {
         origin: Origin::Event(event_id(9)),
     };
     let mut bytes = Vec::new();
-    encode(&created.into(), &mut bytes);
-    // The event ID's text is last, after its tag byte and length.
-    let id = event_id(9).to_string();
-    let tag = bytes.len() - id.len() - 5;
-    assert_eq!(bytes[tag], 1);
-    let mut other = bytes.clone();
-    other[tag] = 2;
-    assert_eq!(decode(&mut other.as_slice()), None, "another tag");
+    encode(&triggered.into(), &mut bytes);
+    assert_eq!(bytes[0], 7);
     let mut unparsed = bytes;
     let last = unparsed.len() - 1;
     unparsed[last] = b'x';
     assert_eq!(
         decode(&mut unparsed.as_slice()),
         None,
-        "an ID that does not parse"
+        "an event ID that does not parse"
     );
 }
 

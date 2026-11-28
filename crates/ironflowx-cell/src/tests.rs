@@ -826,14 +826,14 @@ fn records_round_trip() {
     };
     assert_eq!(back, entries);
     // An entry of a kind this format does not write: its kind follows the envelope and count.
-    // Kinds 1 to 6 are execution entries; 7 is the first that is none.
+    // Kinds 1 to 7 are execution entries; 8 is the first that is none.
     let mut unknown = events(env.token(), id, &emitter(), &record);
     let empty = ironflowx_events::Record {
         events: vec![],
         ..record
     };
     let kind = events(env.token(), id, &emitter(), &empty).len();
-    for byte in [7, 0xFF] {
+    for byte in [8, 0xFF] {
         unknown[kind] = byte;
         assert_eq!(record::decode(&unknown), None, "kind {byte}");
     }
@@ -2960,6 +2960,7 @@ async fn a_full_batch_triggering_twenty_functions_each_is_one_record_under_the_c
         .await
         .unwrap();
     let items = items(committed.outcome);
+    assert_eq!(items.len(), MAX_BATCH_EVENTS);
     assert!(
         items.iter().all(|i| matches!(i, ItemOutcome::New(_))),
         "{items:?}"
@@ -2985,9 +2986,10 @@ async fn a_full_batch_triggering_twenty_functions_each_is_one_record_under_the_c
         (entries.record.events.len(), entries.execution.len()),
         (100, 2_000)
     );
+    // Every field here has a fixed length, so the record's is exact: architecture.md quotes it.
     let length = last.payload.len();
-    println!("a full batch's record with 2,000 runs: {length} bytes");
-    assert!(length < APPEND_CAP, "{length}");
+    assert_eq!(length, 4_958_720);
+    assert!(length < APPEND_CAP);
 }
 
 /// The event a run names, lost from the read store, fails a claim of the run and the ledger, as any
@@ -3014,6 +3016,30 @@ async fn a_lost_event_of_a_run_fails_its_claim() {
         wait_seconds: None,
     };
     assert_eq!(execute(&ledger, cmd).await, Err(SubmitError::Unavailable));
+    assert_eq!(ledger.state(), LedgerState::Unavailable);
+    ledger.close().await;
+}
+
+/// A started run's row with no input and no event reads as neither: the read store has failed,
+/// and so has the ledger, rather than answer an empty input.
+#[tokio::test]
+async fn a_run_row_with_neither_input_nor_event_fails_the_ledger() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = open(dir.path(), new_env_ref()).await;
+    execute(&ledger, put("charge", "v1", &[])).await.unwrap();
+    let run = started(&ledger, "charge").await;
+    ledger.get_run(&run.to_string()).await.unwrap();
+    let changed = ledger
+        .store
+        .lock()
+        .unwrap()
+        .execute("UPDATE runs SET input = NULL", [])
+        .unwrap();
+    assert_eq!(changed, 1);
+    assert_eq!(
+        ledger.get_run(&run.to_string()).await,
+        Err(ReadError::Unavailable)
+    );
     assert_eq!(ledger.state(), LedgerState::Unavailable);
     ledger.close().await;
 }

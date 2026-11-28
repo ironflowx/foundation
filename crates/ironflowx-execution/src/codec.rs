@@ -11,10 +11,9 @@ const CLAIMED: u8 = 3;
 const STEP_BEGAN: u8 = 4;
 const STEP_COMPLETED: u8 = 5;
 const RUN_COMPLETED: u8 = 6;
-
-/// A run's origin, after its code label.
-const INPUT: u8 = 0;
-const EVENT: u8 = 1;
+/// A run an event created: kind 2's fields with its event's ID in place of an input, so a run
+/// created with an input keeps the encoding kind 2 had before events created runs.
+const RUN_TRIGGERED: u8 = 7;
 
 /// Appends `entry` to `out`, led by its kind byte.
 pub fn encode(Stored(entry): &Stored, out: &mut Vec<u8>) {
@@ -39,20 +38,17 @@ pub fn encode(Stored(entry): &Stored, out: &mut Vec<u8>) {
             code,
             origin,
         } => {
-            e.byte(RUN_CREATED);
+            e.byte(match origin {
+                Origin::Input(_) => RUN_CREATED,
+                Origin::Event(_) => RUN_TRIGGERED,
+            });
             e.run(*run);
             e.0.extend_from_slice(&sequence.to_le_bytes());
             e.bytes(function.as_bytes());
             e.bytes(code.as_bytes());
             match origin {
-                Origin::Input(input) => {
-                    e.byte(INPUT);
-                    e.bytes(input);
-                }
-                Origin::Event(id) => {
-                    e.byte(EVENT);
-                    e.bytes(id.to_string().as_bytes());
-                }
+                Origin::Input(input) => e.bytes(input),
+                Origin::Event(id) => e.bytes(id.to_string().as_bytes()),
             }
         }
         Entry::Claimed {
@@ -165,15 +161,15 @@ pub fn decode(bytes: &mut &[u8]) -> Option<Stored> {
                 max_delay_seconds: d.opt_u32()?,
             })
         }
-        RUN_CREATED => Entry::RunCreated {
+        kind @ (RUN_CREATED | RUN_TRIGGERED) => Entry::RunCreated {
             run: d.run()?,
             sequence: u64::from_le_bytes(d.take()?),
             function: d.text()?,
             code: d.text()?,
-            origin: match d.byte()? {
-                INPUT => Origin::Input(d.bytes()?.to_vec()),
-                EVENT => Origin::Event(d.text()?.parse().ok()?),
-                _ => return None,
+            origin: if kind == RUN_CREATED {
+                Origin::Input(d.bytes()?.to_vec())
+            } else {
+                Origin::Event(d.text()?.parse().ok()?)
             },
         },
         CLAIMED => Entry::Claimed {

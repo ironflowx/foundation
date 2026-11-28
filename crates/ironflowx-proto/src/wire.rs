@@ -808,11 +808,21 @@ impl From<crate::Run> for Run {
     }
 }
 
+/// A run was created by an event or with an input: it carries exactly one of the two.
+fn one_origin<E, I>(event: Option<&E>, input: Option<&I>) -> Result<(), Undecodable> {
+    if event.is_some() == input.is_some() {
+        return Err(Undecodable);
+    }
+    Ok(())
+}
+
+/// It names its event or carries its input, not both and not neither.
 impl TryFrom<Run> for crate::Run {
     type Error = Undecodable;
 
     fn try_from(r: Run) -> Result<Self, Undecodable> {
         let time = |t: Option<WireTime>| t.map(read_time).transpose();
+        one_origin(r.event_id.as_ref(), r.input.as_ref())?;
         Ok(Self {
             run_id: r.run_id.parse().map_err(|_| Undecodable)?,
             function: r.function,
@@ -895,7 +905,8 @@ impl From<crate::Claim> for Claim {
     }
 }
 
-/// The lease, the run ID and the execution number agree.
+/// The lease, the run ID and the execution number agree, and it carries the run's event or its
+/// input, not both and not neither.
 impl TryFrom<Claim> for crate::Claim {
     type Error = Undecodable;
 
@@ -904,6 +915,7 @@ impl TryFrom<Claim> for crate::Claim {
         if lease.run.to_string() != c.run_id || lease.execution != c.execution {
             return Err(Undecodable);
         }
+        one_origin(c.event.as_option(), c.input.as_ref())?;
         Ok(Self {
             lease,
             function: c.function,

@@ -903,7 +903,8 @@ fn a_page_of_functions_crosses_whole_or_does_not_decode() {
 }
 
 /// A run's event ID, and a claim's event, cross whole; one that does not decode spoils the
-/// answer, rather than drop out of it.
+/// answer, rather than drop out of it; and a run or a claim carries its event or its input, so one
+/// with both, or with neither, does not decode.
 #[test]
 fn a_runs_event_that_does_not_decode_spoils_the_answer() {
     use ironflowx_core::Lease;
@@ -927,11 +928,32 @@ fn a_runs_event_that_does_not_decode_spoils_the_answer() {
         event_id: Some(event_id),
     };
     assert_eq!(Run::try_from(wire::Run::from(run.clone())), Ok(run.clone()));
-    let wire = wire::Run {
-        event_id: Some("x".into()),
-        ..wire::Run::from(run)
-    };
-    assert_eq!(Run::try_from(wire), Err(Undecodable));
+    let good_run = wire::Run::from(run);
+    for (why, wire) in [
+        (
+            "an event ID that does not parse",
+            wire::Run {
+                event_id: Some("x".into()),
+                ..good_run.clone()
+            },
+        ),
+        (
+            "an event ID and an input",
+            wire::Run {
+                input: Some("null".into()),
+                ..good_run.clone()
+            },
+        ),
+        (
+            "neither",
+            wire::Run {
+                event_id: None,
+                ..good_run
+            },
+        ),
+    ] {
+        assert_eq!(Run::try_from(wire), Err(Undecodable), "{why}");
+    }
     let claim = Claim {
         lease: Lease {
             run: ID.parse().unwrap(),
@@ -957,9 +979,29 @@ fn a_runs_event_that_does_not_decode_spoils_the_answer() {
     assert_eq!(Claim::try_from(good.clone()), Ok(claim));
     let mut event = good.event.clone().into_option().unwrap();
     event.event_id = "x".into();
-    let bad = wire::Claim {
-        event: Some(event).into(),
-        ..good
-    };
-    assert_eq!(Claim::try_from(bad), Err(Undecodable));
+    for (why, bad) in [
+        (
+            "an event that does not decode",
+            wire::Claim {
+                event: Some(event).into(),
+                ..good.clone()
+            },
+        ),
+        (
+            "an event and an input",
+            wire::Claim {
+                input: Some("null".into()),
+                ..good.clone()
+            },
+        ),
+        (
+            "neither",
+            wire::Claim {
+                event: None.into(),
+                ..good
+            },
+        ),
+    ] {
+        assert_eq!(Claim::try_from(bad), Err(Undecodable), "{why}");
+    }
 }

@@ -449,7 +449,7 @@ async fn got_v2(w: &mut Runs) {
     );
 }
 
-/// No run of either label is due. It cannot fail before events create runs (#221).
+/// No run of either label is due: an emit created none, and neither did a put.
 #[then(regex = r#"^"charge" has no run$"#)]
 async fn no_run(w: &mut Runs) {
     assert_eq!(w.executor_claims(&["charge@v1", "charge@v2"]).await, None);
