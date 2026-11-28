@@ -845,8 +845,18 @@ fn entries_round_trip() {
     entries.push(Entry::StepFailed {
         run,
         position,
-        error,
+        error: error.clone(),
     });
+    // Its presence byte is 0 or 1: a 2 there does not decode.
+    let mut bytes = Vec::new();
+    let failed = Entry::StepFailed {
+        run,
+        position,
+        error,
+    };
+    encode(&failed.into(), &mut bytes);
+    *bytes.last_mut().unwrap() = 2;
+    assert_eq!(decode(&mut bytes.as_slice()), None, "a presence byte of 2");
     for entry in entries {
         let mut bytes = Vec::new();
         encode(&entry.clone().into(), &mut bytes);
@@ -1154,12 +1164,15 @@ fn fails_run(s: &mut Store, cmd: Command, error: &RunError) -> Outcome {
     };
     let run = the_run(s);
     let (name, data) = engine_event_parts(event);
-    assert_eq!(name, "ironflowx.run.failed");
-    let code = format!(r#""error":{{"code":"{}","message":"#, error.code);
-    assert!(
-        data.contains(&code) && data.contains(&run.id.to_string()),
-        "{data}"
+    // Quotes are the only character these messages hold that JSON escapes.
+    let json = |s: &str| format!("\"{}\"", s.replace('"', "\\\""));
+    let expected = format!(
+        r#"{{"run_id":"{}","function":"charge","code":"v1","error":{{"code":{},"message":{}}}}}"#,
+        run.id,
+        json(&error.code),
+        json(&error.message)
     );
+    assert_eq!((name.as_str(), data), ("ironflowx.run.failed", expected));
     assert_eq!(
         (run.status, run.error.as_ref(), run.lease_until),
         (Status::Failed, Some(error), None)

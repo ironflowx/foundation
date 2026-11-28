@@ -1,5 +1,5 @@
-//! Generated JSON documents for byte-for-byte checks (RUN-3), shared by the door's tests and the
-//! engine's.
+//! Generated JSON documents for byte-for-byte checks (RUN-3), shared by the engine's tests and the
+//! behaviors crate's test of the engine through the door on every protocol.
 
 /// A small deterministic generator, so a failure replays.
 pub struct Gen(u64);

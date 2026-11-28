@@ -2788,17 +2788,22 @@ fn the_fold_refuses_a_second_outcome_for_a_step() {
     let run = rt.block_on(async {
         execute(&ledger, put("charge", "v1", &[])).await.unwrap();
         let run = started(&ledger, "charge").await;
+        // Another run, whose step 2 stays open beside this one's.
+        let other = started(&ledger, "charge").await;
+        claim_of(&ledger, &["charge@v1"]).await.unwrap();
         claim_of(&ledger, &["charge@v1"]).await.unwrap();
         let first = format!("{run}.1");
-        execute(&ledger, begin(&first, 1, false)).await.unwrap();
-        let complete = Command::CompleteStep {
-            lease: first.clone(),
-            position: 1,
-            output: Some(b"1".to_vec()),
-        };
-        execute(&ledger, complete).await.unwrap();
-        execute(&ledger, begin(&first, 2, true)).await.unwrap();
-        // The first lease lapses and another claim takes the run, counting a lost lease.
+        for lease in [first.clone(), format!("{other}.1")] {
+            execute(&ledger, begin(&lease, 1, false)).await.unwrap();
+            let complete = Command::CompleteStep {
+                lease: lease.clone(),
+                position: 1,
+                output: Some(b"1".to_vec()),
+            };
+            execute(&ledger, complete).await.unwrap();
+            execute(&ledger, begin(&lease, 2, true)).await.unwrap();
+        }
+        // Both leases lapse, and another claim takes the first run, counting a lost lease.
         clock.step(60_000);
         claim_of(&ledger, &["charge@v1"]).await.unwrap();
         let read = ledger.get_run(&run.to_string()).await.unwrap();
@@ -2831,6 +2836,18 @@ fn the_fold_refuses_a_second_outcome_for_a_step() {
         execute(&ledger, begin(&format!("{run}.2"), 3, false))
             .await
             .unwrap();
+        // The other run's step 2 was left as it was: open, and its execution completes it.
+        let complete = Command::CompleteStep {
+            lease: format!("{other}.1"),
+            position: 2,
+            output: Some(b"2".to_vec()),
+        };
+        let completed = execute(&ledger, complete).await.unwrap();
+        let output = b"2".to_vec();
+        assert_eq!(
+            completed,
+            ironflowx_execution::Outcome::StepCompleted { output }
+        );
         ledger.get_run(&run.to_string()).await.unwrap();
         run
     });
@@ -2838,9 +2855,11 @@ fn the_fold_refuses_a_second_outcome_for_a_step() {
     let applied = crate::store::applied(&conn).unwrap();
     let steps = |conn: &rusqlite::Connection| -> Vec<(u32, Option<Vec<u8>>, Option<String>)> {
         let mut rows = conn
-            .prepare("SELECT execution, output, error_code FROM steps ORDER BY position")
+            .prepare(
+                "SELECT execution, output, error_code FROM steps WHERE run_id = ?1 ORDER BY position",
+            )
             .unwrap();
-        rows.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        rows.query_map([run.to_string()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap()

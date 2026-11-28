@@ -1,7 +1,6 @@
 //! The HTTP door in front of a recording `Operations`.
 
 mod common;
-mod json_docs;
 
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
@@ -21,8 +20,8 @@ use connectrpc::{ErrorCode, Protocol};
 use ironflowx_core::{ErrorKind, Scope, Timestamp};
 use ironflowx_doors::{Slot, WaitingOn};
 use ironflowx_proto::wire::{
-    self, EnvironmentServiceClient, EventServiceClient, ExecutionServiceClient,
-    FunctionServiceClient, IdentityServiceClient, KeyServiceClient, WhoamiRequest, WhoamiResponse,
+    self, EnvironmentServiceClient, EventServiceClient, FunctionServiceClient,
+    IdentityServiceClient, KeyServiceClient, WhoamiRequest, WhoamiResponse,
 };
 use ironflowx_proto::{
     CreatedKey, EmitBatchResponse, EmitRequest, EmitResponse, Environment, Event, EventPage,
@@ -142,53 +141,6 @@ async fn an_operation_is_served_at_its_rpc() {
     let (head, _) = send(addr, line, &[JSON], b"{}").await;
     assert!(head.starts_with("HTTP/1.0 404 "), "{head}");
     assert_eq!(operations.take_requests(), [""; 0]);
-}
-
-/// RUN-3 on every protocol: 100 generated documents, each sent as a step's output and as a step's
-/// input, cross the door and come back in a step's recorded output byte for byte.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_step_output_crosses_every_protocol_byte_for_byte() {
-    use ironflowx_proto::{BeginStepResponse, CompleteStepResponse};
-    let (addr, operations) = serving(Ok(whoami())).await;
-    operations.echoes.store(true, Relaxed);
-    let lease = "0190b5f0-0000-7000-8000-000000000001.1".to_owned();
-    for protocol in PROTOCOLS {
-        let (http, config) = transport(protocol, addr);
-        let client = ExecutionServiceClient::new(http, config);
-        let mut docs = json_docs::Gen::new();
-        for _ in 0..100 {
-            let doc = docs.document();
-            let request = wire::CompleteStepRequest {
-                lease: lease.clone(),
-                position: 1,
-                output: Some(doc.clone()),
-                ..Default::default()
-            };
-            let answer = client.complete_step_with_options(request, bearer()).await;
-            let answer = CompleteStepResponse::try_from(answer.unwrap().into_owned());
-            let output = doc.clone().into_bytes();
-            assert_eq!(
-                answer,
-                Ok(CompleteStepResponse::Completed { output }),
-                "{protocol}"
-            );
-            let request = wire::BeginStepRequest {
-                lease: lease.clone(),
-                position: 1,
-                name: "s".into(),
-                input: Some(doc.clone()),
-                ..Default::default()
-            };
-            let answer = client.begin_step_with_options(request, bearer()).await;
-            let answer = BeginStepResponse::try_from(answer.unwrap().into_owned());
-            let output = doc.into_bytes();
-            assert_eq!(
-                answer,
-                Ok(BeginStepResponse::Completed { output }),
-                "{protocol}"
-            );
-        }
-    }
 }
 
 /// SRV-1: one call in, unchanged, and its answer out, on every protocol.

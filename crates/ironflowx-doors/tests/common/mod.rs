@@ -303,9 +303,6 @@ pub struct Recording {
     pub page: Mutex<Option<EventPage>>,
     /// Whether a call waits for good instead.
     pub hangs: AtomicBool,
-    /// Whether a step call answers what it was sent: a completion its output, a begin its input,
-    /// each as a recorded output.
-    pub echoes: AtomicBool,
 }
 
 impl Recording {
@@ -317,7 +314,6 @@ impl Recording {
             event: Mutex::default(),
             page: Mutex::default(),
             hangs: AtomicBool::new(false),
-            echoes: AtomicBool::new(false),
         })
     }
 
@@ -437,13 +433,7 @@ impl Operations for Recording {
         cx: &Call,
         req: BeginStepRequest,
     ) -> Result<BeginStepResponse, OpError> {
-        let echo = self.echoes.load(Relaxed).then(|| req.input.clone());
-        self.record(cx, req).await.map(|_| match echo {
-            Some(output) => BeginStepResponse::Completed {
-                output: output.unwrap_or_default(),
-            },
-            None => begun(),
-        })
+        self.record(cx, req).await.map(|_| begun())
     }
 
     async fn complete_step(
@@ -451,13 +441,7 @@ impl Operations for Recording {
         cx: &Call,
         req: CompleteStepRequest,
     ) -> Result<CompleteStepResponse, OpError> {
-        let echo = self.echoes.load(Relaxed).then(|| req.output.clone());
-        self.record(cx, req).await.map(|_| match echo {
-            Some(output) => CompleteStepResponse::Completed {
-                output: output.unwrap_or_default(),
-            },
-            None => step_output(),
-        })
+        self.record(cx, req).await.map(|_| step_output())
     }
 
     async fn complete_run(&self, cx: &Call, req: CompleteRunRequest) -> Result<RunEnd, OpError> {
