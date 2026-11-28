@@ -783,12 +783,14 @@ fn a_keys_answers_are_the_bytes_they_were() {
 }
 
 /// A claim's lease names its run and execution, which the answer also sends: they must agree. A
-/// step's recorded output is always there, and a run an answer says has ended is completed or
-/// failed.
+/// step's recorded output or error is always there, and a run an answer says has ended is
+/// completed or failed; an error crosses with its step.
 #[test]
 fn a_run_answer_that_disagrees_with_itself_does_not_decode() {
     use ironflowx_core::Lease;
-    use ironflowx_proto::{BeginStepResponse, Claim, CompleteStepResponse, RunEnd, RunStatus};
+    use ironflowx_proto::{
+        BeginStepResponse, Claim, CompleteStepResponse, RunEnd, RunError, RunStatus, StepRef,
+    };
     let run: ironflowx_core::RunId = ID.parse().unwrap();
     let claim = Claim {
         lease: Lease { run, execution: 2 },
@@ -839,9 +841,43 @@ fn a_run_answer_that_disagrees_with_itself_does_not_decode() {
     };
     let mut wire = wire::CompleteStepResponse::from(step.clone());
     assert_eq!(CompleteStepResponse::try_from(wire.clone()), Ok(step));
-    let wire::complete_step_response::Answer::Completed(c) = wire.answer.as_mut().unwrap();
-    c.output = None;
+    if let Some(wire::complete_step_response::Answer::Completed(c)) = wire.answer.as_mut() {
+        c.output = None;
+    }
     assert_eq!(CompleteStepResponse::try_from(wire), Err(Undecodable));
+    let error = RunError {
+        code: "ironflowx.unknown_outcome".into(),
+        message: "m".into(),
+        step: Some(StepRef {
+            position: 1,
+            name: "email".into(),
+        }),
+    };
+    let failed = BeginStepResponse::Failed {
+        error: error.clone(),
+    };
+    let mut wire = wire::BeginStepResponse::from(failed.clone());
+    assert_eq!(BeginStepResponse::try_from(wire.clone()), Ok(failed));
+    if let Some(wire::begin_step_response::Answer::Failed(f)) = wire.answer.as_mut() {
+        f.error = None.into();
+    }
+    assert_eq!(BeginStepResponse::try_from(wire), Err(Undecodable));
+    let failed = CompleteStepResponse::Failed {
+        error: error.clone(),
+    };
+    let mut wire = wire::CompleteStepResponse::from(failed.clone());
+    assert_eq!(CompleteStepResponse::try_from(wire.clone()), Ok(failed));
+    if let Some(wire::complete_step_response::Answer::Failed(f)) = wire.answer.as_mut() {
+        f.error = None.into();
+    }
+    assert_eq!(CompleteStepResponse::try_from(wire), Err(Undecodable));
+    let end = RunEnd {
+        run_id: run,
+        status: RunStatus::Failed,
+        error: Some(error),
+    };
+    let decoded = RunEnd::try_from(wire::CompleteRunResponse::from(end.clone()));
+    assert_eq!(decoded, Ok(end));
     for (status, ended) in [
         (RunStatus::Completed, true),
         (RunStatus::Failed, true),
@@ -851,6 +887,7 @@ fn a_run_answer_that_disagrees_with_itself_does_not_decode() {
         let end = RunEnd {
             run_id: run,
             status,
+            error: None,
         };
         let decoded = RunEnd::try_from(wire::CompleteRunResponse::from(end.clone()));
         assert_eq!(

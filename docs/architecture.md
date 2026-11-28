@@ -348,8 +348,10 @@ fn decide<V: ExecutionView>(view: &V, cmd: &Command, by: &Emitter, now: Sequence
 // Entry FunctionPut(Definition) | RunCreated { run, sequence, function, code, input }
 //     | Claimed { run, execution, lease_until } | LeaseRenewed { run, lease_until }   // fold: length = deadline - time
 //     | LeaseLost { run, lost_leases } | Released { run }
-//     | StepBegan { run, position, name, once, input, execution } | StepCompleted { run, position, output }
+//     | StepBegan { run, position, name, once, input, execution }   // again for a step left open: only execution changes
+//     | StepCompleted { run, position, output } | StepFailed { run, position, error }   // a final failure, the step's outcome
 //     | RunCompleted(RunCompleted) | RunFailed(RunFailed)   // private fields: only decide makes one, with its end event (RUN-2)
+// RunError { code, message, step: Option<StepRef { position, name }> }; RunEnd { run, status, error }
 // Stored: an entry as a record holds it; From<Entry>, compared with an Entry, and nothing turns one back
 fn fold<T: ExecutionTables>(tables: &mut T, entry: &Stored, time: Timestamp, by: &Emitter) -> Result<(), T::Error>;
 fn get_function<V: ExecutionView>(view: &V, name: &str) -> Result<Function, Error<V::Error>>;
@@ -357,12 +359,12 @@ fn list_functions<V: ExecutionView>(view: &V, token: IncarnationToken, limit: Op
           cursor: Option<&str>) -> Result<FunctionPage, Error<V::Error>>;   // FunctionPage { functions, next }
 fn get_run<V: ExecutionView>(view: &V, id: &str) -> Result<Run, Error<V::Error>>;
 fn claim_pairs(claim: &Command) -> Result<Vec<(String, String)>, Refusal>;   // a claim's pairs, checked as decide checks the claim
-fn encode(entry: &Stored, out: &mut Vec<u8>);   // led by its kind, 1 to 10
+fn encode(entry: &Stored, out: &mut Vec<u8>);   // led by its kind, 1 to 12; a kind's fields never change
 fn decode(bytes: &mut &[u8]) -> Option<Stored>;   // a decoded RunCompleted joins no decision
 // ExecutionView: function, triggered_by(event, other_than), function_count, functions_after(after, limit), run,
 // step (one the run counts: none is the store's failure), last_run_sequence, claimable(pairs, now, skip)
 // ExecutionTables: put_function, create_run, claim, renew, lose_lease, release, begin_step, complete_step,
-// complete_run, fail_run
+// fail_step, complete_run, fail_run   // a second outcome for a step is the store's error (RUN-3)
 ```
 
 ## Event rules
@@ -408,7 +410,7 @@ A page holds 20 events unless asked otherwise, at most 200, and stops before its
 
 ## Execution rules
 
-A function is a definition in the ledger; a run is one durable invocation of it; an executor claims a run and asks the engine about each step. What #219 (the tracer), #220 (definitions), #226 (the waiting claim) and #223 (leases and the fence) build of it is below; the rest of 0.4's design lands with later tickets of [#209](https://github.com/ironflowx/foundation/issues/209).
+A function is a definition in the ledger; a run is one durable invocation of it; an executor claims a run and asks the engine about each step. What #219 (the tracer), #220 (definitions), #226 (the waiting claim), #223 (leases and the fence) and #224 (steps, replay and `once`) build of it is below; the rest of 0.4's design lands with later tickets of [#209](https://github.com/ironflowx/foundation/issues/209).
 
 | Operation | Scope | Does |
 |---|---|---|
@@ -416,11 +418,11 @@ A function is a definition in the ledger; a run is one durable invocation of it;
 | `GetFunction` | `read` | The function as put, with `put_at` and `put_by`, the record's time and attribution. An unknown name is `NotFound`, `function not found` |
 | `ListFunctions` | `read` | A page of functions in name order, each as `GetFunction` reads it: 20 when no limit is asked, at most 200. Its cursor is `<incarnation token>.<last name>`, an encoding, not a signature, of the events cursor's form: an events cursor reads as a functions cursor after the name that is its sequence, and a functions cursor as an events cursor only when its name is a sequence as an events cursor writes it; it is checked as an events cursor is: one that does not decode, or names another incarnation, is `Invalid`, `invalid cursor`. It stays valid across a reopen and a rebuilt `read.db`, and a page goes on after its name whatever is put since. Only the last page lacks `next`, also when it is full |
 | `StartRun` | `write` | Creates a run of the function: `queued`, due at once, with the function's code label at that moment (D88), the next run sequence, and a `null` input. It takes `function` only; an input and an idempotency key arrive later, so it answers `duplicate: false`. An unknown function is `NotFound` |
-| `GetRun` | `read` | The run: status, input, creation, due time while queued, execution number, lease deadline while running, steps begun and the open one's name, leases lost in a row, the last error, output and end once completed. An unknown or malformed ID is `NotFound`, `run not found` |
+| `GetRun` | `read` | The run: status, input, creation, due time while queued, execution number, lease deadline while running, steps begun and the open one's name, leases lost in a row, the last error with the step it names, output and end once completed. An unknown or malformed ID is `NotFound`, `run not found` |
 | `ClaimRun` | `execute` | Names 1–100 different `name@code` pairs and takes at most one run of them: `queued` and due, or `running` with a lease whose deadline has been reached; the earliest due first, a lapsed lease due at its deadline, then the first created (RUN-7). The execution number goes up by one, the status becomes `running`, and the lease runs `lease_seconds` (10–900, 60 when absent), held by the calling key. Taking a `running` run counts one lost lease; the tenth in a row fails the run instead (below), and the claim goes on to the next run in the same record, failing at most 100 before it stops, empty. It waits up to `wait_seconds` (0–20, 20 when absent) for one to be claimable (below). Nothing claimable by the end: no claim, and nothing appended |
-| `BeginStep` | `execute` | Asks about step `position` of the claimed run (below) |
-| `CompleteStep` | `execute` | Records the open step's output, begun by this execution; a step that has an output answers it, the first one standing |
-| `CompleteRun` | `execute` | Completes the run with its output, `ironflowx.run.completed` in the same record (RUN-2, D103). `steps`, the positions this execution reached, above the steps begun, or equal with the last open, is `Invalid` |
+| `BeginStep` | `execute` | Asks about step `position` of the claimed run (below): `run { attempt }`, `completed { output }`, `failed { error }` or `ended { run }` |
+| `CompleteStep` | `execute` | Records the open step's output, begun by this execution; a step that has an outcome answers it, `completed { output }` or `failed { error }`, the first one standing (RUN-3) |
+| `CompleteRun` | `execute` | Completes the run with its output, `ironflowx.run.completed` in the same record (RUN-2, D103). `steps`, the positions this execution reached, is checked before the open step (D110): above the steps begun is `Invalid`; below them fails the run (below); equal with the last open is `Invalid`, `step <n> is open` |
 | `Heartbeat` | `execute` | Names 1–100 different leases, else `Invalid`, and answers one result per lease, in their order: `renewed { lease_until }`, now plus the lease's length, for each the fence takes whose run is `running`, or that lease's own refusal. One record renews every accepted lease; when all are refused nothing is appended |
 | `ReleaseRun` | `execute` | Makes the claimed run `queued`, due now, and counts nothing; answers `due_at`. Sent again it answers the same due time and appends nothing |
 
@@ -449,28 +451,35 @@ When an execution is over, its own calls fare as below until the next claim supe
 | Call | The run has ended, whoever ended it | Released |
 |---|---|---|
 | `BeginStep`, `CompleteRun` | `ended { run }` (D108) | `Conflict` |
-| `CompleteStep` | The step's output, if it has one; else `Conflict` | The same |
+| `CompleteStep` | The step's outcome, if it has one; else `Conflict` | The same |
 | `ReleaseRun` | `Conflict` | Its due time |
 | `Heartbeat`'s item | `Conflict` | `Conflict` |
 
-**Lost leases** (D97). A claim that takes a `running` run counts one lost lease; a step's output sets the count back to 0, and nothing else changes it: a release counts nothing, and a lost lease spends no attempt. The tenth in a row fails the run with `ironflowx.executor_lost`, message `the run lost 10 leases in a row without progress`, and `ironflowx.run.failed` in the same record (RUN-2); its count reads 10 and its execution number is unchanged, so its last execution's calls meet an ended run. A claim takes a lapsed lease at its deadline whatever the engine's downtime; the open's protection of leases is #227's.
+**Lost leases** (D97). A claim that takes a `running` run counts one lost lease; a step's outcome, its output or the engine's failure of it, sets the count back to 0, and nothing else changes it: a release counts nothing, and a lost lease spends no attempt. The tenth in a row fails the run with `ironflowx.executor_lost`, message `the run lost 10 leases in a row without progress`, and `ironflowx.run.failed` in the same record (RUN-2); its count reads 10 and its execution number is unchanged, so its last execution's calls meet an ended run. A claim takes a lapsed lease at its deadline whatever the engine's downtime; the open's protection of leases is #227's.
 
-**Steps.** With `n` steps begun in the run's life, `BeginStep` at position `p`:
+**Steps** (D89, D91, D92, D93, D110). With `n` steps begun in the run's life, `BeginStep` at position `p`:
 
 | Case | Answer | Appends |
 |---|---|---|
-| `p ≤ n`, an output is recorded at `p` under the name sent | That output, byte for byte | Nothing |
-| `p = n`, open, begun by this execution, under the name sent | `run { attempt: 1 }` | Nothing |
-| `p = n + 1 ≤ 1,000`, and `n = 0` or step `n` has an output | `run { attempt: 1 }` | The begin (D92) |
+| `1 ≤ p ≤ n`, another name is recorded at `p` | `ended { run }`: the run fails with `ironflowx.step_order`, `step <p> is "<recorded>", not "<sent>"`, naming step `p` and its recorded name (RUN-4) | The failure and `ironflowx.run.failed` |
+| `1 ≤ p ≤ n`, an outcome is recorded at `p` | That outcome: `completed { output }` byte for byte, or `failed { error }` (RUN-3) | Nothing |
+| `p = n`, open, begun by this execution | `run { attempt: 1 }` | Nothing |
+| `p = n`, open, begun by an earlier execution, not `once` | `run { attempt: 1 }` | The begin again, for this execution, and a renewal |
+| `p = n`, open, begun by an earlier execution, `once` | `failed { error }`: the step fails with `ironflowx.unknown_outcome`, `step <p> "<name>" is once, and an earlier execution began it with no outcome recorded`, its recorded outcome and the run's last error; the execution goes on (RUN-5) | The failure and a renewal |
+| `p = n + 1 ≤ 1,000`, and `n = 0` or step `n` has an outcome | `run { attempt: 1 }` | The begin (D92) and a renewal |
 | `p = n + 1`, step `n` open | `Invalid`: one step at a time | Nothing |
-| `p > n + 1` | `Invalid` | Nothing |
-| `p ≤ n` under another name; `p = 1,001`; `CompleteRun` with fewer steps than begun | `Invalid`, until the run's failure lands with `ironflowx.step_order` and `ironflowx.too_many_steps` | Nothing |
+| `p = n + 1 = 1,001`, step 1,000 has an outcome | `ended { run }`: the run fails with `ironflowx.too_many_steps`, `a run has at most 1000 steps`, naming no step | The failure and `ironflowx.run.failed` |
+| `p = 0`, or `p > n + 1` | `Invalid` | Nothing |
 
-A step's name, `once` and input are those of its first begin. A begin of a step an earlier execution left open answers `Invalid` until #224 builds that row.
+The name is compared before the outcome is read, so no step answers with another's. A step's name, `once` and input are those of its first begin: a later begin sends its own, and they are not looked at, but the name. `run { attempt }` is 1 until failures are reported (#225). `CompleteRun` with `steps < n` means the code finished without asking for a step an earlier execution began, recorded or open: the run fails with `ironflowx.step_order`, `the code completed after <steps> steps, but step <steps + 1> "<name>" was begun`, naming that step, and answers `ended { run }`. A call that fails the run answers `ended`, not an error (D108), and its record holds `RunFailed` and the run's end event (RUN-2). `ended { run }` carries the run's ID, status and error.
+
+A step's outcome is recorded once: `fold` refuses a `StepCompleted` or a `StepFailed` for a step that has one, and a begin of it again, and the store's error fails the ledger (RUN-3). Here that holds for a completion and the engine's `ironflowx.unknown_outcome`; #225 adds an executor's final failure.
+
+**Errors.** A run's error is its code, its message, and the step it names, if any (position and name): a step's failure names that step, a step-order mismatch the step recorded at the position; `ironflowx.too_many_steps` and `ironflowx.executor_lost` name none. A failed step's error is its recorded outcome and also the run's last error, while the run goes on.
 
 **Values.** A step's input is JSON of at most 65,536 bytes (`limits::MAX_STEP_INPUT_BYTES`), a step's or a run's output at most 524,288 (`limits::MAX_DATA_BYTES`); each meets event data's JSON rules through event rules' `check_value`, with its own name in the message (`step output exceeds 524288 bytes`, `run output is invalid: …`). An absent output stores `null`.
 
-**Entries.** Each command that changes something appends one record of execution entries (D112), which carry every value `decide` computed; `fold` writes them and reads no policy, so a rebuilt `read.db` answers the same (RUN-11). No run entry but `RunCreated` carries a code label (RUN-7); `FunctionPut` carries the function's. A claim's record holds, for each run it takes while running or fails, `LeaseLost` before its `Claimed` or `RunFailed`; a renewal is a `LeaseRenewed` beside the begin or output that renews, or one per accepted lease of a heartbeat; a release is `Released`. `RunFailed`'s fields are private, as `RunCompleted`'s: only `decide` makes one, with its end event (RUN-2). A record's entries read back as `Stored`, which `fold` applies and from which no `Entry` comes out, so a decoded `RunCompleted` or `RunFailed` joins no decision. A run's attribution is its record's: its creator, its claimant, and its end event's emitter come from the verified grant (TEN-6).
+**Entries.** Each command that changes something appends one record of execution entries (D112), which carry every value `decide` computed; `fold` writes them and reads no policy, so a rebuilt `read.db` answers the same (RUN-11). No run entry but `RunCreated` carries a code label (RUN-7); `FunctionPut` carries the function's. A claim's record holds, for each run it takes while running or fails, `LeaseLost` before its `Claimed` or `RunFailed`; a step left open and begun again is a second `StepBegan` with its first begin's name, `once` and input and the new execution, which `fold` applies to the execution alone, refusing it for a step with an outcome; a `once` step's unknown outcome is `StepFailed`; a renewal is a `LeaseRenewed` beside the begin or output that renews, or one per accepted lease of a heartbeat; a release is `Released`. `RunFailed`'s fields are private, as `RunCompleted`'s: only `decide` makes one, with its end event (RUN-2). A record's entries read back as `Stored`, which `fold` applies and from which no `Entry` comes out, so a decoded `RunCompleted` or `RunFailed` joins no decision. A run's attribution is its record's: its creator, its claimant, and its end event's emitter come from the verified grant (TEN-6).
 
 ## Keys
 
@@ -736,7 +745,7 @@ Package `ironflowx.v1`, in `crates/ironflowx-proto/proto/ironflowx/v1/`, so the 
 | `event.proto` | `EventService`: `Emit`, `EmitBatch`, `GetEvent` and `ListEvents`, likewise, `Event`, which is `GetEvent`'s answer, and `EmitBatchItem` |
 | `key.proto` | `KeyService`: `CreateKey`, `ListKeys` and `RevokeKey`, likewise, and `KeyInfo` |
 | `function.proto` | `FunctionService`: `PutFunction`, `GetFunction` and `ListFunctions`, likewise, and `Function` |
-| `run.proto` | `RunService`: `StartRun` and `GetRun`, likewise, `Run`, `RunError` and `RunEnd` |
+| `run.proto` | `RunService`: `StartRun` and `GetRun`, likewise, `Run`, `RunError` (with its `StepRef`) and `RunEnd` (with its error) |
 | `execution.proto` | `ExecutionService`: `ClaimRun`, `BeginStep`, `CompleteStep`, `CompleteRun`, `Heartbeat` and `ReleaseRun`, likewise, `Claim`, and the answers' shapes |
 | `options.proto` | The custom options, which the generator reads |
 | `error.proto` | `ErrorInfo { kind, message, hint }`, the error a call fails with |

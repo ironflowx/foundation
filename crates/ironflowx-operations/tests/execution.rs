@@ -549,3 +549,179 @@ async fn a_listed_function_is_what_get_function_reads() {
     assert_eq!(page.functions.len(), 2);
     f.engine.close().await;
 }
+
+/// A small deterministic generator, so a failure replays.
+struct Gen(u64);
+
+impl Gen {
+    fn next(&mut self, n: usize) -> usize {
+        // xorshift64
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        usize::try_from(self.0 % n as u64).unwrap()
+    }
+
+    fn pick<'a>(&mut self, of: &[&'a str]) -> &'a str {
+        of[self.next(of.len())]
+    }
+
+    fn space(&mut self) -> &'static str {
+        self.pick(&["", "", " ", "\n", "\t", "\r\n  "])
+    }
+
+    /// A JSON value event data's rules take, as text no parser would write back the same:
+    /// whitespace anywhere, keys in no order, integers above 2^53, escapes and raw UTF-8.
+    fn value(&mut self, depth: u32) -> String {
+        let kind = if depth == 0 {
+            self.next(3)
+        } else {
+            self.next(5)
+        };
+        match kind {
+            0 => self
+                .pick(&[
+                    "9007199254740993",
+                    "-0",
+                    "1.50",
+                    "1e2",
+                    "123456789012345678901234567890",
+                    "true",
+                    "null",
+                ])
+                .to_owned(),
+            1 | 2 => {
+                let parts = [
+                    "a",
+                    "é",
+                    "😀",
+                    "\\n",
+                    "\\\"",
+                    "\\u00e9",
+                    "\\ud83d\\ude00",
+                    " ",
+                    "\\/",
+                ];
+                let s: String = (0..self.next(4)).map(|_| self.pick(&parts)).collect();
+                format!("\"{s}\"")
+            }
+            3 => {
+                let items: Vec<_> = (0..self.next(4))
+                    .map(|_| format!("{}{}{}", self.space(), self.value(depth - 1), self.space()))
+                    .collect();
+                format!("[{}]", items.join(","))
+            }
+            _ => {
+                let mut keys: Vec<usize> = (0..self.next(4)).collect();
+                // Distinct keys in a shuffled order, some escaped.
+                for i in (1..keys.len()).rev() {
+                    keys.swap(i, self.next(i + 1));
+                }
+                let members: Vec<_> = keys
+                    .into_iter()
+                    .map(|k| {
+                        let key = if self.next(2) == 0 {
+                            format!("k{k}")
+                        } else {
+                            format!("\\u006b{k}")
+                        };
+                        let (a, b, c) = (self.space(), self.space(), self.space());
+                        format!("{a}\"{key}\"{b}:{c}{}", self.value(depth - 1))
+                    })
+                    .collect();
+                format!("{{{}}}", members.join(","))
+            }
+        }
+    }
+}
+
+fn read_db(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.file_name().is_some_and(|n| n == "read.db") {
+            return Some(path);
+        }
+        if path.is_dir()
+            && let Some(found) = read_db(&path)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// RUN-3: a recorded output is answered byte for byte to every later call about its step: a
+/// second completion of it, a begin by a later execution, and the same after the read store is
+/// rebuilt from the log. Over 100 generated documents.
+#[tokio::test]
+async fn every_later_answer_returns_a_recorded_output_byte_for_byte() {
+    use ironflowx_proto::{BeginStepResponse, CompleteStepResponse};
+    let f = fixture().await;
+    let mut docs = Gen(0x9E37_79B9_7F4A_7C15);
+    let mut recorded = Vec::new();
+    let begin = |lease: &Lease| BeginStepRequest {
+        lease: lease.to_string(),
+        position: 1,
+        name: "s".into(),
+        ..BeginStepRequest::default()
+    };
+    let complete = |lease: &Lease, output: &[u8]| CompleteStepRequest {
+        lease: lease.to_string(),
+        position: 1,
+        output: Some(output.to_vec()),
+    };
+    for _ in 0..100 {
+        let doc = format!("{}{}{}", docs.space(), docs.value(3), docs.space()).into_bytes();
+        let run = f.start().await;
+        let lease = f.claim().await;
+        let begun = f.engine.begin_step(&f.executor, begin(&lease)).await;
+        assert_eq!(begun, Ok(BeginStepResponse::Run { attempt: 1 }));
+        let output = CompleteStepResponse::Completed {
+            output: doc.clone(),
+        };
+        let first = f
+            .engine
+            .complete_step(&f.executor, complete(&lease, &doc))
+            .await;
+        assert_eq!(
+            first.as_ref(),
+            Ok(&output),
+            "{}",
+            String::from_utf8_lossy(&doc)
+        );
+        let second = f
+            .engine
+            .complete_step(&f.executor, complete(&lease, b"0"))
+            .await;
+        assert_eq!(second, Ok(output));
+        let release = ReleaseRunRequest {
+            lease: lease.to_string(),
+        };
+        f.engine.release_run(&f.executor, release).await.unwrap();
+        let lease = f.claim().await;
+        let replayed = f.engine.begin_step(&f.executor, begin(&lease)).await;
+        let completed = BeginStepResponse::Completed {
+            output: doc.clone(),
+        };
+        assert_eq!(replayed, Ok(completed));
+        assert_eq!(lease.run.to_string(), run);
+        // Held, so the next claim takes the next run.
+        recorded.push((lease, doc));
+    }
+    let Fixture {
+        engine,
+        executor,
+        clock,
+        _dir: dir,
+        ..
+    } = f;
+    engine.close().await;
+    std::fs::remove_file(read_db(dir.path()).expect("a read store")).unwrap();
+    let engine = Engine::open(dir.path(), clock, None).await.unwrap().engine;
+    assert_eq!(recorded.len(), 100);
+    for (lease, doc) in recorded {
+        let replayed = engine.begin_step(&executor, begin(&lease)).await;
+        assert_eq!(replayed, Ok(BeginStepResponse::Completed { output: doc }));
+    }
+    engine.close().await;
+}

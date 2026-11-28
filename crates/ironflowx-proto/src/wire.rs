@@ -32,8 +32,8 @@ pub use generated::ironflowx::v1::{
     ListEventsResponse, ListFunctionsRequest, ListFunctionsResponse, ListKeysRequest,
     ListKeysResponse, PutFunctionRequest, PutFunctionResponse, ReleaseRunRequest,
     ReleaseRunResponse, Renewed, RevokeKeyRequest, RevokeKeyResponse, Run, RunEnd, RunError,
-    StartRunRequest, StartRunResponse, StepCompleted, StepRun, WhoamiRequest, WhoamiResponse,
-    begin_step_response, complete_step_response, emit_batch_item, heartbeat_result,
+    StartRunRequest, StartRunResponse, StepCompleted, StepFailed, StepRef, StepRun, WhoamiRequest,
+    WhoamiResponse, begin_step_response, complete_step_response, emit_batch_item, heartbeat_result,
 };
 #[cfg(feature = "server")]
 pub use generated::ironflowx::v1::{
@@ -805,14 +805,7 @@ impl From<crate::Run> for Run {
             output: r.output.map(stored_text),
             ended_at: r.ended_at.map(sent_time).into(),
             lost_leases: r.lost_leases,
-            error: r
-                .error
-                .map(|e| RunError {
-                    code: e.code,
-                    message: e.message,
-                    ..RunError::default()
-                })
-                .into(),
+            error: r.error.map(run_error).into(),
             ..Self::default()
         }
     }
@@ -838,10 +831,7 @@ impl TryFrom<Run> for crate::Run {
             step: r.step,
             lost_leases: r.lost_leases,
             output: r.output.map(String::into_bytes),
-            error: r.error.into_option().map(|e| crate::RunError {
-                code: e.code,
-                message: e.message,
-            }),
+            error: r.error.into_option().map(read_run_error),
             ended_at: time(r.ended_at.into_option())?,
         })
     }
@@ -963,6 +953,7 @@ impl From<crate::BeginStepResponse> for BeginStepResponse {
                 ..StepRun::default()
             }),
             crate::BeginStepResponse::Completed { output } => Answer::from(completed(output)),
+            crate::BeginStepResponse::Failed { error } => Answer::from(failed(error)),
             crate::BeginStepResponse::Ended(end) => Answer::from(ended(end)),
         };
         Self {
@@ -983,6 +974,9 @@ impl TryFrom<BeginStepResponse> for crate::BeginStepResponse {
             },
             Answer::Completed(c) => Self::Completed {
                 output: read_completed(*c)?,
+            },
+            Answer::Failed(f) => Self::Failed {
+                error: read_failed(*f)?,
             },
             Answer::Ended(e) => Self::Ended(read_ended(*e)?),
         })
@@ -1016,9 +1010,13 @@ impl TryFrom<crate::CompleteStepRequest> for CompleteStepRequest {
 
 impl From<crate::CompleteStepResponse> for CompleteStepResponse {
     fn from(a: crate::CompleteStepResponse) -> Self {
-        let crate::CompleteStepResponse::Completed { output } = a;
+        use complete_step_response::Answer;
+        let answer = match a {
+            crate::CompleteStepResponse::Completed { output } => Answer::from(completed(output)),
+            crate::CompleteStepResponse::Failed { error } => Answer::from(failed(error)),
+        };
         Self {
-            answer: completed(output).into(),
+            answer: Some(answer),
             ..Self::default()
         }
     }
@@ -1028,9 +1026,14 @@ impl TryFrom<CompleteStepResponse> for crate::CompleteStepResponse {
     type Error = Undecodable;
 
     fn try_from(a: CompleteStepResponse) -> Result<Self, Undecodable> {
-        let complete_step_response::Answer::Completed(c) = a.answer.ok_or(Undecodable)?;
-        Ok(Self::Completed {
-            output: read_completed(*c)?,
+        use complete_step_response::Answer;
+        Ok(match a.answer.ok_or(Undecodable)? {
+            Answer::Completed(c) => Self::Completed {
+                output: read_completed(*c)?,
+            },
+            Answer::Failed(f) => Self::Failed {
+                error: read_failed(*f)?,
+            },
         })
     }
 }
@@ -1181,11 +1184,50 @@ fn read_completed(c: StepCompleted) -> Result<Vec<u8>, Undecodable> {
     c.output.map(String::into_bytes).ok_or(Undecodable)
 }
 
+fn run_error(e: crate::RunError) -> RunError {
+    RunError {
+        code: e.code,
+        message: e.message,
+        step: e
+            .step
+            .map(|s| StepRef {
+                position: s.position,
+                name: s.name,
+                ..StepRef::default()
+            })
+            .into(),
+        ..RunError::default()
+    }
+}
+
+fn read_run_error(e: RunError) -> crate::RunError {
+    crate::RunError {
+        code: e.code,
+        message: e.message,
+        step: e.step.into_option().map(|s| crate::StepRef {
+            position: s.position,
+            name: s.name,
+        }),
+    }
+}
+
+fn failed(error: crate::RunError) -> StepFailed {
+    StepFailed {
+        error: Some(run_error(error)).into(),
+        ..StepFailed::default()
+    }
+}
+
+fn read_failed(f: StepFailed) -> Result<crate::RunError, Undecodable> {
+    f.error.into_option().map(read_run_error).ok_or(Undecodable)
+}
+
 fn ended(end: crate::RunEnd) -> Ended {
     Ended {
         run: Some(RunEnd {
             run_id: end.run_id.to_string(),
             status: run_status(end.status).to_owned(),
+            error: end.error.map(run_error).into(),
             ..RunEnd::default()
         })
         .into(),
@@ -1201,6 +1243,7 @@ fn read_ended(e: Ended) -> Result<crate::RunEnd, Undecodable> {
             status @ (RunStatus::Completed | RunStatus::Failed) => status,
             RunStatus::Queued | RunStatus::Running => return Err(Undecodable),
         },
+        error: run.error.into_option().map(read_run_error),
     })
 }
 

@@ -116,6 +116,8 @@ message BeginStepResponse {
     StepCompleted completed = 2;
     // The run has ended: stop.
     Ended ended = 3;
+    // The step's recorded failure: do not do the work; the code sees the error.
+    StepFailed failed = 4;
   }
 }
 
@@ -133,6 +135,11 @@ message Ended {
   RunEnd run = 1;
 }
 
+message StepFailed {
+  // Always there.
+  RunError error = 1;
+}
+
 message CompleteStepRequest {
   string lease = 1;
   uint32 position = 2;
@@ -144,6 +151,8 @@ message CompleteStepResponse {
   oneof answer {
     // The step's recorded output: this one, or the first one reported.
     StepCompleted completed = 1;
+    // The step's recorded failure, which came first.
+    StepFailed failed = 2;
   }
 }
 

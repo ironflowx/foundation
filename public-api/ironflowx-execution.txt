@@ -6,6 +6,8 @@ pub enum ironflowx_execution::Begun
 pub ironflowx_execution::Begun::Completed
 pub ironflowx_execution::Begun::Completed::output: alloc::vec::Vec<u8>
 pub ironflowx_execution::Begun::Ended(ironflowx_execution::RunEnd)
+pub ironflowx_execution::Begun::Failed
+pub ironflowx_execution::Begun::Failed::error: ironflowx_execution::RunError
 pub ironflowx_execution::Begun::Run
 pub ironflowx_execution::Begun::Run::attempt: u32
 impl core::clone::Clone for ironflowx_execution::Begun
@@ -85,6 +87,10 @@ pub ironflowx_execution::Entry::StepCompleted
 pub ironflowx_execution::Entry::StepCompleted::output: alloc::vec::Vec<u8>
 pub ironflowx_execution::Entry::StepCompleted::position: u32
 pub ironflowx_execution::Entry::StepCompleted::run: ironflowx_core::id::RunId
+pub ironflowx_execution::Entry::StepFailed
+pub ironflowx_execution::Entry::StepFailed::error: ironflowx_execution::RunError
+pub ironflowx_execution::Entry::StepFailed::position: u32
+pub ironflowx_execution::Entry::StepFailed::run: ironflowx_core::id::RunId
 impl core::clone::Clone for ironflowx_execution::Entry
 pub fn ironflowx_execution::Entry::clone(&self) -> Self
 impl core::cmp::Eq for ironflowx_execution::Entry
@@ -113,6 +119,8 @@ pub ironflowx_execution::Outcome::RunStarted::run: ironflowx_core::id::RunId
 pub ironflowx_execution::Outcome::StepBegun(ironflowx_execution::Begun)
 pub ironflowx_execution::Outcome::StepCompleted
 pub ironflowx_execution::Outcome::StepCompleted::output: alloc::vec::Vec<u8>
+pub ironflowx_execution::Outcome::StepFailed
+pub ironflowx_execution::Outcome::StepFailed::error: ironflowx_execution::RunError
 impl core::clone::Clone for ironflowx_execution::Outcome
 pub fn ironflowx_execution::Outcome::clone(&self) -> Self
 impl core::cmp::Eq for ironflowx_execution::Outcome
@@ -256,6 +264,7 @@ impl core::fmt::Debug for ironflowx_execution::RunCompleted
 pub fn ironflowx_execution::RunCompleted::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for ironflowx_execution::RunCompleted
 pub struct ironflowx_execution::RunEnd
+pub ironflowx_execution::RunEnd::error: core::option::Option<ironflowx_execution::RunError>
 pub ironflowx_execution::RunEnd::run: ironflowx_core::id::RunId
 pub ironflowx_execution::RunEnd::status: ironflowx_execution::Status
 impl core::clone::Clone for ironflowx_execution::RunEnd
@@ -270,6 +279,7 @@ impl core::marker::StructuralPartialEq for ironflowx_execution::RunEnd
 pub struct ironflowx_execution::RunError
 pub ironflowx_execution::RunError::code: alloc::string::String
 pub ironflowx_execution::RunError::message: alloc::string::String
+pub ironflowx_execution::RunError::step: core::option::Option<ironflowx_execution::StepRef>
 impl core::clone::Clone for ironflowx_execution::RunError
 pub fn ironflowx_execution::RunError::clone(&self) -> Self
 impl core::cmp::Eq for ironflowx_execution::RunError
@@ -293,12 +303,15 @@ impl core::fmt::Debug for ironflowx_execution::RunFailed
 pub fn ironflowx_execution::RunFailed::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for ironflowx_execution::RunFailed
 pub struct ironflowx_execution::Step
+pub ironflowx_execution::Step::error: core::option::Option<ironflowx_execution::RunError>
 pub ironflowx_execution::Step::execution: u32
 pub ironflowx_execution::Step::input: core::option::Option<alloc::vec::Vec<u8>>
 pub ironflowx_execution::Step::name: alloc::string::String
 pub ironflowx_execution::Step::once: bool
 pub ironflowx_execution::Step::output: core::option::Option<alloc::vec::Vec<u8>>
 pub ironflowx_execution::Step::position: u32
+impl ironflowx_execution::Step
+pub const fn ironflowx_execution::Step::resolved(&self) -> bool
 impl core::clone::Clone for ironflowx_execution::Step
 pub fn ironflowx_execution::Step::clone(&self) -> Self
 impl core::cmp::Eq for ironflowx_execution::Step
@@ -308,6 +321,18 @@ pub fn ironflowx_execution::Step::eq(&self, &Self) -> bool
 impl core::fmt::Debug for ironflowx_execution::Step
 pub fn ironflowx_execution::Step::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for ironflowx_execution::Step
+pub struct ironflowx_execution::StepRef
+pub ironflowx_execution::StepRef::name: alloc::string::String
+pub ironflowx_execution::StepRef::position: u32
+impl core::clone::Clone for ironflowx_execution::StepRef
+pub fn ironflowx_execution::StepRef::clone(&self) -> Self
+impl core::cmp::Eq for ironflowx_execution::StepRef
+pub fn ironflowx_execution::StepRef::assert_fields_are_eq(&self)
+impl core::cmp::PartialEq for ironflowx_execution::StepRef
+pub fn ironflowx_execution::StepRef::eq(&self, &Self) -> bool
+impl core::fmt::Debug for ironflowx_execution::StepRef
+pub fn ironflowx_execution::StepRef::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for ironflowx_execution::StepRef
 pub struct ironflowx_execution::Stored(_)
 impl core::clone::Clone for ironflowx_execution::Stored
 pub fn ironflowx_execution::Stored::clone(&self) -> Self
@@ -330,6 +355,7 @@ pub fn ironflowx_execution::ExecutionTables::complete_run(&mut self, ironflowx_c
 pub fn ironflowx_execution::ExecutionTables::complete_step(&mut self, ironflowx_core::id::RunId, u32, &[u8]) -> core::result::Result<(), Self::Error>
 pub fn ironflowx_execution::ExecutionTables::create_run(&mut self, &ironflowx_execution::Run) -> core::result::Result<(), Self::Error>
 pub fn ironflowx_execution::ExecutionTables::fail_run(&mut self, ironflowx_core::id::RunId, &ironflowx_execution::RunError, ironflowx_core::time::Timestamp) -> core::result::Result<(), Self::Error>
+pub fn ironflowx_execution::ExecutionTables::fail_step(&mut self, ironflowx_core::id::RunId, u32, &ironflowx_execution::RunError) -> core::result::Result<(), Self::Error>
 pub fn ironflowx_execution::ExecutionTables::lose_lease(&mut self, ironflowx_core::id::RunId, u32) -> core::result::Result<(), Self::Error>
 pub fn ironflowx_execution::ExecutionTables::put_function(&mut self, &ironflowx_execution::Function) -> core::result::Result<(), Self::Error>
 pub fn ironflowx_execution::ExecutionTables::release(&mut self, ironflowx_core::id::RunId, ironflowx_core::time::Timestamp) -> core::result::Result<(), Self::Error>

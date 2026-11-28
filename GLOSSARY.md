@@ -100,7 +100,7 @@ _Avoid_: Log record (that is the segment log's own type)
 The head of every record after the genesis record: format version, incarnation token, record ID, attribution and event-clock time.
 
 **Entry**:
-One change inside a record, of one kind: an event, or one of execution rules' (a function put, a run created, a claim, a lease renewed or lost, a run released, a step begun or completed, a run completed or failed). A record's entries are ordered.
+One change inside a record, of one kind: an event, or one of execution rules' (a function put, a run created, a claim, a lease renewed or lost, a run released, a step begun, completed or failed, a run completed or failed). A record's entries are ordered.
 
 **Record ID**:
 A record's own UUIDv7, drawn by the writer at the append and copied by replay. A copy of a directory keeps the IDs of the records it copied, and what each copy appends next has its own. `read.db` keeps the last applied record's, and open compares it with the log's record at that position.
@@ -172,7 +172,7 @@ One executor's turn at a run, from its claim until it ends, is released or is su
 An execution's hold on its run, with a deadline after which another claim may take the run; its text is `<run-id>.<execution>`, and every call about the run sends it. An accepted call that appends renews it.
 
 **Lost lease**:
-A lease whose deadline passed and whose run another claim then took. Ten in a row without a step's output fail the run with `ironflowx.executor_lost`.
+A lease whose deadline passed and whose run another claim then took. Ten in a row without a step's outcome fail the run with `ironflowx.executor_lost`.
 
 **Heartbeat**:
 A call that renews the leases it names, each answered on its own, in one record.
@@ -196,7 +196,16 @@ A claim that found no due run and waits, up to `wait_seconds`, for a commit, a d
 A named unit of work inside a run whose outcome is recorded once. Its place in the run, from 1, with its name, is its identity; that place is not a record's position.
 
 **Recorded outcome**:
-A step's output, which never changes; asking about the step again returns it, byte for byte.
+A step's output, or its final failure, which never changes; asking about the step again returns it, an output byte for byte. The first outcome stands.
+
+**Replay**:
+A later execution asking again about the steps an earlier one began: each recorded outcome is answered without the work being done again. The engine owns it; the executor holds no history.
+
+**Once** (step):
+A step no second execution begins. One an earlier execution began and left open fails with `ironflowx.unknown_outcome` instead of running again.
+
+**Step order**:
+The names a run's code asks for, position by position. Asking for another name at a recorded position, or completing short of the steps begun, fails the run with `ironflowx.step_order`.
 
 **Replay**:
 Running a function's code again from the top, where each step with a recorded outcome returns it instead of doing the work.

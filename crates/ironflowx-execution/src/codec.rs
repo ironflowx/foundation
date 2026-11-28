@@ -1,9 +1,10 @@
 //! An entry's encoding in a record: its kind byte, then its fields, binary and length-prefixed, as
-//! the ledger encodes an event. Kind 0 is the ledger's own, an event (D112).
+//! the ledger encodes an event. Kind 0 is the ledger's own, an event (D112). A kind's fields never
+//! change once a log may hold it: a new field is a new kind, and the old one still decodes.
 
 use ironflowx_core::{RunId, Timestamp};
 
-use crate::{Definition, Entry, RunCompleted, RunError, RunFailed, Stored};
+use crate::{Definition, Entry, RunCompleted, RunError, RunFailed, StepRef, Stored};
 
 const FUNCTION_PUT: u8 = 1;
 const RUN_CREATED: u8 = 2;
@@ -14,7 +15,11 @@ const RUN_COMPLETED: u8 = 6;
 const LEASE_RENEWED: u8 = 7;
 const LEASE_LOST: u8 = 8;
 const RELEASED: u8 = 9;
+/// A run's failure whose error names no step.
 const RUN_FAILED: u8 = 10;
+const STEP_FAILED: u8 = 11;
+/// A run's failure whose error names a step.
+const RUN_FAILED_AT_STEP: u8 = 12;
 
 /// Appends `entry` to `out`, led by its kind byte.
 pub fn encode(Stored(entry): &Stored, out: &mut Vec<u8>) {
@@ -107,11 +112,26 @@ pub fn encode(Stored(entry): &Stored, out: &mut Vec<u8>) {
             e.run(*run);
             e.bytes(output);
         }
-        Entry::RunFailed(RunFailed { run, error }) => {
-            e.byte(RUN_FAILED);
+        Entry::StepFailed {
+            run,
+            position,
+            error,
+        } => {
+            // Its kind reads a step back: one written without would not decode.
+            assert!(error.step.is_some(), "a step's failure names its step");
+            e.byte(STEP_FAILED);
             e.run(*run);
-            e.bytes(error.code.as_bytes());
-            e.bytes(error.message.as_bytes());
+            e.u32(*position);
+            e.error(error);
+        }
+        Entry::RunFailed(RunFailed { run, error }) => {
+            e.byte(if error.step.is_some() {
+                RUN_FAILED_AT_STEP
+            } else {
+                RUN_FAILED
+            });
+            e.run(*run);
+            e.error(error);
         }
     }
 }
@@ -154,6 +174,17 @@ impl Enc<'_> {
 
     fn time(&mut self, t: Timestamp) {
         self.0.extend_from_slice(&t.as_millis().to_le_bytes());
+    }
+
+    /// The code and message, then the step's position and name if it names one: the kind says
+    /// whether it does.
+    fn error(&mut self, error: &RunError) {
+        self.bytes(error.code.as_bytes());
+        self.bytes(error.message.as_bytes());
+        if let Some(step) = &error.step {
+            self.u32(step.position);
+            self.bytes(step.name.as_bytes());
+        }
     }
 }
 
@@ -228,11 +259,17 @@ pub fn decode(bytes: &mut &[u8]) -> Option<Stored> {
         }),
         RUN_FAILED => Entry::RunFailed(RunFailed {
             run: d.run()?,
-            error: RunError {
-                code: d.text()?,
-                message: d.text()?,
-            },
+            error: d.error(false)?,
         }),
+        RUN_FAILED_AT_STEP => Entry::RunFailed(RunFailed {
+            run: d.run()?,
+            error: d.error(true)?,
+        }),
+        STEP_FAILED => Entry::StepFailed {
+            run: d.run()?,
+            position: d.u32()?,
+            error: d.error(true)?,
+        },
         _ => return None,
     };
     Some(Stored(entry))
@@ -281,5 +318,23 @@ impl<'a> Dec<'a, '_> {
     fn time(&mut self) -> Option<Timestamp> {
         self.take()
             .map(|b| Timestamp::from_millis(i64::from_le_bytes(b)))
+    }
+
+    fn error(&mut self, at_step: bool) -> Option<RunError> {
+        let code = self.text()?;
+        let message = self.text()?;
+        let step = if at_step {
+            Some(StepRef {
+                position: self.u32()?,
+                name: self.text()?,
+            })
+        } else {
+            None
+        };
+        Some(RunError {
+            code,
+            message,
+            step,
+        })
     }
 }

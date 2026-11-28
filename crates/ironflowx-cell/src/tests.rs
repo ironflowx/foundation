@@ -773,9 +773,31 @@ fn execution_entries(run: ironflowx_core::RunId) -> Vec<ironflowx_execution::Sto
             position: 1,
             output: b"{\"id\":  9007199254740993}".to_vec(),
         },
+        Entry::StepFailed {
+            run,
+            position: 2,
+            error: ironflowx_execution::RunError {
+                code: "ironflowx.unknown_outcome".into(),
+                message: "✗".into(),
+                step: Some(ironflowx_execution::StepRef {
+                    position: 2,
+                    name: "pay".into(),
+                }),
+            },
+        },
     ];
+    // A failure that names its step: the position between the message and the name.
+    let mut at_step = vec![12];
+    for text in [run.to_string().as_bytes(), b"ironflowx.step_order", b"m"] {
+        at_step.extend_from_slice(&u32::try_from(text.len()).unwrap().to_le_bytes());
+        at_step.extend_from_slice(text);
+    }
+    at_step.extend_from_slice(&2u32.to_le_bytes());
+    at_step.extend_from_slice(&3u32.to_le_bytes());
+    at_step.extend_from_slice(b"pay");
+    let at_step = ironflowx_execution::decode(&mut at_step.as_slice()).expect("an entry");
     let mut stored: Vec<_> = entries.into_iter().map(Into::into).collect();
-    stored.extend([completed, failed]);
+    stored.extend([completed, failed, at_step]);
     stored
 }
 
@@ -2741,6 +2763,112 @@ fn the_fold_refuses_an_entry_the_store_does_not_follow() {
         .query_row("SELECT output FROM steps", [], |r| r.get(0))
         .unwrap();
     assert_eq!(output, b"1");
+    drop(conn);
+    drop(ledger);
+}
+
+/// RUN-3's fold half: a step with an outcome, a completion or the engine's failure, takes no
+/// second one and is not begun again; each such entry fails its transaction and changes nothing.
+#[test]
+fn the_fold_refuses_a_second_outcome_for_a_step() {
+    use ironflowx_execution::{Command, Entry, RunError, StepRef};
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Ledger::open_blocking(dir.path(), new_env_ref(), clock()).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let begin = |lease: &str, position, once| Command::BeginStep {
+        lease: lease.to_owned(),
+        position,
+        name: format!("s{position}"),
+        once,
+        input: None,
+    };
+    let run = rt.block_on(async {
+        execute(&ledger, put("charge", "v1", &[])).await.unwrap();
+        let run = started(&ledger, "charge").await;
+        claim_of(&ledger, &["charge@v1"]).await.unwrap();
+        let first = format!("{run}.1");
+        execute(&ledger, begin(&first, 1, false)).await.unwrap();
+        let complete = Command::CompleteStep {
+            lease: first.clone(),
+            position: 1,
+            output: Some(b"1".to_vec()),
+        };
+        execute(&ledger, complete).await.unwrap();
+        execute(&ledger, begin(&first, 2, true)).await.unwrap();
+        let release = Command::Release { lease: first };
+        execute(&ledger, release).await.unwrap();
+        claim_of(&ledger, &["charge@v1"]).await.unwrap();
+        // Step 2 is once and was left open: the engine fails it with an unknown outcome.
+        let failed = execute(&ledger, begin(&format!("{run}.2"), 2, true)).await;
+        let Ok(ironflowx_execution::Outcome::StepBegun(ironflowx_execution::Begun::Failed {
+            ..
+        })) = failed
+        else {
+            panic!("an unknown outcome: {failed:?}");
+        };
+        ledger.get_run(&run.to_string()).await.unwrap();
+        run
+    });
+    let mut conn = ledger.store.lock().unwrap();
+    let applied = crate::store::applied(&conn).unwrap();
+    let steps = |conn: &rusqlite::Connection| -> Vec<(u32, Option<Vec<u8>>, Option<String>)> {
+        let mut rows = conn
+            .prepare("SELECT execution, output, error_code FROM steps ORDER BY position")
+            .unwrap();
+        rows.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    let before = steps(&conn);
+    let unknown = Some("ironflowx.unknown_outcome".to_owned());
+    assert_eq!(before, [(1, Some(b"1".to_vec()), None), (1, None, unknown)]);
+    let time = Timestamp::from_millis(T);
+    for position in [1, 2] {
+        let error = RunError {
+            code: "e".into(),
+            message: "m".into(),
+            step: Some(StepRef {
+                position,
+                name: format!("s{position}"),
+            }),
+        };
+        for entry in [
+            Entry::StepCompleted {
+                run,
+                position,
+                output: b"2".to_vec(),
+            },
+            Entry::StepFailed {
+                run,
+                position,
+                error,
+            },
+            Entry::StepBegan {
+                run,
+                position,
+                name: format!("s{position}"),
+                once: false,
+                input: None,
+                execution: 2,
+            },
+        ] {
+            let entries = Entries {
+                record: ironflowx_events::Record {
+                    time,
+                    events: vec![],
+                },
+                execution: vec![entry.clone().into()],
+            };
+            let record = Some((uuid::Uuid::now_v7(), &entries, &emitter()));
+            let folded = crate::store::apply(&mut conn, applied, record, false);
+            assert!(folded.is_err(), "{entry:?}");
+            assert_eq!(crate::store::applied(&conn).unwrap(), applied, "{entry:?}");
+            assert_eq!(steps(&conn), before, "{entry:?}");
+        }
+    }
     drop(conn);
     drop(ledger);
 }
