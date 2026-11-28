@@ -19,6 +19,8 @@ struct Store {
     runs: BTreeMap<String, Run>,
     steps: BTreeMap<(String, u32), Step>,
     time: i64,
+    /// The event time of the ledger's open, which delays a claim of a running run (RUN-18).
+    opened: i64,
     drawn: usize,
 }
 
@@ -79,11 +81,16 @@ impl ExecutionView for Store {
         &self,
         pairs: &[(String, String)],
         now: Timestamp,
+        opened: Timestamp,
         skip: u32,
     ) -> Result<Option<Run>, String> {
+        let protected = |r: &Run| {
+            let length = i64::from(r.lease_seconds) * 1_000;
+            Timestamp::from_millis(opened.as_millis().saturating_add(length))
+        };
         let due_at = |r: &Run| match r.status {
             Status::Queued => r.due_at,
-            Status::Running => r.lease_until,
+            Status::Running => r.lease_until.map(|d| d.max(protected(r))),
             Status::Completed | Status::Failed => None,
         };
         let mut due: Vec<_> = self
@@ -215,7 +222,7 @@ impl Store {
             )
         });
         let draws = Draws { run_ids: &mut ids };
-        let decision = decide(&*self, &cmd, by, now(self.time), draws);
+        let decision = decide(&*self, &cmd, by, now(self.time), now(self.opened), draws);
         self.drawn = drawn.get();
         let decision = decision.map_err(|e| match e {
             Error::Refused(r) => r,
@@ -1448,9 +1455,10 @@ impl ExecutionView for Failing<'_> {
         &self,
         pairs: &[(String, String)],
         now: Timestamp,
+        opened: Timestamp,
         skip: u32,
     ) -> Result<Option<Run>, String> {
-        self.store.claimable(pairs, now, skip)
+        self.store.claimable(pairs, now, opened, skip)
     }
 }
 
@@ -1465,7 +1473,7 @@ fn a_failed_read_of_the_caps_or_a_page_is_the_stores_error() {
         let draws = Draws {
             run_ids: &mut std::iter::empty(),
         };
-        let decided = decide(&view, &new, &key(1), now(T), draws);
+        let decided = decide(&view, &new, &key(1), now(T), now(T), draws);
         assert_eq!(decided, Err(Error::Store(format!("{read} failed"))));
     }
     let view = Failing {
@@ -1781,7 +1789,14 @@ fn a_failed_read_of_triggers_or_of_a_runs_event_is_the_stores_error() {
     let draws = Draws {
         run_ids: &mut std::iter::empty(),
     };
-    let claimed = decide(&view, &claim(&["charge@v1"]), &key(1), now(T), draws);
+    let claimed = decide(
+        &view,
+        &claim(&["charge@v1"]),
+        &key(1),
+        now(T),
+        now(T),
+        draws,
+    );
     assert_eq!(claimed, Err(Error::Store("run_event failed".into())));
 }
 
@@ -1869,6 +1884,34 @@ fn a_lapsed_lease_is_claimed_again_counting_one_lost_lease() {
     let second = claim.lease.to_string();
     let begun = s.outcome(begin(&second, 1, "a"), &key(2)).unwrap();
     assert_eq!(begun, Outcome::StepBegun(Begun::Run { attempt: 1 }));
+}
+
+/// RUN-18: after an open, a running run is claimed only once its deadline, and the open's time plus
+/// its lease's length, have both been reached; not a millisecond before. The open writes nothing:
+/// the run reads as it did.
+#[test]
+fn an_open_delays_a_claim_of_a_running_run_by_its_lease_length() {
+    let (mut s, _) = claimed();
+    // The 60 second lease lapsed long ago; the ledger opened at T + 10 minutes.
+    s.time = T + 600_000;
+    s.opened = s.time;
+    let before = the_run(&s);
+    s.time += 59_999;
+    assert_eq!(
+        claim_10(&mut s, &key(2)),
+        None,
+        "the open protects the lease"
+    );
+    assert_eq!(the_run(&s), before);
+    s.time += 1;
+    let taken = claim_10(&mut s, &key(2)).expect("the protection ended");
+    assert_eq!((taken.run, taken.execution), (before.id, 2));
+    // A lease that lapses after the protection ends is taken at its deadline.
+    s.time += 9_999;
+    assert_eq!(claim_10(&mut s, &key(1)), None, "its deadline is ahead");
+    s.time += 1;
+    let taken = claim_10(&mut s, &key(1)).expect("its deadline passed");
+    assert_eq!((taken.run, taken.execution), (before.id, 3));
 }
 
 /// RUN-9: the tenth lost lease in a row fails the run with `ironflowx.executor_lost`, with its

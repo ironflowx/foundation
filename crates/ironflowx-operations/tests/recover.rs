@@ -426,8 +426,10 @@ async fn a_recovery_whose_transaction_precedes_the_mark_or_the_undo_is_refused()
 async fn a_recovery_inside_the_marks_transaction_lands_after_it_and_survives() {
     writes::trace();
     let a = key(1);
-    // The mark is a bootstrapping open's second control-plane write, a finishing one's first.
-    for (finishing, skip) in [(false, 1), (true, 0)] {
+    // The mark is a bootstrapping open's second control-plane write, a finishing one's first;
+    // each ledger open before it reads the clock once too, for its open time (RUN-18): the
+    // staging and the final one of a bootstrapping open, the final one of a finishing open.
+    for (finishing, skip) in [(false, 3), (true, 1)] {
         let dir = tempfile::tempdir().unwrap();
         if finishing {
             died(dir.path(), &a);
