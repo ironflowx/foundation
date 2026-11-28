@@ -925,6 +925,8 @@ fn a_runs_event_that_does_not_decode_spoils_the_answer() {
         step: None,
         output: None,
         ended_at: None,
+        lost_leases: 0,
+        error: None,
         event_id: Some(event_id),
     };
     assert_eq!(Run::try_from(wire::Run::from(run.clone())), Ok(run.clone()));

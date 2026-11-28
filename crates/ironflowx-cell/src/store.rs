@@ -6,7 +6,7 @@ use std::path::Path;
 use ironflowx_core::{Emitter, EnvRef, EventId, RunId, Timestamp};
 use ironflowx_events::{Event, EventTables, EventsView, PageBudget};
 use ironflowx_execution::{
-    Definition, ExecutionTables, ExecutionView, Function, Origin, Run, Status, Step,
+    Definition, ExecutionTables, ExecutionView, Function, Origin, Run, RunError, Status, Step,
 };
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, Type, ValueRef};
 use rusqlite::{Connection, OptionalExtension, Transaction, params, params_from_iter};
@@ -106,14 +106,19 @@ CREATE TABLE runs (
     due_at INTEGER,
     execution INTEGER NOT NULL,
     lease_until INTEGER,
+    lease_seconds INTEGER NOT NULL,
     claimed_by TEXT,
+    lost_leases INTEGER NOT NULL,
     steps INTEGER NOT NULL,
     step TEXT,
     output BLOB,
+    error_code TEXT,
+    error_message TEXT,
     ended_at INTEGER
 );
--- The claim's query: a pair, queued, by due time, then creation order.
+-- The claim's query, one branch each: a pair queued by due time, and running by lease deadline.
 CREATE INDEX runs_due ON runs (function, code, status, due_at, sequence);
+CREATE INDEX runs_lapse ON runs (function, code, status, lease_until, sequence);
 CREATE TABLE steps (
     run_id TEXT NOT NULL,
     position INTEGER NOT NULL,
@@ -393,7 +398,7 @@ impl ExecutionTables for Tables<'_> {
 
     fn create_run(&mut self, r: &Run) -> rusqlite::Result<()> {
         self.0.execute(
-            &format!("INSERT INTO runs ({RUN_FIELDS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)"),
+            &format!("INSERT INTO runs ({RUN_FIELDS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)"),
             params![
                 r.id.to_string(),
                 r.sequence,
@@ -413,10 +418,14 @@ impl ExecutionTables for Tables<'_> {
                 r.due_at.map(Millis),
                 r.execution,
                 r.lease_until.map(Millis),
+                r.lease_seconds,
                 r.claimed_by.as_ref().map(ToString::to_string),
+                r.lost_leases,
                 r.steps,
                 r.step,
                 r.output,
+                r.error.as_ref().map(|e| &e.code),
+                r.error.as_ref().map(|e| &e.message),
                 r.ended_at.map(Millis)
             ],
         )?;
@@ -428,17 +437,41 @@ impl ExecutionTables for Tables<'_> {
         run: RunId,
         execution: u32,
         lease_until: Timestamp,
+        lease_seconds: u32,
         by: &Emitter,
     ) -> rusqlite::Result<()> {
         one(self.0.execute(
-            "UPDATE runs SET status = 'running', execution = ?2, lease_until = ?3, claimed_by = ?4,
-             due_at = NULL WHERE id = ?1",
+            "UPDATE runs SET status = 'running', execution = ?2, lease_until = ?3,
+             lease_seconds = ?4, claimed_by = ?5, due_at = NULL WHERE id = ?1",
             params![
                 run.to_string(),
                 execution,
                 Millis(lease_until),
+                lease_seconds,
                 by.to_string()
             ],
+        )?)
+    }
+
+    fn renew(&mut self, run: RunId, lease_until: Timestamp) -> rusqlite::Result<()> {
+        one(self.0.execute(
+            "UPDATE runs SET lease_until = ?2 WHERE id = ?1 AND status = 'running'",
+            params![run.to_string(), Millis(lease_until)],
+        )?)
+    }
+
+    fn lose_lease(&mut self, run: RunId, lost_leases: u32) -> rusqlite::Result<()> {
+        one(self.0.execute(
+            "UPDATE runs SET lost_leases = ?2 WHERE id = ?1 AND status = 'running'",
+            params![run.to_string(), lost_leases],
+        )?)
+    }
+
+    fn release(&mut self, run: RunId, at: Timestamp) -> rusqlite::Result<()> {
+        one(self.0.execute(
+            "UPDATE runs SET status = 'queued', due_at = ?2, lease_until = NULL
+             WHERE id = ?1 AND status = 'running'",
+            params![run.to_string(), Millis(at)],
         )?)
     }
 
@@ -468,9 +501,10 @@ impl ExecutionTables for Tables<'_> {
             "UPDATE steps SET output = ?3 WHERE run_id = ?1 AND position = ?2 AND output IS NULL",
             params![id, position, output],
         )?)?;
-        one(self
-            .0
-            .execute("UPDATE runs SET step = NULL WHERE id = ?1", [id])?)
+        one(self.0.execute(
+            "UPDATE runs SET step = NULL, lost_leases = 0 WHERE id = ?1",
+            [id],
+        )?)
     }
 
     fn complete_run(&mut self, run: RunId, output: &[u8], at: Timestamp) -> rusqlite::Result<()> {
@@ -480,16 +514,54 @@ impl ExecutionTables for Tables<'_> {
             params![run.to_string(), output, Millis(at)],
         )?)
     }
+
+    fn fail_run(&mut self, run: RunId, error: &RunError, at: Timestamp) -> rusqlite::Result<()> {
+        one(self.0.execute(
+            "UPDATE runs SET status = 'failed', error_code = ?2, error_message = ?3, ended_at = ?4,
+             lease_until = NULL WHERE id = ?1 AND status = 'running'",
+            params![run.to_string(), error.code, error.message, Millis(at)],
+        )?)
+    }
+}
+
+/// The claim's query of `pairs` pairs: ?1 is the time, ?2 how many to skip, ?3 one more, and
+/// the pairs take ?4 on. Two branches per pair, one per index, each read in its index's order and
+/// no further than the claim can go, so none reads an ended run or one past those: a queued run is
+/// due at its due time, a running one at its deadline. `due` follows the columns `row_run` reads.
+pub(crate) fn claim_sql(pairs: usize) -> String {
+    let branch = |name: usize, status: &str, due: &str| {
+        let code = name + 1;
+        format!(
+            "SELECT * FROM (SELECT {RUN_FIELDS}, {due} AS due FROM runs
+             WHERE function = ?{name} AND code = ?{code} AND status = '{status}' AND {due} <= ?1
+             ORDER BY {due}, sequence LIMIT ?3)"
+        )
+    };
+    let branches: Vec<_> = (0..pairs)
+        .flat_map(|i| {
+            let name = 2 * i + 4;
+            [
+                branch(name, "queued", "due_at"),
+                branch(name, "running", "lease_until"),
+            ]
+        })
+        .collect();
+    format!(
+        "SELECT * FROM ({}) ORDER BY due, sequence LIMIT 1 OFFSET ?2",
+        branches.join(" UNION ALL ")
+    )
 }
 
 const FUNCTION_COLUMNS: &str = "name, code, max_attempts, first_delay_seconds, \
     max_delay_seconds, put_at, put_by FROM functions";
 
 const RUN_FIELDS: &str = "id, sequence, function, code, status, input, event_id, created_at, \
-    created_by, due_at, execution, lease_until, claimed_by, steps, step, output, ended_at";
+    created_by, due_at, execution, lease_until, lease_seconds, claimed_by, lost_leases, steps, step, \
+    output, error_code, error_message, ended_at";
 
 const RUN_COLUMNS: &str = "id, sequence, function, code, status, input, event_id, created_at, \
-    created_by, due_at, execution, lease_until, claimed_by, steps, step, output, ended_at FROM runs";
+    created_by, due_at, execution, lease_until, lease_seconds, claimed_by, lost_leases, steps, step, \
+    output, error_code, error_message, ended_at FROM runs";
 
 const STEP_COLUMNS: &str = "position, name, once, input, execution, output FROM steps";
 
@@ -528,11 +600,21 @@ fn row_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
         due_at: r.get::<_, Option<Millis>>(9)?.map(|m| m.0),
         execution: r.get(10)?,
         lease_until: r.get::<_, Option<Millis>>(11)?.map(|m| m.0),
-        claimed_by: r.get::<_, Option<Text<Emitter>>>(12)?.map(|e| e.0),
-        steps: r.get(13)?,
-        step: r.get(14)?,
-        output: r.get(15)?,
-        ended_at: r.get::<_, Option<Millis>>(16)?.map(|m| m.0),
+        lease_seconds: r.get(12)?,
+        claimed_by: r.get::<_, Option<Text<Emitter>>>(13)?.map(|e| e.0),
+        lost_leases: r.get(14)?,
+        steps: r.get(15)?,
+        step: r.get(16)?,
+        output: r.get(17)?,
+        // A code without its message is a store that has failed.
+        error: match r.get(18)? {
+            Some(code) => Some(RunError {
+                code,
+                message: r.get(19)?,
+            }),
+            None => None,
+        },
+        ended_at: r.get::<_, Option<Millis>>(20)?.map(|m| m.0),
     })
 }
 
@@ -663,18 +745,15 @@ impl ExecutionView for ReadStore<'_> {
         &self,
         pairs: &[(String, String)],
         now: Timestamp,
+        skip: u32,
     ) -> Result<Option<Run>, StoreError> {
         if pairs.is_empty() {
             return Ok(None);
         }
-        let pair = "(function = ? AND code = ?)";
-        let sql = format!(
-            "SELECT {RUN_COLUMNS} WHERE status = 'queued' AND due_at <= ? AND ({})
-             ORDER BY due_at, sequence LIMIT 1",
-            vec![pair; pairs.len()].join(" OR ")
-        );
+        let sql = claim_sql(pairs.len());
         let millis = now.as_millis();
-        let mut values: Vec<&dyn ToSql> = vec![&millis];
+        let more = skip.saturating_add(1);
+        let mut values: Vec<&dyn ToSql> = vec![&millis, &skip, &more];
         for (name, code) in pairs {
             values.push(name);
             values.push(code);
@@ -688,8 +767,9 @@ impl ExecutionView for ReadStore<'_> {
 }
 
 impl ReadStore<'_> {
-    /// The earliest due time of a queued run of one of `pairs`, due or not; `None` when there is
-    /// none. What a waiting claim reads (D113).
+    /// The earliest time a claim of one of `pairs` may take a run, due or not: a queued run's due
+    /// time, or a running run's lease deadline (a lapsed lease is due when it may be taken);
+    /// `None` when there is neither. What a waiting claim reads (D113).
     pub(crate) fn earliest_due(
         &self,
         pairs: &[(String, String)],
@@ -697,13 +777,17 @@ impl ReadStore<'_> {
         if pairs.is_empty() {
             return Ok(None);
         }
-        // One indexed MIN per pair: an OR of pairs scans every queued run of them.
-        let pair = "SELECT MIN(due_at) AS d FROM runs WHERE function = ? AND code = ? \
-                    AND status = 'queued'";
-        let sql = format!(
-            "SELECT MIN(d) FROM ({})",
-            vec![pair; pairs.len()].join(" UNION ALL ")
-        );
+        // Two indexed MINs per pair: an OR of pairs scans every queued run of them.
+        let pair = |i: usize| {
+            let (name, code) = (2 * i + 1, 2 * i + 2);
+            format!(
+                "SELECT MIN(due_at) AS d FROM runs WHERE function = ?{name} AND code = ?{code} \
+                 AND status = 'queued' UNION ALL SELECT MIN(lease_until) FROM runs \
+                 WHERE function = ?{name} AND code = ?{code} AND status = 'running'"
+            )
+        };
+        let pairs_sql: Vec<_> = (0..pairs.len()).map(pair).collect();
+        let sql = format!("SELECT MIN(d) FROM ({})", pairs_sql.join(" UNION ALL "));
         let values = pairs.iter().flat_map(|(name, code)| [name, code]);
         let due = self.0.query_row(&sql, params_from_iter(values), |r| {
             r.get::<_, Option<Millis>>(0)

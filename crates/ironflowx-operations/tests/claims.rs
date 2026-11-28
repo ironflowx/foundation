@@ -239,6 +239,34 @@ async fn a_clock_set_past_a_due_time_is_seen_within_5_s() {
     f.close().await;
 }
 
+/// RUN-16 with a real future due time, a lapsed lease, and no seeding: the clock is set past the
+/// deadline of a run another claim holds, with no commit; a waiting claim takes the run within 5 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_clock_set_past_a_lease_deadline_is_seen_within_5_s() {
+    let clock = Probe::at(T);
+    let f = fixture(clock.clone()).await;
+    let run = f.start().await;
+    // Claimed at T for the default 60 s: its deadline is T + 60,000.
+    let first = f.engine.claim_run(&f.executor(), claim(Some(0))).await;
+    assert_eq!(first.unwrap().expect("the run").lease.execution, 1);
+    // A read waits for the claim's fold, so no fold comes in to wake the claim below.
+    assert_eq!(f.status(&run).await, RunStatus::Running);
+    let readings = clock.tell_others();
+    let claim = f.spawn_claim(None);
+    // Its admission, and its read: the lease lapses in a minute.
+    receive(&readings, 2);
+    clock.set(T + 60_000);
+    let set = Instant::now();
+    let (claimed, at) = claim.await.unwrap();
+    let taken = claimed.unwrap().expect("the lapsed lease");
+    assert_eq!(
+        (taken.lease.run.to_string(), taken.lease.execution),
+        (run, 2)
+    );
+    assert!(at - set < Duration::from_millis(5_500), "{:?}", at - set);
+    f.close().await;
+}
+
 /// Two claims that see one run both submit: one takes it, and the other goes back to waiting and
 /// takes the next run started. The first submission is held at the writer until both claims have
 /// been admitted to submit.
