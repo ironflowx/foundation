@@ -707,15 +707,21 @@ fn minted_tokens_are_distinct() {
 }
 
 /// One execution entry of each kind, about `run`, as a record holds them. Only execution rules
-/// make a `RunCompleted` entry, so that one is read back from its bytes.
+/// make a `RunCompleted` or a `RunFailed` entry, so those are read back from their bytes.
 fn execution_entries(run: ironflowx_core::RunId) -> Vec<ironflowx_execution::Stored> {
     use ironflowx_execution::{Definition, Entry};
-    let mut completed = vec![6];
-    completed.extend_from_slice(&36u32.to_le_bytes());
-    completed.extend_from_slice(run.to_string().as_bytes());
-    completed.extend_from_slice(&1u32.to_le_bytes());
-    completed.push(b'7');
-    let completed = ironflowx_execution::decode(&mut completed.as_slice()).expect("an entry");
+    let ended = |kind: u8, texts: &[&[u8]]| {
+        let mut bytes = vec![kind];
+        bytes.extend_from_slice(&36u32.to_le_bytes());
+        bytes.extend_from_slice(run.to_string().as_bytes());
+        for text in texts {
+            bytes.extend_from_slice(&u32::try_from(text.len()).unwrap().to_le_bytes());
+            bytes.extend_from_slice(text);
+        }
+        ironflowx_execution::decode(&mut bytes.as_slice()).expect("an entry")
+    };
+    let completed = ended(6, &[b"7"]);
+    let failed = ended(10, &[b"ironflowx.executor_lost", "lost ✗".as_bytes()]);
     let entries = vec![
         Entry::FunctionPut(Definition {
             name: "charge".into(),
@@ -737,6 +743,15 @@ fn execution_entries(run: ironflowx_core::RunId) -> Vec<ironflowx_execution::Sto
             execution: 3,
             lease_until: Timestamp::from_millis(-1),
         },
+        Entry::LeaseRenewed {
+            run,
+            lease_until: Timestamp::from_millis(i64::MAX),
+        },
+        Entry::LeaseLost {
+            run,
+            lost_leases: 10,
+        },
+        Entry::Released { run },
         Entry::StepBegan {
             run,
             position: 1,
@@ -760,7 +775,7 @@ fn execution_entries(run: ironflowx_core::RunId) -> Vec<ironflowx_execution::Sto
         },
     ];
     let mut stored: Vec<_> = entries.into_iter().map(Into::into).collect();
-    stored.push(completed);
+    stored.extend([completed, failed]);
     stored
 }
 
@@ -2147,6 +2162,301 @@ async fn a_runs_end_and_its_event_are_one_record() {
     ledger.close().await;
 }
 
+/// RUN-2 and RUN-11 for a failure: the tenth lost lease fails the run in the claim's record, with
+/// `ironflowx.run.failed`, and a rebuilt read store reads the run back the same.
+#[tokio::test]
+async fn a_runs_failure_and_its_event_are_one_record() {
+    use ironflowx_execution::{Command, Entry, Outcome as Answer};
+    let dir = tempfile::tempdir().unwrap();
+    let env = new_env_ref();
+    let clock = clock();
+    let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    execute(&ledger, put("charge", "v1", &[])).await.unwrap();
+    let run = started(&ledger, "charge").await;
+    let claim = || Command::Claim {
+        functions: vec!["charge@v1".into()],
+        lease_seconds: Some(10),
+        wait_seconds: None,
+    };
+    for execution in 1..=10 {
+        let Answer::Claimed(Some(c)) = execute(&ledger, claim()).await.unwrap() else {
+            panic!("claim {execution} takes the run");
+        };
+        assert_eq!(c.lease.execution, execution);
+        clock.step(10_000);
+    }
+    assert_eq!(
+        execute(&ledger, claim()).await.unwrap(),
+        Answer::Claimed(None)
+    );
+    let read = ledger.get_run(&run.to_string()).await.unwrap();
+    let error = read.error.clone().expect("an error");
+    assert_eq!(
+        (
+            read.status,
+            read.execution,
+            read.lost_leases,
+            error.code.as_str()
+        ),
+        (
+            ironflowx_execution::Status::Failed,
+            10,
+            10,
+            "ironflowx.executor_lost"
+        )
+    );
+    ledger.close().await;
+    let (records, _) = log_records(dir.path());
+    let Some(record::Decoded::Entries { entries, .. }) = records.last() else {
+        panic!("a record of entries");
+    };
+    let [lost, failed] = entries.execution.as_slice() else {
+        panic!("a loss and a failure: {entries:?}");
+    };
+    assert_eq!(
+        *lost,
+        Entry::LeaseLost {
+            run,
+            lost_leases: 10
+        }
+    );
+    let mut written = Vec::new();
+    ironflowx_execution::encode(failed, &mut written);
+    assert_eq!(written[0], 10, "a run's failure: {failed:?}");
+    let [event] = entries.record.events.as_slice() else {
+        panic!("one event: {entries:?}");
+    };
+    let data = format!(
+        r#"{{"run_id":"{run}","function":"charge","code":"v1","error":{{"code":"ironflowx.executor_lost","message":"{}"}}}}"#,
+        error.message
+    );
+    assert_eq!(
+        (event.name.as_str(), event.data.as_slice()),
+        ("ironflowx.run.failed", data.as_bytes())
+    );
+    std::fs::remove_file(dir.path().join("read.db")).unwrap();
+    let ledger = open(dir.path(), env).await;
+    assert_eq!(ledger.get_run(&run.to_string()).await.unwrap(), read);
+    ledger.close().await;
+}
+
+/// A step's output sets a run's lost leases back to 0 at the read store, and a rebuilt one reads
+/// the same (RUN-9, RUN-11).
+#[tokio::test]
+async fn a_steps_output_sets_the_lost_leases_back_to_0() {
+    use ironflowx_execution::{Command, Outcome as Answer};
+    let dir = tempfile::tempdir().unwrap();
+    let env = new_env_ref();
+    let clock = clock();
+    let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    execute(&ledger, put("charge", "v1", &[])).await.unwrap();
+    let run = started(&ledger, "charge").await;
+    let claim = |seconds| Command::Claim {
+        functions: vec!["charge@v1".into()],
+        lease_seconds: Some(seconds),
+        wait_seconds: None,
+    };
+    execute(&ledger, claim(10)).await.unwrap();
+    clock.step(10_000);
+    let Answer::Claimed(Some(c)) = execute(&ledger, claim(20)).await.unwrap() else {
+        panic!("the lapsed lease is taken");
+    };
+    let id = run.to_string();
+    assert_eq!(ledger.get_run(&id).await.unwrap().lost_leases, 1);
+    let lease = c.lease.to_string();
+    // A second on, so the begin's renewal is not the claim's own deadline.
+    clock.step(1_000);
+    let begin = Command::BeginStep {
+        lease: lease.clone(),
+        position: 1,
+        name: "pay".into(),
+        once: false,
+        input: None,
+    };
+    execute(&ledger, begin).await.unwrap();
+    let begun = ledger.get_run(&id).await.unwrap();
+    assert_eq!(begun.lost_leases, 1, "a begin is no progress");
+    // The begin renewed the second claim's lease by its own length, as the store holds it.
+    let renewed = Timestamp::from_millis(T + 10_000 + 1_000 + 20_000);
+    assert_eq!(begun.lease_until, Some(renewed));
+    let complete = Command::CompleteStep {
+        lease,
+        position: 1,
+        output: None,
+    };
+    execute(&ledger, complete).await.unwrap();
+    let read = ledger.get_run(&run.to_string()).await.unwrap();
+    assert_eq!((read.lost_leases, read.execution), (0, 2));
+    ledger.close().await;
+    std::fs::remove_file(dir.path().join("read.db")).unwrap();
+    let ledger = open(dir.path(), env).await;
+    assert_eq!(ledger.get_run(&run.to_string()).await.unwrap(), read);
+    ledger.close().await;
+}
+
+/// The claim's query by status alone, on rows no fold writes: a running run with a due time
+/// before its deadline, and ended runs with a due time and a deadline reached, are none of them
+/// claimable; a running run is, from its deadline.
+#[test]
+fn the_claim_query_takes_a_queued_run_by_its_due_time_and_a_running_one_by_its_deadline() {
+    use ironflowx_execution::Entry;
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Ledger::open_blocking(dir.path(), new_env_ref(), clock()).unwrap();
+    let mut conn = ledger.store.lock().unwrap();
+    let ids: Vec<ironflowx_core::RunId> = (1..=3)
+        .map(|i| {
+            format!("0190b5f0-0000-7000-8000-00000000012{i}")
+                .parse()
+                .unwrap()
+        })
+        .collect();
+    let mut entries = Vec::new();
+    for (i, run) in ids.iter().enumerate() {
+        entries.push(Entry::RunCreated {
+            run: *run,
+            sequence: i as u64 + 1,
+            function: "charge".into(),
+            code: "v1".into(),
+            input: b"null".to_vec(),
+        });
+        entries.push(Entry::Claimed {
+            run: *run,
+            execution: 1,
+            lease_until: Timestamp::from_millis(T + 1_000),
+        });
+    }
+    let entries = Entries {
+        record: ironflowx_events::Record {
+            time: Timestamp::from_millis(T),
+            events: vec![],
+        },
+        execution: entries.into_iter().map(Into::into).collect(),
+    };
+    let applied = crate::store::applied(&conn).unwrap();
+    let record = Some((uuid::Uuid::now_v7(), &entries, &emitter()));
+    crate::store::apply(&mut conn, applied, record, false).unwrap();
+    // Seeded below the fold: the first run is due long ago, the others ended with a deadline.
+    conn.execute(
+        "UPDATE runs SET due_at = ?1 WHERE sequence = 1",
+        [T - 1_000],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE runs SET status = 'completed', due_at = ?1 WHERE sequence = 2",
+        [T],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE runs SET status = 'failed', due_at = ?1 WHERE sequence = 3",
+        [T],
+    )
+    .unwrap();
+    let pairs = [("charge".to_owned(), "v1".to_owned())];
+    assert_eq!(claimable(&conn, &pairs, T + 999), []);
+    assert_eq!(claimable(&conn, &pairs, T + 1_000), [ids[0]]);
+    drop(conn);
+    drop(ledger);
+}
+
+/// Every run a claim of `pairs` may take at `millis`, in the order the read store gives them.
+fn claimable(
+    conn: &rusqlite::Connection,
+    pairs: &[(String, String)],
+    millis: i64,
+) -> Vec<ironflowx_core::RunId> {
+    use ironflowx_execution::ExecutionView;
+    let at = Timestamp::from_millis(millis);
+    let next = |skip| ReadStore(conn).claimable(pairs, at, skip).unwrap();
+    (0..).map_while(|skip| next(skip).map(|r| r.id)).collect()
+}
+
+/// The claim's order at the read store: the earliest due first, a running run due at its lease's
+/// deadline, then the first created; past the runs a claim skips.
+#[test]
+fn the_claim_query_takes_the_earliest_due_then_the_first_created() {
+    use ironflowx_execution::Entry;
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Ledger::open_blocking(dir.path(), new_env_ref(), clock()).unwrap();
+    let mut conn = ledger.store.lock().unwrap();
+    let id = |n: u32| -> ironflowx_core::RunId {
+        format!("0190b5f0-0000-7000-8000-00000000013{n}")
+            .parse()
+            .unwrap()
+    };
+    let created = |n: u32| Entry::RunCreated {
+        run: id(n),
+        sequence: n.into(),
+        function: "charge".into(),
+        code: "v1".into(),
+        input: b"null".to_vec(),
+    };
+    // Run 1, first created, running until T + 300; run 2 due at T + 100; 3 and 4 at T + 200.
+    let claimed = Entry::Claimed {
+        run: id(1),
+        execution: 1,
+        lease_until: Timestamp::from_millis(T + 300),
+    };
+    for (time, entries) in [
+        (T, vec![created(1), claimed]),
+        (T + 100, vec![created(2)]),
+        (T + 200, vec![created(3), created(4)]),
+    ] {
+        let entries = Entries {
+            record: ironflowx_events::Record {
+                time: Timestamp::from_millis(time),
+                events: vec![],
+            },
+            execution: entries.into_iter().map(Into::into).collect(),
+        };
+        let applied = crate::store::applied(&conn).unwrap();
+        let record = Some((uuid::Uuid::now_v7(), &entries, &emitter()));
+        crate::store::apply(&mut conn, applied, record, false).unwrap();
+    }
+    let pairs = [("charge".to_owned(), "v1".to_owned())];
+    assert_eq!(
+        claimable(&conn, &pairs, T + 1_000),
+        [id(2), id(3), id(4), id(1)]
+    );
+    assert_eq!(claimable(&conn, &pairs, T + 250), [id(2), id(3), id(4)]);
+    drop(conn);
+    drop(ledger);
+}
+
+/// The claim's query reads through its indexes, two branches per pair, whatever the ended runs and
+/// however many runs are due: SQLite's plan for it scans no table and sorts no index read, for one
+/// pair and for two.
+#[test]
+fn the_claim_query_scans_no_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Ledger::open_blocking(dir.path(), new_env_ref(), clock()).unwrap();
+    let conn = ledger.store.lock().unwrap();
+    for pairs in [1, 2] {
+        let sql = crate::store::claim_sql(pairs);
+        let mut plan = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let mut values: Vec<rusqlite::types::Value> = vec![T.into(), 0.into(), 1.into()];
+        values.extend((0..pairs * 2).map(|i| format!("p{i}").into()));
+        let steps: Vec<String> = plan
+            .query_map(rusqlite::params_from_iter(values), |r| r.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let steps = steps.join("; ");
+        assert!(!steps.contains("SCAN runs"), "{steps}");
+        assert!(
+            steps.contains("runs_due") && steps.contains("runs_lapse"),
+            "{steps}"
+        );
+        // Each branch reads its index in order, with no sort of its own, so its limit stops it:
+        // only the few rows the branches return are sorted to merge them.
+        let searches = steps.matches("SEARCH runs").count();
+        assert_eq!(searches, 2 * pairs, "{steps}");
+        let unsorted = steps.matches("<?); SCAN (subquery").count();
+        assert_eq!(unsorted, searches, "{steps}");
+    }
+    drop(conn);
+    drop(ledger);
+}
+
 /// A recorded step asked about again is answered its output and appends nothing; so is its
 /// completion sent again.
 #[tokio::test]
@@ -2363,6 +2673,12 @@ fn the_fold_refuses_an_entry_the_store_does_not_follow() {
             output: Some(b"1".to_vec()),
         };
         execute(&ledger, complete).await.unwrap();
+        let end = ironflowx_execution::Command::Complete {
+            lease: format!("{run}.1"),
+            steps: 1,
+            output: None,
+        };
+        execute(&ledger, end).await.unwrap();
         // A read waits for the fold of every acknowledged record, so the output is there.
         ledger.get_run(&run.to_string()).await.unwrap();
         run
@@ -2370,24 +2686,51 @@ fn the_fold_refuses_an_entry_the_store_does_not_follow() {
     let unknown = "0190b5f0-0000-7000-8000-000000000999".parse().unwrap();
     let mut conn = ledger.store.lock().unwrap();
     let applied = crate::store::applied(&conn).unwrap();
+    // Only execution rules make a `RunFailed`: read back from its bytes.
+    let mut failed = vec![10];
+    for text in [
+        run.to_string().as_bytes(),
+        b"ironflowx.executor_lost",
+        b"lost",
+    ] {
+        failed.extend_from_slice(&u32::try_from(text.len()).unwrap().to_le_bytes());
+        failed.extend_from_slice(text);
+    }
+    let failed = ironflowx_execution::decode(&mut failed.as_slice()).expect("an entry");
+    let time = Timestamp::from_millis(T);
+    // A lease kept, lost or given back, and a failure, are of a running run; this one completed.
     for entry in [
         Entry::Claimed {
             run: unknown,
             execution: 1,
-            lease_until: Timestamp::from_millis(T),
-        },
+            lease_until: time,
+        }
+        .into(),
         Entry::StepCompleted {
             run,
             position: 1,
             output: b"2".to_vec(),
-        },
+        }
+        .into(),
+        Entry::LeaseRenewed {
+            run,
+            lease_until: time,
+        }
+        .into(),
+        Entry::LeaseLost {
+            run,
+            lost_leases: 1,
+        }
+        .into(),
+        Entry::Released { run }.into(),
+        failed,
     ] {
         let entries = Entries {
             record: ironflowx_events::Record {
-                time: Timestamp::from_millis(T),
+                time,
                 events: vec![],
             },
-            execution: vec![entry.clone().into()],
+            execution: vec![entry.clone()],
         };
         let record = Some((uuid::Uuid::now_v7(), &entries, &emitter()));
         let folded = crate::store::apply(&mut conn, applied, record, false);
@@ -2431,7 +2774,7 @@ fn a_run_is_claimable_from_its_due_time() {
     crate::store::apply(&mut conn, applied, record, false).unwrap();
     let pairs = [("charge".to_owned(), "v1".to_owned())];
     let at = |millis| {
-        let taken = ReadStore(&conn).claimable(&pairs, Timestamp::from_millis(millis));
+        let taken = ReadStore(&conn).claimable(&pairs, Timestamp::from_millis(millis), 0);
         taken.unwrap().map(|r| r.id)
     };
     assert_eq!(at(T + 999), None);
@@ -2441,7 +2784,7 @@ fn a_run_is_claimable_from_its_due_time() {
 }
 
 /// A waiting claim's read at the read store: the earliest due time of a queued run of its pairs,
-/// due or not, and none of another pair's.
+/// due or not, or a running one's lease deadline, and none of another pair's.
 #[test]
 fn the_earliest_due_time_is_of_a_pair_the_claim_names() {
     use ironflowx_execution::Entry;
@@ -2474,19 +2817,46 @@ fn the_earliest_due_time_is_of_a_pair_the_claim_names() {
         let record = Some((uuid::Uuid::now_v7(), &entries, &emitter()));
         crate::store::apply(&mut conn, applied, record, false).unwrap();
     }
-    let due = |pairs: &[(&str, &str)]| {
+    let due = |conn: &rusqlite::Connection, pairs: &[(&str, &str)]| {
         let pairs: Vec<_> = pairs
             .iter()
             .map(|(n, c)| ((*n).to_owned(), (*c).to_owned()))
             .collect();
-        ReadStore(&conn).earliest_due(&pairs).unwrap()
+        ReadStore(conn).earliest_due(&pairs).unwrap()
     };
     let at = |ms| Some(Timestamp::from_millis(T + ms));
-    assert_eq!(due(&[("charge", "v1")]), at(1_000));
-    assert_eq!(due(&[("charge", "v2"), ("refund", "v1")]), at(500));
-    assert_eq!(due(&[("charge", "v2")]), None);
+    assert_eq!(due(&conn, &[("charge", "v1")]), at(1_000));
+    assert_eq!(due(&conn, &[("charge", "v2"), ("refund", "v1")]), at(500));
+    assert_eq!(due(&conn, &[("charge", "v2")]), None);
     // Two pairs, each with a queued run: the earlier of the two.
-    assert_eq!(due(&[("charge", "v1"), ("refund", "v1")]), at(500));
+    assert_eq!(due(&conn, &[("charge", "v1"), ("refund", "v1")]), at(500));
+    // A running run is due at its lease's deadline, the earliest of the pair's here; an ended one
+    // is never due.
+    let claim = |n: u32, until: i64| Entry::Claimed {
+        run: format!("0190b5f0-0000-7000-8000-00000000012{n}")
+            .parse()
+            .unwrap(),
+        execution: 1,
+        lease_until: Timestamp::from_millis(T + until),
+    };
+    let entries = Entries {
+        record: ironflowx_events::Record {
+            time: Timestamp::from_millis(T + 100),
+            events: vec![],
+        },
+        execution: vec![claim(3, 700).into(), claim(1, 400).into()],
+    };
+    let applied = crate::store::applied(&conn).unwrap();
+    let record = Some((uuid::Uuid::now_v7(), &entries, &emitter()));
+    crate::store::apply(&mut conn, applied, record, false).unwrap();
+    assert_eq!(due(&conn, &[("charge", "v1")]), at(700));
+    assert_eq!(due(&conn, &[("refund", "v1")]), at(400));
+    conn.execute(
+        "UPDATE runs SET status = 'completed' WHERE sequence = 1",
+        [],
+    )
+    .unwrap();
+    assert_eq!(due(&conn, &[("refund", "v1")]), None);
     drop(conn);
     drop(ledger);
 }
