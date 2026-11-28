@@ -494,6 +494,13 @@ impl Ledger {
         QUEUE_CAPACITY - jobs.capacity()
     }
 
+    /// Whether the writer waits on a held fold: a test of an interleaving at the writer checks
+    /// here that the hold it set is the one the writer is in.
+    #[cfg(test)]
+    pub(crate) fn fold_waiting(&self) -> bool {
+        self.faults.waiting()
+    }
+
     /// Whether a committed record is not yet folded: a test of an interleaving at the writer
     /// checks here that the fold it holds is still to come.
     #[cfg(test)]
@@ -1184,6 +1191,9 @@ mod faults {
         released: Condvar,
         append: Mutex<Option<AppendFault>>,
         fold: AtomicBool,
+        /// The writer waits on a held fold: set under the hold's lock, which only the wait gives
+        /// up, so a release seen after it reaches the waiting writer.
+        waiting: AtomicBool,
     }
 
     impl Faults {
@@ -1198,7 +1208,14 @@ mod faults {
 
         pub fn wait_while_held(&self) {
             let held = self.held.lock().unwrap();
+            self.waiting.store(*held, Ordering::SeqCst);
             drop(self.released.wait_while(held, |h| *h).unwrap());
+            self.waiting.store(false, Ordering::SeqCst);
+        }
+
+        #[cfg(test)]
+        pub fn waiting(&self) -> bool {
+            self.waiting.load(Ordering::SeqCst)
         }
 
         pub fn fail_append(&self, fault: AppendFault) {

@@ -4929,8 +4929,9 @@ async fn the_largest_stored_sequence_is_listed() {
 /// D102 at the writer: a start whose record is appended but not yet folded holds back a repeat of
 /// its key, which the writer decides only after the fold, so the repeat answers the first run and
 /// appends nothing, never a second run. The fold is released only once the repeat waits in the
-/// writer's queue while the first start's record is still unfolded, so a repeat that comes late,
-/// or a fold that is not held, cannot pass it (Astra, post-round-2 checks). Each wait has a
+/// writer's queue while the first start's record is still unfolded and the writer waits in the
+/// hold, so a repeat that comes late, or a writer that is only late, cannot pass it (Astra,
+/// post-round-2 checks). Each wait has a
 /// deadline, so an ordering that blocks fails rather than hangs.
 #[tokio::test]
 async fn a_repeated_key_waits_for_the_first_starts_fold() {
@@ -4952,6 +4953,15 @@ async fn a_repeated_key_waits_for_the_first_starts_fold() {
     else {
         panic!("a first run");
     };
+    // The writer is in the hold, not only late (Astra, check of cd84aad).
+    let deadline = tokio::time::Instant::now() + BOUND;
+    while !ledger.fold_waiting() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the writer waits on the held fold within 10 s"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     assert!(ledger.unfolded(), "the first start's fold is held");
     let first = Answer::RunStarted {
         run,
@@ -4973,8 +4983,9 @@ async fn a_repeated_key_waits_for_the_first_starts_fold() {
                 () = tokio::time::sleep(Duration::from_millis(5)) => {}
             }
         }
-        // Both at once: the repeat queued, and the first start not yet folded.
-        assert_eq!((ledger.queued(), ledger.unfolded()), (1, true));
+        // All at once: the repeat queued, the first start not yet folded, the writer in the hold.
+        let state = (ledger.queued(), ledger.unfolded(), ledger.fold_waiting());
+        assert_eq!(state, (1, true, true));
         ledger.release_fold();
         let again = tokio::time::timeout(BOUND, again);
         assert_eq!(again.await.expect("the repeat answers").unwrap(), first);
