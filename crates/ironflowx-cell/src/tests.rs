@@ -3915,6 +3915,9 @@ fn last_record_kinds(dir: &Path) -> (Vec<u8>, uuid::Uuid) {
 /// What a restart must read the same: every event, whole, and every run the store holds, by
 /// `get_run`, in creation order.
 async fn snapshot(ledger: &Ledger) -> (Vec<Event>, Vec<ironflowx_execution::Run>) {
+    // A read first: it waits for every acknowledged record to be folded, which the store's own
+    // connection, read below, does not.
+    let events = all(ledger).await.unwrap();
     let ids: Vec<String> = {
         let conn = ledger.store.lock().unwrap();
         let mut ids = conn
@@ -3929,7 +3932,7 @@ async fn snapshot(ledger: &Ledger) -> (Vec<Event>, Vec<ironflowx_execution::Run>
     for id in &ids {
         runs.push(ledger.get_run(id).await.unwrap());
     }
-    (all(ledger).await.unwrap(), runs)
+    (events, runs)
 }
 
 /// LED-8, LED-12 extended (D117): after a record that holds each entry kind, a restart keeps the
