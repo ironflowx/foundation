@@ -1190,8 +1190,10 @@ pub fn fold<T: ExecutionTables>(
         } => {
             // `decide` set the deadline to the record's time plus the length, in whole seconds,
             // so a log written before the length was kept reads the same. A deadline that
-            // saturated at the last timestamp reads short: a lease is never below 10 seconds.
-            let seconds = lease_until.as_millis().saturating_sub(time.as_millis()) / 1_000;
+            // saturated at the last timestamp reads short: rounded up, and never below 10
+            // seconds, a renewal from the record's time still reaches it.
+            let millis = lease_until.as_millis().saturating_sub(time.as_millis());
+            let seconds = millis.saturating_add(999) / 1_000;
             let lease_seconds = u32::try_from(seconds)
                 .unwrap_or(u32::MAX)
                 .clamp(*LEASE_SECONDS.start(), *LEASE_SECONDS.end());

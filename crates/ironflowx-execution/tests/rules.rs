@@ -827,19 +827,30 @@ fn a_claim_written_before_leases_reads_back_with_its_length() {
 /// so a heartbeat keeps that deadline and another claim takes nothing.
 #[test]
 fn a_saturated_deadline_is_not_shortened_by_a_heartbeat() {
-    let mut s = Store {
-        time: i64::MAX - 500,
-        ..Store::default()
-    };
-    s.outcome(Command::PutFunction(definition()), &key(1))
-        .unwrap();
-    s.outcome(start(), &key(1)).unwrap();
-    let lease = claim_10(&mut s, &key(1)).expect("a due run").to_string();
-    let last = Timestamp::from_millis(i64::MAX);
-    assert_eq!(the_run(&s).lease_until, Some(last));
-    let renewed = s.outcome(heartbeat(&[&lease]), &key(1)).unwrap();
-    assert_eq!(renewed, Outcome::Renewed(vec![Ok(last)]));
-    assert_eq!(claim_10(&mut s, &key(2)), None);
+    // 500 ms left, below the shortest lease; and 10.5 s left, below an 11 s lease.
+    for (left, seconds) in [(500, 10), (10_500, 11)] {
+        let mut s = Store {
+            time: i64::MAX - left,
+            ..Store::default()
+        };
+        s.outcome(Command::PutFunction(definition()), &key(1))
+            .unwrap();
+        s.outcome(start(), &key(1)).unwrap();
+        let cmd = Command::Claim {
+            functions: vec!["charge@v1".into()],
+            lease_seconds: Some(seconds),
+            wait_seconds: None,
+        };
+        let Outcome::Claimed(Some(claim)) = s.outcome(cmd, &key(1)).unwrap() else {
+            panic!("a claim");
+        };
+        let last = Timestamp::from_millis(i64::MAX);
+        assert_eq!(the_run(&s).lease_until, Some(last), "{left}");
+        let lease = claim.lease.to_string();
+        let renewed = s.outcome(heartbeat(&[&lease]), &key(1)).unwrap();
+        assert_eq!(renewed, Outcome::Renewed(vec![Ok(last)]), "{left}");
+        assert_eq!(claim_10(&mut s, &key(2)), None, "{left}");
+    }
 }
 
 /// The Steps rows that fail the run once #224 lands answer `Invalid` here, and append nothing:
