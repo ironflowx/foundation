@@ -115,9 +115,10 @@ CREATE TABLE runs (
     output BLOB,
     error_code TEXT,
     error_message TEXT,
+    ended_at INTEGER,
+    -- The step a run's error names, added after the columns a store already had.
     error_step_position INTEGER,
-    error_step_name TEXT,
-    ended_at INTEGER
+    error_step_name TEXT
 );
 -- The claim's query, one branch each: a pair queued by due time, and running by lease deadline.
 CREATE INDEX runs_due ON runs (function, code, status, due_at, sequence);
@@ -432,9 +433,9 @@ impl ExecutionTables for Tables<'_> {
                 r.output,
                 r.error.as_ref().map(|e| &e.code),
                 r.error.as_ref().map(|e| &e.message),
+                r.ended_at.map(Millis),
                 r.error.as_ref().and_then(|e| e.step.as_ref()).map(|s| s.position),
-                r.error.as_ref().and_then(|e| e.step.as_ref()).map(|s| &s.name),
-                r.ended_at.map(Millis)
+                r.error.as_ref().and_then(|e| e.step.as_ref()).map(|s| &s.name)
             ],
         )?;
         Ok(())
@@ -592,11 +593,11 @@ const FUNCTION_COLUMNS: &str = "name, code, max_attempts, first_delay_seconds, \
 
 const RUN_FIELDS: &str = "id, sequence, function, code, status, input, event_id, created_at, \
     created_by, due_at, execution, lease_until, lease_seconds, claimed_by, lost_leases, steps, step, \
-    output, error_code, error_message, error_step_position, error_step_name, ended_at";
+    output, error_code, error_message, ended_at, error_step_position, error_step_name";
 
 const RUN_COLUMNS: &str = "id, sequence, function, code, status, input, event_id, created_at, \
     created_by, due_at, execution, lease_until, lease_seconds, claimed_by, lost_leases, steps, step, \
-    output, error_code, error_message, error_step_position, error_step_name, ended_at FROM runs";
+    output, error_code, error_message, ended_at, error_step_position, error_step_name FROM runs";
 
 const STEP_COLUMNS: &str =
     "position, name, once, input, execution, output, error_code, error_message FROM steps";
@@ -655,17 +656,17 @@ fn row_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
             Some(code) => Some(RunError {
                 code,
                 message: r.get(19)?,
-                step: match r.get(20)? {
+                step: match r.get(21)? {
                     Some(position) => Some(StepRef {
                         position,
-                        name: r.get(21)?,
+                        name: r.get(22)?,
                     }),
                     None => None,
                 },
             }),
             None => None,
         },
-        ended_at: r.get::<_, Option<Millis>>(22)?.map(|m| m.0),
+        ended_at: r.get::<_, Option<Millis>>(20)?.map(|m| m.0),
     })
 }
 

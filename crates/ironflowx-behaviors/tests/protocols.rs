@@ -14,8 +14,8 @@ use ironflowx_doors::{Readiness, Slot, WaitingOn, router};
 use ironflowx_operations::Engine;
 use ironflowx_proto::wire::{self, ExecutionServiceClient};
 use ironflowx_proto::{
-    BeginStepResponse, Call, Claim, CompleteStepResponse, Operations, PutFunctionRequest,
-    StartRunRequest,
+    BeginStepResponse, Call, Claim, CompleteStepResponse, GetRunRequest, Operations,
+    PutFunctionRequest, StartRunRequest,
 };
 use tokio::net::TcpListener;
 
@@ -110,7 +110,21 @@ async fn a_recorded_output_is_answered_byte_for_byte_on_every_protocol() {
             let req = StartRunRequest {
                 function: "charge".into(),
             };
-            engine.start_run(&admin, req).await.unwrap();
+            let run = engine
+                .start_run(&admin, req)
+                .await
+                .unwrap()
+                .run_id
+                .to_string();
+            // A claim reads the store as it is, folds to come or not; a read of the run waits
+            // for every acknowledged write's fold, so the claim then sees it.
+            let folded = async || {
+                let req = GetRunRequest {
+                    run_id: run.clone(),
+                };
+                engine.get_run(&admin, req).await.unwrap();
+            };
+            folded().await;
             let lease = claim().await;
             assert_eq!(
                 begin(&lease, None).await,
@@ -129,6 +143,7 @@ async fn a_recorded_output_is_answered_byte_for_byte_on_every_protocol() {
                 .release_run_with_options(req, bearer())
                 .await
                 .unwrap();
+            folded().await;
             // The run released is the one queued run: the others stay held.
             let later = claim().await;
             let replayed = begin(&later, Some(second)).await;

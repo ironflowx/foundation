@@ -591,6 +591,8 @@ async fn every_later_answer_returns_a_recorded_output_byte_for_byte() {
     for _ in 0..100 {
         let doc = docs.document().into_bytes();
         let run = f.start().await;
+        // A claim reads the store as it is; a read of the run waits for every acknowledged fold.
+        f.run(&run).await;
         let lease = f.claim().await;
         let begun = f.engine.begin_step(&f.executor, begin(&lease)).await;
         assert_eq!(begun, Ok(BeginStepResponse::Run { attempt: 1 }));
@@ -616,6 +618,7 @@ async fn every_later_answer_returns_a_recorded_output_byte_for_byte() {
             lease: lease.to_string(),
         };
         f.engine.release_run(&f.executor, release).await.unwrap();
+        f.run(&run).await;
         let lease = f.claim().await;
         let replayed = f.engine.begin_step(&f.executor, begin(&lease)).await;
         let completed = BeginStepResponse::Completed {
@@ -650,6 +653,8 @@ async fn a_step_begun_again_is_the_new_executions_in_the_read_store() {
     use ironflowx_proto::{BeginStepResponse, CompleteStepResponse};
     let f = fixture().await;
     let run = f.start().await;
+    // A claim reads the store as it is; a read of the run waits for every acknowledged fold.
+    f.run(&run).await;
     let first = f.claim().await;
     let begin = |lease: &Lease| BeginStepRequest {
         lease: lease.to_string(),
@@ -665,6 +670,7 @@ async fn a_step_begun_again_is_the_new_executions_in_the_read_store() {
         lease: first.to_string(),
     };
     f.engine.release_run(&f.executor, release).await.unwrap();
+    f.run(&run).await;
     let second = f.claim().await;
     for _ in 0..2 {
         let begun = f.engine.begin_step(&f.executor, begin(&second)).await;

@@ -1510,12 +1510,15 @@ fn a_once_step_left_open_fails_with_an_unknown_outcome() {
     s.outcome(begin_with(&first, 1, "email", true, None), &key(1))
         .unwrap();
     // Sent again by the execution that began it, it runs, appending nothing (D109).
-    let (again_by_it, entries, _) = s
+    let (again_by_it, entries, events) = s
         .run_cmd(begin_with(&first, 1, "email", true, None), &key(1))
         .unwrap()
         .into_parts();
     let runs = Outcome::StepBegun(Begun::Run { attempt: 1 });
-    assert_eq!((again_by_it, entries), (runs, Vec::new()));
+    assert_eq!(
+        (again_by_it, entries, events),
+        (runs, Vec::new(), Vec::new())
+    );
     let lease = again(&mut s, &first);
     let error = RunError {
         code: "ironflowx.unknown_outcome".into(),
