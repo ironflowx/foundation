@@ -370,6 +370,7 @@ fn always_printed(field: &FieldDescriptor) -> bool {
                 | "ironflowx.v1.Run.created_at"
                 | "ironflowx.v1.Claim.lease_until"
                 | "ironflowx.v1.StepCompleted.output"
+                | "ironflowx.v1.StepFailed.error"
                 | "ironflowx.v1.Ended.run"
                 | "ironflowx.v1.CompleteRunResponse.ended"
                 | "ironflowx.v1.Renewed.lease_until"

@@ -55,8 +55,9 @@ fixture.
 
 [`ironflowx/ironflow`](https://github.com/ironflowx/ironflow) implements `Operations` itself and
 lists the operations in its scenarios, so a foundation PR that adds an operation, a scope or an
-error kind fails `conformance` against the app's `main`, and the app cannot change first. Such a
-change lands as a pair (D122):
+error kind fails `conformance` against the app's `main`, and the app cannot change first. So does
+one that adds a field to a public type the app's vendored test helpers build (`vendor/foundation`
+there: #224's `RunError.step` and `RunEnd.error`). Such a change lands as a pair (D122):
 
 1. The app's change goes on a branch of `ironflowx/ironflow`, pinned to the foundation PR's head
    commit.

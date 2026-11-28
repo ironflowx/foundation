@@ -487,6 +487,18 @@ fn the_whole_proto_generates() {
             .contains(r#"\"oneOf\":[{\"required\":[\"completed\"]},{\"required\":[\"failed\"]}]"#),
         "{complete}"
     );
+    // A step's recorded failure always holds its error, as its recorded output holds its output.
+    for path in ["executions begin-step", "executions complete-step"] {
+        let line = line(path);
+        let start = line.find(", output: ").unwrap() + ", output: ".len();
+        let literal = &line[start..line.find(", example: ").unwrap()];
+        let text: String = serde_json::from_str(literal).unwrap();
+        let schema: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let failed = &schema["properties"]["failed"];
+        assert_eq!(failed["required"], serde_json::json!(["error"]), "{path}");
+        let completed = &schema["properties"]["completed"]["required"];
+        assert_eq!(completed, &serde_json::json!(["output"]), "{path}");
+    }
     // A page's limit is at least 1, as the wire mapping reads it.
     for list in ["events list", "keys list", "functions list"] {
         let limit = r#"\"limit\":{\"maximum\":4294967295,\"minimum\":1,\"type\":\"integer\"}"#;
