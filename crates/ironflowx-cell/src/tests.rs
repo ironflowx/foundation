@@ -4064,8 +4064,10 @@ async fn after_an_open_a_lapsed_lease_is_due_when_it_may_be_taken() {
 /// One row per entry kind: its pattern, the byte it is stored with, and the step of
 /// `a_restart_after_a_record_of_each_entry_kind_keeps_or_rebuilds_its_read_store` whose record
 /// holds it. The table makes both `entry_kind`, an exhaustive match, and `KINDS`, which the test
-/// checks step by step, so a new kind does not compile until it has a row, and its row fails
-/// until its step makes a record that holds it.
+/// checks step by step, so a new `Entry` variant does not compile until it has a row, and a row
+/// fails until its step makes a record that holds it. A new kind of an existing variant (kind 13,
+/// a `RunFailed` that names a step, beside kind 10) needs its guarded row added by hand: the
+/// variant's other row already makes the match exhaustive.
 macro_rules! entry_kinds {
     ($($pattern:pat $(if $guard:expr)? => $kind:literal at step $step:literal,)*) => {
         /// The kind byte each entry is stored with.
