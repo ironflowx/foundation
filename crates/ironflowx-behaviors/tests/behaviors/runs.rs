@@ -274,6 +274,8 @@ impl Runs {
 
     /// The executor claims the scenario's run: its lease.
     async fn claim_it(&mut self) {
+        // A claim reads the store as it is; a read of the run waits for every acknowledged fold.
+        self.run().await;
         let claim = self.claim(&self.executor(), &["charge@v1"]).await.unwrap();
         let claim = claim.expect("a due run");
         assert_eq!(Some(claim.lease.run.to_string()), self.run_id);
@@ -303,6 +305,8 @@ impl Runs {
     /// the scenario's from then on.
     async fn another_execution(&mut self, execution: u32) -> String {
         let another = self.another().await;
+        // As in `claim_it`: the release, or the start, folded before the claim reads.
+        self.run().await;
         let claim = self.claim(&another, &["charge@v1"]).await.unwrap();
         let claim = claim.expect("the run is due");
         assert_eq!(claim.lease.execution, execution);
@@ -1502,6 +1506,8 @@ async fn reads_running(w: &mut Runs) {
 #[given(regex = r#"^an execution of a 10 second lease began step 1 "pay"$"#)]
 async fn ten_second_lease_began(w: &mut Runs) {
     w.start().await;
+    // As in `claim_it`: the start folded before the claim reads.
+    w.run().await;
     let claim = w.claim_for(&w.executor(), &["charge@v1"], Some(10)).await;
     let lease = claim.unwrap().expect("a due run").lease.to_string();
     let begun = w.begin(&w.executor(), &lease, 1, "pay").await;

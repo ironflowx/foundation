@@ -1329,13 +1329,17 @@ fn a_changed_step_order_fails_the_run_naming_both_steps() {
             "{open}"
         );
         // Ended once (RUN-2): the same call again answers it, appending nothing.
-        let (again, entries, _) = s
+        let (again, entries, events) = s
             .run_cmd(begin(&lease, 1, "pay"), &key(1))
             .unwrap()
             .into_parts();
         assert_eq!(
-            (again, entries),
-            (Outcome::StepBegun(Begun::Ended(end)), Vec::new())
+            (again, entries, events),
+            (
+                Outcome::StepBegun(Begun::Ended(end)),
+                Vec::new(),
+                Vec::new()
+            )
         );
     }
 }
