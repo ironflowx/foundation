@@ -792,6 +792,10 @@ fn execution_entries(run: ironflowx_core::RunId) -> Vec<ironflowx_execution::Sto
             position: 1,
             output: b"{\"id\":  9007199254740993}".to_vec(),
         },
+        Entry::StartKey {
+            key: "ключ-1".into(),
+            run,
+        },
     ];
     let mut stored: Vec<_> = entries.into_iter().map(Into::into).collect();
     stored.extend([completed, failed]);
@@ -853,14 +857,14 @@ fn records_round_trip() {
     };
     assert_eq!(back, entries);
     // An entry of a kind this format does not write: its kind follows the envelope and count.
-    // Kinds 1 to 11 are execution entries; 12 is the first that is none.
+    // Kinds 1 to 12 are execution entries; 13 is the first that is none.
     let mut unknown = events(env.token(), id, &emitter(), &record);
     let empty = ironflowx_events::Record {
         events: vec![],
         ..record
     };
     let kind = events(env.token(), id, &emitter(), &empty).len();
-    for byte in [12, 0xFF] {
+    for byte in [13, 0xFF] {
         unknown[kind] = byte;
         assert_eq!(record::decode(&unknown), None, "kind {byte}");
     }

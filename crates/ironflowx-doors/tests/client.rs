@@ -11,7 +11,8 @@ use std::time::Duration;
 use common::{
     CREATED, DATA, KEY, KINDS, METADATA, TRIGGERED, batch, begun, claim, created, emitted,
     environments, event, event_page, function, function_page, key_page, put, released, renewed,
-    run, run_end, serve, serving, started, step_output, triggered_claim, triggered_run, whoami,
+    run, run_end, run_page, serve, serving, started, step_output, triggered_claim, triggered_run,
+    whoami,
 };
 use ironflowx_core::{Address, ErrorKind, Scope, Secret, Timestamp};
 use ironflowx_doors::Slot;
@@ -19,8 +20,9 @@ use ironflowx_proto::{
     BeginStepRequest, Call, ClaimRunRequest, Client, CompleteRunRequest, CompleteStepRequest,
     CreateKeyRequest, EmitBatchRequest, EmitRequest, GetEventRequest, GetFunctionRequest,
     GetRunRequest, HeartbeatRequest, ListEnvironmentsRequest, ListEventsRequest,
-    ListFunctionsRequest, ListKeysRequest, OpError, Operation, Operations, PutFunctionRequest,
-    ReleaseRunRequest, RevokeKeyRequest, StartRunRequest, Whoami, WhoamiRequest,
+    ListFunctionsRequest, ListKeysRequest, ListRunsRequest, OpError, Operation, Operations,
+    PutFunctionRequest, ReleaseRunRequest, RevokeKeyRequest, RunStatus, StartRunRequest, Whoami,
+    WhoamiRequest,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
@@ -171,6 +173,8 @@ async fn ask_one(client: &Client, cx: &Call, op: Operation) -> Result<String, Op
         Operation::StartRun => {
             let request = StartRunRequest {
                 function: "f".into(),
+                input: Some(DATA.into()),
+                idempotency_key: Some("clé".into()),
             };
             let answer = client.start_run(cx, request).await;
             answer.map(|a| format!("{a:?}"))
@@ -180,6 +184,17 @@ async fn ask_one(client: &Client, cx: &Call, op: Operation) -> Result<String, Op
                 run_id: "no ID".into(),
             };
             let answer = client.get_run(cx, request).await;
+            answer.map(|a| format!("{a:?}"))
+        }
+        Operation::ListRuns => {
+            let request = ListRunsRequest {
+                function: Some("f".into()),
+                status: Some(RunStatus::Failed),
+                event_id: Some("no ID".into()),
+                limit: NonZeroU32::new(2),
+                cursor: Some("c".into()),
+            };
+            let answer = client.list_runs(cx, request).await;
             answer.map(|a| format!("{a:?}"))
         }
         Operation::ClaimRun => {
@@ -256,6 +271,7 @@ async fn each_operation_crosses_to_the_engine_and_back() {
         format!("{:?}", function_page()),
         format!("{:?}", started()),
         format!("{:?}", run()),
+        format!("{:?}", run_page()),
         format!("{:?}", claim()),
         format!("{:?}", begun()),
         format!("{:?}", step_output()),
@@ -284,8 +300,9 @@ async fn each_operation_crosses_to_the_engine_and_back() {
         r#"PutFunctionRequest { name: "charge", code: "v1", triggers: ["a", "b"], max_attempts: Some(0), first_delay_seconds: Some(4294967295), max_delay_seconds: None }"#.to_owned(),
         r#"GetFunctionRequest { name: "f" }"#.to_owned(),
         r#"ListFunctionsRequest { limit: Some(2), cursor: Some("c") }"#.to_owned(),
-        r#"StartRunRequest { function: "f" }"#.to_owned(),
+        format!(r#"StartRunRequest {{ function: "f", input: Some({:?}), idempotency_key: Some("clé") }}"#, DATA.as_bytes()),
         r#"GetRunRequest { run_id: "no ID" }"#.to_owned(),
+        r#"ListRunsRequest { function: Some("f"), status: Some(Failed), event_id: Some("no ID"), limit: Some(2), cursor: Some("c") }"#.to_owned(),
         r#"ClaimRunRequest { functions: ["f@v1"], lease_seconds: Some(10), wait_seconds: Some(0) }"#.to_owned(),
         format!(r#"BeginStepRequest {{ lease: "l", position: 2, name: "s", once: true, input: Some({:?}) }}"#, DATA.as_bytes()),
         format!(r#"CompleteStepRequest {{ lease: "l", position: 2, output: Some({:?}) }}"#, METADATA.as_bytes()),
@@ -360,6 +377,51 @@ async fn data_that_is_not_utf8_is_not_sent() {
         }
     }
     assert_eq!(operations.take(), []);
+}
+
+/// A run input that is no text is not sent; a start whose answer is lost says whether a retry is
+/// safe, by whether it had a key.
+#[tokio::test]
+async fn a_start_s_input_and_hint() {
+    let (addr, operations) = serving(Ok(whoami())).await;
+    let client = Client::new(&format!("http://{addr}")).unwrap();
+    let bad = StartRunRequest {
+        function: "f".into(),
+        input: Some(b"\"\xff\xfe\"".to_vec()),
+        idempotency_key: None,
+    };
+    let e = client.start_run(&call(KEY), bad).await.unwrap_err();
+    let refused = OpError {
+        kind: ErrorKind::Invalid,
+        message: "a run input is not UTF-8".into(),
+        hint: None,
+    };
+    assert_eq!(e, refused);
+    assert_eq!(operations.take(), []);
+    let stub = Stub::new().await;
+    for (key, hint) in [
+        (
+            Some("k".to_owned()),
+            "retry with the same idempotency key: it answers the run that landed, if one did",
+        ),
+        (
+            None,
+            "check first what landed: a retry without an idempotency key starts a second run",
+        ),
+    ] {
+        let client = stub.answering(Vec::new());
+        let start = StartRunRequest {
+            function: "f".into(),
+            input: None,
+            idempotency_key: key.clone(),
+        };
+        let e = client.start_run(&call(KEY), start).await.unwrap_err();
+        assert_eq!(
+            (e.kind, e.hint.as_deref()),
+            (ErrorKind::Unknown, Some(hint)),
+            "{key:?}"
+        );
+    }
 }
 
 /// What became of some item is then not known.
@@ -607,7 +669,7 @@ fn unanswered(op: Operation) -> (ErrorKind, Option<&'static str>) {
         ),
         Operation::StartRun => (
             ErrorKind::Unknown,
-            Some("check first what landed: a retry starts a second run"),
+            Some("retry with the same idempotency key: it answers the run that landed, if one did"),
         ),
         Operation::ClaimRun => (
             ErrorKind::Unknown,
@@ -628,7 +690,8 @@ fn unanswered(op: Operation) -> (ErrorKind, Option<&'static str>) {
         | Operation::ListKeys
         | Operation::GetFunction
         | Operation::ListFunctions
-        | Operation::GetRun => (ErrorKind::Unavailable, None),
+        | Operation::GetRun
+        | Operation::ListRuns => (ErrorKind::Unavailable, None),
     }
 }
 
@@ -987,6 +1050,7 @@ async fn a_call_no_engine_answers_says_whether_it_may_have_run() {
                 Operation::ListKeys => Some("KeyPage { keys: [], next: None }"),
                 Operation::ListEvents => Some("EventPage { events: [], next: None }"),
                 Operation::ListFunctions => Some("FunctionPage { functions: [], next: None }"),
+                Operation::ListRuns => Some("RunPage { runs: [], next: None }"),
                 Operation::ListEnvironments => Some("[]"),
                 _ => None,
             };

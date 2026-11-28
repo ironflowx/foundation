@@ -15,9 +15,10 @@ use ironflowx_proto::{
     EmitBatchResponse, EmitRequest, EmitResponse, Environment, Event, EventPage, Function,
     FunctionPage, GetEventRequest, GetFunctionRequest, GetRunRequest, HeartbeatRequest,
     HeartbeatResponse, KeyInfo, KeyPage, KeyStatus, ListEnvironmentsRequest, ListEventsRequest,
-    ListFunctionsRequest, ListKeysRequest, OpError, Operations, PutFunctionRequest,
-    PutFunctionResponse, ReleaseRunRequest, RevokeKeyRequest, Run, RunEnd, RunError, RunStatus,
-    StartRunRequest, StartRunResponse, Whoami, WhoamiRequest,
+    ListFunctionsRequest, ListKeysRequest, ListRunsRequest, OpError, Operations,
+    PutFunctionRequest, PutFunctionResponse, ReleaseRunRequest, RevokeKeyRequest, Run, RunEnd,
+    RunError, RunPage, RunStatus, RunSummary, StartRunRequest, StartRunResponse, Whoami,
+    WhoamiRequest,
 };
 use tokio::net::TcpListener;
 
@@ -202,6 +203,45 @@ pub fn started() -> StartRunResponse {
     StartRunResponse {
         run_id: run_id(),
         duplicate: false,
+    }
+}
+
+/// A started run's summary beside one an event created, at every field's edge.
+pub fn run_page() -> RunPage {
+    let started = RunSummary {
+        run_id: run_id(),
+        function: "charge".into(),
+        code: "v1".into(),
+        status: RunStatus::Failed,
+        event_id: None,
+        created_at: Timestamp::from_millis(1_700_000_000_003),
+        created_by: format!("key:{}", &KEY[4..40]).parse().unwrap(),
+        due_at: Some(Timestamp::from_millis(1_700_000_000_004)),
+        execution: u32::MAX,
+        lease_until: Some(Timestamp::from_millis(1_700_000_000_005)),
+        steps: 1_000,
+        step: Some("réserve\u{1}".into()),
+        lost_leases: u32::MAX,
+        error_code: Some("ironflowx.executor_lost".into()),
+        ended_at: Some(Timestamp::from_millis(1_700_000_000_006)),
+    };
+    let triggered = RunSummary {
+        event_id: Some(EVENT_ID.parse().unwrap()),
+        status: RunStatus::Queued,
+        created_by: "embedder:app".parse().unwrap(),
+        due_at: None,
+        lease_until: None,
+        step: None,
+        error_code: None,
+        ended_at: None,
+        execution: 0,
+        steps: 0,
+        lost_leases: 0,
+        ..started.clone()
+    };
+    RunPage {
+        runs: vec![started, triggered],
+        next: Some("0123456789abcdef0123456789abcdef.7".into()),
     }
 }
 
@@ -436,6 +476,10 @@ impl Operations for Recording {
         let triggered = req.run_id == TRIGGERED;
         let answer = if triggered { triggered_run() } else { run() };
         self.record(cx, req).await.map(|_| answer)
+    }
+
+    async fn list_runs(&self, cx: &Call, req: ListRunsRequest) -> Result<RunPage, OpError> {
+        self.record(cx, req).await.map(|_| run_page())
     }
 
     async fn claim_run(&self, cx: &Call, req: ClaimRunRequest) -> Result<Option<Claim>, OpError> {
