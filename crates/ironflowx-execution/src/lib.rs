@@ -1189,9 +1189,12 @@ pub fn fold<T: ExecutionTables>(
             lease_until,
         } => {
             // `decide` set the deadline to the record's time plus the length, in whole seconds,
-            // so a log written before the length was kept reads the same.
-            let millis = lease_until.as_millis().saturating_sub(time.as_millis()) / 1_000;
-            let lease_seconds = u32::try_from(millis).unwrap_or(u32::MAX);
+            // so a log written before the length was kept reads the same. A deadline that
+            // saturated at the last timestamp reads short: a lease is never below 10 seconds.
+            let seconds = lease_until.as_millis().saturating_sub(time.as_millis()) / 1_000;
+            let lease_seconds = u32::try_from(seconds)
+                .unwrap_or(u32::MAX)
+                .clamp(*LEASE_SECONDS.start(), *LEASE_SECONDS.end());
             tables.claim(*run, *execution, *lease_until, lease_seconds, by)
         }
         Entry::LeaseRenewed { run, lease_until } => tables.renew(*run, *lease_until),

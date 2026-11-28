@@ -2417,8 +2417,9 @@ fn the_claim_query_takes_the_earliest_due_then_the_first_created() {
     drop(ledger);
 }
 
-/// The claim's query reads through its indexes, one per branch, whatever the ended runs: SQLite's
-/// plan for it scans no table, for one pair and for two.
+/// The claim's query reads through its indexes, two branches per pair, whatever the ended runs and
+/// however many runs are due: SQLite's plan for it scans no table and sorts no index read, for one
+/// pair and for two.
 #[test]
 fn the_claim_query_scans_no_table() {
     let dir = tempfile::tempdir().unwrap();
@@ -2427,7 +2428,7 @@ fn the_claim_query_scans_no_table() {
     for pairs in [1, 2] {
         let sql = crate::store::claim_sql(pairs);
         let mut plan = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
-        let mut values: Vec<rusqlite::types::Value> = vec![T.into(), 10.into()];
+        let mut values: Vec<rusqlite::types::Value> = vec![T.into(), 0.into(), 1.into()];
         values.extend((0..pairs * 2).map(|i| format!("p{i}").into()));
         let steps: Vec<String> = plan
             .query_map(rusqlite::params_from_iter(values), |r| r.get(3))
@@ -2440,6 +2441,12 @@ fn the_claim_query_scans_no_table() {
             steps.contains("runs_due") && steps.contains("runs_lapse"),
             "{steps}"
         );
+        // Each branch reads its index in order, with no sort of its own, so its limit stops it:
+        // only the few rows the branches return are sorted to merge them.
+        let searches = steps.matches("SEARCH runs").count();
+        assert_eq!(searches, 2 * pairs, "{steps}");
+        let unsorted = steps.matches("<?); SCAN (subquery").count();
+        assert_eq!(unsorted, searches, "{steps}");
     }
     drop(conn);
     drop(ledger);

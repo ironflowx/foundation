@@ -823,6 +823,25 @@ fn a_claim_written_before_leases_reads_back_with_its_length() {
     assert_eq!((run.execution, run.lease_seconds), (2, 15));
 }
 
+/// A claim whose deadline saturates at the last timestamp keeps a lease of at least 10 seconds,
+/// so a heartbeat keeps that deadline and another claim takes nothing.
+#[test]
+fn a_saturated_deadline_is_not_shortened_by_a_heartbeat() {
+    let mut s = Store {
+        time: i64::MAX - 500,
+        ..Store::default()
+    };
+    s.outcome(Command::PutFunction(definition()), &key(1))
+        .unwrap();
+    s.outcome(start(), &key(1)).unwrap();
+    let lease = claim_10(&mut s, &key(1)).expect("a due run").to_string();
+    let last = Timestamp::from_millis(i64::MAX);
+    assert_eq!(the_run(&s).lease_until, Some(last));
+    let renewed = s.outcome(heartbeat(&[&lease]), &key(1)).unwrap();
+    assert_eq!(renewed, Outcome::Renewed(vec![Ok(last)]));
+    assert_eq!(claim_10(&mut s, &key(2)), None);
+}
+
 /// The Steps rows that fail the run once #224 lands answer `Invalid` here, and append nothing:
 /// `CompleteRun` with fewer steps than were begun, and a begin past 1,000 steps; and `CompleteRun`
 /// with more steps than were begun, the last one recorded.

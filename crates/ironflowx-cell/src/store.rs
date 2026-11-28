@@ -513,21 +513,31 @@ impl ExecutionTables for Tables<'_> {
     }
 }
 
-/// The claim's query of `pairs` pairs: ?1 is the time, ?2 how many to skip, and the pairs take ?3
-/// on.
-/// One branch per index, so neither reads ended runs: a queued run is due at its due time, a
-/// running one at its deadline. `due` follows the columns `row_run` reads.
+/// The claim's query of `pairs` pairs: ?1 is the time, ?2 how many to skip, ?3 one more, and
+/// the pairs take ?4 on. Two branches per pair, one per index, each read in its index's order and
+/// no further than the claim can go, so none reads an ended run or one past those: a queued run is
+/// due at its due time, a running one at its deadline. `due` follows the columns `row_run` reads.
 pub(crate) fn claim_sql(pairs: usize) -> String {
-    let pair = |i: usize| format!("(function = ?{} AND code = ?{})", 2 * i + 3, 2 * i + 4);
-    let pairs: Vec<_> = (0..pairs).map(pair).collect();
-    let pairs = pairs.join(" OR ");
+    let branch = |name: usize, status: &str, due: &str| {
+        let code = name + 1;
+        format!(
+            "SELECT * FROM (SELECT {RUN_FIELDS}, {due} AS due FROM runs
+             WHERE function = ?{name} AND code = ?{code} AND status = '{status}' AND {due} <= ?1
+             ORDER BY {due}, sequence LIMIT ?3)"
+        )
+    };
+    let branches: Vec<_> = (0..pairs)
+        .flat_map(|i| {
+            let name = 2 * i + 4;
+            [
+                branch(name, "queued", "due_at"),
+                branch(name, "running", "lease_until"),
+            ]
+        })
+        .collect();
     format!(
-        "SELECT {RUN_FIELDS}, due_at AS due FROM runs
-         WHERE status = 'queued' AND due_at <= ?1 AND ({pairs})
-         UNION ALL
-         SELECT {RUN_FIELDS}, lease_until AS due FROM runs
-         WHERE status = 'running' AND lease_until <= ?1 AND ({pairs})
-         ORDER BY due, sequence LIMIT 1 OFFSET ?2"
+        "SELECT * FROM ({}) ORDER BY due, sequence LIMIT 1 OFFSET ?2",
+        branches.join(" UNION ALL ")
     )
 }
 
@@ -703,7 +713,8 @@ impl ExecutionView for ReadStore<'_> {
         }
         let sql = claim_sql(pairs.len());
         let millis = now.as_millis();
-        let mut values: Vec<&dyn ToSql> = vec![&millis, &skip];
+        let more = skip.saturating_add(1);
+        let mut values: Vec<&dyn ToSql> = vec![&millis, &skip, &more];
         for (name, code) in pairs {
             values.push(name);
             values.push(code);
