@@ -46,7 +46,9 @@ const MAX_PAGE: u32 = 200;
 const MAX_PAIRS: usize = 100;
 /// The most steps a run begins.
 const MAX_STEPS: u32 = 1_000;
-const LEASE_SECONDS: RangeInclusive<u32> = 10..=900;
+/// The longest lease a claim asks for, in seconds; so the longest an open delays a claim.
+pub const MAX_LEASE_SECONDS: u32 = 900;
+const LEASE_SECONDS: RangeInclusive<u32> = 10..=MAX_LEASE_SECONDS;
 const DEFAULT_LEASE_SECONDS: u32 = 60;
 const WAIT_SECONDS: RangeInclusive<u32> = 0..=20;
 /// The most leases a heartbeat names.
@@ -485,12 +487,15 @@ pub trait ExecutionView {
     /// The highest run sequence; 0 when there is no run.
     fn last_run_sequence(&self) -> Result<u64, Self::Error>;
     /// The run a claim of `pairs` takes at `now`, past the first `skip` of them: of one of those
-    /// `(name, code)` pairs, queued and due by `now`, or running with a lease whose deadline is by
-    /// `now`; the earliest due first, a lapsed lease due at its deadline, then the first created.
+    /// `(name, code)` pairs, queued and due by `now`, or running with a lease whose deadline, and
+    /// `opened` plus its length, are both by `now`; the earliest due first, a lapsed lease due at
+    /// the later of those two, then the first created. `opened` is the event time of the ledger's
+    /// open (Opening).
     fn claimable(
         &self,
         pairs: &[(String, String)],
         now: Timestamp,
+        opened: Timestamp,
         skip: u32,
     ) -> Result<Option<Run>, Self::Error>;
 }
@@ -549,7 +554,8 @@ fn invalid<E>(message: impl Into<String>) -> Error<E> {
 }
 
 /// Decides a command against the current state. `by` is the attribution its record will carry,
-/// which the fence compares; `now` is the event-clock reading that stamps it.
+/// which the fence compares; `now` is the event-clock reading that stamps it; `opened` is the event
+/// time of the ledger's open, which only a claim of a running run reads (RUN-18).
 ///
 /// # Errors
 ///
@@ -563,6 +569,7 @@ pub fn decide<V: ExecutionView>(
     cmd: &Command,
     by: &Emitter,
     now: SequencedTime,
+    opened: SequencedTime,
     draws: Draws<'_>,
 ) -> Result<Decision, Error<V::Error>> {
     let now = now.timestamp();
@@ -597,7 +604,7 @@ pub fn decide<V: ExecutionView>(
             wait_seconds,
         } => {
             let (pairs, lease_seconds) = check_claim(functions, *lease_seconds, *wait_seconds)?;
-            claim(view, &pairs, lease_seconds, now)
+            claim(view, &pairs, lease_seconds, now, opened.timestamp())
         }
         Command::BeginStep {
             lease,
@@ -675,13 +682,17 @@ fn claim<V: ExecutionView>(
     pairs: &[(String, String)],
     lease_seconds: u32,
     now: Timestamp,
+    opened: Timestamp,
 ) -> Result<Decision, Error<V::Error>> {
     let mut entries = Vec::new();
     let mut engine_events = Vec::new();
     let mut failed = 0;
     // The view does not see what this decision failed: it skips as many.
     while failed < MAX_FAILED_BY_CLAIM {
-        let Some(run) = view.claimable(pairs, now, failed).map_err(Error::Store)? else {
+        let Some(run) = view
+            .claimable(pairs, now, opened, failed)
+            .map_err(Error::Store)?
+        else {
             break;
         };
         if run.status == Status::Running {

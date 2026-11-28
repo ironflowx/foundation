@@ -423,13 +423,13 @@ Feature: Running a function step by step
     Then the first run's execution completes step 1 and the run
     And once 5 seconds have passed the second run is claimed
 
-  @EXE-053 @release-0.4 @local @pending
+  @EXE-053 @release-0.4 @local
   Scenario: A clock set back does not hide a due run
     Given the clock was set an hour ahead, an event was emitted, and the clock was set back
     When the builder starts "charge" and the executor claims without waiting
     Then it gets that run
 
-  @EXE-054 @release-0.4 @local @pending
+  @EXE-054 @release-0.4 @local
   Scenario: An engine that was down longer than a lease takes no run from its executor
     Given the executor claimed a run with a 10 second lease and began step 1 "email" as once
     When the engine is closed, 60 seconds pass, and it is opened again

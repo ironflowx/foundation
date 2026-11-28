@@ -264,7 +264,8 @@ async fn a_cancelled_open_holds_the_root_until_its_seed_is_applied() {
         .engine
         .close()
         .await;
-    let opened = cancel_inside_a_write(dir.path(), &b, 0).await.unwrap();
+    // The ledger's open reads the clock first, for its open time (RUN-18); then the seed's write.
+    let opened = cancel_inside_a_write(dir.path(), &b, 1).await.unwrap();
     assert!(authenticates(&opened.engine, &b).await);
     assert!(!authenticates(&opened.engine, &a).await);
     opened.engine.close().await;
@@ -276,7 +277,9 @@ async fn a_cancelled_open_holds_the_root_until_its_seed_is_applied() {
 #[tokio::test]
 async fn a_cancelled_first_open_holds_the_root_until_its_write_ends() {
     let a = seed(1, 1);
-    for skip in [0, 1] {
+    // The bootstrap's reading, then the staging and final ledgers' open times (RUN-18), then the
+    // mark's.
+    for skip in [0, 3] {
         let dir = tempfile::tempdir().unwrap();
         let opened = cancel_inside_a_write(dir.path(), &a, skip).await.unwrap();
         assert!(authenticates(&opened.engine, &a).await);
