@@ -93,17 +93,17 @@ Feature: Functions and triggers
       | list functions  | read    |
       | heartbeat       | execute |
       | release a run   | execute |
+      | list runs       | read    |
 
     @pending
     Examples:
       | operation       | scope   |
-      | list runs       | read    |
       | fail a step     | execute |
       | fail a run      | execute |
 
   # ---- Triggers ----
 
-  @FUN-010 @release-0.4 @pending
+  @FUN-010 @release-0.4
   Scenario: One event creates one run for each function it triggers
     Given functions "charge" and "notify" are triggered by "order.placed", and "audit" by "order.paid"
     When a client emits "order.placed"
@@ -138,21 +138,21 @@ Feature: Functions and triggers
 
   # ---- Starting a run ----
 
-  @FUN-020 @release-0.4 @pending
+  @FUN-020 @release-0.4
   Scenario: A run started directly carries its input and stores no event
     Given function "charge" with no trigger
     When the builder starts "charge" with input {"order": 7}
     Then a queued run of "charge" exists with input {"order": 7} and no event
     And listing events shows none
 
-  @FUN-021 @release-0.4 @pending
+  @FUN-021 @release-0.4
   Scenario: Starting again with the same key answers the first run
     Given function "charge" with no trigger
     And the builder started "charge" with key "k-1"
     When the builder starts "charge" with key "k-1" and another input
     Then the answer is the first run and a duplicate
 
-  @FUN-022 @release-0.4 @pending
+  @FUN-022 @release-0.4
   Scenario: A start key names one function
     Given functions "charge" and "refund" with no trigger
     And the builder started "charge" with key "k-1"
@@ -160,19 +160,19 @@ Feature: Functions and triggers
     Then it is refused as a conflict
     And "refund" has no run
 
-  @FUN-023 @release-0.4 @pending
+  @FUN-023 @release-0.4
   Scenario: Start keys and event keys do not meet
     Given function "charge" with no trigger
     And a client emitted "order.placed" with idempotency key "k-1"
     When the builder starts "charge" with key "k-1"
     Then the answer is a new run
 
-  @FUN-024 @release-0.4 @pending
+  @FUN-024 @release-0.4
   Scenario: An unknown function cannot be started
     When the builder starts "nobody"
     Then it is refused as not found
 
-  @FUN-025 @release-0.4 @pending
+  @FUN-025 @release-0.4
   Scenario Outline: A run input follows the event-data rules
     Given function "charge" with no trigger
     When the builder starts "charge" with input <input>

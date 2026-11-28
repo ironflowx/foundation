@@ -504,7 +504,10 @@ fn the_whole_proto_generates() {
     assert!(runs.contains(filter), "{runs}");
     // A start's input is JSON text, and its key a string.
     let start = line("runs start");
-    assert!(start.contains(r#"\"idempotency_key\":{\"type\":\"string\"}"#), "{start}");
+    assert!(
+        start.contains(r#"\"idempotency_key\":{\"type\":\"string\"}"#),
+        "{start}"
+    );
     // One command per method of the proto: 9 of 0.3, and 12 of runs.
     assert_eq!(cli.matches("    Command { path: ").count(), 21);
 }

@@ -161,6 +161,7 @@ fn every_json_value_is_json_text() {
         "ironflowx.v1.Event.metadata",
         "ironflowx.v1.Run.input",
         "ironflowx.v1.Run.output",
+        "ironflowx.v1.StartRunRequest.input",
         "ironflowx.v1.StepCompleted.output",
     ];
     assert_eq!(fields, expected.map(|name| (name.to_owned(), true)));
