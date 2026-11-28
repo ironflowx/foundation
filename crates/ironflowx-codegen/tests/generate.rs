@@ -473,7 +473,7 @@ fn the_whole_proto_generates() {
             .to_owned()
     };
     let begin = line("executions begin-step");
-    let shapes = r#"\"oneOf\":[{\"required\":[\"run\"]},{\"required\":[\"completed\"]},{\"required\":[\"ended\"]}]"#;
+    let shapes = r#"\"oneOf\":[{\"required\":[\"run\"]},{\"required\":[\"completed\"]},{\"required\":[\"ended\"]},{\"required\":[\"failed\"]}]"#;
     assert!(begin.contains(shapes), "{begin}");
     assert!(
         begin.contains(
@@ -483,7 +483,8 @@ fn the_whole_proto_generates() {
     );
     let complete = line("executions complete-step");
     assert!(
-        complete.contains(r#"\"oneOf\":[{\"required\":[\"completed\"]}]"#),
+        complete
+            .contains(r#"\"oneOf\":[{\"required\":[\"completed\"]},{\"required\":[\"failed\"]}]"#),
         "{complete}"
     );
     // A page's limit is at least 1, as the wire mapping reads it.

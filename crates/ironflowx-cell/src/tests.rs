@@ -2808,7 +2808,20 @@ fn the_fold_refuses_a_second_outcome_for_a_step() {
         else {
             panic!("an unknown outcome: {failed:?}");
         };
-        ledger.get_run(&run.to_string()).await.unwrap();
+        // The step's failure is also the run's last error, naming the step; none is open.
+        let read = ledger.get_run(&run.to_string()).await.unwrap();
+        let error = read.error.expect("the run's error");
+        assert_eq!(
+            (error.code.as_str(), error.step, read.step),
+            (
+                "ironflowx.unknown_outcome",
+                Some(StepRef {
+                    position: 2,
+                    name: "s2".into()
+                }),
+                None
+            )
+        );
         run
     });
     let mut conn = ledger.store.lock().unwrap();
