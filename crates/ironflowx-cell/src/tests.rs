@@ -4926,7 +4926,8 @@ async fn the_largest_stored_sequence_is_listed() {
 
 /// D102 at the writer: a start whose record is appended but not yet folded holds back a repeat of
 /// its key, which the writer decides only after the fold, so the repeat answers the first run and
-/// appends nothing, never a second run (Astra, post-round-2 check: a contention the test controls).
+/// appends nothing, never a second run. The fold is released only once the repeat waits in the
+/// writer's queue, so a repeat that comes late cannot pass it (Astra, post-round-2 checks).
 #[tokio::test]
 async fn a_repeated_key_waits_for_the_first_starts_fold() {
     use ironflowx_execution::Outcome as Answer;
@@ -4934,6 +4935,8 @@ async fn a_repeated_key_waits_for_the_first_starts_fold() {
     let env = new_env_ref();
     let ledger = open(dir.path(), env).await;
     execute(&ledger, put("charge", "v1", &[])).await.unwrap();
+    // A read waits for the put's fold, so the hold below is the first start's.
+    ledger.get_function("charge").await.unwrap();
     ledger.hold_fold();
     let keyed = start_with("charge", None, Some("k-1"));
     let Answer::RunStarted {
@@ -4950,12 +4953,18 @@ async fn a_repeated_key_waits_for_the_first_starts_fold() {
     {
         let again = execute(&ledger, keyed);
         tokio::pin!(again);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), &mut again)
-                .await
-                .is_err(),
-            "the repeat waits for the first start's fold"
-        );
+        // The repeat is sent, and waits in the queue behind the held fold.
+        for waited in 0.. {
+            if ledger.queued() == 1 {
+                break;
+            }
+            assert!(waited < 2_000, "the repeat reaches the queue within 10 s");
+            tokio::select! {
+                biased;
+                early = &mut again => panic!("the repeat answered before the fold: {early:?}"),
+                () = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+        }
         ledger.release_fold();
         assert_eq!(again.await.unwrap(), first);
     }
