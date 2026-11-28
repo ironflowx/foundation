@@ -86,7 +86,7 @@ impl ExecutionView for Store {
     ) -> Result<Option<Run>, String> {
         let protected = |r: &Run| {
             let length = i64::from(r.lease_seconds) * 1_000;
-            Timestamp::from_millis(opened.as_millis() + length)
+            Timestamp::from_millis(opened.as_millis().saturating_add(length))
         };
         let due_at = |r: &Run| match r.status {
             Status::Queued => r.due_at,

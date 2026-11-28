@@ -339,8 +339,9 @@ fn PageBudget::take(&mut self, bytes: usize) -> bool;   // only list_events make
 // Error<E> Refused(Refusal) | Store(E)   // E: the view's own read error
 
 // ironflowx-execution: pure. Draws { run_ids } yields one run ID per run created, minted by the writer.
-fn decide<V: ExecutionView>(view: &V, cmd: &Command, by: &Emitter, now: SequencedTime, draws: Draws)
-    -> Result<Decision, Error<V::Error>>;   // Error and Refusal are event rules', re-exported
+fn decide<V: ExecutionView>(view: &V, cmd: &Command, by: &Emitter, now: SequencedTime,
+          opened: SequencedTime, draws: Draws)
+    -> Result<Decision, Error<V::Error>>;   // Error and Refusal are event rules', re-exported; opened: the open's time (Opening)
 // Command PutFunction(Definition) | StartRun { function } | Claim { functions, lease_seconds, wait_seconds }
 //       | BeginStep { lease, position, name, once, input } | CompleteStep { lease, position, output }
 //       | Complete { lease, steps, output } | Heartbeat { leases } | Release { lease }   // a lease and a name@code pair stay text
@@ -365,7 +366,7 @@ fn decode(bytes: &mut &[u8]) -> Option<Stored>;   // a decoded RunCompleted join
 // ExecutionView: function, triggered_by(event, other_than), function_count, functions_after(after, limit), run,
 // step (one the run counts: none is the store's failure), triggered(event) -> (name, code) in name order,
 // run_event(id) (the event a run names: none is the store's failure), last_run_sequence,
-// claimable(pairs, now, skip)
+// claimable(pairs, now, opened, skip)   // MAX_LEASE_SECONDS: 900
 // ExecutionTables: put_function, create_run, claim, renew, lose_lease, release, begin_step, complete_step,
 // complete_run, fail_run
 ```

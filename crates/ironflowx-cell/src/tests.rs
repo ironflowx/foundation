@@ -1414,18 +1414,26 @@ async fn abandoned_waiters_do_not_fill_an_unbounded_writer_queue() {
 
 #[tokio::test]
 async fn a_writer_panic_before_append_refuses_queued_work() {
-    struct Panics(std::sync::mpsc::Receiver<()>);
+    /// Its first reading, the open's (RUN-18), is `T`; the next waits for the test, then panics.
+    struct Panics(std::sync::mpsc::Receiver<()>, std::sync::atomic::AtomicBool);
     impl ironflowx_core::Clock for Panics {
         fn now(&self) -> Timestamp {
+            if !self.1.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return Timestamp::from_millis(T);
+            }
             self.0.recv().unwrap();
             panic!("clock failed");
         }
     }
     let dir = tempfile::tempdir().unwrap();
     let (release, wait) = std::sync::mpsc::channel();
-    let ledger = Ledger::open(dir.path(), new_env_ref(), Panics(wait))
-        .await
-        .unwrap();
+    let ledger = Ledger::open(
+        dir.path(),
+        new_env_ref(),
+        Panics(wait, std::sync::atomic::AtomicBool::new(false)),
+    )
+    .await
+    .unwrap();
     let first = emit(&ledger, named("first"));
     let second = emit(&ledger, named("queued"));
     tokio::pin!(first, second);
@@ -1707,6 +1715,8 @@ async fn each_failure_is_signalled_with_no_call_in_flight() {
                 .unwrap();
         }
         let (step, steps) = std::sync::mpsc::channel();
+        // The open reads the clock once, for its open time (RUN-18).
+        step.send(false).unwrap();
         let ledger = Ledger::open(dir.path(), env, Stepped(steps)).await.unwrap();
         let mut faulted = std::pin::pin!(ledger.faulted());
         assert!(!ready(faulted.as_mut()), "{name}: open");
@@ -3886,16 +3896,24 @@ fn last_record_kinds(dir: &Path) -> (Vec<u8>, uuid::Uuid) {
     (kinds, *id)
 }
 
-/// What a restart must read the same: every event, and each run.
-async fn snapshot(
-    ledger: &Ledger,
-    runs: &[String],
-) -> (Vec<String>, Vec<ironflowx_execution::Run>) {
-    let mut read = Vec::new();
-    for run in runs {
-        read.push(ledger.get_run(run).await.unwrap());
+/// What a restart must read the same: every event, whole, and every run the store holds, by
+/// `get_run`, in creation order.
+async fn snapshot(ledger: &Ledger) -> (Vec<Event>, Vec<ironflowx_execution::Run>) {
+    let ids: Vec<String> = {
+        let conn = ledger.store.lock().unwrap();
+        let mut ids = conn
+            .prepare("SELECT id FROM runs ORDER BY sequence")
+            .unwrap();
+        ids.query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    let mut runs = Vec::new();
+    for id in &ids {
+        runs.push(ledger.get_run(id).await.unwrap());
     }
-    (names(ledger).await, read)
+    (all(ledger).await.unwrap(), runs)
 }
 
 /// LED-8, LED-12 extended (D117): after a record that holds each entry kind, a restart keeps the
@@ -3998,7 +4016,7 @@ async fn a_restart_after_a_record_of_each_entry_kind_keeps_or_rebuilds_its_read_
                 Some(entries.iter().map(entry_kind).collect::<Vec<_>>())
             }
         };
-        let before = snapshot(&ledger, &runs).await;
+        let before = snapshot(&ledger).await;
         ledger.close().await;
         let (kinds, id) = last_record_kinds(dir.path());
         if let Some(decided) = decided {
@@ -4036,7 +4054,7 @@ async fn a_restart_after_a_record_of_each_entry_kind_keeps_or_rebuilds_its_read_
             };
             assert_eq!(last, Some(id.to_string()), "step {i}, {open_}");
             assert_eq!(kept, u64::from(open_ == "keeps"), "step {i}, {open_}");
-            reads.push(snapshot(&opened, &runs).await);
+            reads.push(snapshot(&opened).await);
             opened.close().await;
         }
         assert_eq!(reads, [before.clone(), before], "step {i}");
@@ -4087,5 +4105,67 @@ async fn after_an_open_leases_due_alike_are_taken_in_creation_order() {
     assert_eq!(taken.run, first, "the first created");
     let taken = claimed_lease(&ledger, 10).await.expect("the other");
     assert_eq!(taken.run, second);
+    ledger.close().await;
+}
+
+/// RUN-18 at the end of time: an open a millisecond before the last timestamp protects a lease
+/// until the last one, the sum saturating as a deadline does; the waiting read and the claim
+/// agree, and neither fails.
+#[tokio::test]
+async fn an_open_at_the_last_timestamps_protects_a_lease_until_the_last() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = new_env_ref();
+    let clock = clock();
+    let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    execute(&ledger, put("charge", "v1", &[])).await.unwrap();
+    let run = started(&ledger, "charge").await;
+    claimed_lease(&ledger, 10).await.expect("a due run");
+    ledger.close().await;
+    clock.step(i64::MAX - 1 - T);
+    let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    let waiting = ledger.claimable(&claim_for(10), &clock).await.unwrap();
+    assert_eq!(waiting, Some(Duration::from_millis(1)));
+    assert_eq!(claimed_lease(&ledger, 10).await, None);
+    clock.step(1);
+    let waiting = ledger.claimable(&claim_for(10), &clock).await.unwrap();
+    assert_eq!(waiting, Some(Duration::ZERO));
+    let taken = claimed_lease(&ledger, 10)
+        .await
+        .expect("the last timestamp is reached");
+    assert_eq!(taken.run, run);
+    ledger.close().await;
+}
+
+/// RUN-18 with D7: an open behind its last record, the clock set back, takes the last record's
+/// time as its own, so a lease taken before that record is protected until that time plus its
+/// length, by the clock.
+#[tokio::test]
+async fn an_open_behind_its_last_record_protects_from_that_records_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = new_env_ref();
+    let clock = clock();
+    let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    execute(&ledger, put("charge", "v1", &[])).await.unwrap();
+    let run = started(&ledger, "charge").await;
+    claimed_lease(&ledger, 10).await.expect("a due run");
+    clock.step(HOUR);
+    emit(&ledger, named("later")).await.unwrap();
+    ledger.close().await;
+    clock.step(-HOUR);
+    let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    assert_eq!(
+        claimed_lease(&ledger, 10).await,
+        None,
+        "the lease's deadline passed long ago"
+    );
+    let waiting = ledger.claimable(&claim_for(10), &clock).await.unwrap();
+    assert_eq!(waiting, Some(Duration::from_millis(3_610_000)));
+    clock.step(HOUR + 9_999);
+    assert_eq!(claimed_lease(&ledger, 10).await, None);
+    clock.step(1);
+    let taken = claimed_lease(&ledger, 10)
+        .await
+        .expect("the protection ended");
+    assert_eq!(taken.run, run);
     ledger.close().await;
 }

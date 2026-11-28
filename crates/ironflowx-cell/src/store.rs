@@ -530,6 +530,16 @@ impl ExecutionTables for Tables<'_> {
 /// the claim can go; a running one at the later of its deadline and the open's time plus its
 /// lease's length (Opening), read by its index up to its deadline, so only lapsed leases are
 /// sorted. `due` follows the columns `row_run` reads.
+/// When a running run may be taken by a ledger opened at the parameter `opened`: the later of its
+/// deadline and the open's time plus its lease's length, that sum saturating as a deadline does,
+/// so SQLite never makes it a REAL.
+fn may_take(opened: &str) -> String {
+    format!(
+        "MAX(lease_until, MIN({opened}, 9223372036854775807 - lease_seconds * 1000) \
+         + lease_seconds * 1000)"
+    )
+}
+
 pub(crate) fn claim_sql(pairs: usize) -> String {
     let branch = |name: usize, status: &str, reached: &str, due: &str| {
         let code = name + 1;
@@ -540,14 +550,14 @@ pub(crate) fn claim_sql(pairs: usize) -> String {
         )
     };
     // The deadline bounds the index read; the later of the two decides.
-    let lapsed = "lease_until <= ?1 AND MAX(lease_until, ?4 + lease_seconds * 1000) <= ?1";
-    let protected = "MAX(lease_until, ?4 + lease_seconds * 1000)";
+    let protected = may_take("?4");
+    let lapsed = format!("lease_until <= ?1 AND {protected} <= ?1");
     let branches: Vec<_> = (0..pairs)
         .flat_map(|i| {
             let name = 2 * i + 5;
             [
                 branch(name, "queued", "due_at <= ?1", "due_at"),
-                branch(name, "running", lapsed, protected),
+                branch(name, "running", &lapsed, &protected),
             ]
         })
         .collect();
@@ -803,8 +813,9 @@ impl ReadStore<'_> {
                 "SELECT MIN(due_at) AS d {of} AND status = 'queued' \
                  UNION ALL SELECT MIN(lease_until) {of} AND status = 'running' \
                  AND lease_until >= ?2 \
-                 UNION ALL SELECT MIN(MAX(lease_until, ?1 + lease_seconds * 1000)) {of} \
-                 AND status = 'running' AND lease_until < ?2"
+                 UNION ALL SELECT MIN({}) {of} \
+                 AND status = 'running' AND lease_until < ?2",
+                may_take("?1")
             )
         };
         let pairs_sql: Vec<_> = (0..pairs.len()).map(pair).collect();

@@ -1529,10 +1529,7 @@ async fn gets_that_run(w: &mut Runs) {
     assert_eq!(Some(claim.lease.run.to_string()), w.run_id);
     let run = w.run().await;
     let ahead = Timestamp::from_millis(w.clock.now().as_millis() + HOUR);
-    assert!(
-        run.created_at >= ahead,
-        "stamped by the event clock: {run:?}"
-    );
+    assert_eq!(run.created_at, ahead, "stamped by the event clock");
 }
 
 #[given(
