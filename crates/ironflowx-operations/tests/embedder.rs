@@ -13,9 +13,9 @@ use ironflowx_proto::{
     BeginStepRequest, BeginStepResponse, Call, ClaimRunRequest, CompleteRunRequest,
     CompleteStepRequest, CompleteStepResponse, CreateKeyRequest, EmitBatchRequest, EmitRequest,
     GetEventRequest, GetFunctionRequest, GetRunRequest, HeartbeatRequest, ListEnvironmentsRequest,
-    ListEventsRequest, ListFunctionsRequest, ListKeysRequest, OpError, Operation, Operations,
-    PutFunctionRequest, ReleaseRunRequest, RevokeKeyRequest, RunStatus, StartRunRequest,
-    WhoamiRequest,
+    ListEventsRequest, ListFunctionsRequest, ListKeysRequest, ListRunsRequest, OpError, Operation,
+    Operations, PutFunctionRequest, ReleaseRunRequest, RevokeKeyRequest, RunStatus,
+    StartRunRequest, WhoamiRequest,
 };
 
 /// The test of each operation, by its function, so a new operation fails to compile here until
@@ -36,6 +36,7 @@ fn tested(op: Operation) -> fn() {
         Operation::ListFunctions => list_functions_lists_every_function,
         Operation::StartRun => a_run_started_is_created_by_the_embedder,
         Operation::GetRun => get_run_reads_any_run,
+        Operation::ListRuns => list_runs_lists_every_run,
         Operation::ClaimRun => a_claim_is_held_by_the_embedder,
         Operation::BeginStep | Operation::CompleteStep => the_embedder_steps_its_own_claim,
         Operation::CompleteRun => a_run_the_embedder_completes_is_its_event,
@@ -297,6 +298,7 @@ fn charge() -> PutFunctionRequest {
 fn start() -> StartRunRequest {
     StartRunRequest {
         function: "charge".into(),
+        ..StartRunRequest::default()
     }
 }
 
@@ -374,6 +376,29 @@ async fn get_run_reads_any_run() {
     let run_id = engine.start_run(&admin, start()).await.unwrap().run_id;
     let run = run_of(&engine, &app_call, run_id.to_string()).await;
     assert_eq!((run.run_id, run.status), (run_id, RunStatus::Queued));
+}
+
+#[tokio::test]
+async fn list_runs_lists_every_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, admin, app_call) = open(dir.path()).await;
+    engine.put_function(&admin, charge()).await.unwrap();
+    let by_key = engine.start_run(&admin, start()).await.unwrap().run_id;
+    let by_app = engine.start_run(&app_call, start()).await.unwrap().run_id;
+    let page = engine
+        .list_runs(&app_call, ListRunsRequest::default())
+        .await
+        .unwrap();
+    let listed: Vec<_> = page
+        .runs
+        .iter()
+        .map(|r| (r.run_id, &r.created_by))
+        .collect();
+    let key = format!("key:{}", key_id(&engine, &admin).await)
+        .parse()
+        .unwrap();
+    assert_eq!(listed, [(by_app, &app()), (by_key, &key)]);
+    assert_eq!(page.next, None);
 }
 
 /// The fence compares attributions: the embedder holds its claim, and a key cannot use its lease.

@@ -125,7 +125,7 @@ async fn an_operation_is_served_at_its_rpc() {
         r#"PutFunctionRequest { name: "", code: "", triggers: [], max_attempts: None, first_delay_seconds: None, max_delay_seconds: None }"#.to_owned(),
         r#"GetFunctionRequest { name: "" }"#.to_owned(),
         "ListFunctionsRequest { limit: None, cursor: None }".to_owned(),
-        r#"StartRunRequest { function: "", input: None, idempotency_key: None }"#.to_owned(),
+        r#"StartRunRequest { function: "", input: None, idempotency_key: None, ..StartRunRequest::default() }"#.to_owned(),
         r#"GetRunRequest { run_id: "" }"#.to_owned(),
         "ListRunsRequest { function: None, status: None, event_id: None, limit: None, cursor: None }"
             .to_owned(),

@@ -199,6 +199,7 @@ async fn an_unknown_execution_calls_hint_says_what_a_retry_does() {
         engine.put_function(&cx, put()).await.unwrap();
         let start = || StartRunRequest {
             function: "charge".into(),
+            ..StartRunRequest::default()
         };
         engine.start_run(&cx, start()).await.unwrap();
         let claim = || ClaimRunRequest {

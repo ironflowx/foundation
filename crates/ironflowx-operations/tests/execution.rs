@@ -63,6 +63,7 @@ impl Fixture {
     async fn start(&self) -> String {
         let req = StartRunRequest {
             function: "charge".into(),
+            ..StartRunRequest::default()
         };
         let started = self.engine.start_run(&self.admin, req).await.unwrap();
         started.run_id.to_string()
@@ -437,6 +438,7 @@ async fn a_started_run_reads_back_queued() {
     let f = fixture().await;
     let req = StartRunRequest {
         function: "charge".into(),
+        ..StartRunRequest::default()
     };
     let started = f.engine.start_run(&f.admin, req).await.unwrap();
     assert!(!started.duplicate);
@@ -453,6 +455,7 @@ async fn a_started_run_reads_back_queued() {
     assert_eq!((run.execution, run.steps, run.lease_until), (0, 0, None));
     let req = StartRunRequest {
         function: "refund".into(),
+        ..StartRunRequest::default()
     };
     let err = f.engine.start_run(&f.admin, req).await.unwrap_err();
     assert_eq!(

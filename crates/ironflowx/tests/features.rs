@@ -47,5 +47,7 @@ fn facade_cell_names_the_ledgers_event_types() {
     let _ = Submission::Events(EventSubmission::Emit(Emit::default()));
     let _ = Submission::Execution(Command::StartRun {
         function: "charge".into(),
+        input: None,
+        idempotency_key: None,
     });
 }

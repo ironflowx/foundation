@@ -210,6 +210,7 @@ impl Runs {
         let builder = self.builder().await;
         let req = StartRunRequest {
             function: "charge".into(),
+            ..StartRunRequest::default()
         };
         let started = self.ops().start_run(&builder, req).await.unwrap();
         assert!(!started.duplicate);
@@ -696,6 +697,7 @@ async fn key_calls(w: &mut Runs, operation: String) {
         "start a run" => {
             let req = StartRunRequest {
                 function: "charge".into(),
+                ..StartRunRequest::default()
             };
             ops.start_run(&cx, req).await.map(drop)
         }
@@ -979,6 +981,7 @@ async fn v2_and_another(w: &mut Runs) {
     let builder = w.builder().await;
     let req = StartRunRequest {
         function: "charge".into(),
+        ..StartRunRequest::default()
     };
     let started = w.ops().start_run(&builder, req).await.unwrap();
     w.other_run = Some(started.run_id.to_string());
@@ -1153,6 +1156,7 @@ async fn builder_starts(w: &mut Runs) {
         }
         let req = StartRunRequest {
             function: "charge".into(),
+            ..StartRunRequest::default()
         };
         let (claim, started) = tokio::join!(claim, ops.start_run(&builder, req));
         (claim, started.unwrap().run_id.to_string())
