@@ -631,6 +631,32 @@ const RUN_COLUMNS: &str = "id, sequence, function, code, status, input, event_id
     created_by, due_at, execution, lease_until, lease_seconds, claimed_by, lost_leases, steps, step, \
     output, error_code, error_message, ended_at FROM runs";
 
+/// A list's query: the runs that match each filter that is set, below `:before` if it is,
+/// newest first, `:limit` of them. One filter reads through its index, the first set of event ID,
+/// function and status, the most selective first; a unary `+` keeps SQLite from reading another's
+/// instead, which on a status shared by most runs reads nearly all of them. No filter: the
+/// sequence's own index.
+pub(crate) fn runs_sql(function: bool, status: bool, event: bool, before: bool) -> String {
+    let mut sql = format!("SELECT {SUMMARY_COLUMNS} WHERE 1");
+    let mut indexed = false;
+    for (set, column) in [
+        (event, "event_id"),
+        (function, "function"),
+        (status, "status"),
+    ] {
+        if set {
+            let plus = if indexed { "+" } else { "" };
+            sql.push_str(&format!(" AND {plus}{column} = :{column}"));
+            indexed = true;
+        }
+    }
+    if before {
+        sql.push_str(" AND sequence < :before");
+    }
+    sql.push_str(" ORDER BY sequence DESC LIMIT :limit");
+    sql
+}
+
 /// A run's columns as a list reads them: no input or output, and of its origin only the event's
 /// ID and whether it has an input, so a row with both or neither still does not read.
 const SUMMARY_COLUMNS: &str = "id, sequence, function, code, status, input IS NOT NULL, event_id, \
@@ -823,13 +849,14 @@ impl ExecutionView for ReadStore<'_> {
         store_err(self.0.query_row(&sql, [id.to_string()], row_run).optional())
     }
 
-    fn started(&self, key: &str) -> Result<Option<Run>, StoreError> {
-        // A key whose run is missing reads a row of NULLs, which does not read as a run.
-        let sql = format!(
-            "SELECT {RUN_FIELDS} FROM start_keys k LEFT JOIN runs r ON r.id = k.run_id \
-             WHERE k.key = ?1"
-        );
-        store_err(self.0.query_row(&sql, [key], row_run).optional())
+    fn started(&self, key: &str) -> Result<Option<(RunId, String)>, StoreError> {
+        // A key whose run is missing reads a NULL ID, which does not read as a run's.
+        let sql = "SELECT r.id, r.function FROM start_keys k LEFT JOIN runs r ON r.id = k.run_id \
+                   WHERE k.key = ?1";
+        let started = self.0.query_row(sql, [key], |r| {
+            Ok((r.get::<_, Text<RunId>>(0)?.0, r.get(1)?))
+        });
+        store_err(started.optional())
     }
 
     fn runs_before(
@@ -840,29 +867,27 @@ impl ExecutionView for ReadStore<'_> {
         before: Option<u64>,
         limit: u32,
     ) -> Result<Vec<RunSummary>, StoreError> {
-        // A cursor past every sequence lists from the newest.
-        let before = before.map_or(i64::MAX, |b| i64::try_from(b).unwrap_or(i64::MAX));
+        // A cursor past every sequence SQLite stores lists from the newest, as none does.
+        let before = before.and_then(|b| i64::try_from(b).ok());
         let event = event.map(|id| id.to_string());
         let status = status.map(Status::as_str);
-        let mut sql = format!("SELECT {SUMMARY_COLUMNS} WHERE sequence < ?1");
-        let mut values: Vec<&dyn ToSql> = vec![&before, &limit];
-        // Only the filters that are set, so each reads through its own index.
-        let filters = [
-            ("function", function.as_ref().map(|f| f as &dyn ToSql)),
-            ("status", status.as_ref().map(|s| s as &dyn ToSql)),
-            ("event_id", event.as_ref().map(|e| e as &dyn ToSql)),
+        let sql = runs_sql(
+            function.is_some(),
+            status.is_some(),
+            event.is_some(),
+            before.is_some(),
+        );
+        let mut values: Vec<(&str, &dyn ToSql)> = vec![(":limit", &limit)];
+        let set = [
+            (":before", before.as_ref().map(|b| b as &dyn ToSql)),
+            (":function", function.as_ref().map(|f| f as &dyn ToSql)),
+            (":status", status.as_ref().map(|s| s as &dyn ToSql)),
+            (":event_id", event.as_ref().map(|e| e as &dyn ToSql)),
         ];
-        for (column, value) in filters {
-            if let Some(value) = value {
-                values.push(value);
-                sql.push_str(&format!(" AND {column} = ?{}", values.len()));
-            }
-        }
-        sql.push_str(" ORDER BY sequence DESC LIMIT ?2");
+        values.extend(set.into_iter().filter_map(|(name, v)| v.map(|v| (name, v))));
         store_err((|| {
             let mut rows = self.0.prepare(&sql)?;
-            rows.query_map(params_from_iter(values), row_summary)?
-                .collect()
+            rows.query_map(values.as_slice(), row_summary)?.collect()
         })())
     }
 

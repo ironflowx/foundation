@@ -500,6 +500,9 @@ fn the_whole_proto_generates() {
     let runs = line("runs list");
     let statuses = r#"\"enum\":[\"queued\",\"running\",\"completed\",\"failed\"]"#;
     assert_eq!(runs.matches(statuses).count(), 2, "{runs}");
+    // A listed run's ID is a run ID, as `GetRun`'s is.
+    let run_id = r#"\"run_id\":{\"pattern\":\"^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$\",\"type\":\"string\"}"#;
+    assert!(runs.contains(run_id), "{runs}");
     let filter = r#"\"cursor\":{\"type\":\"string\"},\"event_id\":{\"type\":\"string\"}"#;
     assert!(runs.contains(filter), "{runs}");
     // A start's input is JSON text, and its key a string.

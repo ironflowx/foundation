@@ -370,11 +370,23 @@ pub fn check_emit(emit: &Emit) -> Result<(), Refusal> {
     {
         return Err(Refusal::invalid("event version is outside 1 to 2147483647"));
     }
-    if let Some(key) = &emit.idempotency_key
-        && (key.is_empty() || key.len() > MAX_IDEMPOTENCY_KEY_BYTES || key.contains('\0'))
-    {
+    if let Some(key) = &emit.idempotency_key {
+        check_key("idempotency key", key)?;
+    }
+    Ok(())
+}
+
+/// An idempotency key's rules, an event's or, as execution rules check one, a start's: 1 to
+/// [`MAX_IDEMPOTENCY_KEY_BYTES`] bytes with no NUL. `what` names the key in the refusal, which names
+/// the limit too.
+///
+/// # Errors
+///
+/// `Invalid` for a key outside the rules.
+pub fn check_key(what: &str, key: &str) -> Result<(), Refusal> {
+    if key.is_empty() || key.len() > MAX_IDEMPOTENCY_KEY_BYTES || key.contains('\0') {
         return Err(Refusal::invalid(format!(
-            "idempotency key must be 1 to {MAX_IDEMPOTENCY_KEY_BYTES} bytes with no NUL"
+            "{what} must be 1 to {MAX_IDEMPOTENCY_KEY_BYTES} bytes with no NUL"
         )));
     }
     Ok(())

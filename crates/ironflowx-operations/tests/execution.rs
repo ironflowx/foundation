@@ -670,6 +670,26 @@ async fn a_start_takes_an_input_and_a_key() {
         (err.kind, err.message.as_str()),
         (ErrorKind::Invalid, "run input exceeds 524288 bytes")
     );
+    // A key past its limit is refused, one at it taken, and a refusal leaves the ledger serving.
+    let key = "k".repeat(257);
+    let err = f
+        .engine
+        .start_run(&f.admin, start("charge", b"null", Some(&key)))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (err.kind, err.message.as_str()),
+        (
+            ErrorKind::Invalid,
+            "a start's idempotency key must be 1 to 256 bytes with no NUL"
+        )
+    );
+    let taken = f
+        .engine
+        .start_run(&f.admin, start("charge", b"null", Some(&key[1..])))
+        .await
+        .unwrap();
+    assert!(!taken.duplicate);
     f.engine.close().await;
 }
 

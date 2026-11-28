@@ -80,13 +80,13 @@ impl ExecutionView for Store {
         Ok(self.runs.get(&id.to_string()).cloned())
     }
 
-    fn started(&self, key: &str) -> Result<Option<Run>, String> {
+    fn started(&self, key: &str) -> Result<Option<(RunId, String)>, String> {
         let Some(run) = self.start_keys.get(key) else {
             return Ok(None);
         };
-        let run = self.runs.get(&run.to_string()).cloned();
-        run.map(Some)
-            .ok_or_else(|| format!("the run of start key {key:?} is lost"))
+        let run = self.runs.get(&run.to_string());
+        let run = run.ok_or_else(|| format!("the run of start key {key:?} is lost"))?;
+        Ok(Some((run.id, run.function.clone())))
     }
 
     fn runs_before(
@@ -1507,7 +1507,7 @@ impl ExecutionView for Failing<'_> {
         self.store.run(id)
     }
 
-    fn started(&self, key: &str) -> Result<Option<Run>, String> {
+    fn started(&self, key: &str) -> Result<Option<(RunId, String)>, String> {
         self.fail("started", self.store.started(key))
     }
 
@@ -2444,7 +2444,7 @@ fn the_edges_of_a_run_input_and_a_start_key() {
         s.outcome(cmd.clone(), &key(1))
             .unwrap_or_else(|r| panic!("{cmd:?}: {r:?}"));
     }
-    let key_rule = "a start's idempotency key is 1 to 256 bytes with no NUL";
+    let key_rule = "a start's idempotency key must be 1 to 256 bytes with no NUL";
     let refused = [
         (
             start_with("charge", Some(&json(MAX_DATA_BYTES + 1)), None),
@@ -2472,7 +2472,17 @@ fn the_edges_of_a_run_input_and_a_start_key() {
     for (cmd, message) in refused {
         let r = s.outcome(cmd.clone(), &key(1)).unwrap_err();
         assert_eq!(r.kind(), ErrorKind::Invalid, "{cmd:?}");
-        assert!(r.message().starts_with(message), "{cmd:?}: {}", r.message());
+        // A JSON refusal goes on with what the value breaks; every other message is exact.
+        if message.ends_with(": ") {
+            assert!(
+                r.message().len() > message.len(),
+                "{cmd:?}: {}",
+                r.message()
+            );
+            assert!(r.message().starts_with(message), "{cmd:?}: {}", r.message());
+        } else {
+            assert_eq!(r.message(), message, "{cmd:?}");
+        }
         assert!(!r.message().contains("event"), "{}", r.message());
     }
 }

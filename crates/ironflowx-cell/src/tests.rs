@@ -4581,3 +4581,110 @@ fn the_waiting_claims_query_scans_no_table() {
     drop(conn);
     drop(ledger);
 }
+
+/// A list reads through the index of its most selective filter set (event ID, then function, then
+/// status), and the sequence's own index with none, each newest first with no sort of its own:
+/// with a status beside another filter, SQLite would otherwise read through `runs_by_status`, all
+/// of a status most runs share (Fable, review round 1).
+#[test]
+fn a_list_of_runs_reads_through_its_most_selective_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Ledger::open_blocking(dir.path(), new_env_ref(), clock()).unwrap();
+    let conn = ledger.store.lock().unwrap();
+    for bits in 0..16u8 {
+        let (function, status, event, before) =
+            (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0);
+        let sql = crate::store::runs_sql(function, status, event, before);
+        let mut plan = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let values: Vec<rusqlite::types::Value> =
+            (0..plan.parameter_count()).map(|_| 1i64.into()).collect();
+        let steps: Vec<String> = plan
+            .query_map(rusqlite::params_from_iter(values), |r| r.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let (index, column) = match (event, function, status) {
+            (true, ..) => ("runs_by_event", Some("event_id")),
+            (false, true, _) => ("runs_by_function", Some("function")),
+            (false, false, true) => ("runs_by_status", Some("status")),
+            (false, false, false) => ("sqlite_autoindex_runs_2", None),
+        };
+        let mut terms: Vec<String> = column.map(|c| format!("{c}=?")).into_iter().collect();
+        if before {
+            terms.push("sequence<?".into());
+        }
+        let read = if terms.is_empty() {
+            format!("SCAN runs USING INDEX {index}")
+        } else {
+            format!("SEARCH runs USING INDEX {index} ({})", terms.join(" AND "))
+        };
+        assert_eq!(steps, [read], "{sql}");
+    }
+    drop(conn);
+    drop(ledger);
+}
+
+/// A failed run is listed with its error's code, and nothing of its message, before and after a
+/// rebuilt read store (Astra, review round 1).
+#[tokio::test]
+async fn a_failed_run_is_listed_with_its_error_code_across_a_rebuild() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = new_env_ref();
+    let clock = clock();
+    let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    execute(&ledger, put("charge", "v1", &[])).await.unwrap();
+    let run = started(&ledger, "charge").await;
+    claimed_lease(&ledger, 10).await.expect("a due run");
+    // Ten lost leases in a row: the tenth claim fails the run, and takes nothing.
+    for lost in 1..=10 {
+        clock.step(10_000);
+        let taken = claimed_lease(&ledger, 10).await;
+        assert_eq!(taken.is_some(), lost < 10, "claim {lost}");
+    }
+    let failed = run_filter(None, Some(crate::Status::Failed), None);
+    let listed = ledger.list_runs(failed.clone(), None, None).await.unwrap();
+    let shown: Vec<_> = listed
+        .runs
+        .iter()
+        .map(|r| (r.id, r.status, r.error_code.as_deref()))
+        .collect();
+    let expected = [(run, crate::Status::Failed, Some("ironflowx.executor_lost"))];
+    assert_eq!(shown, expected);
+    ledger.close().await;
+    std::fs::remove_file(dir.path().join("read.db")).unwrap();
+    let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    let rebuilt = ledger.list_runs(failed, None, None).await.unwrap();
+    assert_eq!(rebuilt, listed, "rebuilt alike");
+    ledger.close().await;
+}
+
+/// The largest sequence SQLite stores is listed on a first page, and below a cursor past it, and
+/// not below its own (Astra, review round 1).
+#[tokio::test]
+async fn the_largest_stored_sequence_is_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = new_env_ref();
+    let ledger = open(dir.path(), env).await;
+    execute(&ledger, put("charge", "v1", &[])).await.unwrap();
+    let first = started(&ledger, "charge").await;
+    let last = started(&ledger, "charge").await;
+    ledger.close().await;
+    let conn = rusqlite::Connection::open(dir.path().join("read.db")).unwrap();
+    let max = "UPDATE runs SET sequence = 9223372036854775807 WHERE id = ?1";
+    conn.execute(max, [last.to_string()]).unwrap();
+    drop(conn);
+    let ledger = open(dir.path(), env).await;
+    let token = env.token();
+    for (cursor, expected) in [
+        (None, vec![last, first]),
+        (Some(format!("{token}.{}", u64::MAX)), vec![last, first]),
+        (Some(format!("{token}.{}", i64::MAX)), vec![first]),
+    ] {
+        let page = ledger
+            .list_runs(crate::RunFilter::default(), None, cursor.as_deref())
+            .await
+            .unwrap();
+        assert_eq!(run_ids(&page), expected, "{cursor:?}");
+    }
+    ledger.close().await;
+}

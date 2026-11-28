@@ -22,15 +22,14 @@ use std::num::NonZeroU32;
 use std::ops::RangeInclusive;
 
 use ironflowx_core::limits::{
-    MAX_DATA_BYTES, MAX_FUNCTION_NAME_BYTES, MAX_IDEMPOTENCY_KEY_BYTES, MAX_STEP_INPUT_BYTES,
-    MAX_STEP_NAME_BYTES,
+    MAX_DATA_BYTES, MAX_FUNCTION_NAME_BYTES, MAX_STEP_INPUT_BYTES, MAX_STEP_NAME_BYTES,
 };
 use ironflowx_core::{
     Emitter, EventId, IncarnationToken, Lease, RunId, SequencedTime, Timestamp, cursor,
 };
 /// The types this crate's API names from event rules, so a caller needs no `ironflowx-events`.
 pub use ironflowx_events::{EngineEmit, Error, Event, NewEvent, Refusal};
-use ironflowx_events::{EngineEvent, check_name, check_value, engine_event};
+use ironflowx_events::{EngineEvent, check_key, check_name, check_value, engine_event};
 
 pub use codec::{decode, encode};
 
@@ -453,9 +452,9 @@ pub trait ExecutionView {
         limit: u32,
     ) -> Result<Vec<Function>, Self::Error>;
     fn run(&self, id: RunId) -> Result<Option<Run>, Self::Error>;
-    /// The run a start's idempotency key names: a store that holds the key but lacks its run has
-    /// failed.
-    fn started(&self, key: &str) -> Result<Option<Run>, Self::Error>;
+    /// The run a start's idempotency key names, and its function: a store that holds the key but
+    /// lacks its run has failed.
+    fn started(&self, key: &str) -> Result<Option<(RunId, String)>, Self::Error>;
     /// Up to `limit` runs, newest first, each with a sequence below `before`, or from the newest
     /// when `None`, that match each filter that is `Some`.
     fn runs_before(
@@ -657,12 +656,8 @@ fn start_run<V: ExecutionView>(
 ) -> Result<Decision, Error<V::Error>> {
     let input = input.unwrap_or(NULL);
     check_value("run input", input, MAX_DATA_BYTES).map_err(refused)?;
-    if let Some(key) = key
-        && (key.is_empty() || key.len() > MAX_IDEMPOTENCY_KEY_BYTES || key.contains('\0'))
-    {
-        return Err(invalid(format!(
-            "a start's idempotency key is 1 to {MAX_IDEMPOTENCY_KEY_BYTES} bytes with no NUL"
-        )));
+    if let Some(key) = key {
+        check_key("a start's idempotency key", key).map_err(refused)?;
     }
     let function = view
         .function(function)
@@ -672,14 +667,14 @@ fn start_run<V: ExecutionView>(
         Some(key) => view.started(key).map_err(Error::Store)?,
         None => None,
     };
-    if let Some(first) = started {
-        if first.function != function.definition.name {
+    if let Some((first, of)) = started {
+        if of != function.definition.name {
             let r = Refusal::conflict("the idempotency key started a run of another function")
                 .with_hint("a start key names one function: start this one with another key");
             return Err(refused(r));
         }
         let outcome = Outcome::RunStarted {
-            run: first.id,
+            run: first,
             duplicate: true,
         };
         return answer(outcome, Vec::new());
@@ -1462,7 +1457,8 @@ pub struct RunSummary {
     pub steps: u32,
     /// The open step's name, if one is open.
     pub step: Option<String>,
-    /// The last error's code, once one is recorded.
+    /// The last error's code, once one is recorded. Its step joins it once a run's error records
+    /// one (#225).
     pub error_code: Option<String>,
     pub ended_at: Option<Timestamp>,
 }

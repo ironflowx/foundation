@@ -1547,21 +1547,28 @@ impl Runs {
         self.start = answer.ok();
     }
 
-    /// Every run `req` lists, page by page, 2 at a time.
+    /// Every run `req` lists, page by page, 2 at a time: each page but the last full and with
+    /// `next`, the last without it, and at most 10 pages.
     async fn list_all(&mut self, mut req: ListRunsRequest) -> Vec<RunSummary> {
         let builder = self.builder().await;
         req.limit = std::num::NonZeroU32::new(2);
         let mut runs = Vec::new();
-        loop {
+        for _ in 0..10 {
             let page = self.ops().list_runs(&builder, req.clone()).await.unwrap();
-            assert!(page.runs.len() <= 2);
+            let len = page.runs.len();
             runs.extend(page.runs);
             match page.next {
-                Some(next) => req.cursor = Some(next),
-                None => return runs,
+                Some(next) => {
+                    assert_eq!(len, 2, "a page with next is full");
+                    req.cursor = Some(next);
+                }
+                None => {
+                    assert!(len <= 2, "a page holds at most its limit");
+                    return runs;
+                }
             }
-            assert!(runs.len() <= 20, "the pages end");
         }
+        panic!("the pages end within 10: {runs:?}");
     }
 }
 

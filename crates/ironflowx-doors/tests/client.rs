@@ -398,6 +398,18 @@ async fn a_start_s_input_and_hint() {
     };
     assert_eq!(e, refused);
     assert_eq!(operations.take(), []);
+    // A key at its limit, and one past it, reach the engine whole: the rules refuse the second
+    // there, not a cut copy of it (Astra, review round 1).
+    for len in [256, 257] {
+        let start = StartRunRequest {
+            function: "f".into(),
+            input: None,
+            idempotency_key: Some("k".repeat(len)),
+        };
+        client.start_run(&call(KEY), start.clone()).await.unwrap();
+        assert_eq!(operations.take_requests(), [format!("{start:?}")], "{len}");
+    }
+    operations.take();
     let stub = Stub::new().await;
     for (key, hint) in [
         (

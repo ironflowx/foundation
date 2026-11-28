@@ -903,6 +903,114 @@ fn a_page_of_functions_crosses_whole_or_does_not_decode() {
     }
 }
 
+fn summary(event: bool) -> ironflowx_proto::RunSummary {
+    ironflowx_proto::RunSummary {
+        run_id: ID.parse().unwrap(),
+        function: "charge".into(),
+        code: "v1".into(),
+        status: ironflowx_proto::RunStatus::Failed,
+        event_id: event.then(|| ID.parse().unwrap()),
+        created_at: Timestamp::from_millis(1_800_000_000_000),
+        created_by: format!("key:{ID}").parse().unwrap(),
+        due_at: Some(Timestamp::from_millis(1_800_000_000_001)),
+        execution: 3,
+        lease_until: Some(Timestamp::from_millis(1_800_000_000_002)),
+        steps: 2,
+        step: Some("pay".into()),
+        lost_leases: 1,
+        error_code: Some("ironflowx.executor_lost".into()),
+        ended_at: Some(Timestamp::from_millis(1_800_000_000_003)),
+    }
+}
+
+/// A page of runs crosses whole, a run with its event's ID or none, and one run that does not
+/// decode spoils the page: none is left out (Astra and Fable, review round 1).
+#[test]
+fn a_page_of_runs_crosses_whole_or_does_not_decode() {
+    let page = ironflowx_proto::RunPage {
+        runs: vec![summary(false), summary(true)],
+        next: Some("t.7".into()),
+    };
+    let sent = wire::ListRunsResponse::from(page.clone());
+    assert_eq!(ironflowx_proto::RunPage::try_from(sent), Ok(page));
+    let changes: [(&str, fn(&mut wire::RunSummary)); 9] = [
+        ("run ID", |r| r.run_id = "x".into()),
+        ("status", |r| r.status = "done".into()),
+        ("event ID", |r| r.event_id = Some("x".into())),
+        ("no creation", |r| r.created_at = None.into()),
+        ("creation", |r| {
+            r.created_at.get_or_insert_default().nanos = 1
+        }),
+        ("creator", |r| r.created_by = ID.into()),
+        ("due", |r| r.due_at.get_or_insert_default().nanos = 1),
+        ("lease", |r| r.lease_until.get_or_insert_default().nanos = 1),
+        ("end", |r| r.ended_at.get_or_insert_default().nanos = 1),
+    ];
+    for (why, change) in changes {
+        let mut bad = wire::RunSummary::from(summary(true));
+        change(&mut bad);
+        let page = wire::ListRunsResponse {
+            runs: vec![wire::RunSummary::from(summary(false)), bad],
+            ..Default::default()
+        };
+        let got = ironflowx_proto::RunPage::try_from(page);
+        assert_eq!(got, Err(Undecodable), "{why}");
+    }
+}
+
+/// A list's request crosses whole; a status that is not one of the four, or a zero limit, is
+/// refused before it is sent on.
+#[test]
+fn a_list_of_runs_request_crosses_whole() {
+    use ironflowx_proto::{ListRunsRequest, RunStatus};
+    for status in [
+        RunStatus::Queued,
+        RunStatus::Running,
+        RunStatus::Completed,
+        RunStatus::Failed,
+    ] {
+        let req = ListRunsRequest {
+            function: Some("charge".into()),
+            status: Some(status),
+            event_id: Some("not an ID".into()),
+            limit: NonZeroU32::new(7),
+            cursor: Some("c".into()),
+        };
+        let sent = wire::ListRunsRequest::try_from(req.clone()).unwrap();
+        assert_eq!(ListRunsRequest::try_from(sent), Ok(req));
+    }
+    let empty = wire::ListRunsRequest::try_from(ListRunsRequest::default()).unwrap();
+    assert_eq!(
+        ListRunsRequest::try_from(empty),
+        Ok(ListRunsRequest::default())
+    );
+    for (why, bad, message) in [
+        (
+            "a status",
+            wire::ListRunsRequest {
+                status: Some("done".into()),
+                ..Default::default()
+            },
+            "a status is queued, running, completed or failed",
+        ),
+        (
+            "a zero limit",
+            wire::ListRunsRequest {
+                limit: Some(0),
+                ..Default::default()
+            },
+            "a limit is at least 1",
+        ),
+    ] {
+        let e = ListRunsRequest::try_from(bad).unwrap_err();
+        assert_eq!(
+            (e.kind, e.message.as_str()),
+            (ErrorKind::Invalid, message),
+            "{why}"
+        );
+    }
+}
+
 /// A run's event ID, and a claim's event, cross whole; one that does not decode spoils the
 /// answer, rather than drop out of it; and a run or a claim carries its event or its input, so one
 /// with both, or with neither, does not decode.
