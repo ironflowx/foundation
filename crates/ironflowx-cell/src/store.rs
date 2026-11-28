@@ -8,7 +8,7 @@ use ironflowx_events::{Event, EventTables, EventsView, PageBudget};
 use ironflowx_execution::{
     Definition, ExecutionTables, ExecutionView, Function, Origin, Run, Status, Step,
 };
-use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
+use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, Type, ValueRef};
 use rusqlite::{Connection, OptionalExtension, Transaction, params, params_from_iter};
 use uuid::Uuid;
 
@@ -511,10 +511,17 @@ fn row_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
         function: r.get(2)?,
         code: r.get(3)?,
         status: r.get::<_, StoredStatus>(4)?.0,
-        // A run without an event has its input; a NULL there does not read.
-        origin: match r.get::<_, Option<Text<EventId>>>(6)? {
-            Some(id) => Origin::Event(id.0),
-            None => Origin::Input(r.get(5)?),
+        // Exactly one of the two: a row with both, or neither, does not read.
+        origin: match (r.get::<_, Option<Text<EventId>>>(6)?, r.get(5)?) {
+            (Some(id), None) => Origin::Event(id.0),
+            (None, Some(input)) => Origin::Input(input),
+            _ => {
+                return Err(rusqlite::Error::InvalidColumnType(
+                    5,
+                    "input".into(),
+                    Type::Null,
+                ));
+            }
         },
         created_at: r.get::<_, Millis>(7)?.0,
         created_by: r.get::<_, Text<Emitter>>(8)?.0,

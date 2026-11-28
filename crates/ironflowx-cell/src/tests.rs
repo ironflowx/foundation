@@ -2748,6 +2748,14 @@ async fn an_events_runs_commit_in_its_record() {
     let dir = tempfile::tempdir().unwrap();
     let env = new_env_ref();
     let ledger = open(dir.path(), env).await;
+    // SQLite returns rows in no promised order without ORDER BY: reversed, so only the query's own
+    // clause gives name order.
+    ledger
+        .store
+        .lock()
+        .unwrap()
+        .pragma_update(None, "reverse_unordered_selects", true)
+        .unwrap();
     // Put against name order, and with a function of another event and one of none.
     execute(&ledger, put("notify", "v1", &["order.placed"]))
         .await
@@ -2914,7 +2922,6 @@ async fn a_full_batch_triggering_twenty_functions_each_is_one_record_under_the_c
         MAX_BATCH_BYTES, MAX_BATCH_EVENTS, MAX_EVENT_NAME_BYTES, MAX_FUNCTION_NAME_BYTES,
         MAX_IDEMPOTENCY_KEY_BYTES,
     };
-    const APPEND_CAP: usize = 8 * 1024 * 1024;
     let dir = tempfile::tempdir().unwrap();
     let ledger = open(dir.path(), new_env_ref()).await;
     let event = "e".repeat(MAX_EVENT_NAME_BYTES);
@@ -2986,10 +2993,9 @@ async fn a_full_batch_triggering_twenty_functions_each_is_one_record_under_the_c
         (entries.record.events.len(), entries.execution.len()),
         (100, 2_000)
     );
-    // Every field here has a fixed length, so the record's is exact: architecture.md quotes it.
-    let length = last.payload.len();
-    assert_eq!(length, 4_958_720);
-    assert!(length < APPEND_CAP);
+    // Every field here has a fixed length, so the record's is exact: architecture.md quotes it. The
+    // append took it, so it is under the cap.
+    assert_eq!(last.payload.len(), 4_958_720);
 }
 
 /// The event a run names, lost from the read store, fails a claim of the run and the ledger, as any
@@ -3024,17 +3030,28 @@ async fn a_lost_event_of_a_run_fails_its_claim() {
 /// and so has the ledger, rather than answer an empty input.
 #[tokio::test]
 async fn a_run_row_with_neither_input_nor_event_fails_the_ledger() {
+    row_of_a_started_run_fails_the_ledger("UPDATE runs SET input = NULL").await;
+}
+
+/// A started run's row that names an event too reads as neither: the read store has failed, and
+/// so has the ledger, rather than claim the run with an event it was not created by.
+#[tokio::test]
+async fn a_run_row_with_both_input_and_event_fails_the_ledger() {
+    row_of_a_started_run_fails_the_ledger(
+        "UPDATE runs SET event_id = (SELECT id FROM events LIMIT 1)",
+    )
+    .await;
+}
+
+/// A started run, its row changed by `sql` below the rules: a read of it fails the ledger.
+async fn row_of_a_started_run_fails_the_ledger(sql: &str) {
     let dir = tempfile::tempdir().unwrap();
     let ledger = open(dir.path(), new_env_ref()).await;
+    emit(&ledger, named("unrelated")).await.unwrap();
     execute(&ledger, put("charge", "v1", &[])).await.unwrap();
     let run = started(&ledger, "charge").await;
     ledger.get_run(&run.to_string()).await.unwrap();
-    let changed = ledger
-        .store
-        .lock()
-        .unwrap()
-        .execute("UPDATE runs SET input = NULL", [])
-        .unwrap();
+    let changed = ledger.store.lock().unwrap().execute(sql, []).unwrap();
     assert_eq!(changed, 1);
     assert_eq!(
         ledger.get_run(&run.to_string()).await,
