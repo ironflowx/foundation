@@ -3403,8 +3403,9 @@ async fn a_run_row_with_neither_input_nor_event_fails_the_ledger() {
     row_of_a_started_run_fails_the_ledger("UPDATE runs SET input = NULL").await;
 }
 
-/// A started run's row that names an event too reads as neither: the read store has failed, and
-/// so has the ledger, rather than claim the run with an event it was not created by.
+/// A started run's row that names an event too holds both, which does not read: the read store
+/// has failed, and so has the ledger, rather than claim the run with an event that did not create
+/// it.
 #[tokio::test]
 async fn a_run_row_with_both_input_and_event_fails_the_ledger() {
     row_of_a_started_run_fails_the_ledger(
