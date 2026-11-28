@@ -529,6 +529,18 @@ pub fn ironflowx_proto::ListRunsRequest::default() -> Self
 impl core::fmt::Debug for ironflowx_proto::ListRunsRequest
 pub fn ironflowx_proto::ListRunsRequest::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for ironflowx_proto::ListRunsRequest
+pub struct ironflowx_proto::ListedError
+pub ironflowx_proto::ListedError::code: alloc::string::String
+pub ironflowx_proto::ListedError::step: core::option::Option<ironflowx_proto::StepRef>
+impl core::clone::Clone for ironflowx_proto::ListedError
+pub fn ironflowx_proto::ListedError::clone(&self) -> Self
+impl core::cmp::Eq for ironflowx_proto::ListedError
+pub fn ironflowx_proto::ListedError::assert_fields_are_eq(&self)
+impl core::cmp::PartialEq for ironflowx_proto::ListedError
+pub fn ironflowx_proto::ListedError::eq(&self, &Self) -> bool
+impl core::fmt::Debug for ironflowx_proto::ListedError
+pub fn ironflowx_proto::ListedError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for ironflowx_proto::ListedError
 pub struct ironflowx_proto::OpError
 pub ironflowx_proto::OpError::hint: core::option::Option<alloc::string::String>
 pub ironflowx_proto::OpError::kind: ironflowx_core::error::ErrorKind
@@ -670,7 +682,7 @@ pub ironflowx_proto::RunSummary::created_at: ironflowx_core::time::Timestamp
 pub ironflowx_proto::RunSummary::created_by: ironflowx_core::who::Emitter
 pub ironflowx_proto::RunSummary::due_at: core::option::Option<ironflowx_core::time::Timestamp>
 pub ironflowx_proto::RunSummary::ended_at: core::option::Option<ironflowx_core::time::Timestamp>
-pub ironflowx_proto::RunSummary::error_code: core::option::Option<alloc::string::String>
+pub ironflowx_proto::RunSummary::error: core::option::Option<ironflowx_proto::ListedError>
 pub ironflowx_proto::RunSummary::event_id: core::option::Option<ironflowx_core::id::EventId>
 pub ironflowx_proto::RunSummary::execution: u32
 pub ironflowx_proto::RunSummary::function: alloc::string::String

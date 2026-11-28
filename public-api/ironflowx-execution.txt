@@ -240,6 +240,18 @@ pub fn ironflowx_execution::FunctionPage::eq(&self, &Self) -> bool
 impl core::fmt::Debug for ironflowx_execution::FunctionPage
 pub fn ironflowx_execution::FunctionPage::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for ironflowx_execution::FunctionPage
+pub struct ironflowx_execution::ListedError
+pub ironflowx_execution::ListedError::code: alloc::string::String
+pub ironflowx_execution::ListedError::step: core::option::Option<ironflowx_execution::StepRef>
+impl core::clone::Clone for ironflowx_execution::ListedError
+pub fn ironflowx_execution::ListedError::clone(&self) -> Self
+impl core::cmp::Eq for ironflowx_execution::ListedError
+pub fn ironflowx_execution::ListedError::assert_fields_are_eq(&self)
+impl core::cmp::PartialEq for ironflowx_execution::ListedError
+pub fn ironflowx_execution::ListedError::eq(&self, &Self) -> bool
+impl core::fmt::Debug for ironflowx_execution::ListedError
+pub fn ironflowx_execution::ListedError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for ironflowx_execution::ListedError
 pub struct ironflowx_execution::Run
 pub ironflowx_execution::Run::claimed_by: core::option::Option<ironflowx_core::who::Emitter>
 pub ironflowx_execution::Run::code: alloc::string::String
@@ -354,7 +366,7 @@ pub ironflowx_execution::RunSummary::created_at: ironflowx_core::time::Timestamp
 pub ironflowx_execution::RunSummary::created_by: ironflowx_core::who::Emitter
 pub ironflowx_execution::RunSummary::due_at: core::option::Option<ironflowx_core::time::Timestamp>
 pub ironflowx_execution::RunSummary::ended_at: core::option::Option<ironflowx_core::time::Timestamp>
-pub ironflowx_execution::RunSummary::error_code: core::option::Option<alloc::string::String>
+pub ironflowx_execution::RunSummary::error: core::option::Option<ironflowx_execution::ListedError>
 pub ironflowx_execution::RunSummary::event: core::option::Option<ironflowx_core::id::EventId>
 pub ironflowx_execution::RunSummary::execution: u32
 pub ironflowx_execution::RunSummary::function: alloc::string::String
