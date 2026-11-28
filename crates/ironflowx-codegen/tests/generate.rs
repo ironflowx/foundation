@@ -487,7 +487,7 @@ fn the_whole_proto_generates() {
         "{complete}"
     );
     // A page's limit is at least 1, as the wire mapping reads it.
-    for list in ["events list", "keys list", "functions list"] {
+    for list in ["events list", "keys list", "functions list", "runs list"] {
         let limit = r#"\"limit\":{\"maximum\":4294967295,\"minimum\":1,\"type\":\"integer\"}"#;
         assert!(line(list).contains(limit), "{list}: {}", line(list));
     }
@@ -495,8 +495,18 @@ fn the_whole_proto_generates() {
     let heartbeat = line("executions heartbeat");
     let results = r#"\"oneOf\":[{\"required\":[\"renewed\"]},{\"required\":[\"error\"]}]"#;
     assert!(heartbeat.contains(results), "{heartbeat}");
-    // One command per method of the proto: 9 of 0.3, and 11 of runs.
-    assert_eq!(cli.matches("    Command { path: ").count(), 20);
+    // A run's status is one of the four, in a list's filter and in what it lists; an event ID
+    // filter that does not parse lists none, so it has no pattern to refuse it by.
+    let runs = line("runs list");
+    let statuses = r#"\"enum\":[\"queued\",\"running\",\"completed\",\"failed\"]"#;
+    assert_eq!(runs.matches(statuses).count(), 2, "{runs}");
+    let filter = r#"\"cursor\":{\"type\":\"string\"},\"event_id\":{\"type\":\"string\"}"#;
+    assert!(runs.contains(filter), "{runs}");
+    // A start's input is JSON text, and its key a string.
+    let start = line("runs start");
+    assert!(start.contains(r#"\"idempotency_key\":{\"type\":\"string\"}"#), "{start}");
+    // One command per method of the proto: 9 of 0.3, and 12 of runs.
+    assert_eq!(cli.matches("    Command { path: ").count(), 21);
 }
 
 /// What a door sends of the embedder's call (D121): `Whoami`'s output still requires `key_id`,
