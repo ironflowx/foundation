@@ -239,7 +239,7 @@ impl Ledger {
         let dir = dir.to_owned();
         tokio::task::spawn_blocking(move || Self::open_blocking(&dir, env, clock))
             .await
-            .expect("open panics only if its clock does")
+            .expect("the open runs, and panics only if its clock does")
     }
 
     /// As [`Ledger::open`], on this thread and outside a runtime too.

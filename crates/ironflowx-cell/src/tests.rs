@@ -4094,6 +4094,7 @@ async fn a_restart_after_a_record_of_each_entry_kind_keeps_or_rebuilds_its_read_
         );
     }
     let rows: BTreeSet<u8> = KINDS.iter().map(|(kind, _)| *kind).collect();
+    assert_eq!(rows.len(), KINDS.len(), "each kind has one row");
     let stored: BTreeSet<u8> = held.iter().flatten().copied().collect();
     assert_eq!(stored, rows, "every kind stored has its row");
 }

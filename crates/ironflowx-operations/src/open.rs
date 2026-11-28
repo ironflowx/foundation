@@ -117,7 +117,7 @@ async fn blocking<T: Send + 'static>(
 ) -> Result<T, EngineError> {
     tokio::task::spawn_blocking(f)
         .await
-        .expect("open's blocking steps panic only if the clock does")
+        .expect("open's blocking steps run, and panic only if the clock does")
 }
 
 /// A locked engine root.
@@ -232,7 +232,7 @@ impl Engine {
     /// # Panics
     ///
     /// Outside a tokio runtime or on one that has shut down, if the OS random source fails, or if
-    /// `clock` panics, which every open reads, at least for its ledger's open time.
+    /// `clock` panics, which every open that reaches its ledger reads, for the ledger's open time.
     pub async fn open(
         root: &Path,
         clock: impl Clock + Clone + Send + Sync + 'static,

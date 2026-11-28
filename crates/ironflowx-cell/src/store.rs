@@ -546,7 +546,8 @@ fn may_take(opened: &str) -> String {
 /// a running one at the later of its deadline and the open's time plus its lease's length
 /// (Opening). A deadline at or past ?5 is that later time already, so that branch, as the queued
 /// one, is read in its index's order and no further than the claim can go; only deadlines before
-/// ?5, leases set near or before the open, are read up to the time and sorted. `due` follows the
+/// ?5, leases set near or before the open, are read up to the earlier of the time and ?5, and
+/// sorted. `due` follows the
 /// columns `row_run` reads.
 pub(crate) fn claim_sql(pairs: usize) -> String {
     let branch = |name: usize, status: &str, reached: &str, due: &str| {
@@ -558,7 +559,8 @@ pub(crate) fn claim_sql(pairs: usize) -> String {
         )
     };
     let protected = may_take("?4");
-    let near = format!("lease_until < ?5 AND lease_until <= ?1 AND {protected} <= ?1");
+    // One upper bound, the earlier of the time and the split, so the index read stops at it.
+    let near = format!("lease_until <= MIN(?1, ?5 - 1) AND {protected} <= ?1");
     let branches: Vec<_> = (0..pairs)
         .flat_map(|i| {
             let name = 2 * i + 6;
