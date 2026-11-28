@@ -6,9 +6,10 @@ use ironflowx_core::Timestamp;
 use ironflowx_execution::{self as execution, Begun, Command, Definition, Origin, Status};
 use ironflowx_proto::{
     BeginStepRequest, BeginStepResponse, Claim, ClaimRunRequest, CompleteRunRequest,
-    CompleteStepRequest, CompleteStepResponse, Function, HeartbeatRequest, HeartbeatResponse,
-    PutFunctionRequest, PutFunctionResponse, ReleaseRunRequest, Run, RunEnd, RunError, RunStatus,
-    StartRunRequest, StartRunResponse, StepRef,
+    CompleteStepRequest, CompleteStepResponse, FailRunRequest, FailRunResponse, FailStepRequest,
+    FailStepResponse, Function, HeartbeatRequest, HeartbeatResponse, PutFunctionRequest,
+    PutFunctionResponse, ReleaseRunRequest, Run, RunEnd, RunError, RunStatus, StartRunRequest,
+    StartRunResponse, StepRef,
 };
 
 use crate::events::refused;
@@ -71,6 +72,28 @@ pub(crate) fn complete(req: CompleteRunRequest) -> Command {
         lease: req.lease,
         steps: req.steps,
         output: req.output,
+    }
+}
+
+pub(crate) fn fail_step(req: FailStepRequest) -> Command {
+    Command::FailStep {
+        lease: req.lease,
+        position: req.position,
+        code: req.code,
+        message: req.message,
+        final_failure: req.final_failure,
+        retry_after_seconds: req.retry_after_seconds,
+    }
+}
+
+pub(crate) fn fail_run(req: FailRunRequest) -> Command {
+    Command::FailRun {
+        lease: req.lease,
+        failed_step: req.failed_step,
+        code: req.code,
+        message: req.message,
+        final_failure: req.final_failure,
+        retry_after_seconds: req.retry_after_seconds,
     }
 }
 
@@ -162,6 +185,25 @@ pub(crate) fn complete_answer(o: execution::Outcome) -> RunEnd {
     self::end(end)
 }
 
+pub(crate) fn fail_step_answer(o: execution::Outcome) -> FailStepResponse {
+    match o {
+        execution::Outcome::Retried { due_at } => FailStepResponse::Retry { due_at },
+        execution::Outcome::StepCompleted { output } => FailStepResponse::Completed { output },
+        execution::Outcome::StepFailed { error } => FailStepResponse::Failed {
+            error: self::error(error),
+        },
+        o => unreachable!("a step failure answers retry or a recorded outcome: {o:?}"),
+    }
+}
+
+pub(crate) fn fail_run_answer(o: execution::Outcome) -> FailRunResponse {
+    match o {
+        execution::Outcome::Retried { due_at } => FailRunResponse::Retry { due_at },
+        execution::Outcome::RunEnded(end) => FailRunResponse::Ended(self::end(end)),
+        o => unreachable!("a run failure answers retry or ended: {o:?}"),
+    }
+}
+
 /// Each refused lease through the engine's one mapping, as an emit's item.
 pub(crate) fn heartbeat_answer(o: execution::Outcome) -> HeartbeatResponse {
     let execution::Outcome::Renewed(results) = o else {
@@ -240,6 +282,7 @@ pub(crate) fn run(r: execution::Run) -> Run {
         steps: r.steps,
         step: r.step,
         lost_leases: r.lost_leases,
+        body_failures: r.body_failures,
         output: r.output,
         error: r.error.map(error),
         ended_at: r.ended_at,

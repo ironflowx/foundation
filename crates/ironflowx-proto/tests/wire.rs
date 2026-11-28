@@ -847,7 +847,7 @@ fn a_run_answer_that_disagrees_with_itself_does_not_decode() {
     }
     assert_eq!(CompleteStepResponse::try_from(wire), Err(Undecodable));
     let error = RunError {
-        code: "ironflowx.unknown_outcome".into(),
+        code: Some("ironflowx.unknown_outcome".into()),
         message: "m".into(),
         step: Some(StepRef {
             position: 1,
@@ -963,6 +963,7 @@ fn a_runs_event_that_does_not_decode_spoils_the_answer() {
         output: None,
         ended_at: None,
         lost_leases: 0,
+        body_failures: 3,
         error: None,
         event_id: Some(event_id),
     };
@@ -1042,5 +1043,30 @@ fn a_runs_event_that_does_not_decode_spoils_the_answer() {
         ),
     ] {
         assert_eq!(Claim::try_from(bad), Err(Undecodable), "{why}");
+    }
+}
+
+#[test]
+fn a_failure_codes_presence_keeps_the_old_coded_bytes() {
+    for (code, mut bytes, json) in [
+        (
+            Some("e".to_owned()),
+            b"\x0a\x01e\x12\x01m".as_slice(),
+            serde_json::json!({"code": "e", "message": "m"}),
+        ),
+        (
+            None,
+            b"\x12\x01m".as_slice(),
+            serde_json::json!({"message": "m"}),
+        ),
+    ] {
+        let error = wire::RunError {
+            code,
+            message: "m".into(),
+            ..wire::RunError::default()
+        };
+        assert_eq!(error.encode_to_vec(), bytes);
+        assert_eq!(wire::RunError::decode(&mut bytes).unwrap(), error);
+        assert_eq!(serde_json::to_value(&error).unwrap(), json);
     }
 }

@@ -41,6 +41,16 @@ service ExecutionService {
       "{\"lease\": \"0190b5f0-0000-7000-8000-000000000001.1\", \"position\": 1, "
       "\"output\": \"{\\\"id\\\": 1}\"}";
   }
+  // Reports a step's failure.
+  rpc FailStep(FailStepRequest) returns (FailStepResponse) {
+    option (ironflowx.v1.cli) = "executions fail-step";
+    option (ironflowx.v1.summary) =
+      "Report a step's failure. Retry ends the execution; a recorded outcome lets it go on. "
+      "Sent again with the same lease it repeats no work";
+    option (ironflowx.v1.example) =
+      "{\"lease\": \"0190b5f0-0000-7000-8000-000000000001.1\", \"position\": 1, "
+      "\"message\": \"payment refused\"}";
+  }
   // Completes a claimed run with its output.
   rpc CompleteRun(CompleteRunRequest) returns (CompleteRunResponse) {
     option (ironflowx.v1.cli) = "executions complete";
@@ -50,6 +60,15 @@ service ExecutionService {
     option (ironflowx.v1.example) =
       "{\"lease\": \"0190b5f0-0000-7000-8000-000000000001.1\", \"steps\": 1, "
       "\"output\": \"{\\\"ok\\\": true}\"}";
+  }
+  // Reports a run's failure or names a step's recorded failure.
+  rpc FailRun(FailRunRequest) returns (FailRunResponse) {
+    option (ironflowx.v1.cli) = "executions fail";
+    option (ironflowx.v1.summary) =
+      "Report a run's failure or name a step's recorded failure. Retry and ended both end the "
+      "execution. Sent again with the same lease it repeats no work";
+    option (ironflowx.v1.example) =
+      "{\"lease\": \"0190b5f0-0000-7000-8000-000000000001.1\", \"message\": \"payment refused\"}";
   }
   // Renews the leases named.
   rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse) {
@@ -160,6 +179,30 @@ message CompleteStepResponse {
   }
 }
 
+message FailStepRequest {
+  string lease = 1;
+  uint32 position = 2;
+  // 1 to 128 bytes with no NUL; cannot begin with "ironflowx.".
+  optional string code = 3;
+  // 1 to 8192 bytes with no NUL.
+  string message = 4;
+  bool final = 5;
+  // 0 to 86,400 seconds; a lower bound on the retry delay.
+  optional uint32 retry_after_seconds = 6 [json_name = "retry_after_seconds"];
+}
+
+message FailStepResponse {
+  oneof answer {
+    Retry retry = 1;
+    StepFailed failed = 2;
+    StepCompleted completed = 3;
+  }
+}
+
+message Retry {
+  google.protobuf.Timestamp due_at = 1 [json_name = "due_at"];
+}
+
 message CompleteRunRequest {
   string lease = 1;
   // How many step positions this execution reached.
@@ -170,6 +213,23 @@ message CompleteRunRequest {
 
 message CompleteRunResponse {
   Ended ended = 1;
+}
+
+message FailRunRequest {
+  string lease = 1;
+  // Either failed_step alone, or a message and its optional report fields.
+  optional uint32 failed_step = 2 [json_name = "failed_step"];
+  optional string code = 3;
+  optional string message = 4;
+  optional bool final = 5;
+  optional uint32 retry_after_seconds = 6 [json_name = "retry_after_seconds"];
+}
+
+message FailRunResponse {
+  oneof answer {
+    Retry retry = 1;
+    Ended ended = 2;
+  }
 }
 
 message HeartbeatRequest {

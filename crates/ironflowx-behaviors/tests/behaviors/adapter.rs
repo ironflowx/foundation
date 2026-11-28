@@ -12,12 +12,12 @@ use ironflowx_operations::Engine;
 use ironflowx_proto::{
     BeginStepRequest, BeginStepResponse, Call, Claim, ClaimRunRequest, Client, CompleteRunRequest,
     CompleteStepRequest, CompleteStepResponse, CreateKeyRequest, CreatedKey, EmitBatchRequest,
-    EmitBatchResponse, EmitRequest, EmitResponse, Environment, Event, EventPage, Function,
-    FunctionPage, GetEventRequest, GetFunctionRequest, GetRunRequest, HeartbeatRequest,
-    HeartbeatResponse, KeyPage, ListEnvironmentsRequest, ListEventsRequest, ListFunctionsRequest,
-    ListKeysRequest, OpError, Operations, PutFunctionRequest, PutFunctionResponse,
-    ReleaseRunRequest, RevokeKeyRequest, Run, RunEnd, StartRunRequest, StartRunResponse, Whoami,
-    WhoamiRequest,
+    EmitBatchResponse, EmitRequest, EmitResponse, Environment, Event, EventPage, FailRunRequest,
+    FailRunResponse, FailStepRequest, FailStepResponse, Function, FunctionPage, GetEventRequest,
+    GetFunctionRequest, GetRunRequest, HeartbeatRequest, HeartbeatResponse, KeyPage,
+    ListEnvironmentsRequest, ListEventsRequest, ListFunctionsRequest, ListKeysRequest, OpError,
+    Operations, PutFunctionRequest, PutFunctionResponse, ReleaseRunRequest, RevokeKeyRequest, Run,
+    RunEnd, StartRunRequest, StartRunResponse, Whoami, WhoamiRequest,
 };
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -136,7 +136,9 @@ either! {
     claim_run(ClaimRunRequest) -> Option<Claim>;
     begin_step(BeginStepRequest) -> BeginStepResponse;
     complete_step(CompleteStepRequest) -> CompleteStepResponse;
+    fail_step(FailStepRequest) -> FailStepResponse;
     complete_run(CompleteRunRequest) -> RunEnd;
+    fail_run(FailRunRequest) -> FailRunResponse;
     heartbeat(HeartbeatRequest) -> HeartbeatResponse;
     release_run(ReleaseRunRequest) -> Timestamp;
 }

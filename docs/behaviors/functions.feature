@@ -93,13 +93,13 @@ Feature: Functions and triggers
       | list functions  | read    |
       | heartbeat       | execute |
       | release a run   | execute |
+      | fail a step     | execute |
+      | fail a run      | execute |
 
     @pending
     Examples:
       | operation       | scope   |
       | list runs       | read    |
-      | fail a step     | execute |
-      | fail a run      | execute |
 
   # ---- Triggers ----
 

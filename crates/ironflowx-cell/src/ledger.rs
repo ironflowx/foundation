@@ -786,6 +786,11 @@ impl Writer {
         let fresh = &mut std::iter::repeat_with(new_event_id);
         let draws = Draws {
             run_ids: &mut std::iter::repeat_with(new_run_id),
+            retry_jitter: &mut std::iter::repeat_with(|| {
+                let mut bytes = [0; 2];
+                getrandom::fill(&mut bytes).expect("the OS random source works");
+                u16::from_le_bytes(bytes)
+            }),
         };
         let decision = match sub {
             Submission::Events(sub) => {

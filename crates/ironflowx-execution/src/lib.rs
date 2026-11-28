@@ -7,7 +7,7 @@
 //! [`get_function`], [`list_functions`] and [`get_run`] read back, and [`claim_pairs`] checks a
 //! waiting claim before it reads. Nothing here does I/O, reads a
 //! clock or draws randomness (LED-15): state comes through [`ExecutionView`], goes out through
-//! [`ExecutionTables`], and run IDs come from the caller's [`Draws`].
+//! [`ExecutionTables`], and IDs and jitter come from the caller's [`Draws`].
 
 // Purity (LED-15): forbid, so an inner #[allow] cannot switch these off.
 #![forbid(unsafe_code)]
@@ -152,6 +152,10 @@ pub struct Run {
     /// Leases lost in a row without progress: a claim of the run while it was running counts
     /// one, and a step's outcome sets it back to 0.
     pub lost_leases: u32,
+    /// Failures reported outside steps.
+    pub body_failures: u32,
+    /// While queued for a retry. A release queues a run without a retry target.
+    pub retry: Option<RetryTarget>,
     /// How many steps have been begun in the run's life.
     pub steps: u32,
     /// The open step's name, if one is open.
@@ -166,10 +170,17 @@ pub struct Run {
 /// A run's error. A code that begins with `ironflowx.` is the engine's own (D111).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunError {
-    pub code: String,
+    pub code: Option<String>,
     pub message: String,
     /// The step it is about: of a step's failure, or of a step-order mismatch.
     pub step: Option<StepRef>,
+}
+
+/// What the previous execution reported when the run was queued for a retry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetryTarget {
+    Body,
+    Step(u32),
 }
 
 /// A step, as an error names it.
@@ -190,6 +201,8 @@ pub struct Step {
     pub input: Option<Vec<u8>>,
     /// The execution that began it.
     pub execution: u32,
+    /// The number of failures reported for this step.
+    pub failures: u32,
     /// Its recorded output, JSON text, if it completed.
     pub output: Option<Vec<u8>>,
     /// Its recorded failure, if it failed. A step with neither is open.
@@ -229,6 +242,22 @@ pub enum Command {
         lease: String,
         position: u32,
         output: Option<Vec<u8>>,
+    },
+    FailStep {
+        lease: String,
+        position: u32,
+        code: Option<String>,
+        message: String,
+        final_failure: bool,
+        retry_after_seconds: Option<u32>,
+    },
+    FailRun {
+        lease: String,
+        failed_step: Option<u32>,
+        code: Option<String>,
+        message: Option<String>,
+        final_failure: Option<bool>,
+        retry_after_seconds: Option<u32>,
     },
     /// `CompleteRun`.
     Complete {
@@ -299,6 +328,16 @@ pub enum Entry {
         run: RunId,
         position: u32,
         error: RunError,
+    },
+    /// A failure that ended the execution and left the step or body open for another try.
+    RetryScheduled {
+        run: RunId,
+        error: RunError,
+        due_at: Timestamp,
+    },
+    /// Counts the last body failure, before the `RunFailed` that records its error and ends it.
+    BodyFailed {
+        run: RunId,
     },
     RunCompleted(RunCompleted),
     RunFailed(RunFailed),
@@ -432,6 +471,9 @@ pub enum Outcome {
         error: RunError,
     },
     RunEnded(RunEnd),
+    Retried {
+        due_at: Timestamp,
+    },
     /// `Heartbeat`: one per lease, in input order; the new deadline, or why it was refused.
     Renewed(Vec<Result<Timestamp, Refusal>>),
     /// `ReleaseRun`: when the run is due.
@@ -457,9 +499,10 @@ impl Decision {
     }
 }
 
-/// What [`decide`] may draw: one run ID per run it creates.
+/// What [`decide`] may draw: one ID per run created and one fraction per retry scheduled.
 pub struct Draws<'a> {
     pub run_ids: &'a mut dyn Iterator<Item = RunId>,
+    pub retry_jitter: &'a mut dyn Iterator<Item = u16>,
 }
 
 /// The current state, as `decide` and the queries read it.
@@ -538,6 +581,11 @@ pub trait ExecutionTables {
     /// error (RUN-3).
     fn fail_step(&mut self, run: RunId, position: u32, error: &RunError)
     -> Result<(), Self::Error>;
+    /// Records a reported failure, counts it, and queues the run for its absolute due time.
+    fn retry(&mut self, run: RunId, error: &RunError, due_at: Timestamp)
+    -> Result<(), Self::Error>;
+    /// Counts a final failure of the body and resets the lost leases in a row.
+    fn fail_body(&mut self, run: RunId) -> Result<(), Self::Error>;
     /// The run is completed with `output`, ended `at`.
     fn complete_run(&mut self, run: RunId, output: &[u8], at: Timestamp)
     -> Result<(), Self::Error>;
@@ -642,6 +690,58 @@ pub fn decide<V: ExecutionView>(
             let run = fence(view, lease, by)?;
             complete_step(view, &run, *position, output, now)
         }
+        Command::FailStep {
+            lease,
+            position,
+            code,
+            message,
+            final_failure,
+            retry_after_seconds,
+        } => {
+            if *position == 0 {
+                return Err(invalid("a step position is from 1"));
+            }
+            let failure = Failure::checked(
+                code.as_deref(),
+                message,
+                *final_failure,
+                *retry_after_seconds,
+            )?;
+            let run = fence(view, lease, by)?;
+            report_step(view, &run, *position, failure, now, draws)
+        }
+        Command::FailRun {
+            lease,
+            failed_step,
+            code,
+            message,
+            final_failure,
+            retry_after_seconds,
+        } => {
+            let failure = match (failed_step, message) {
+                (Some(position), None)
+                    if code.is_none()
+                        && final_failure.is_none()
+                        && retry_after_seconds.is_none() =>
+                {
+                    RunFailure::Step(*position)
+                }
+                (Some(_), _) => {
+                    return Err(invalid(
+                        "failed_step cannot be sent with code, message, final or retry_after_seconds",
+                    ));
+                }
+                (None, Some(message)) => RunFailure::Body(Failure::checked(
+                    code.as_deref(),
+                    message,
+                    final_failure.unwrap_or(false),
+                    *retry_after_seconds,
+                )?),
+                (None, None) => return Err(invalid("fail run needs failed_step or message")),
+            };
+            let run = fence(view, lease, by)?;
+            report_run(view, &run, failure, now, draws)
+        }
         Command::Complete {
             lease,
             steps,
@@ -661,13 +761,11 @@ pub fn decide<V: ExecutionView>(
                     let entry = Entry::Released { run: run.id };
                     answer(Outcome::Released { due_at: now }, vec![entry])
                 }
-                // shortcut: a queued run past its first claim was released, the one way back to
-                // queued until retries (#225), which keep how an execution ended.
-                Status::Queued => {
+                Status::Queued if run.retry.is_none() => {
                     let due_at = run.due_at.expect("a queued run is due");
                     answer(Outcome::Released { due_at }, Vec::new())
                 }
-                Status::Completed | Status::Failed => Err(over()),
+                Status::Queued | Status::Completed | Status::Failed => Err(over()),
             }
         }
     }
@@ -703,7 +801,7 @@ fn claim<V: ExecutionView>(
             });
             if lost_leases >= MAX_LOST_LEASES {
                 let error = RunError {
-                    code: EXECUTOR_LOST.to_owned(),
+                    code: Some(EXECUTOR_LOST.to_owned()),
                     message: format!("the run lost {lost_leases} leases in a row without progress"),
                     step: None,
                 };
@@ -1032,9 +1130,9 @@ fn ended(run: &Run) -> RunEnd {
     }
 }
 
-/// The running run fails with the engine's `error`, in one record with its event (RUN-2); the
+/// The running run fails with `error`, in one record with its event (RUN-2); the
 /// call that failed it answers `ended`, as `answer` makes it.
-fn fail_run<E>(
+fn end_failed<E>(
     run: &Run,
     error: RunError,
     answer: impl FnOnce(RunEnd) -> Outcome,
@@ -1113,21 +1211,22 @@ fn begin_step<V: ExecutionView>(
         // The name before the outcome, so no step answers with another's (RUN-4).
         if step.name != name {
             let error = RunError {
-                code: STEP_ORDER.to_owned(),
+                code: Some(STEP_ORDER.to_owned()),
                 message: format!("step {position} is {:?}, not {name:?}", step.name),
                 step: Some(StepRef {
                     position,
                     name: step.name,
                 }),
             };
-            return fail_run(run, error, ended);
+            return end_failed(run, error, ended);
         }
         if let Some(outcome) = recorded(&step) {
             return answer(Outcome::StepBegun(outcome), Vec::new());
         }
         // Only step `n` can be open: one step at a time.
+        let attempt = step.failures + 1;
         if step.execution == run.execution {
-            return answer(begun(1), Vec::new());
+            return answer(begun(attempt), Vec::new());
         }
         let Step {
             name, once, input, ..
@@ -1135,7 +1234,7 @@ fn begin_step<V: ExecutionView>(
         // Begun by an earlier execution, which may have done its work (RUN-5).
         if once {
             let error = RunError {
-                code: UNKNOWN_OUTCOME.to_owned(),
+                code: Some(UNKNOWN_OUTCOME.to_owned()),
                 message: format!(
                     "step {position} {name:?} is once, and an earlier execution began it with no \
                      outcome recorded"
@@ -1159,7 +1258,7 @@ fn begin_step<V: ExecutionView>(
             input,
             execution: run.execution,
         };
-        return answer(begun(1), vec![entry, renewal(run, now)]);
+        return answer(begun(attempt), vec![entry, renewal(run, now)]);
     }
     if position > n.saturating_add(1) {
         return Err(invalid(format!(
@@ -1172,11 +1271,11 @@ fn begin_step<V: ExecutionView>(
     }
     if position > MAX_STEPS {
         let error = RunError {
-            code: TOO_MANY_STEPS.to_owned(),
+            code: Some(TOO_MANY_STEPS.to_owned()),
             message: format!("a run has at most {MAX_STEPS} steps"),
             step: None,
         };
-        return fail_run(run, error, ended);
+        return end_failed(run, error, ended);
     }
     let entry = Entry::StepBegan {
         run: run.id,
@@ -1198,17 +1297,9 @@ fn complete_step<V: ExecutionView>(
     now: Timestamp,
 ) -> Result<Decision, Error<V::Error>> {
     let run = fenced.run();
-    let step = if position <= run.steps {
-        Some(step_at(view, run, position)?)
-    } else {
-        None
-    };
-    match step.as_ref().and_then(recorded) {
-        Some(Begun::Completed { output }) => {
-            return answer(Outcome::StepCompleted { output }, Vec::new());
-        }
-        Some(Begun::Failed { error }) => return answer(Outcome::StepFailed { error }, Vec::new()),
-        _ => {}
+    let step = begun_step(view, run, position)?;
+    if let Some(outcome) = step.as_ref().and_then(step_outcome) {
+        return answer(outcome, Vec::new());
     }
     if run.status != Status::Running {
         return Err(over());
@@ -1229,6 +1320,218 @@ fn complete_step<V: ExecutionView>(
             "step {position} is not open in this execution"
         ))),
     }
+}
+
+fn begun_step<V: ExecutionView>(
+    view: &V,
+    run: &Run,
+    position: u32,
+) -> Result<Option<Step>, Error<V::Error>> {
+    (position <= run.steps)
+        .then(|| step_at(view, run, position))
+        .transpose()
+}
+
+fn step_outcome(step: &Step) -> Option<Outcome> {
+    match recorded(step)? {
+        Begun::Completed { output } => Some(Outcome::StepCompleted { output }),
+        Begun::Failed { error } => Some(Outcome::StepFailed { error }),
+        Begun::Run { .. } | Begun::Ended(_) => unreachable!("only recorded outcomes"),
+    }
+}
+
+struct Failure<'a> {
+    code: Option<&'a str>,
+    message: &'a str,
+    final_failure: bool,
+    retry_after_seconds: u32,
+}
+
+impl<'a> Failure<'a> {
+    fn checked<E>(
+        code: Option<&'a str>,
+        message: &'a str,
+        final_failure: bool,
+        retry_after_seconds: Option<u32>,
+    ) -> Result<Self, Error<E>> {
+        if let Some(code) = code {
+            if !(1..=128).contains(&code.len()) || code.contains('\0') {
+                return Err(invalid("an error code is 1 to 128 bytes with no NUL"));
+            }
+            if code.starts_with("ironflowx.") {
+                return Err(invalid(
+                    "an executor's error code cannot start with ironflowx.",
+                ));
+            }
+        }
+        if !(1..=8192).contains(&message.len()) || message.contains('\0') {
+            return Err(invalid("an error message is 1 to 8192 bytes with no NUL"));
+        }
+        let retry_after_seconds = retry_after_seconds.unwrap_or(0);
+        if !MAX_DELAY_SECONDS.contains(&retry_after_seconds) && retry_after_seconds != 0 {
+            return Err(invalid("retry_after_seconds is 0 to 86400 seconds"));
+        }
+        Ok(Self {
+            code,
+            message,
+            final_failure,
+            retry_after_seconds,
+        })
+    }
+
+    fn error(&self, step: Option<StepRef>) -> RunError {
+        RunError {
+            code: self.code.map(str::to_owned),
+            message: self.message.to_owned(),
+            step,
+        }
+    }
+}
+
+enum RunFailure<'a> {
+    Step(u32),
+    Body(Failure<'a>),
+}
+
+fn retry_answer<E>(run: &Run) -> Result<Decision, Error<E>> {
+    let due_at = run.due_at.expect("a retry is due");
+    answer(Outcome::Retried { due_at }, Vec::new())
+}
+
+fn report_step<V: ExecutionView>(
+    view: &V,
+    fenced: &Fenced,
+    position: u32,
+    failure: Failure<'_>,
+    now: Timestamp,
+    draws: Draws<'_>,
+) -> Result<Decision, Error<V::Error>> {
+    let run = fenced.run();
+    let step = begun_step(view, run, position)?;
+    if let Some(outcome) = step.as_ref().and_then(step_outcome) {
+        return answer(outcome, Vec::new());
+    }
+    if run.status != Status::Running {
+        return if run.retry == Some(RetryTarget::Step(position)) {
+            retry_answer(run)
+        } else {
+            Err(over())
+        };
+    }
+    let step = step
+        .filter(|step| step.execution == run.execution)
+        .ok_or_else(|| invalid(format!("step {position} is not open in this execution")))?;
+    let error = failure.error(Some(StepRef {
+        position,
+        name: step.name,
+    }));
+    if !step.once
+        && !failure.final_failure
+        && let Some(due_at) = retry_due(view, run, step.failures + 1, &failure, now, draws)?
+    {
+        return queue_retry(run, error, due_at);
+    }
+    let entry = Entry::StepFailed {
+        run: run.id,
+        position,
+        error: error.clone(),
+    };
+    answer(
+        Outcome::StepFailed { error },
+        vec![entry, renewal(run, now)],
+    )
+}
+
+fn report_run<V: ExecutionView>(
+    view: &V,
+    fenced: &Fenced,
+    failure: RunFailure<'_>,
+    now: Timestamp,
+    draws: Draws<'_>,
+) -> Result<Decision, Error<V::Error>> {
+    let run = fenced.run();
+    match run.status {
+        Status::Completed | Status::Failed => {
+            return answer(Outcome::RunEnded(ended(run)), Vec::new());
+        }
+        Status::Queued => {
+            return if run.retry == Some(RetryTarget::Body) {
+                retry_answer(run)
+            } else {
+                Err(over())
+            };
+        }
+        Status::Running => {}
+    }
+    match failure {
+        RunFailure::Step(position) => {
+            let error = if position == 0 {
+                None
+            } else {
+                begun_step(view, run, position)?.and_then(|step| step.error)
+            }
+            .ok_or_else(|| invalid(format!("step {position} has no recorded failure")))?;
+            end_failed(run, error, Outcome::RunEnded)
+        }
+        RunFailure::Body(failure) => {
+            let error = failure.error(None);
+            if !failure.final_failure
+                && let Some(due_at) =
+                    retry_due(view, run, run.body_failures + 1, &failure, now, draws)?
+            {
+                return queue_retry(run, error, due_at);
+            }
+            let mut decision = end_failed(run, error, Outcome::RunEnded)?;
+            decision
+                .entries
+                .insert(0, Entry::BodyFailed { run: run.id });
+            Ok(decision)
+        }
+    }
+}
+
+fn retry_due<V: ExecutionView>(
+    view: &V,
+    run: &Run,
+    failures: u32,
+    report: &Failure<'_>,
+    now: Timestamp,
+    draws: Draws<'_>,
+) -> Result<Option<Timestamp>, Error<V::Error>> {
+    let Function { definition, .. } = view
+        .function(&run.function)
+        .map_err(Error::Store)?
+        .expect("a run's function cannot be deleted");
+    if failures >= definition.max_attempts.unwrap_or(10) {
+        return Ok(None);
+    }
+    let first = definition.first_delay_seconds.unwrap_or(1);
+    let longest = definition.max_delay_seconds.unwrap_or(300_u32.max(first));
+    let seconds = first
+        .saturating_mul(2_u32.saturating_pow(failures - 1))
+        .min(longest);
+    let millis = i64::from(seconds) * 1_000;
+    // Map the full draw to [-1, 1) and scale it to one tenth of the capped delay.
+    let draw = i64::from(
+        draws
+            .retry_jitter
+            .next()
+            .expect("draws yield jitter per retry"),
+    );
+    let jitter = (millis / 10) * (draw - 32_768) / 32_768;
+    let delay = (millis + jitter).max(i64::from(report.retry_after_seconds) * 1_000);
+    Ok(Some(Timestamp::from_millis(
+        now.as_millis().saturating_add(delay),
+    )))
+}
+
+fn queue_retry<E>(run: &Run, error: RunError, due_at: Timestamp) -> Result<Decision, Error<E>> {
+    let entry = Entry::RetryScheduled {
+        run: run.id,
+        error,
+        due_at,
+    };
+    answer(Outcome::Retried { due_at }, vec![entry])
 }
 
 /// `CompleteRun` after the fence: its `steps` count first, then the open step.
@@ -1256,7 +1559,7 @@ fn complete<V: ExecutionView>(
         // The code finished without asking for a step an earlier execution began (D110).
         let skipped = step_at(view, run, steps + 1)?;
         let error = RunError {
-            code: STEP_ORDER.to_owned(),
+            code: Some(STEP_ORDER.to_owned()),
             message: format!(
                 "the code completed after {steps} steps, but step {} {:?} was begun",
                 skipped.position, skipped.name
@@ -1266,7 +1569,7 @@ fn complete<V: ExecutionView>(
                 name: skipped.name,
             }),
         };
-        return fail_run(run, error, Outcome::RunEnded);
+        return end_failed(run, error, Outcome::RunEnded);
     }
     if n > 0 && !step_at(view, run, n)?.resolved() {
         return Err(invalid(format!("step {n} is open")));
@@ -1369,6 +1672,8 @@ pub fn fold<T: ExecutionTables>(
             lease_seconds: 0,
             claimed_by: None,
             lost_leases: 0,
+            body_failures: 0,
+            retry: None,
             steps: 0,
             step: None,
             output: None,
@@ -1409,6 +1714,7 @@ pub fn fold<T: ExecutionTables>(
                 once: *once,
                 input: input.clone(),
                 execution: *execution,
+                failures: 0,
                 output: None,
                 error: None,
             },
@@ -1423,6 +1729,8 @@ pub fn fold<T: ExecutionTables>(
             position,
             error,
         } => tables.fail_step(*run, *position, error),
+        Entry::RetryScheduled { run, error, due_at } => tables.retry(*run, error, *due_at),
+        Entry::BodyFailed { run } => tables.fail_body(*run),
         Entry::RunCompleted(completed) => {
             tables.complete_run(completed.run, &completed.output, time)
         }

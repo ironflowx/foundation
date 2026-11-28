@@ -126,7 +126,9 @@ async fn an_operation_is_served_at_its_rpc() {
         r#"BeginStepRequest { lease: "", position: 0, name: "", once: false, input: None }"#
             .to_owned(),
         r#"CompleteStepRequest { lease: "", position: 0, output: None }"#.to_owned(),
+        r#"FailStepRequest { lease: "", position: 0, code: None, message: "", final_failure: false, retry_after_seconds: None }"#.to_owned(),
         r#"CompleteRunRequest { lease: "", steps: 0, output: None }"#.to_owned(),
+        r#"FailRunRequest { lease: "", failed_step: None, code: None, message: None, final_failure: None, retry_after_seconds: None }"#.to_owned(),
         "HeartbeatRequest { leases: [] }".to_owned(),
         r#"ReleaseRunRequest { lease: "" }"#.to_owned(),
     ];

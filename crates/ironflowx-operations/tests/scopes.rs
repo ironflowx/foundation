@@ -9,14 +9,15 @@ use ironflowx_core::{ErrorKind, Scope, Secret, Timestamp};
 use ironflowx_operations::Engine;
 use ironflowx_proto::{
     BeginStepRequest, Call, ClaimRunRequest, CompleteRunRequest, CompleteStepRequest,
-    CreateKeyRequest, EmitBatchRequest, EmitRequest, GetEventRequest, GetFunctionRequest,
-    GetRunRequest, HeartbeatRequest, ListEnvironmentsRequest, ListEventsRequest,
-    ListFunctionsRequest, ListKeysRequest, OpError, Operation, Operations, PutFunctionRequest,
-    ReleaseRunRequest, RevokeKeyRequest, StartRunRequest, WhoamiRequest, required_scope,
+    CreateKeyRequest, EmitBatchRequest, EmitRequest, FailRunRequest, FailStepRequest,
+    GetEventRequest, GetFunctionRequest, GetRunRequest, HeartbeatRequest, ListEnvironmentsRequest,
+    ListEventsRequest, ListFunctionsRequest, ListKeysRequest, OpError, Operation, Operations,
+    PutFunctionRequest, ReleaseRunRequest, RevokeKeyRequest, StartRunRequest, WhoamiRequest,
+    required_scope,
 };
 
 /// Every operation. A new one fails to compile in `call` until it joins this list too.
-const ALL: [Operation; 18] = [
+const ALL: [Operation; 20] = [
     Operation::Emit,
     Operation::EmitBatch,
     Operation::GetEvent,
@@ -34,7 +35,9 @@ const ALL: [Operation; 18] = [
     Operation::ClaimRun,
     Operation::BeginStep,
     Operation::CompleteStep,
+    Operation::FailStep,
     Operation::CompleteRun,
+    Operation::FailRun,
 ];
 
 fn emit() -> EmitRequest {
@@ -154,6 +157,15 @@ async fn call(engine: &Engine, op: Operation, cx: &Call, t: &Targets) -> Result<
             };
             engine.complete_step(cx, req).await.map(drop)
         }
+        Operation::FailStep => {
+            let req = FailStepRequest {
+                lease: t.lease.clone(),
+                position: 1,
+                message: "reported failure".into(),
+                ..FailStepRequest::default()
+            };
+            engine.fail_step(cx, req).await.map(drop)
+        }
         Operation::CompleteRun => {
             let req = CompleteRunRequest {
                 lease: t.lease.clone(),
@@ -161,6 +173,14 @@ async fn call(engine: &Engine, op: Operation, cx: &Call, t: &Targets) -> Result<
                 output: None,
             };
             engine.complete_run(cx, req).await.map(drop)
+        }
+        Operation::FailRun => {
+            let req = FailRunRequest {
+                lease: t.lease.clone(),
+                message: Some("reported failure".into()),
+                ..FailRunRequest::default()
+            };
+            engine.fail_run(cx, req).await.map(drop)
         }
         Operation::Heartbeat => {
             let req = HeartbeatRequest {
@@ -230,6 +250,15 @@ async fn every_operation_admits_exactly_the_keys_holding_its_scope() {
         keys.push((scope, created.key.expose().to_owned()));
     }
     let executor = Call::with_key(Secret::new(keys[3].1.clone()));
+    engine
+        .get_run(
+            &admin,
+            GetRunRequest {
+                run_id: second.to_string(),
+            },
+        )
+        .await
+        .unwrap();
     let claimed = engine.claim_run(&executor, claim()).await.unwrap();
     let lease = claimed.expect("the run is due").lease;
     assert_eq!(lease.run, run_id);

@@ -487,18 +487,51 @@ fn the_whole_proto_generates() {
             .contains(r#"\"oneOf\":[{\"required\":[\"completed\"]},{\"required\":[\"failed\"]}]"#),
         "{complete}"
     );
-    // A step's recorded failure always holds its error, as its recorded output holds its output.
-    for path in ["executions begin-step", "executions complete-step"] {
+    let output = |path: &str| -> serde_json::Value {
         let line = line(path);
         let start = line.find(", output: ").unwrap() + ", output: ".len();
         let literal = &line[start..line.find(", example: ").unwrap()];
         let text: String = serde_json::from_str(literal).unwrap();
-        let schema: serde_json::Value = serde_json::from_str(&text).unwrap();
+        serde_json::from_str(&text).unwrap()
+    };
+    // A recorded step outcome holds an error or output. The error code may be absent.
+    for path in [
+        "executions begin-step",
+        "executions complete-step",
+        "executions fail-step",
+    ] {
+        let schema = output(path);
         let failed = &schema["properties"]["failed"];
         assert_eq!(failed["required"], serde_json::json!(["error"]), "{path}");
+        assert_eq!(
+            failed["properties"]["error"]["required"],
+            serde_json::json!(["message"]),
+            "{path}"
+        );
         let completed = &schema["properties"]["completed"]["required"];
         assert_eq!(completed, &serde_json::json!(["output"]), "{path}");
     }
+    for (path, answers) in [
+        ("executions fail-step", vec!["retry", "failed", "completed"]),
+        ("executions fail", vec!["retry", "ended"]),
+    ] {
+        let schema = output(path);
+        let shapes: Vec<_> = answers
+            .into_iter()
+            .map(|field| serde_json::json!({"required": [field]}))
+            .collect();
+        assert_eq!(schema["oneOf"], serde_json::json!(shapes), "{path}");
+        assert_eq!(
+            schema["properties"]["retry"]["required"],
+            serde_json::json!(["due_at"]),
+            "{path}"
+        );
+    }
+    let fail = line("executions fail");
+    assert!(
+        fail.contains(r#"Field { name: "final", kind: Kind::Bool, list: false, default: None }"#),
+        "{fail}"
+    );
     // A page's limit is at least 1, as the wire mapping reads it.
     for list in ["events list", "keys list", "functions list"] {
         let limit = r#"\"limit\":{\"maximum\":4294967295,\"minimum\":1,\"type\":\"integer\"}"#;
@@ -508,8 +541,8 @@ fn the_whole_proto_generates() {
     let heartbeat = line("executions heartbeat");
     let results = r#"\"oneOf\":[{\"required\":[\"renewed\"]},{\"required\":[\"error\"]}]"#;
     assert!(heartbeat.contains(results), "{heartbeat}");
-    // One command per method of the proto: 9 of 0.3, and 11 of runs.
-    assert_eq!(cli.matches("    Command { path: ").count(), 20);
+    // One command per method of the proto: 9 of 0.3, and 13 of runs.
+    assert_eq!(cli.matches("    Command { path: ").count(), 22);
 }
 
 /// What a door sends of the embedder's call (D121): `Whoami`'s output still requires `key_id`,
