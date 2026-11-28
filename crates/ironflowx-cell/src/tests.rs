@@ -780,9 +780,31 @@ fn execution_entries(run: ironflowx_core::RunId) -> Vec<ironflowx_execution::Sto
             position: 1,
             output: b"{\"id\":  9007199254740993}".to_vec(),
         },
+        Entry::StepFailed {
+            run,
+            position: 2,
+            error: ironflowx_execution::RunError {
+                code: "ironflowx.unknown_outcome".into(),
+                message: "✗".into(),
+                step: Some(ironflowx_execution::StepRef {
+                    position: 2,
+                    name: "pay".into(),
+                }),
+            },
+        },
     ];
+    // A failure that names its step: the position between the message and the name.
+    let mut at_step = vec![13];
+    for text in [run.to_string().as_bytes(), b"ironflowx.step_order", b"m"] {
+        at_step.extend_from_slice(&u32::try_from(text.len()).unwrap().to_le_bytes());
+        at_step.extend_from_slice(text);
+    }
+    at_step.extend_from_slice(&2u32.to_le_bytes());
+    at_step.extend_from_slice(&3u32.to_le_bytes());
+    at_step.extend_from_slice(b"pay");
+    let at_step = ironflowx_execution::decode(&mut at_step.as_slice()).expect("an entry");
     let mut stored: Vec<_> = entries.into_iter().map(Into::into).collect();
-    stored.extend([completed, failed]);
+    stored.extend([completed, failed, at_step]);
     stored
 }
 
@@ -841,14 +863,14 @@ fn records_round_trip() {
     };
     assert_eq!(back, entries);
     // An entry of a kind this format does not write: its kind follows the envelope and count.
-    // Kinds 1 to 11 are execution entries; 12 is the first that is none.
+    // Kinds 1 to 13 are execution entries; 14 is the first that is none.
     let mut unknown = events(env.token(), id, &emitter(), &record);
     let empty = ironflowx_events::Record {
         events: vec![],
         ..record
     };
     let kind = events(env.token(), id, &emitter(), &empty).len();
-    for byte in [12, 0xFF] {
+    for byte in [14, 0xFF] {
         unknown[kind] = byte;
         assert_eq!(record::decode(&unknown), None, "kind {byte}");
     }
@@ -2806,6 +2828,182 @@ fn the_fold_refuses_an_entry_the_store_does_not_follow() {
     drop(ledger);
 }
 
+/// RUN-3's fold half: a step with an outcome, a completion or the engine's failure, takes no
+/// second one and is not begun again; each such entry fails its transaction and changes nothing.
+#[test]
+fn the_fold_refuses_a_second_outcome_for_a_step() {
+    use ironflowx_execution::{Command, Entry, RunError, StepRef};
+    let dir = tempfile::tempdir().unwrap();
+    let clock = clock();
+    let ledger = Ledger::open_blocking(dir.path(), new_env_ref(), clock.clone()).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let begin = |lease: &str, position, once| Command::BeginStep {
+        lease: lease.to_owned(),
+        position,
+        name: format!("s{position}"),
+        once,
+        input: None,
+    };
+    let run = rt.block_on(async {
+        execute(&ledger, put("charge", "v1", &[])).await.unwrap();
+        let run = started(&ledger, "charge").await;
+        // Another run, whose step 2 stays open beside this one's.
+        let other = started(&ledger, "charge").await;
+        claim_of(&ledger, &["charge@v1"]).await.unwrap();
+        claim_of(&ledger, &["charge@v1"]).await.unwrap();
+        let first = format!("{run}.1");
+        for lease in [first.clone(), format!("{other}.1")] {
+            execute(&ledger, begin(&lease, 1, false)).await.unwrap();
+            let complete = Command::CompleteStep {
+                lease: lease.clone(),
+                position: 1,
+                output: Some(b"1".to_vec()),
+            };
+            execute(&ledger, complete).await.unwrap();
+            execute(&ledger, begin(&lease, 2, true)).await.unwrap();
+        }
+        // Both leases lapse, and another claim takes the first run, counting a lost lease.
+        clock.step(60_000);
+        claim_of(&ledger, &["charge@v1"]).await.unwrap();
+        let read = ledger.get_run(&run.to_string()).await.unwrap();
+        assert_eq!((read.execution, read.lost_leases), (2, 1));
+        // Step 2 is once and was left open: the engine fails it with an unknown outcome.
+        let failed = execute(&ledger, begin(&format!("{run}.2"), 2, true)).await;
+        let Ok(ironflowx_execution::Outcome::StepBegun(ironflowx_execution::Begun::Failed {
+            ..
+        })) = failed
+        else {
+            panic!("an unknown outcome: {failed:?}");
+        };
+        // The step's failure is also the run's last error, naming the step; none is open, and
+        // the outcome sets the lost leases back to 0.
+        let read = ledger.get_run(&run.to_string()).await.unwrap();
+        let error = RunError {
+            code: "ironflowx.unknown_outcome".into(),
+            message:
+                r#"step 2 "s2" is once, and an earlier execution began it with no outcome recorded"#
+                    .into(),
+            step: Some(StepRef {
+                position: 2,
+                name: "s2".into(),
+            }),
+        };
+        assert_eq!(
+            (read.error, read.step, read.lost_leases),
+            (Some(error), None, 0)
+        );
+        // Step 3 open, begun by this execution.
+        execute(&ledger, begin(&format!("{run}.2"), 3, false))
+            .await
+            .unwrap();
+        // The other run's step 2 was left as it was: open, and its execution completes it.
+        let complete = Command::CompleteStep {
+            lease: format!("{other}.1"),
+            position: 2,
+            output: Some(b"2".to_vec()),
+        };
+        let completed = execute(&ledger, complete).await.unwrap();
+        let output = b"2".to_vec();
+        assert_eq!(
+            completed,
+            ironflowx_execution::Outcome::StepCompleted { output }
+        );
+        ledger.get_run(&run.to_string()).await.unwrap();
+        run
+    });
+    let mut conn = ledger.store.lock().unwrap();
+    let applied = crate::store::applied(&conn).unwrap();
+    let steps = |conn: &rusqlite::Connection| -> Vec<(u32, Option<Vec<u8>>, Option<String>)> {
+        let mut rows = conn
+            .prepare(
+                "SELECT execution, output, error_code FROM steps WHERE run_id = ?1 ORDER BY position",
+            )
+            .unwrap();
+        rows.query_map([run.to_string()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    let before = steps(&conn);
+    let unknown = Some("ironflowx.unknown_outcome".to_owned());
+    assert_eq!(
+        before,
+        [
+            (1, Some(b"1".to_vec()), None),
+            (1, None, unknown),
+            (2, None, None)
+        ]
+    );
+    let time = Timestamp::from_millis(T);
+    for position in [1, 2] {
+        let error = RunError {
+            code: "e".into(),
+            message: "m".into(),
+            step: Some(StepRef {
+                position,
+                name: format!("s{position}"),
+            }),
+        };
+        for entry in [
+            Entry::StepCompleted {
+                run,
+                position,
+                output: b"2".to_vec(),
+            },
+            Entry::StepFailed {
+                run,
+                position,
+                error,
+            },
+            Entry::StepBegan {
+                run,
+                position,
+                name: format!("s{position}"),
+                once: false,
+                input: None,
+                execution: 2,
+            },
+        ] {
+            let entries = Entries {
+                record: ironflowx_events::Record {
+                    time,
+                    events: vec![],
+                },
+                execution: vec![entry.clone().into()],
+            };
+            let record = Some((uuid::Uuid::now_v7(), &entries, &emitter()));
+            let folded = crate::store::apply(&mut conn, applied, record, false);
+            assert!(folded.is_err(), "{entry:?}");
+            assert_eq!(crate::store::applied(&conn).unwrap(), applied, "{entry:?}");
+            assert_eq!(steps(&conn), before, "{entry:?}");
+        }
+    }
+    // An open step is begun again only under its own name.
+    let renamed = Entry::StepBegan {
+        run,
+        position: 3,
+        name: "other".into(),
+        once: false,
+        input: None,
+        execution: 2,
+    };
+    let entries = Entries {
+        record: ironflowx_events::Record {
+            time,
+            events: vec![],
+        },
+        execution: vec![renamed.into()],
+    };
+    let record = Some((uuid::Uuid::now_v7(), &entries, &emitter()));
+    assert!(crate::store::apply(&mut conn, applied, record, false).is_err());
+    assert_eq!(crate::store::applied(&conn).unwrap(), applied);
+    assert_eq!(steps(&conn), before);
+    drop(conn);
+    drop(ledger);
+}
+
 /// RUN-10 at the read store: a queued run is claimable once its due time is reached, not a
 /// millisecond before.
 #[test]
@@ -3866,15 +4064,17 @@ async fn after_an_open_a_lapsed_lease_is_due_when_it_may_be_taken() {
 /// One row per entry kind: its pattern, the byte it is stored with, and the step of
 /// `a_restart_after_a_record_of_each_entry_kind_keeps_or_rebuilds_its_read_store` whose record
 /// holds it. The table makes both `entry_kind`, an exhaustive match, and `KINDS`, which the test
-/// checks step by step, so a new kind does not compile until it has a row, and its row fails
-/// until its step makes a record that holds it.
+/// checks step by step, so a new `Entry` variant does not compile until it has a row, and a row
+/// fails until its step makes a record that holds it. A new kind of an existing variant (kind 13,
+/// a `RunFailed` that names a step, beside kind 10) needs its guarded row added by hand: the
+/// variant's other row already makes the match exhaustive.
 macro_rules! entry_kinds {
-    ($($pattern:pat => $kind:literal at step $step:literal,)*) => {
+    ($($pattern:pat $(if $guard:expr)? => $kind:literal at step $step:literal,)*) => {
         /// The kind byte each entry is stored with.
         fn entry_kind(entry: &ironflowx_execution::Entry) -> u8 {
             use ironflowx_execution::{Entry, Origin};
             match entry {
-                $($pattern => $kind,)*
+                $($pattern $(if $guard)? => $kind,)*
             }
         }
 
@@ -3893,8 +4093,11 @@ entry_kinds! {
     Entry::LeaseRenewed { .. } => 7 at step 5,
     Entry::LeaseLost { .. } => 8 at step 12,
     Entry::Released { .. } => 9 at step 10,
+    // Before kind 10's row: a failure whose error names a step.
+    Entry::RunFailed(f) if f.error().step.is_some() => 13 at step 28,
     Entry::RunFailed(_) => 10 at step 21,
     Entry::RunCreated { origin: Origin::Event(_), .. } => 11 at step 3,
+    Entry::StepFailed { .. } => 12 at step 27,
 }
 
 /// The kinds of the entries of the log's last record, events as 0, in order.
@@ -3961,7 +4164,9 @@ async fn a_restart_after_a_record_of_each_entry_kind_keeps_or_rebuilds_its_read_
         leases: vec![lease.to_owned()],
     };
     // The triggered run is claimed at step 11, then loses ten 10 s leases, the tenth failing it.
-    for i in 0..22 {
+    // A third run, from step 22, leaves a once step open, so its next execution's begin fails
+    // the step (step 27) and a begin under another name fails the run, naming the step (28).
+    for i in 0..29 {
         let step = match i {
             0 => Step::Emit("a"),
             1 => Step::Execute(put("charge", "v1", &["order.placed"])),
@@ -3987,8 +4192,17 @@ async fn a_restart_after_a_record_of_each_entry_kind_keeps_or_rebuilds_its_read_
                 output: None,
             }),
             9 => Step::Execute(claim_for(10)),
-            10 => Step::Execute(Command::Release {
+            10 | 25 => Step::Execute(Command::Release {
                 lease: lease.clone(),
+            }),
+            22 => Step::Execute(start("charge")),
+            23 | 26 => Step::Execute(claim_for(10)),
+            24 | 27 | 28 => Step::Execute(Command::BeginStep {
+                lease: lease.clone(),
+                position: 1,
+                name: if i == 28 { "other" } else { "email" }.into(),
+                once: true,
+                input: None,
             }),
             _ => {
                 if i > 11 {

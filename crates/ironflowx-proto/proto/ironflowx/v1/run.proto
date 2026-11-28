@@ -75,6 +75,14 @@ message Run {
 message RunError {
   string code = 1;
   string message = 2;
+  // The step it is about: of a step's failure, or of a step-order mismatch.
+  StepRef step = 3;
+}
+
+// A step, as an error names it.
+message StepRef {
+  uint32 position = 1;
+  string name = 2;
 }
 
 // A run that has ended, as an answer names it.
@@ -82,4 +90,6 @@ message RunEnd {
   string run_id = 1 [json_name = "run_id"];
   // "completed", "failed".
   string status = 2;
+  // The run's last error, as GetRun reads it.
+  RunError error = 3;
 }

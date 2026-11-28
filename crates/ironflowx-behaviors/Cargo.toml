@@ -15,7 +15,9 @@ ironflowx-operations.workspace = true
 ironflowx-doors = { workspace = true, features = ["http"] }
 ironflowx-proto = { workspace = true, features = ["client"] }
 serde_json.workspace = true
-axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "http2", "tokio"] }
+# For tests/protocols.rs, which calls the door on each protocol.
+connectrpc = { version = "0.9.1", default-features = false, features = ["client"] }
 cucumber = "0.23.0"
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "macros", "net"] }

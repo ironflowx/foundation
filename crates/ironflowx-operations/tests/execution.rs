@@ -4,6 +4,8 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+mod json_docs;
+
 use ironflowx_cell::ManualClock;
 use ironflowx_core::{ErrorKind, Lease, Scope, Timestamp};
 use ironflowx_operations::Engine;
@@ -548,6 +550,145 @@ async fn a_listed_function_is_what_get_function_reads() {
     let page = f.engine.list_functions(&f.admin, req).await.unwrap();
     assert_eq!(page.functions.last(), Some(&got));
     assert_eq!(page.functions.len(), 2);
+    f.engine.close().await;
+}
+
+fn read_db(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.file_name().is_some_and(|n| n == "read.db") {
+            return Some(path);
+        }
+        if path.is_dir()
+            && let Some(found) = read_db(&path)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// RUN-3: a recorded output is answered byte for byte to every later call about its step: a
+/// second completion of it, a begin by a later execution, and the same after the read store is
+/// rebuilt from the log. Over 100 generated documents.
+#[tokio::test]
+async fn every_later_answer_returns_a_recorded_output_byte_for_byte() {
+    use ironflowx_proto::{BeginStepResponse, CompleteStepResponse};
+    let f = fixture().await;
+    let mut docs = json_docs::Gen::new();
+    let mut recorded = Vec::new();
+    let begin = |lease: &Lease| BeginStepRequest {
+        lease: lease.to_string(),
+        position: 1,
+        name: "s".into(),
+        ..BeginStepRequest::default()
+    };
+    let complete = |lease: &Lease, output: &[u8]| CompleteStepRequest {
+        lease: lease.to_string(),
+        position: 1,
+        output: Some(output.to_vec()),
+    };
+    for _ in 0..100 {
+        let doc = docs.document().into_bytes();
+        let run = f.start().await;
+        // A claim reads the store as it is; a read of the run waits for every acknowledged fold.
+        f.run(&run).await;
+        let lease = f.claim().await;
+        let begun = f.engine.begin_step(&f.executor, begin(&lease)).await;
+        assert_eq!(begun, Ok(BeginStepResponse::Run { attempt: 1 }));
+        let output = CompleteStepResponse::Completed {
+            output: doc.clone(),
+        };
+        let first = f
+            .engine
+            .complete_step(&f.executor, complete(&lease, &doc))
+            .await;
+        assert_eq!(
+            first.as_ref(),
+            Ok(&output),
+            "{}",
+            String::from_utf8_lossy(&doc)
+        );
+        let second = f
+            .engine
+            .complete_step(&f.executor, complete(&lease, b"0"))
+            .await;
+        assert_eq!(second, Ok(output));
+        let release = ReleaseRunRequest {
+            lease: lease.to_string(),
+        };
+        f.engine.release_run(&f.executor, release).await.unwrap();
+        f.run(&run).await;
+        let lease = f.claim().await;
+        let replayed = f.engine.begin_step(&f.executor, begin(&lease)).await;
+        let completed = BeginStepResponse::Completed {
+            output: doc.clone(),
+        };
+        assert_eq!(replayed, Ok(completed));
+        assert_eq!(lease.run.to_string(), run);
+        // Held, so the next claim takes the next run.
+        recorded.push((lease, doc));
+    }
+    let Fixture {
+        engine,
+        executor,
+        clock,
+        _dir: dir,
+        ..
+    } = f;
+    engine.close().await;
+    std::fs::remove_file(read_db(dir.path()).expect("a read store")).unwrap();
+    let engine = Engine::open(dir.path(), clock, None).await.unwrap().engine;
+    for (lease, doc) in recorded {
+        let replayed = engine.begin_step(&executor, begin(&lease)).await;
+        assert_eq!(replayed, Ok(BeginStepResponse::Completed { output: doc }));
+    }
+    engine.close().await;
+}
+
+/// A step an earlier execution left open is recorded, in the read store, as begun by the
+/// execution that begins it again: that one may complete it.
+#[tokio::test]
+async fn a_step_begun_again_is_the_new_executions_in_the_read_store() {
+    use ironflowx_proto::{BeginStepResponse, CompleteStepResponse};
+    let f = fixture().await;
+    let run = f.start().await;
+    // A claim reads the store as it is; a read of the run waits for every acknowledged fold.
+    f.run(&run).await;
+    let first = f.claim().await;
+    let begin = |lease: &Lease| BeginStepRequest {
+        lease: lease.to_string(),
+        position: 1,
+        name: "pay".into(),
+        ..BeginStepRequest::default()
+    };
+    f.engine
+        .begin_step(&f.executor, begin(&first))
+        .await
+        .unwrap();
+    let release = ReleaseRunRequest {
+        lease: first.to_string(),
+    };
+    f.engine.release_run(&f.executor, release).await.unwrap();
+    f.run(&run).await;
+    let second = f.claim().await;
+    for _ in 0..2 {
+        let begun = f.engine.begin_step(&f.executor, begin(&second)).await;
+        assert_eq!(begun, Ok(BeginStepResponse::Run { attempt: 1 }));
+    }
+    let read = f.run(&run).await;
+    assert_eq!(
+        (read.execution, read.steps, read.step.as_deref()),
+        (2, 1, Some("pay"))
+    );
+    let req = CompleteStepRequest {
+        lease: second.to_string(),
+        position: 1,
+        output: Some(b"1".to_vec()),
+    };
+    let completed = f.engine.complete_step(&f.executor, req).await;
+    let output = b"1".to_vec();
+    assert_eq!(completed, Ok(CompleteStepResponse::Completed { output }));
     f.engine.close().await;
 }
 

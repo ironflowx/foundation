@@ -17,7 +17,7 @@ use ironflowx_proto::{
     HeartbeatResponse, KeyInfo, KeyPage, KeyStatus, ListEnvironmentsRequest, ListEventsRequest,
     ListFunctionsRequest, ListKeysRequest, OpError, Operations, PutFunctionRequest,
     PutFunctionResponse, ReleaseRunRequest, RevokeKeyRequest, Run, RunEnd, RunError, RunStatus,
-    StartRunRequest, StartRunResponse, Whoami, WhoamiRequest,
+    StartRunRequest, StartRunResponse, StepRef, Whoami, WhoamiRequest,
 };
 use tokio::net::TcpListener;
 
@@ -221,10 +221,7 @@ pub fn run() -> Run {
         step: Some("réserve\u{1}".into()),
         lost_leases: u32::MAX,
         output: Some(METADATA.into()),
-        error: Some(RunError {
-            code: "ironflowx.executor_lost".into(),
-            message: "lost\u{1} ✗".into(),
-        }),
+        error: Some(error()),
         ended_at: Some(Timestamp::from_millis(1_700_000_000_006)),
         event_id: None,
     }
@@ -295,10 +292,23 @@ pub fn step_output() -> CompleteStepResponse {
     }
 }
 
+/// An error that names a step, every field set.
+pub fn error() -> RunError {
+    RunError {
+        code: "ironflowx.step_order".into(),
+        message: "lost\u{1} ✗".into(),
+        step: Some(StepRef {
+            position: u32::MAX,
+            name: "réserve\u{1}".into(),
+        }),
+    }
+}
+
 pub fn run_end() -> RunEnd {
     RunEnd {
         run_id: run_id(),
         status: RunStatus::Failed,
+        error: Some(error()),
     }
 }
 

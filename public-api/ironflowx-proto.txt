@@ -4,6 +4,8 @@ pub enum ironflowx_proto::BeginStepResponse
 pub ironflowx_proto::BeginStepResponse::Completed
 pub ironflowx_proto::BeginStepResponse::Completed::output: alloc::vec::Vec<u8>
 pub ironflowx_proto::BeginStepResponse::Ended(ironflowx_proto::RunEnd)
+pub ironflowx_proto::BeginStepResponse::Failed
+pub ironflowx_proto::BeginStepResponse::Failed::error: ironflowx_proto::RunError
 pub ironflowx_proto::BeginStepResponse::Run
 pub ironflowx_proto::BeginStepResponse::Run::attempt: u32
 impl core::clone::Clone for ironflowx_proto::BeginStepResponse
@@ -18,6 +20,8 @@ impl core::marker::StructuralPartialEq for ironflowx_proto::BeginStepResponse
 pub enum ironflowx_proto::CompleteStepResponse
 pub ironflowx_proto::CompleteStepResponse::Completed
 pub ironflowx_proto::CompleteStepResponse::Completed::output: alloc::vec::Vec<u8>
+pub ironflowx_proto::CompleteStepResponse::Failed
+pub ironflowx_proto::CompleteStepResponse::Failed::error: ironflowx_proto::RunError
 impl core::clone::Clone for ironflowx_proto::CompleteStepResponse
 pub fn ironflowx_proto::CompleteStepResponse::clone(&self) -> Self
 impl core::cmp::Eq for ironflowx_proto::CompleteStepResponse
@@ -604,6 +608,7 @@ impl core::fmt::Debug for ironflowx_proto::Run
 pub fn ironflowx_proto::Run::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for ironflowx_proto::Run
 pub struct ironflowx_proto::RunEnd
+pub ironflowx_proto::RunEnd::error: core::option::Option<ironflowx_proto::RunError>
 pub ironflowx_proto::RunEnd::run_id: ironflowx_core::id::RunId
 pub ironflowx_proto::RunEnd::status: ironflowx_proto::RunStatus
 impl core::clone::Clone for ironflowx_proto::RunEnd
@@ -618,6 +623,7 @@ impl core::marker::StructuralPartialEq for ironflowx_proto::RunEnd
 pub struct ironflowx_proto::RunError
 pub ironflowx_proto::RunError::code: alloc::string::String
 pub ironflowx_proto::RunError::message: alloc::string::String
+pub ironflowx_proto::RunError::step: core::option::Option<ironflowx_proto::StepRef>
 impl core::clone::Clone for ironflowx_proto::RunError
 pub fn ironflowx_proto::RunError::clone(&self) -> Self
 impl core::cmp::Eq for ironflowx_proto::RunError
@@ -650,6 +656,18 @@ pub fn ironflowx_proto::StartRunResponse::eq(&self, &Self) -> bool
 impl core::fmt::Debug for ironflowx_proto::StartRunResponse
 pub fn ironflowx_proto::StartRunResponse::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for ironflowx_proto::StartRunResponse
+pub struct ironflowx_proto::StepRef
+pub ironflowx_proto::StepRef::name: alloc::string::String
+pub ironflowx_proto::StepRef::position: u32
+impl core::clone::Clone for ironflowx_proto::StepRef
+pub fn ironflowx_proto::StepRef::clone(&self) -> Self
+impl core::cmp::Eq for ironflowx_proto::StepRef
+pub fn ironflowx_proto::StepRef::assert_fields_are_eq(&self)
+impl core::cmp::PartialEq for ironflowx_proto::StepRef
+pub fn ironflowx_proto::StepRef::eq(&self, &Self) -> bool
+impl core::fmt::Debug for ironflowx_proto::StepRef
+pub fn ironflowx_proto::StepRef::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for ironflowx_proto::StepRef
 pub struct ironflowx_proto::Whoami
 pub ironflowx_proto::Whoami::environment: ironflowx_core::tenancy::Address
 pub ironflowx_proto::Whoami::expires_at: core::option::Option<ironflowx_core::time::Timestamp>

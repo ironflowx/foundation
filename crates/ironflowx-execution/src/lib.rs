@@ -59,6 +59,12 @@ const MAX_LOST_LEASES: u32 = 10;
 const MAX_FAILED_BY_CLAIM: u32 = 100;
 /// The engine's error code for a run that keeps losing its executor.
 const EXECUTOR_LOST: &str = "ironflowx.executor_lost";
+/// The engine's error code for code that asked for its steps in another order (D110).
+const STEP_ORDER: &str = "ironflowx.step_order";
+/// The engine's error code for a run past [`MAX_STEPS`].
+const TOO_MANY_STEPS: &str = "ironflowx.too_many_steps";
+/// The engine's error code for a `once` step an earlier execution began and left open (D93).
+const UNKNOWN_OUTCOME: &str = "ironflowx.unknown_outcome";
 /// A started run's input until `StartRun` takes one (#222), and an absent output: JSON `null`.
 const NULL: &[u8] = b"null";
 
@@ -144,7 +150,7 @@ pub struct Run {
     /// Who the current execution's claim was attributed to: the fence compares it.
     pub claimed_by: Option<Emitter>,
     /// Leases lost in a row without progress: a claim of the run while it was running counts
-    /// one, and a step's output sets it back to 0.
+    /// one, and a step's outcome sets it back to 0.
     pub lost_leases: u32,
     /// How many steps have been begun in the run's life.
     pub steps: u32,
@@ -162,6 +168,15 @@ pub struct Run {
 pub struct RunError {
     pub code: String,
     pub message: String,
+    /// The step it is about: of a step's failure, or of a step-order mismatch.
+    pub step: Option<StepRef>,
+}
+
+/// A step, as an error names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepRef {
+    pub position: u32,
+    pub name: String,
 }
 
 /// A step of a run, as its first begin recorded it.
@@ -175,8 +190,17 @@ pub struct Step {
     pub input: Option<Vec<u8>>,
     /// The execution that began it.
     pub execution: u32,
-    /// Its recorded outcome, JSON text; `None` while open.
+    /// Its recorded output, JSON text, if it completed.
     pub output: Option<Vec<u8>>,
+    /// Its recorded failure, if it failed. A step with neither is open.
+    pub error: Option<RunError>,
+}
+
+impl Step {
+    /// Whether it has a recorded outcome.
+    pub const fn resolved(&self) -> bool {
+        self.output.is_some() || self.error.is_some()
+    }
 }
 
 /// What a client asks of execution rules. Text a rule must check (a lease, a `name@code` pair)
@@ -270,6 +294,12 @@ pub enum Entry {
         position: u32,
         output: Vec<u8>,
     },
+    /// The step's final failure, its recorded outcome.
+    StepFailed {
+        run: RunId,
+        position: u32,
+        error: RunError,
+    },
     RunCompleted(RunCompleted),
     RunFailed(RunFailed),
 }
@@ -362,6 +392,8 @@ pub struct Claim {
 pub struct RunEnd {
     pub run: RunId,
     pub status: Status,
+    /// The run's last error, as [`get_run`] reads it: a failed run's, or a handled step failure's.
+    pub error: Option<RunError>,
 }
 
 /// What `BeginStep` answers.
@@ -371,6 +403,8 @@ pub enum Begun {
     Run { attempt: u32 },
     /// The step's recorded output, byte for byte.
     Completed { output: Vec<u8> },
+    /// The step's recorded failure.
+    Failed { error: RunError },
     /// The run has ended.
     Ended(RunEnd),
 }
@@ -392,6 +426,10 @@ pub enum Outcome {
     /// The step's recorded output: this call's, or the first one's.
     StepCompleted {
         output: Vec<u8>,
+    },
+    /// The step's recorded failure, which came first.
+    StepFailed {
+        error: RunError,
     },
     RunEnded(RunEnd),
     /// `Heartbeat`: one per lease, in input order; the new deadline, or why it was refused.
@@ -484,16 +522,22 @@ pub trait ExecutionTables {
     fn lose_lease(&mut self, run: RunId, lost_leases: u32) -> Result<(), Self::Error>;
     /// The running run is queued, due `at`, with no lease deadline.
     fn release(&mut self, run: RunId, at: Timestamp) -> Result<(), Self::Error>;
-    /// Records the step, open, and counts it among the run's steps.
+    /// Records the step, open, and counts it among the run's steps; or, for a step the run
+    /// counts, which must be open, records the execution that began it again and keeps the rest.
     fn begin_step(&mut self, run: RunId, step: &Step) -> Result<(), Self::Error>;
     /// Records the step's output; no step is open after it, and the run has lost no lease in a
-    /// row.
+    /// row. A step with an outcome is the store's error (RUN-3).
     fn complete_step(
         &mut self,
         run: RunId,
         position: u32,
         output: &[u8],
     ) -> Result<(), Self::Error>;
+    /// Records the step's final failure, which is also the run's last error; no step is open
+    /// after it, and the run has lost no lease in a row. A step with an outcome is the store's
+    /// error (RUN-3).
+    fn fail_step(&mut self, run: RunId, position: u32, error: &RunError)
+    -> Result<(), Self::Error>;
     /// The run is completed with `output`, ended `at`.
     fn complete_run(&mut self, run: RunId, output: &[u8], at: Timestamp)
     -> Result<(), Self::Error>;
@@ -661,6 +705,7 @@ fn claim<V: ExecutionView>(
                 let error = RunError {
                     code: EXECUTOR_LOST.to_owned(),
                     message: format!("the run lost {lost_leases} leases in a row without progress"),
+                    step: None,
                 };
                 engine_events.push(failure_event(&run, &error));
                 entries.push(Entry::RunFailed(RunFailed { run: run.id, error }));
@@ -983,6 +1028,40 @@ fn ended(run: &Run) -> RunEnd {
     RunEnd {
         run: run.id,
         status: run.status,
+        error: run.error.clone(),
+    }
+}
+
+/// The running run fails with the engine's `error`, in one record with its event (RUN-2); the
+/// call that failed it answers `ended`, as `answer` makes it.
+fn fail_run<E>(
+    run: &Run,
+    error: RunError,
+    answer: impl FnOnce(RunEnd) -> Outcome,
+) -> Result<Decision, Error<E>> {
+    let event = failure_event(run, &error);
+    let end = RunEnd {
+        run: run.id,
+        status: Status::Failed,
+        error: Some(error.clone()),
+    };
+    Ok(Decision {
+        outcome: answer(end),
+        entries: vec![Entry::RunFailed(RunFailed { run: run.id, error })],
+        engine_events: vec![event],
+    })
+}
+
+/// A step's recorded outcome as `BeginStep` answers it, or `None` while it is open.
+fn recorded(step: &Step) -> Option<Begun> {
+    match (&step.output, &step.error) {
+        (Some(output), _) => Some(Begun::Completed {
+            output: output.clone(),
+        }),
+        (None, Some(error)) => Some(Begun::Failed {
+            error: error.clone(),
+        }),
+        (None, None) => None,
     }
 }
 
@@ -1028,26 +1107,59 @@ fn begin_step<V: ExecutionView>(
     }
     let n = run.steps;
     let begun = |attempt| Outcome::StepBegun(Begun::Run { attempt });
+    let ended = |end| Outcome::StepBegun(Begun::Ended(end));
     if position <= n {
         let step = step_at(view, run, position)?;
+        // The name before the outcome, so no step answers with another's (RUN-4).
         if step.name != name {
-            // shortcut: #224 fails the run with ironflowx.step_order instead.
-            return Err(invalid(format!(
-                "step {position} is {:?}, not {name:?}",
-                step.name
-            )));
+            let error = RunError {
+                code: STEP_ORDER.to_owned(),
+                message: format!("step {position} is {:?}, not {name:?}", step.name),
+                step: Some(StepRef {
+                    position,
+                    name: step.name,
+                }),
+            };
+            return fail_run(run, error, ended);
         }
-        if let Some(output) = step.output {
-            return answer(Outcome::StepBegun(Begun::Completed { output }), Vec::new());
+        if let Some(outcome) = recorded(&step) {
+            return answer(Outcome::StepBegun(outcome), Vec::new());
         }
+        // Only step `n` can be open: one step at a time.
         if step.execution == run.execution {
             return answer(begun(1), Vec::new());
         }
-        // shortcut: #224 begins a step an earlier execution left open again, or fails a `once`
-        // step with ironflowx.unknown_outcome.
-        return Err(invalid(format!(
-            "step {position} was begun by an earlier execution"
-        )));
+        let Step {
+            name, once, input, ..
+        } = step;
+        // Begun by an earlier execution, which may have done its work (RUN-5).
+        if once {
+            let error = RunError {
+                code: UNKNOWN_OUTCOME.to_owned(),
+                message: format!(
+                    "step {position} {name:?} is once, and an earlier execution began it with no \
+                     outcome recorded"
+                ),
+                step: Some(StepRef { position, name }),
+            };
+            let entry = Entry::StepFailed {
+                run: run.id,
+                position,
+                error: error.clone(),
+            };
+            let outcome = Outcome::StepBegun(Begun::Failed { error });
+            return answer(outcome, vec![entry, renewal(run, now)]);
+        }
+        // The first begin's name, `once` and input stand.
+        let entry = Entry::StepBegan {
+            run: run.id,
+            position,
+            name,
+            once,
+            input,
+            execution: run.execution,
+        };
+        return answer(begun(1), vec![entry, renewal(run, now)]);
     }
     if position > n.saturating_add(1) {
         return Err(invalid(format!(
@@ -1055,12 +1167,16 @@ fn begin_step<V: ExecutionView>(
             n.saturating_add(1)
         )));
     }
-    if n > 0 && step_at(view, run, n)?.output.is_none() {
+    if n > 0 && !step_at(view, run, n)?.resolved() {
         return Err(invalid(format!("one step at a time: step {n} is open")));
     }
     if position > MAX_STEPS {
-        // shortcut: #224 fails the run with ironflowx.too_many_steps instead.
-        return Err(invalid(format!("a run has at most {MAX_STEPS} steps")));
+        let error = RunError {
+            code: TOO_MANY_STEPS.to_owned(),
+            message: format!("a run has at most {MAX_STEPS} steps"),
+            step: None,
+        };
+        return fail_run(run, error, ended);
     }
     let entry = Entry::StepBegan {
         run: run.id,
@@ -1087,12 +1203,12 @@ fn complete_step<V: ExecutionView>(
     } else {
         None
     };
-    if let Some(Step {
-        output: Some(recorded),
-        ..
-    }) = step
-    {
-        return answer(Outcome::StepCompleted { output: recorded }, Vec::new());
+    match step.as_ref().and_then(recorded) {
+        Some(Begun::Completed { output }) => {
+            return answer(Outcome::StepCompleted { output }, Vec::new());
+        }
+        Some(Begun::Failed { error }) => return answer(Outcome::StepFailed { error }, Vec::new()),
+        _ => {}
     }
     if run.status != Status::Running {
         return Err(over());
@@ -1137,12 +1253,22 @@ fn complete<V: ExecutionView>(
         )));
     }
     if steps < n {
-        // shortcut: #224 fails the run with ironflowx.step_order instead.
-        return Err(invalid(format!(
-            "the run has begun {n} steps, more than {steps}"
-        )));
+        // The code finished without asking for a step an earlier execution began (D110).
+        let skipped = step_at(view, run, steps + 1)?;
+        let error = RunError {
+            code: STEP_ORDER.to_owned(),
+            message: format!(
+                "the code completed after {steps} steps, but step {} {:?} was begun",
+                skipped.position, skipped.name
+            ),
+            step: Some(StepRef {
+                position: skipped.position,
+                name: skipped.name,
+            }),
+        };
+        return fail_run(run, error, Outcome::RunEnded);
     }
-    if n > 0 && step_at(view, run, n)?.output.is_none() {
+    if n > 0 && !step_at(view, run, n)?.resolved() {
         return Err(invalid(format!("step {n} is open")));
     }
     let completed = RunCompleted {
@@ -1155,9 +1281,11 @@ fn complete<V: ExecutionView>(
         function: run.function.clone(),
         code: run.code.clone(),
     });
+    // The run's last error stands, as `GetRun` and a repeat of this call read it.
     let end = RunEnd {
         run: run.id,
         status: Status::Completed,
+        error: run.error.clone(),
     };
     Ok(Decision {
         outcome: Outcome::RunEnded(end),
@@ -1282,6 +1410,7 @@ pub fn fold<T: ExecutionTables>(
                 input: input.clone(),
                 execution: *execution,
                 output: None,
+                error: None,
             },
         ),
         Entry::StepCompleted {
@@ -1289,6 +1418,11 @@ pub fn fold<T: ExecutionTables>(
             position,
             output,
         } => tables.complete_step(*run, *position, output),
+        Entry::StepFailed {
+            run,
+            position,
+            error,
+        } => tables.fail_step(*run, *position, error),
         Entry::RunCompleted(completed) => {
             tables.complete_run(completed.run, &completed.output, time)
         }

@@ -1249,6 +1249,7 @@ name = "ironflowx-behaviors"
 version = "0.3.0"
 dependencies = [
  "axum",
+ "connectrpc",
  "cucumber",
  "futures",
  "ironflowx-cell",
