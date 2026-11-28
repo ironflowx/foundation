@@ -3,8 +3,9 @@
 //!
 //! [`decide`] checks a [`Command`] against the current state and returns what to append: entries,
 //! and the engine's own events, which the ledger sequences with event rules; [`fold`] applies an
-//! appended entry to the read store; [`get_function`], [`list_functions`] and [`get_run`] read
-//! back, and [`claim_pairs`] checks a waiting claim before it reads. Nothing here does I/O, reads a
+//! appended entry to the read store; [`trigger`] makes the runs an emit's new events create;
+//! [`get_function`], [`list_functions`] and [`get_run`] read back, and [`claim_pairs`] checks a
+//! waiting claim before it reads. Nothing here does I/O, reads a
 //! clock or draws randomness (LED-15): state comes through [`ExecutionView`], goes out through
 //! [`ExecutionTables`], and run IDs come from the caller's [`Draws`].
 
@@ -22,9 +23,9 @@ use std::ops::RangeInclusive;
 use ironflowx_core::limits::{
     MAX_DATA_BYTES, MAX_FUNCTION_NAME_BYTES, MAX_STEP_INPUT_BYTES, MAX_STEP_NAME_BYTES,
 };
-use ironflowx_core::{Emitter, IncarnationToken, Lease, RunId, SequencedTime, Timestamp};
+use ironflowx_core::{Emitter, EventId, IncarnationToken, Lease, RunId, SequencedTime, Timestamp};
 /// The types this crate's API names from event rules, so a caller needs no `ironflowx-events`.
-pub use ironflowx_events::{EngineEmit, Error, Refusal};
+pub use ironflowx_events::{EngineEmit, Error, Event, NewEvent, Refusal};
 use ironflowx_events::{EngineEvent, check_name, check_value, engine_event};
 
 pub use codec::{decode, encode};
@@ -48,7 +49,7 @@ const MAX_STEPS: u32 = 1_000;
 const LEASE_SECONDS: RangeInclusive<u32> = 10..=900;
 const DEFAULT_LEASE_SECONDS: u32 = 60;
 const WAIT_SECONDS: RangeInclusive<u32> = 0..=20;
-/// A run's input until `StartRun` takes one (#222), and an absent output: JSON `null`.
+/// A started run's input until `StartRun` takes one (#222), and an absent output: JSON `null`.
 const NULL: &[u8] = b"null";
 
 /// A function's definition, as put. The policy fields are `None` when not put: a default is
@@ -104,6 +105,14 @@ impl Status {
     }
 }
 
+/// What a run was created from: an event, or a direct start's input, JSON text. A run names its
+/// event by ID (D101); a claim carries the event whole.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Origin<E = EventId> {
+    Event(E),
+    Input(Vec<u8>),
+}
+
 /// A run, as the read store holds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Run {
@@ -114,8 +123,7 @@ pub struct Run {
     /// The function's code label when the run was created; it never changes (RUN-7).
     pub code: String,
     pub status: Status,
-    /// JSON text.
-    pub input: Vec<u8>,
+    pub origin: Origin,
     pub created_at: Timestamp,
     pub created_by: Emitter,
     /// While queued.
@@ -197,7 +205,7 @@ pub enum Entry {
         sequence: u64,
         function: String,
         code: String,
-        input: Vec<u8>,
+        origin: Origin,
     },
     /// The run is running under `execution`, held by the record's attribution.
     Claimed {
@@ -275,8 +283,8 @@ pub struct Claim {
     pub lease: Lease,
     pub function: String,
     pub code: String,
-    /// JSON text.
-    pub input: Vec<u8>,
+    /// The run's event, whole, or its input.
+    pub origin: Origin<Event>,
     pub lease_until: Timestamp,
     /// A third of the lease's length.
     pub renew_after_seconds: u32,
@@ -361,6 +369,10 @@ pub trait ExecutionView {
     fn run(&self, id: RunId) -> Result<Option<Run>, Self::Error>;
     /// A step the run counts among those begun: a store that lacks it has failed.
     fn step(&self, run: RunId, position: u32) -> Result<Step, Self::Error>;
+    /// The `(name, code)` of each function with `event` among its triggers, in name order.
+    fn triggered(&self, event: &str) -> Result<Vec<(String, String)>, Self::Error>;
+    /// The event a run names: a store that lacks it has failed.
+    fn run_event(&self, id: EventId) -> Result<Event, Self::Error>;
     /// The highest run sequence; 0 when there is no run.
     fn last_run_sequence(&self) -> Result<u64, Self::Error>;
     /// The run a claim of `pairs` takes at `now`: one of those `(name, code)` pairs, queued and due
@@ -443,7 +455,7 @@ pub fn decide<V: ExecutionView>(
                 sequence,
                 function: function.definition.name,
                 code: function.definition.code,
-                input: NULL.to_vec(),
+                origin: Origin::Input(NULL.to_vec()),
             };
             let outcome = Outcome::RunStarted {
                 run,
@@ -465,6 +477,10 @@ pub fn decide<V: ExecutionView>(
                 .checked_add(1)
                 .ok_or_else(|| invalid("execution numbers are used up"))?;
             let lease_until = after(now, lease_seconds);
+            let origin = match run.origin {
+                Origin::Event(id) => Origin::Event(view.run_event(id).map_err(Error::Store)?),
+                Origin::Input(input) => Origin::Input(input),
+            };
             let claim = Claim {
                 lease: Lease {
                     run: run.id,
@@ -472,7 +488,7 @@ pub fn decide<V: ExecutionView>(
                 },
                 function: run.function,
                 code: run.code,
-                input: run.input,
+                origin,
                 lease_until,
                 renew_after_seconds: lease_seconds / 3,
             };
@@ -919,6 +935,43 @@ fn complete<V: ExecutionView>(
     })
 }
 
+/// The runs an emit's new events create, in its decision (D100): for each event in order, one run
+/// of each function triggered by its name, in function-name order, queued and due at once. Only an
+/// emit's new events come here, so an idempotent repeat creates no run, and neither does an engine
+/// event, which no trigger can name besides (D104). Every limit on triggers is checked at put, so
+/// none refuses an emit here (RUN-12).
+///
+/// # Errors
+///
+/// `Invalid` when run sequences are used up, or the view's error.
+///
+/// # Panics
+///
+/// If `draws` runs out.
+pub fn trigger<V: ExecutionView>(
+    view: &V,
+    events: &[NewEvent],
+    draws: Draws<'_>,
+) -> Result<Vec<Entry>, Error<V::Error>> {
+    let mut sequence = view.last_run_sequence().map_err(Error::Store)?;
+    let mut entries = Vec::new();
+    for event in events {
+        for (function, code) in view.triggered(&event.name).map_err(Error::Store)? {
+            sequence = sequence
+                .checked_add(1)
+                .ok_or_else(|| invalid("run sequences are used up"))?;
+            entries.push(Entry::RunCreated {
+                run: draws.run_ids.next().expect("draws yield a run ID per run"),
+                sequence,
+                function,
+                code,
+                origin: Origin::Event(event.id),
+            });
+        }
+    }
+    Ok(entries)
+}
+
 /// Applies one appended entry to the read store. `time` and `by` are its record's.
 ///
 /// # Errors
@@ -941,14 +994,14 @@ pub fn fold<T: ExecutionTables>(
             sequence,
             function,
             code,
-            input,
+            origin,
         } => tables.create_run(&Run {
             id: *run,
             sequence: *sequence,
             function: function.clone(),
             code: code.clone(),
             status: Status::Queued,
-            input: input.clone(),
+            origin: origin.clone(),
             created_at: time,
             created_by: by.clone(),
             due_at: Some(time),

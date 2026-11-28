@@ -154,13 +154,16 @@ A named definition: a code label, the events that trigger it, and a retry policy
 Text the builder chooses to name one version of a function's code (`v1`, a commit hash). A run keeps the label it was created with.
 
 **Trigger**:
-An exact event name a function lists; at most 10 per function, and at most 20 functions per name. A put that leaves a name out frees its place.
+An exact event name a function lists; at most 10 per function, and at most 20 functions per name. A put that leaves a name out frees its place. Each new event an emit stores creates one run of each function its name triggers then, in the event's own record; an idempotent repeat and an engine event create none.
 
 **Retry policy**:
 A function's `max_attempts`, `first_delay_seconds` and `max_delay_seconds`, each held only if it was put; a default is applied when the policy is used.
 
 **Run**:
-One durable invocation of a function. Its status is `queued`, `running`, `completed` or `failed`, and changes only when a record commits.
+One durable invocation of a function, created by an event or started directly. Its status is `queued`, `running`, `completed` or `failed`, and changes only when a record commits.
+
+**Origin** (of a run):
+What created it: an event, which the run names by ID and its claim carries whole, or a direct start, whose input it holds.
 
 **Executor**:
 Any program that claims runs and performs their code, with a key that holds `execute`.

@@ -220,6 +220,7 @@ pub fn run() -> Run {
         step: Some("réserve\u{1}".into()),
         output: Some(METADATA.into()),
         ended_at: Some(Timestamp::from_millis(1_700_000_000_006)),
+        event_id: Some(EVENT_ID.parse().unwrap()),
     }
 }
 
@@ -234,6 +235,7 @@ pub fn claim() -> Option<Claim> {
         input: Some(DATA.into()),
         lease_until: Timestamp::from_millis(1_700_000_000_007),
         renew_after_seconds: 20,
+        event: Some(event()),
     })
 }
 

@@ -797,6 +797,7 @@ fn a_run_answer_that_disagrees_with_itself_does_not_decode() {
         input: Some(b"null".to_vec()),
         lease_until: Timestamp::from_millis(0),
         renew_after_seconds: 20,
+        event: None,
     };
     let good = || wire::Claim::from(claim.clone());
     assert_eq!(Claim::try_from(good()), Ok(claim.clone()));
@@ -899,4 +900,66 @@ fn a_page_of_functions_crosses_whole_or_does_not_decode() {
         let got = ironflowx_proto::FunctionPage::try_from(page);
         assert_eq!(got, Err(Undecodable), "{i}");
     }
+}
+
+/// A run's event ID, and a claim's event, cross whole; one that does not decode spoils the
+/// answer, rather than drop out of it.
+#[test]
+fn a_runs_event_that_does_not_decode_spoils_the_answer() {
+    use ironflowx_core::Lease;
+    use ironflowx_proto::{Claim, Event, Run, RunStatus};
+    let event_id: ironflowx_core::EventId = ID.parse().unwrap();
+    let run = Run {
+        run_id: ID.parse().unwrap(),
+        function: "charge".into(),
+        code: "v1".into(),
+        status: RunStatus::Queued,
+        input: None,
+        created_at: Timestamp::from_millis(0),
+        created_by: format!("key:{ID}").parse().unwrap(),
+        due_at: Some(Timestamp::from_millis(0)),
+        execution: 0,
+        lease_until: None,
+        steps: 0,
+        step: None,
+        output: None,
+        ended_at: None,
+        event_id: Some(event_id),
+    };
+    assert_eq!(Run::try_from(wire::Run::from(run.clone())), Ok(run.clone()));
+    let wire = wire::Run {
+        event_id: Some("x".into()),
+        ..wire::Run::from(run)
+    };
+    assert_eq!(Run::try_from(wire), Err(Undecodable));
+    let claim = Claim {
+        lease: Lease {
+            run: ID.parse().unwrap(),
+            execution: 1,
+        },
+        function: "charge".into(),
+        code: "v1".into(),
+        input: None,
+        lease_until: Timestamp::from_millis(0),
+        renew_after_seconds: 20,
+        event: Some(Event {
+            event_id,
+            name: "order.placed".into(),
+            data: b"null".to_vec(),
+            metadata: None,
+            version: 1,
+            idempotency_key: None,
+            time: Timestamp::from_millis(0),
+            emitted_by: format!("key:{ID}").parse().unwrap(),
+        }),
+    };
+    let good = wire::Claim::from(claim.clone());
+    assert_eq!(Claim::try_from(good.clone()), Ok(claim));
+    let mut event = good.event.clone().into_option().unwrap();
+    event.event_id = "x".into();
+    let bad = wire::Claim {
+        event: Some(event).into(),
+        ..good
+    };
+    assert_eq!(Claim::try_from(bad), Err(Undecodable));
 }

@@ -2,7 +2,7 @@
 //! commands, outcomes as answers. It holds no rule of its own; refusals map as events' do.
 
 use ironflowx_cell::Outcome;
-use ironflowx_execution::{self as execution, Begun, Command, Definition, Status};
+use ironflowx_execution::{self as execution, Begun, Command, Definition, Origin, Status};
 use ironflowx_proto::{
     BeginStepRequest, BeginStepResponse, Claim, ClaimRunRequest, CompleteRunRequest,
     CompleteStepRequest, CompleteStepResponse, Function, PutFunctionRequest, PutFunctionResponse,
@@ -102,13 +102,20 @@ pub(crate) fn claim_answer(o: execution::Outcome) -> Option<Claim> {
     let execution::Outcome::Claimed(claim) = o else {
         unreachable!("a claim answers Claimed: {o:?}")
     };
-    claim.map(|c| Claim {
-        lease: c.lease,
-        function: c.function,
-        code: c.code,
-        input: Some(c.input),
-        lease_until: c.lease_until,
-        renew_after_seconds: c.renew_after_seconds,
+    claim.map(|c| {
+        let (event, input) = match c.origin {
+            Origin::Event(e) => (Some(crate::events::event(e)), None),
+            Origin::Input(input) => (None, Some(input)),
+        };
+        Claim {
+            lease: c.lease,
+            function: c.function,
+            code: c.code,
+            input,
+            lease_until: c.lease_until,
+            renew_after_seconds: c.renew_after_seconds,
+            event,
+        }
     })
 }
 
@@ -168,12 +175,16 @@ pub(crate) fn function(f: execution::Function) -> Function {
 }
 
 pub(crate) fn run(r: execution::Run) -> Run {
+    let (event_id, input) = match r.origin {
+        Origin::Event(id) => (Some(id), None),
+        Origin::Input(input) => (None, Some(input)),
+    };
     Run {
         run_id: r.id,
         function: r.function,
         code: r.code,
         status: status(r.status),
-        input: Some(r.input),
+        input,
         created_at: r.created_at,
         created_by: r.created_by,
         due_at: r.due_at,
@@ -183,5 +194,6 @@ pub(crate) fn run(r: execution::Run) -> Run {
         step: r.step,
         output: r.output,
         ended_at: r.ended_at,
+        event_id,
     }
 }

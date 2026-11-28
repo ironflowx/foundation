@@ -6,7 +6,7 @@ use std::path::Path;
 use ironflowx_core::{Emitter, EnvRef, EventId, RunId, Timestamp};
 use ironflowx_events::{Event, EventTables, EventsView, PageBudget};
 use ironflowx_execution::{
-    Definition, ExecutionTables, ExecutionView, Function, Run, Status, Step,
+    Definition, ExecutionTables, ExecutionView, Function, Origin, Run, Status, Step,
 };
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
 use rusqlite::{Connection, OptionalExtension, Transaction, params, params_from_iter};
@@ -90,13 +90,17 @@ CREATE TABLE triggers (
     event_name TEXT NOT NULL,
     PRIMARY KEY (function, event_name)
 );
+-- What an emit reads: the functions an event name triggers.
+CREATE INDEX triggers_by_event ON triggers (event_name, function);
 CREATE TABLE runs (
     id TEXT PRIMARY KEY,
     sequence INTEGER NOT NULL UNIQUE,
     function TEXT NOT NULL,
     code TEXT NOT NULL,
     status TEXT NOT NULL,
-    input BLOB NOT NULL,
+    -- One of the two: a started run's input, or the ID of the event that created it.
+    input BLOB,
+    event_id TEXT,
     created_at INTEGER NOT NULL,
     created_by TEXT NOT NULL,
     due_at INTEGER,
@@ -389,14 +393,21 @@ impl ExecutionTables for Tables<'_> {
 
     fn create_run(&mut self, r: &Run) -> rusqlite::Result<()> {
         self.0.execute(
-            &format!("INSERT INTO runs ({RUN_FIELDS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)"),
+            &format!("INSERT INTO runs ({RUN_FIELDS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)"),
             params![
                 r.id.to_string(),
                 r.sequence,
                 r.function,
                 r.code,
                 r.status.as_str(),
-                r.input,
+                match &r.origin {
+                    Origin::Input(input) => Some(input),
+                    Origin::Event(_) => None,
+                },
+                match r.origin {
+                    Origin::Event(id) => Some(id.to_string()),
+                    Origin::Input(_) => None,
+                },
                 Millis(r.created_at),
                 r.created_by.to_string(),
                 r.due_at.map(Millis),
@@ -474,11 +485,11 @@ impl ExecutionTables for Tables<'_> {
 const FUNCTION_COLUMNS: &str = "name, code, max_attempts, first_delay_seconds, \
     max_delay_seconds, put_at, put_by FROM functions";
 
-const RUN_FIELDS: &str = "id, sequence, function, code, status, input, created_at, created_by, \
-    due_at, execution, lease_until, claimed_by, steps, step, output, ended_at";
+const RUN_FIELDS: &str = "id, sequence, function, code, status, input, event_id, created_at, \
+    created_by, due_at, execution, lease_until, claimed_by, steps, step, output, ended_at";
 
-const RUN_COLUMNS: &str = "id, sequence, function, code, status, input, created_at, created_by, \
-    due_at, execution, lease_until, claimed_by, steps, step, output, ended_at FROM runs";
+const RUN_COLUMNS: &str = "id, sequence, function, code, status, input, event_id, created_at, \
+    created_by, due_at, execution, lease_until, claimed_by, steps, step, output, ended_at FROM runs";
 
 const STEP_COLUMNS: &str = "position, name, once, input, execution, output FROM steps";
 
@@ -500,17 +511,21 @@ fn row_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
         function: r.get(2)?,
         code: r.get(3)?,
         status: r.get::<_, StoredStatus>(4)?.0,
-        input: r.get(5)?,
-        created_at: r.get::<_, Millis>(6)?.0,
-        created_by: r.get::<_, Text<Emitter>>(7)?.0,
-        due_at: r.get::<_, Option<Millis>>(8)?.map(|m| m.0),
-        execution: r.get(9)?,
-        lease_until: r.get::<_, Option<Millis>>(10)?.map(|m| m.0),
-        claimed_by: r.get::<_, Option<Text<Emitter>>>(11)?.map(|e| e.0),
-        steps: r.get(12)?,
-        step: r.get(13)?,
-        output: r.get(14)?,
-        ended_at: r.get::<_, Option<Millis>>(15)?.map(|m| m.0),
+        // A run without an event has its input; a NULL there does not read.
+        origin: match r.get::<_, Option<Text<EventId>>>(6)? {
+            Some(id) => Origin::Event(id.0),
+            None => Origin::Input(r.get(5)?),
+        },
+        created_at: r.get::<_, Millis>(7)?.0,
+        created_by: r.get::<_, Text<Emitter>>(8)?.0,
+        due_at: r.get::<_, Option<Millis>>(9)?.map(|m| m.0),
+        execution: r.get(10)?,
+        lease_until: r.get::<_, Option<Millis>>(11)?.map(|m| m.0),
+        claimed_by: r.get::<_, Option<Text<Emitter>>>(12)?.map(|e| e.0),
+        steps: r.get(13)?,
+        step: r.get(14)?,
+        output: r.get(15)?,
+        ended_at: r.get::<_, Option<Millis>>(16)?.map(|m| m.0),
     })
 }
 
@@ -613,6 +628,23 @@ impl ExecutionView for ReadStore<'_> {
             });
         // No row: a step the run counts is lost, so the read store has failed.
         store_err(step)
+    }
+
+    fn triggered(&self, event: &str) -> Result<Vec<(String, String)>, StoreError> {
+        store_err((|| {
+            let mut rows = self.0.prepare(
+                "SELECT f.name, f.code FROM triggers t JOIN functions f ON f.name = t.function
+                 WHERE t.event_name = ?1 ORDER BY f.name",
+            )?;
+            rows.query_map([event], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect()
+        })())
+    }
+
+    fn run_event(&self, id: EventId) -> Result<Event, StoreError> {
+        // No row: an event a run names is lost, so the read store has failed.
+        let sql = format!("SELECT {EVENT_COLUMNS} WHERE id = ?1");
+        store_err(self.0.query_row(&sql, [id.to_string()], row_event))
     }
 
     fn last_run_sequence(&self) -> Result<u64, StoreError> {

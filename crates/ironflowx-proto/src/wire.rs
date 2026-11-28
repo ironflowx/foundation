@@ -802,6 +802,7 @@ impl From<crate::Run> for Run {
             step: r.step,
             output: r.output.map(stored_text),
             ended_at: r.ended_at.map(sent_time).into(),
+            event_id: r.event_id.map(|id| id.to_string()),
             ..Self::default()
         }
     }
@@ -827,6 +828,10 @@ impl TryFrom<Run> for crate::Run {
             step: r.step,
             output: r.output.map(String::into_bytes),
             ended_at: time(r.ended_at.into_option())?,
+            event_id: r
+                .event_id
+                .map(|id| id.parse().map_err(|_| Undecodable))
+                .transpose()?,
         })
     }
 }
@@ -884,6 +889,7 @@ impl From<crate::Claim> for Claim {
             input: c.input.map(stored_text),
             lease_until: Some(sent_time(c.lease_until)).into(),
             renew_after_seconds: c.renew_after_seconds,
+            event: c.event.map(Event::from).into(),
             ..Self::default()
         }
     }
@@ -905,6 +911,7 @@ impl TryFrom<Claim> for crate::Claim {
             input: c.input.map(String::into_bytes),
             lease_until: read_time(c.lease_until.into_option().ok_or(Undecodable)?)?,
             renew_after_seconds: c.renew_after_seconds,
+            event: c.event.into_option().map(TryInto::try_into).transpose()?,
         })
     }
 }

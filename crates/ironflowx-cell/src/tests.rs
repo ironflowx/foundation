@@ -709,7 +709,7 @@ fn minted_tokens_are_distinct() {
 /// One execution entry of each kind, about `run`, as a record holds them. Only execution rules
 /// make a `RunCompleted` entry, so that one is read back from its bytes.
 fn execution_entries(run: ironflowx_core::RunId) -> Vec<ironflowx_execution::Stored> {
-    use ironflowx_execution::{Definition, Entry};
+    use ironflowx_execution::{Definition, Entry, Origin};
     let mut completed = vec![6];
     completed.extend_from_slice(&36u32.to_le_bytes());
     completed.extend_from_slice(run.to_string().as_bytes());
@@ -730,7 +730,14 @@ fn execution_entries(run: ironflowx_core::RunId) -> Vec<ironflowx_execution::Sto
             sequence: u64::MAX,
             function: "charge".into(),
             code: "v1".into(),
-            input: b"null".to_vec(),
+            origin: Origin::Input(b"null".to_vec()),
+        },
+        Entry::RunCreated {
+            run,
+            sequence: 1,
+            function: "notify".into(),
+            code: "v2".into(),
+            origin: Origin::Event("019a8f3c-7e21-7b4a-9c3d-5e6f7a8b9c0d".parse().unwrap()),
         },
         Entry::Claimed {
             run,
@@ -2417,7 +2424,7 @@ fn a_run_is_claimable_from_its_due_time() {
         sequence: 1,
         function: "charge".into(),
         code: "v1".into(),
-        input: b"null".to_vec(),
+        origin: ironflowx_execution::Origin::Input(b"null".to_vec()),
     };
     // A run created at T + 1,000 is due then.
     let entries = Entries {
@@ -2462,7 +2469,7 @@ fn the_earliest_due_time_is_of_a_pair_the_claim_names() {
             sequence: n,
             function: function.into(),
             code: "v1".into(),
-            input: b"null".to_vec(),
+            origin: ironflowx_execution::Origin::Input(b"null".to_vec()),
         };
         let entries = Entries {
             record: ironflowx_events::Record {
@@ -2708,5 +2715,305 @@ async fn a_function_the_read_store_cannot_read_fails_the_list() {
     );
     // The ledger has failed: a read of a readable function is refused too.
     assert_eq!(ledger.get_function("a").await, Err(ReadError::Unavailable));
+    ledger.close().await;
+}
+
+/// A claim of `pairs`: what it took, whole.
+async fn claim_whole(ledger: &Ledger, pairs: &[&str]) -> Option<ironflowx_execution::Claim> {
+    let cmd = ironflowx_execution::Command::Claim {
+        functions: pairs.iter().map(|p| (*p).to_owned()).collect(),
+        lease_seconds: None,
+        wait_seconds: None,
+    };
+    match execute(ledger, cmd).await.unwrap() {
+        ironflowx_execution::Outcome::Claimed(claim) => claim,
+        other => panic!("a claim answered {other:?}"),
+    }
+}
+
+/// The record at the end of the log, its events and execution entries.
+fn last_entries(dir: &Path) -> Entries {
+    match log_records(dir).0.pop() {
+        Some(record::Decoded::Entries { entries, .. }) => entries,
+        other => panic!("a record of entries: {other:?}"),
+    }
+}
+
+/// RUN-6: an event's runs commit in its record, one for each function its name triggers, in
+/// function-name order, each naming the event (D101) and created by the emit's attribution
+/// (TEN-6); a claim of one carries the event whole; a rebuilt read store answers the same.
+#[tokio::test]
+async fn an_events_runs_commit_in_its_record() {
+    use ironflowx_execution::{Entry, Origin, Status};
+    let dir = tempfile::tempdir().unwrap();
+    let env = new_env_ref();
+    let ledger = open(dir.path(), env).await;
+    // Put against name order, and with a function of another event and one of none.
+    execute(&ledger, put("notify", "v1", &["order.placed"]))
+        .await
+        .unwrap();
+    execute(
+        &ledger,
+        put("charge", "v2", &["order.paid", "order.placed"]),
+    )
+    .await
+    .unwrap();
+    execute(&ledger, put("audit", "v1", &["order.paid"]))
+        .await
+        .unwrap();
+    execute(&ledger, put("idle", "v1", &[])).await.unwrap();
+    let sent = Emit {
+        data: Some(br#"{"id":  12345678901234567890}"#.to_vec()),
+        metadata: Some(br#"{"trace":"t-1"}"#.to_vec()),
+        version: Some(3),
+        ..keyed("order.placed", "k-1")
+    };
+    let id = emit(&ledger, sent).await.unwrap();
+    let event = get(&ledger, id).await.unwrap();
+    ledger.close().await;
+    let entries = last_entries(dir.path());
+    assert_eq!(entries.record.events.len(), 1);
+    assert_eq!(entries.record.events[0].id, id);
+    let [charge_created, notify_created] = entries.execution.as_slice() else {
+        panic!("two runs: {entries:?}");
+    };
+    let ledger = open(dir.path(), env).await;
+    let charge = claim_whole(&ledger, &["charge@v2"]).await.expect("a run");
+    assert_eq!(charge.origin, Origin::Event(event.clone()));
+    let notify = claim_whole(&ledger, &["notify@v1"]).await.expect("a run");
+    assert_eq!(notify.origin, Origin::Event(event.clone()));
+    for pair in ["charge@v2", "notify@v1", "audit@v1", "idle@v1"] {
+        assert_eq!(claim_of(&ledger, &[pair]).await, None, "{pair}");
+    }
+    let expected = |run, sequence, function: &str, code: &str| Entry::RunCreated {
+        run,
+        sequence,
+        function: function.into(),
+        code: code.into(),
+        origin: Origin::Event(id),
+    };
+    assert_eq!(
+        *charge_created,
+        expected(charge.lease.run, 1, "charge", "v2")
+    );
+    assert_eq!(
+        *notify_created,
+        expected(notify.lease.run, 2, "notify", "v1")
+    );
+    let read = ledger.get_run(&charge.lease.run.to_string()).await.unwrap();
+    assert_eq!(
+        (read.origin.clone(), read.created_by.clone(), read.status),
+        (Origin::Event(id), emitter(), Status::Running)
+    );
+    assert_eq!(read.created_at, event.time);
+    ledger.close().await;
+    std::fs::remove_file(dir.path().join("read.db")).unwrap();
+    let ledger = open(dir.path(), env).await;
+    let rebuilt = ledger.get_run(&charge.lease.run.to_string()).await.unwrap();
+    assert_eq!(rebuilt, read);
+    ledger.close().await;
+}
+
+/// RUN-6: an idempotent repeat creates no run and appends nothing; of a batch, each stored event
+/// creates its run, in input order, and a refused item or a duplicate creates none.
+#[tokio::test]
+async fn only_an_emits_new_events_create_runs() {
+    use ironflowx_execution::Origin;
+    let dir = tempfile::tempdir().unwrap();
+    let env = new_env_ref();
+    let ledger = open(dir.path(), env).await;
+    execute(&ledger, put("charge", "v1", &["order.placed"]))
+        .await
+        .unwrap();
+    let first = emit(&ledger, keyed("order.placed", "k-1")).await.unwrap();
+    ledger.close().await;
+    let (_, before) = log_records(dir.path());
+    let ledger = open(dir.path(), env).await;
+    let again = outcome(&ledger, keyed("order.placed", "k-1"))
+        .await
+        .unwrap();
+    assert_eq!(again, ItemOutcome::Duplicate(first));
+    let batch = vec![
+        named("order.placed"),
+        named("order..placed"),
+        keyed("order.placed", "k-1"),
+        named("order.placed"),
+    ];
+    let committed = ledger
+        .submit(Submission::Events(Events::Batch(batch)), embedder())
+        .await
+        .unwrap();
+    let items = items(committed.outcome);
+    let (ItemOutcome::New(second), ItemOutcome::Refused(_), ItemOutcome::Duplicate(dup)) =
+        (&items[0], &items[1], &items[2])
+    else {
+        panic!("{items:?}");
+    };
+    let ItemOutcome::New(third) = &items[3] else {
+        panic!("{items:?}");
+    };
+    assert_eq!(*dup, first);
+    let mut events = Vec::new();
+    while let Some(claim) = claim_whole(&ledger, &["charge@v1"]).await {
+        let Origin::Event(event) = claim.origin else {
+            panic!("a triggered run carries its event");
+        };
+        events.push(event.id);
+    }
+    assert_eq!(events, [first, *second, *third]);
+    ledger.close().await;
+    let (records, _) = log_records(dir.path());
+    // The repeat appended nothing: the batch's record follows the first emit's.
+    let batch_record = usize::try_from(before).unwrap();
+    let Some(record::Decoded::Entries { entries, .. }) = records.get(batch_record) else {
+        panic!("the batch's record");
+    };
+    assert_eq!(entries.record.events.len(), 2);
+    assert_eq!(entries.execution.len(), 2);
+}
+
+/// RUN-14, D104: an engine event creates no run, even when the read store holds a trigger on its
+/// name, which no put can make: the run's end record holds its completion and nothing else.
+#[tokio::test]
+async fn an_engine_event_creates_no_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = open(dir.path(), new_env_ref()).await;
+    execute(&ledger, put("charge", "v1", &[])).await.unwrap();
+    let run = started(&ledger, "charge").await;
+    claim_of(&ledger, &["charge@v1"]).await.unwrap();
+    // A read waits for every acknowledged fold, so the row lands after them.
+    ledger.get_function("charge").await.unwrap();
+    ledger
+        .store
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO triggers VALUES ('charge', 'ironflowx.run.completed')",
+            [],
+        )
+        .unwrap();
+    let complete = ironflowx_execution::Command::Complete {
+        lease: format!("{run}.1"),
+        steps: 0,
+        output: None,
+    };
+    execute(&ledger, complete).await.unwrap();
+    assert_eq!(claim_of(&ledger, &["charge@v1"]).await, None);
+    ledger.close().await;
+    let entries = last_entries(dir.path());
+    assert_eq!(entries.record.events[0].name, "ironflowx.run.completed");
+    assert_eq!(entries.execution.len(), 1, "{entries:?}");
+}
+
+/// RUN-12, D100: 20 functions with the longest names and labels on one event name of the longest,
+/// a 21st refused, then a batch of 100 such events at the 4 MiB batch limit, the longest keys
+/// included: one record of 2,000 runs, under the 8 MiB append cap.
+#[tokio::test]
+async fn a_full_batch_triggering_twenty_functions_each_is_one_record_under_the_cap() {
+    use ironflowx_core::limits::{
+        MAX_BATCH_BYTES, MAX_BATCH_EVENTS, MAX_EVENT_NAME_BYTES, MAX_FUNCTION_NAME_BYTES,
+        MAX_IDEMPOTENCY_KEY_BYTES,
+    };
+    const APPEND_CAP: usize = 8 * 1024 * 1024;
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = open(dir.path(), new_env_ref()).await;
+    let event = "e".repeat(MAX_EVENT_NAME_BYTES);
+    let longest = |i: usize, c: char| {
+        format!(
+            "{i:02}{}",
+            c.to_string().repeat(MAX_FUNCTION_NAME_BYTES - 2)
+        )
+    };
+    for i in 0..21 {
+        let put = put(&longest(i, 'f'), &longest(i, 'v'), &[&event]);
+        let put = execute(&ledger, put).await;
+        if i < 20 {
+            put.unwrap();
+        } else {
+            let Err(SubmitError::Refused(r)) = put else {
+                panic!("a 21st function was put: {put:?}");
+            };
+            assert_eq!(r.kind(), ErrorKind::ResourceExhausted);
+        }
+    }
+    // Data of JSON strings, together exactly the batch's limit.
+    let each = MAX_BATCH_BYTES / MAX_BATCH_EVENTS;
+    let batch: Vec<_> = (0..MAX_BATCH_EVENTS)
+        .map(|i| {
+            let size = if i == 0 {
+                MAX_BATCH_BYTES - each * (MAX_BATCH_EVENTS - 1)
+            } else {
+                each
+            };
+            Emit {
+                data: Some(format!("\"{}\"", "d".repeat(size - 2)).into_bytes()),
+                idempotency_key: Some(format!(
+                    "{i:03}{}",
+                    "k".repeat(MAX_IDEMPOTENCY_KEY_BYTES - 3)
+                )),
+                ..named(&event)
+            }
+        })
+        .collect();
+    let committed = ledger
+        .submit(Submission::Events(Events::Batch(batch)), embedder())
+        .await
+        .unwrap();
+    let items = items(committed.outcome);
+    assert!(
+        items.iter().all(|i| matches!(i, ItemOutcome::New(_))),
+        "{items:?}"
+    );
+    let runs: u64 = ledger
+        .read(|v| {
+            use ironflowx_execution::ExecutionView;
+            v.last_run_sequence()
+                .map_err(ironflowx_events::Error::Store)
+        })
+        .await
+        .unwrap();
+    assert_eq!(runs, 2_000);
+    ledger.close().await;
+    let log = SegmentLog::open(dir.path().join("log"), Options::default()).unwrap();
+    let records = log.read(0, usize::MAX).unwrap();
+    let last = records.last().unwrap();
+    let decoded = record::decode(&last.payload).unwrap();
+    let record::Decoded::Entries { entries, .. } = decoded else {
+        panic!("a record of entries");
+    };
+    assert_eq!(
+        (entries.record.events.len(), entries.execution.len()),
+        (100, 2_000)
+    );
+    let length = last.payload.len();
+    println!("a full batch's record with 2,000 runs: {length} bytes");
+    assert!(length < APPEND_CAP, "{length}");
+}
+
+/// The event a run names, lost from the read store, fails a claim of the run and the ledger, as any
+/// store failure does.
+#[tokio::test]
+async fn a_lost_event_of_a_run_fails_its_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = open(dir.path(), new_env_ref()).await;
+    execute(&ledger, put("charge", "v1", &["order.placed"]))
+        .await
+        .unwrap();
+    emit(&ledger, named("order.placed")).await.unwrap();
+    ledger.get_function("charge").await.unwrap();
+    let deleted = ledger
+        .store
+        .lock()
+        .unwrap()
+        .execute("DELETE FROM events", [])
+        .unwrap();
+    assert_eq!(deleted, 1);
+    let cmd = ironflowx_execution::Command::Claim {
+        functions: vec!["charge@v1".into()],
+        lease_seconds: None,
+        wait_seconds: None,
+    };
+    assert_eq!(execute(&ledger, cmd).await, Err(SubmitError::Unavailable));
+    assert_eq!(ledger.state(), LedgerState::Unavailable);
     ledger.close().await;
 }

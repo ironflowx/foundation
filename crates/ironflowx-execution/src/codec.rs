@@ -3,7 +3,7 @@
 
 use ironflowx_core::{RunId, Timestamp};
 
-use crate::{Definition, Entry, RunCompleted, Stored};
+use crate::{Definition, Entry, Origin, RunCompleted, Stored};
 
 const FUNCTION_PUT: u8 = 1;
 const RUN_CREATED: u8 = 2;
@@ -11,6 +11,10 @@ const CLAIMED: u8 = 3;
 const STEP_BEGAN: u8 = 4;
 const STEP_COMPLETED: u8 = 5;
 const RUN_COMPLETED: u8 = 6;
+
+/// A run's origin, after its code label.
+const INPUT: u8 = 0;
+const EVENT: u8 = 1;
 
 /// Appends `entry` to `out`, led by its kind byte.
 pub fn encode(Stored(entry): &Stored, out: &mut Vec<u8>) {
@@ -33,14 +37,23 @@ pub fn encode(Stored(entry): &Stored, out: &mut Vec<u8>) {
             sequence,
             function,
             code,
-            input,
+            origin,
         } => {
             e.byte(RUN_CREATED);
             e.run(*run);
             e.0.extend_from_slice(&sequence.to_le_bytes());
             e.bytes(function.as_bytes());
             e.bytes(code.as_bytes());
-            e.bytes(input);
+            match origin {
+                Origin::Input(input) => {
+                    e.byte(INPUT);
+                    e.bytes(input);
+                }
+                Origin::Event(id) => {
+                    e.byte(EVENT);
+                    e.bytes(id.to_string().as_bytes());
+                }
+            }
         }
         Entry::Claimed {
             run,
@@ -157,7 +170,11 @@ pub fn decode(bytes: &mut &[u8]) -> Option<Stored> {
             sequence: u64::from_le_bytes(d.take()?),
             function: d.text()?,
             code: d.text()?,
-            input: d.bytes()?.to_vec(),
+            origin: match d.byte()? {
+                INPUT => Origin::Input(d.bytes()?.to_vec()),
+                EVENT => Origin::Event(d.text()?.parse().ok()?),
+                _ => return None,
+            },
         },
         CLAIMED => Entry::Claimed {
             run: d.run()?,

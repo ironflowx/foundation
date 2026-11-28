@@ -439,3 +439,40 @@ async fn a_run_the_embedder_completes_is_its_event() {
         ("ironflowx.run.completed", &app())
     );
 }
+
+/// TEN-6 extended: a run an embedder's emit creates is created by the embedder, and so are those
+/// of a batch it emits.
+#[tokio::test]
+async fn a_run_an_embedders_emit_creates_is_created_by_the_embedder() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, admin, app_call) = open(dir.path()).await;
+    let put = PutFunctionRequest {
+        triggers: vec!["order.placed".into()],
+        ..charge()
+    };
+    engine.put_function(&admin, put).await.unwrap();
+    let sent = engine.emit(&app_call, emit("order.placed")).await.unwrap();
+    let batch = EmitBatchRequest {
+        items: vec![emit("order.placed")],
+    };
+    let batched = engine.emit_batch(&app_call, batch).await.unwrap();
+    let batched = batched.items[0].as_ref().unwrap().event_id;
+    let executor = admin_executor(&engine, &admin).await;
+    for event_id in [sent.event_id, batched] {
+        let claim = engine.claim_run(&executor, claim()).await;
+        let claim = claim.unwrap().expect("the event's run");
+        assert_eq!(claim.event.map(|e| e.event_id), Some(event_id));
+        let run = run_of(&engine, &admin, claim.lease.run.to_string()).await;
+        assert_eq!((run.event_id, run.created_by), (Some(event_id), app()));
+    }
+    engine.close().await;
+}
+
+/// A key with the `execute` scope, made by `admin`.
+async fn admin_executor(engine: &Engine, admin: &Call) -> Call {
+    let req = CreateKeyRequest {
+        scopes: BTreeSet::from([Scope::Execute]),
+        ..CreateKeyRequest::default()
+    };
+    Call::with_key(engine.create_key(admin, req).await.unwrap().key)
+}
