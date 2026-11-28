@@ -587,13 +587,19 @@ fn row_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
         origin: match (r.get::<_, Option<Text<EventId>>>(6)?, r.get(5)?) {
             (Some(id), None) => Origin::Event(id.0),
             (None, Some(input)) => Origin::Input(input),
-            _ => {
-                let both_or_neither =
-                    "a run holds its input or its event's ID, not both and not neither";
+            (Some(_), Some(_)) => {
+                let both = "a run holds its input or its event's ID, not both";
                 return Err(rusqlite::Error::FromSqlConversionFailure(
                     6,
                     Type::Text,
-                    both_or_neither.into(),
+                    both.into(),
+                ));
+            }
+            (None, None) => {
+                return Err(rusqlite::Error::InvalidColumnType(
+                    5,
+                    "input".into(),
+                    Type::Null,
                 ));
             }
         },
