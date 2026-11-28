@@ -198,9 +198,6 @@ A named unit of work inside a run whose outcome is recorded once. Its place in t
 **Recorded outcome**:
 A step's output, or its final failure, which never changes; asking about the step again returns it, an output byte for byte. The first outcome stands.
 
-**Replay**:
-A later execution asking again about the steps an earlier one began: each recorded outcome is answered without the work being done again. The engine owns it; the executor holds no history.
-
 **Once** (step):
 A step no second execution begins. One an earlier execution began and left open fails with `ironflowx.unknown_outcome` instead of running again.
 

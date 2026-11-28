@@ -884,6 +884,7 @@ fn every_kind_on_main_decodes_from_its_bytes() {
     for cmd in [
         heartbeat(&[&lease.to_string()]),
         release(&lease.to_string()),
+        claim(&["charge@v1"]),
     ] {
         entries.extend(s.run_cmd(cmd, &key(1)).unwrap().into_parts().1);
     }
@@ -929,7 +930,13 @@ fn every_kind_on_main_decodes_from_its_bytes() {
         decoded.push(decode(&mut rest).expect("an entry"));
         assert!(rest.is_empty());
     }
+    for (entry, bytes) in [put.clone(), created.clone()].iter().zip(&wanted) {
+        let mut written = Vec::new();
+        encode(&entry.clone().into(), &mut written);
+        assert_eq!(&written, bytes, "kind {} is written as before", bytes[0]);
+    }
     assert_eq!(decoded, [put, created]);
+    let mut seen = Vec::new();
     // 3 to 10: each as its slice wrote it, beside the entry `decide` makes now.
     for entry in entries {
         let mut bytes = Vec::new();
@@ -984,12 +991,15 @@ fn every_kind_on_main_decodes_from_its_bytes() {
             other => panic!("not a kind of 3 to 10: {other:?}"),
         }
         let kind = b[0];
-        assert!((3..=10).contains(&kind), "{entry:?}");
+        seen.push(kind);
         assert_eq!(bytes, b, "kind {kind} is written as before");
         let mut rest = b.as_slice();
         assert_eq!(decode(&mut rest).expect("an entry"), entry, "kind {kind}");
         assert!(rest.is_empty());
     }
+    seen.sort_unstable();
+    seen.dedup();
+    assert_eq!(seen, (3..=10).collect::<Vec<u8>>(), "every kind of 3 to 10");
 }
 
 /// Each kind as 0.4's first slices numbered it, apart from the encoder under test.
@@ -1256,6 +1266,25 @@ fn complete_run_checks_its_steps_before_the_open_step() {
     }
 }
 
+/// `CompleteRun` short of the steps begun names the first step it did not ask for: of three
+/// begun, after one, step 2.
+#[test]
+fn complete_run_names_the_first_step_it_skipped() {
+    let (mut s, lease) = claimed();
+    let lease = lease.to_string();
+    for (p, name) in [(1, "a"), (2, "b"), (3, "c")] {
+        s.outcome(begin(&lease, p, name), &key(1)).unwrap();
+        s.outcome(complete_step(&lease, p, b"1"), &key(1)).unwrap();
+    }
+    let error = RunError {
+        code: "ironflowx.step_order".into(),
+        message: r#"the code completed after 1 steps, but step 2 "b" was begun"#.into(),
+        step: step_ref(2, "b"),
+    };
+    let ended = fails_run(&mut s, complete(&lease, 1), &error);
+    assert_eq!(ended, Outcome::RunEnded(failed_end(&s, &error)));
+}
+
 /// Step 1,001 fails the run with `ironflowx.too_many_steps`, which names no step; until then a
 /// `CompleteRun` past the steps begun is `Invalid` and appends nothing.
 #[test]
@@ -1264,6 +1293,15 @@ fn a_run_has_at_most_1000_steps() {
     let lease = lease.to_string();
     for p in 1..=1_000 {
         s.outcome(begin(&lease, p, "s"), &key(1)).unwrap();
+        if p == 1_000 {
+            // One step at a time is checked before the most steps.
+            let refused = s.outcome(begin(&lease, 1_001, "s"), &key(1)).unwrap_err();
+            let open = "one step at a time: step 1000 is open";
+            assert_eq!(
+                (refused.kind(), refused.message()),
+                (ErrorKind::Invalid, open)
+            );
+        }
         s.outcome(complete_step(&lease, p, b"1"), &key(1)).unwrap();
     }
     let before = s.runs.clone();

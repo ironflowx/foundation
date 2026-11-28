@@ -643,3 +643,46 @@ async fn every_later_answer_returns_a_recorded_output_byte_for_byte() {
     }
     engine.close().await;
 }
+
+/// A step an earlier execution left open is recorded, in the read store, as begun by the
+/// execution that begins it again: that one may complete it.
+#[tokio::test]
+async fn a_step_begun_again_is_the_new_executions_in_the_read_store() {
+    use ironflowx_proto::{BeginStepResponse, CompleteStepResponse};
+    let f = fixture().await;
+    let run = f.start().await;
+    let first = f.claim().await;
+    let begin = |lease: &Lease| BeginStepRequest {
+        lease: lease.to_string(),
+        position: 1,
+        name: "pay".into(),
+        ..BeginStepRequest::default()
+    };
+    f.engine
+        .begin_step(&f.executor, begin(&first))
+        .await
+        .unwrap();
+    let release = ReleaseRunRequest {
+        lease: first.to_string(),
+    };
+    f.engine.release_run(&f.executor, release).await.unwrap();
+    let second = f.claim().await;
+    for _ in 0..2 {
+        let begun = f.engine.begin_step(&f.executor, begin(&second)).await;
+        assert_eq!(begun, Ok(BeginStepResponse::Run { attempt: 1 }));
+    }
+    let read = f.run(&run).await;
+    assert_eq!(
+        (read.execution, read.steps, read.step.as_deref()),
+        (2, 1, Some("pay"))
+    );
+    let req = CompleteStepRequest {
+        lease: second.to_string(),
+        position: 1,
+        output: Some(b"1".to_vec()),
+    };
+    let completed = f.engine.complete_step(&f.executor, req).await;
+    let output = b"1".to_vec();
+    assert_eq!(completed, Ok(CompleteStepResponse::Completed { output }));
+    f.engine.close().await;
+}
