@@ -873,15 +873,21 @@ fn entries_round_trip() {
         position,
         error: error.clone(),
     });
-    // Its presence byte is 0 or 1: a 2 there does not decode.
+    // Its presence byte is 0 or 1: a 2 there, with a step after it, does not decode.
     let mut bytes = Vec::new();
     let failed = Entry::StepFailed {
         run,
         position,
-        error,
+        error: RunError {
+            step: step_ref(1, "s"),
+            ..error
+        },
     };
     encode(&failed.into(), &mut bytes);
-    *bytes.last_mut().unwrap() = 2;
+    // The step's position (4 bytes) and name (4 bytes and "s") follow the presence byte.
+    let presence = bytes.len() - 9 - 1;
+    assert_eq!(bytes[presence], 1);
+    bytes[presence] = 2;
     assert_eq!(decode(&mut bytes.as_slice()), None, "a presence byte of 2");
     for entry in entries {
         let mut bytes = Vec::new();
@@ -902,8 +908,8 @@ fn field(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(bytes);
 }
 
-/// Every kind a log may already hold (1 to 10, as 0.4's first slices wrote them) decodes from its
-/// bytes, laid out here by hand, and to the entry it was.
+/// Every kind a log may already hold (1 to 11, as 0.4's earlier slices wrote them) decodes from
+/// its bytes, laid out here by hand, and to the entry it was.
 #[test]
 fn every_kind_on_main_decodes_from_its_bytes() {
     let (mut s, lease) = claimed();
@@ -972,6 +978,25 @@ fn every_kind_on_main_decodes_from_its_bytes() {
         assert_eq!(&written, bytes, "kind {} is written as before", bytes[0]);
     }
     assert_eq!(decoded, [put, created]);
+    // 11: a run an event created, as #221 wrote it: kind 2's fields, the event's ID for the input.
+    let event = "0190b5f0-0000-7000-8000-000000000009";
+    let mut b = vec![11];
+    field(&mut b, run);
+    b.extend_from_slice(&1u64.to_le_bytes());
+    field(&mut b, b"charge");
+    field(&mut b, b"v1");
+    field(&mut b, event.as_bytes());
+    let triggered = Entry::RunCreated {
+        run: run_id(run),
+        sequence: 1,
+        function: "charge".into(),
+        code: "v1".into(),
+        origin: Origin::Event(event.parse().unwrap()),
+    };
+    let mut written = Vec::new();
+    encode(&triggered.clone().into(), &mut written);
+    assert_eq!(written, b, "kind 11 is written as before");
+    assert_eq!(decode(&mut b.as_slice()), Some(triggered.into()));
     let mut seen = Vec::new();
     // 3 to 10: each as its slice wrote it, beside the entry `decide` makes now.
     for entry in entries {
@@ -1484,6 +1509,13 @@ fn a_once_step_left_open_fails_with_an_unknown_outcome() {
     let first = first.to_string();
     s.outcome(begin_with(&first, 1, "email", true, None), &key(1))
         .unwrap();
+    // Sent again by the execution that began it, it runs, appending nothing (D109).
+    let (again_by_it, entries, _) = s
+        .run_cmd(begin_with(&first, 1, "email", true, None), &key(1))
+        .unwrap()
+        .into_parts();
+    let runs = Outcome::StepBegun(Begun::Run { attempt: 1 });
+    assert_eq!((again_by_it, entries), (runs, Vec::new()));
     let lease = again(&mut s, &first);
     let error = RunError {
         code: "ironflowx.unknown_outcome".into(),

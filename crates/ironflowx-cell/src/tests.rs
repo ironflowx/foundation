@@ -2826,18 +2826,19 @@ fn the_fold_refuses_a_second_outcome_for_a_step() {
         // The step's failure is also the run's last error, naming the step; none is open, and
         // the outcome sets the lost leases back to 0.
         let read = ledger.get_run(&run.to_string()).await.unwrap();
-        let error = read.error.expect("the run's error");
+        let error = RunError {
+            code: "ironflowx.unknown_outcome".into(),
+            message:
+                r#"step 2 "s2" is once, and an earlier execution began it with no outcome recorded"#
+                    .into(),
+            step: Some(StepRef {
+                position: 2,
+                name: "s2".into(),
+            }),
+        };
         assert_eq!(
-            (error.code.as_str(), error.step, read.step, read.lost_leases),
-            (
-                "ironflowx.unknown_outcome",
-                Some(StepRef {
-                    position: 2,
-                    name: "s2".into()
-                }),
-                None,
-                0
-            )
+            (read.error, read.step, read.lost_leases),
+            (Some(error), None, 0)
         );
         // Step 3 open, begun by this execution.
         execute(&ledger, begin(&format!("{run}.2"), 3, false))
