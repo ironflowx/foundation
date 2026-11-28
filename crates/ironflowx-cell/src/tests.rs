@@ -4929,10 +4929,13 @@ async fn the_largest_stored_sequence_is_listed() {
 /// D102 at the writer: a start whose record is appended but not yet folded holds back a repeat of
 /// its key, which the writer decides only after the fold, so the repeat answers the first run and
 /// appends nothing, never a second run. The fold is released only once the repeat waits in the
-/// writer's queue, so a repeat that comes late cannot pass it (Astra, post-round-2 checks).
+/// writer's queue while the first start's record is still unfolded, so a repeat that comes late,
+/// or a fold that is not held, cannot pass it (Astra, post-round-2 checks). Each wait has a
+/// deadline, so an ordering that blocks fails rather than hangs.
 #[tokio::test]
 async fn a_repeated_key_waits_for_the_first_starts_fold() {
     use ironflowx_execution::Outcome as Answer;
+    const BOUND: Duration = Duration::from_secs(10);
     let dir = tempfile::tempdir().unwrap();
     let env = new_env_ref();
     let ledger = open(dir.path(), env).await;
@@ -4941,13 +4944,15 @@ async fn a_repeated_key_waits_for_the_first_starts_fold() {
     ledger.get_function("charge").await.unwrap();
     ledger.hold_fold();
     let keyed = start_with("charge", None, Some("k-1"));
+    let first = tokio::time::timeout(BOUND, execute(&ledger, keyed.clone()));
     let Answer::RunStarted {
         run,
         duplicate: false,
-    } = execute(&ledger, keyed.clone()).await.unwrap()
+    } = first.await.expect("the first start answers").unwrap()
     else {
         panic!("a first run");
     };
+    assert!(ledger.unfolded(), "the first start's fold is held");
     let first = Answer::RunStarted {
         run,
         duplicate: true,
@@ -4956,19 +4961,23 @@ async fn a_repeated_key_waits_for_the_first_starts_fold() {
         let again = execute(&ledger, keyed);
         tokio::pin!(again);
         // The repeat is sent, and waits in the queue behind the held fold.
-        for waited in 0.. {
-            if ledger.queued() == 1 {
-                break;
-            }
-            assert!(waited < 2_000, "the repeat reaches the queue within 10 s");
+        let deadline = tokio::time::Instant::now() + BOUND;
+        while ledger.queued() == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the repeat reaches the queue within 10 s"
+            );
             tokio::select! {
                 biased;
                 early = &mut again => panic!("the repeat answered before the fold: {early:?}"),
                 () = tokio::time::sleep(Duration::from_millis(5)) => {}
             }
         }
+        // Both at once: the repeat queued, and the first start not yet folded.
+        assert_eq!((ledger.queued(), ledger.unfolded()), (1, true));
         ledger.release_fold();
-        assert_eq!(again.await.unwrap(), first);
+        let again = tokio::time::timeout(BOUND, again);
+        assert_eq!(again.await.expect("the repeat answers").unwrap(), first);
     }
     let all = ledger
         .list_runs(crate::RunFilter::default(), None, None)

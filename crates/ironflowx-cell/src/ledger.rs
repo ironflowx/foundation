@@ -486,8 +486,6 @@ impl Ledger {
         .await
     }
 
-    /// What a waiting claim watches: it wakes once each commit is folded, and when the ledger
-    /// fails. Taken before a read, it misses nothing folded after that read's snapshot.
     /// How many submissions wait in the writer's queue, not yet taken: a test of an interleaving
     /// at the writer waits for its second party here.
     #[cfg(test)]
@@ -496,6 +494,16 @@ impl Ledger {
         QUEUE_CAPACITY - jobs.capacity()
     }
 
+    /// Whether a committed record is not yet folded: a test of an interleaving at the writer
+    /// checks here that the fold it holds is still to come.
+    #[cfg(test)]
+    pub(crate) fn unfolded(&self) -> bool {
+        let p = self.progress.borrow();
+        p.applied < p.committed
+    }
+
+    /// What a waiting claim watches: it wakes once each commit is folded, and when the ledger
+    /// fails. Taken before a read, it misses nothing folded after that read's snapshot.
     pub fn changes(&self) -> Changes {
         let rx = self.progress.subscribe();
         let seen = rx.borrow().applied;
