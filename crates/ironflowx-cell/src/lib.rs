@@ -25,7 +25,7 @@ pub use ironflowx_events::{
 /// The execution types this crate's API names, so a caller needs no `ironflowx-execution`.
 pub use ironflowx_execution::{
     Begun, Claim, Command, Definition, Function, FunctionPage, Origin, Outcome as ExecutionOutcome,
-    Run, RunEnd, Status,
+    Run, RunEnd, RunFilter, RunPage, RunSummary, Status,
 };
 pub use ledger::{
     Changes, Committed, Fault, Ledger, LedgerState, OpenError, Outcome, ReadError, Submission,

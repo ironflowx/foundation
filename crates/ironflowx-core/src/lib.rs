@@ -9,6 +9,7 @@
 #![forbid(clippy::disallowed_methods, clippy::disallowed_types)]
 #![forbid(clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro)]
 
+pub mod cursor;
 mod error;
 #[cfg(feature = "__fault-points")]
 mod fault;

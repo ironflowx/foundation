@@ -6,7 +6,8 @@ use std::path::Path;
 use ironflowx_core::{Emitter, EnvRef, EventId, RunId, Timestamp};
 use ironflowx_events::{Event, EventTables, EventsView, PageBudget};
 use ironflowx_execution::{
-    Definition, ExecutionTables, ExecutionView, Function, Origin, Run, RunError, Status, Step,
+    Definition, ExecutionTables, ExecutionView, Function, Origin, Run, RunError, RunSummary,
+    Status, Step,
 };
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, Type, ValueRef};
 use rusqlite::{Connection, OptionalExtension, Transaction, params, params_from_iter};
@@ -119,6 +120,12 @@ CREATE TABLE runs (
 -- The claim's query, one branch each: a pair queued by due time, and running by lease deadline.
 CREATE INDEX runs_due ON runs (function, code, status, due_at, sequence);
 CREATE INDEX runs_lapse ON runs (function, code, status, lease_until, sequence);
+-- A list's filters, each read newest first.
+CREATE INDEX runs_by_event ON runs (event_id, sequence);
+CREATE INDEX runs_by_function ON runs (function, sequence);
+CREATE INDEX runs_by_status ON runs (status, sequence);
+-- A start's idempotency key and the run it created, for as long as the run lasts.
+CREATE TABLE start_keys (key TEXT PRIMARY KEY, run_id TEXT NOT NULL);
 CREATE TABLE steps (
     run_id TEXT NOT NULL,
     position INTEGER NOT NULL,
@@ -210,6 +217,7 @@ fn existing(path: &Path, env: EnvRef, watermark: u64) -> Option<Connection> {
         conn.prepare(&format!("SELECT {RUN_COLUMNS} LIMIT 0"))?;
         // `run_id` too, which the step lookup reads beside the columns it returns.
         conn.prepare(&format!("SELECT run_id, {STEP_COLUMNS} LIMIT 0"))?;
+        conn.prepare("SELECT key, run_id FROM start_keys LIMIT 0")?;
         let check: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
         Ok(check == "ok")
     };
@@ -522,6 +530,14 @@ impl ExecutionTables for Tables<'_> {
             params![run.to_string(), error.code, error.message, Millis(at)],
         )?)
     }
+
+    fn start_key(&mut self, key: &str, run: RunId) -> rusqlite::Result<()> {
+        self.0.execute(
+            "INSERT INTO start_keys VALUES (?1, ?2)",
+            params![key, run.to_string()],
+        )?;
+        Ok(())
+    }
 }
 
 /// The claim's query of `pairs` pairs: ?1 is the time, ?2 how many to skip, ?3 one more, and
@@ -562,6 +578,12 @@ const RUN_FIELDS: &str = "id, sequence, function, code, status, input, event_id,
 const RUN_COLUMNS: &str = "id, sequence, function, code, status, input, event_id, created_at, \
     created_by, due_at, execution, lease_until, lease_seconds, claimed_by, lost_leases, steps, step, \
     output, error_code, error_message, ended_at FROM runs";
+
+/// A run's columns as a list reads them: no input or output, and of its origin only the event's
+/// ID and whether it has an input, so a row with both or neither still does not read.
+const SUMMARY_COLUMNS: &str = "id, sequence, function, code, status, input IS NOT NULL, event_id, \
+    created_at, created_by, due_at, execution, lease_until, lost_leases, steps, step, error_code, \
+    ended_at FROM runs";
 
 const STEP_COLUMNS: &str = "position, name, once, input, execution, output FROM steps";
 
@@ -623,6 +645,46 @@ fn row_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
             None => None,
         },
         ended_at: r.get::<_, Option<Millis>>(20)?.map(|m| m.0),
+    })
+}
+
+fn row_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<RunSummary> {
+    Ok(RunSummary {
+        id: r.get::<_, Text<RunId>>(0)?.0,
+        sequence: r.get(1)?,
+        function: r.get(2)?,
+        code: r.get(3)?,
+        status: r.get::<_, StoredStatus>(4)?.0,
+        // Exactly one of the two, as `row_run` reads them.
+        event: match (r.get::<_, Option<Text<EventId>>>(6)?, r.get::<_, bool>(5)?) {
+            (Some(id), false) => Some(id.0),
+            (None, true) => None,
+            (Some(_), true) => {
+                let both = "a run holds its input or its event's ID, not both";
+                return Err(rusqlite::Error::FromSqlConversionFailure(
+                    6,
+                    Type::Text,
+                    both.into(),
+                ));
+            }
+            (None, false) => {
+                return Err(rusqlite::Error::InvalidColumnType(
+                    5,
+                    "input".into(),
+                    Type::Null,
+                ));
+            }
+        },
+        created_at: r.get::<_, Millis>(7)?.0,
+        created_by: r.get::<_, Text<Emitter>>(8)?.0,
+        due_at: r.get::<_, Option<Millis>>(9)?.map(|m| m.0),
+        execution: r.get(10)?,
+        lease_until: r.get::<_, Option<Millis>>(11)?.map(|m| m.0),
+        lost_leases: r.get(12)?,
+        steps: r.get(13)?,
+        step: r.get(14)?,
+        error_code: r.get(15)?,
+        ended_at: r.get::<_, Option<Millis>>(16)?.map(|m| m.0),
     })
 }
 
@@ -707,6 +769,49 @@ impl ExecutionView for ReadStore<'_> {
     fn run(&self, id: RunId) -> Result<Option<Run>, StoreError> {
         let sql = format!("SELECT {RUN_COLUMNS} WHERE id = ?1");
         store_err(self.0.query_row(&sql, [id.to_string()], row_run).optional())
+    }
+
+    fn started(&self, key: &str) -> Result<Option<Run>, StoreError> {
+        // A key whose run is missing reads a row of NULLs, which does not read as a run.
+        let sql = format!(
+            "SELECT {RUN_FIELDS} FROM start_keys k LEFT JOIN runs r ON r.id = k.run_id \
+             WHERE k.key = ?1"
+        );
+        store_err(self.0.query_row(&sql, [key], row_run).optional())
+    }
+
+    fn runs_before(
+        &self,
+        function: Option<&str>,
+        status: Option<Status>,
+        event: Option<EventId>,
+        before: Option<u64>,
+        limit: u32,
+    ) -> Result<Vec<RunSummary>, StoreError> {
+        // A cursor past every sequence lists from the newest.
+        let before = before.map_or(i64::MAX, |b| i64::try_from(b).unwrap_or(i64::MAX));
+        let event = event.map(|id| id.to_string());
+        let status = status.map(Status::as_str);
+        let mut sql = format!("SELECT {SUMMARY_COLUMNS} WHERE sequence < ?1");
+        let mut values: Vec<&dyn ToSql> = vec![&before, &limit];
+        // Only the filters that are set, so each reads through its own index.
+        let filters = [
+            ("function", function.as_ref().map(|f| f as &dyn ToSql)),
+            ("status", status.as_ref().map(|s| s as &dyn ToSql)),
+            ("event_id", event.as_ref().map(|e| e as &dyn ToSql)),
+        ];
+        for (column, value) in filters {
+            if let Some(value) = value {
+                values.push(value);
+                sql.push_str(&format!(" AND {column} = ?{}", values.len()));
+            }
+        }
+        sql.push_str(" ORDER BY sequence DESC LIMIT ?2");
+        store_err((|| {
+            let mut rows = self.0.prepare(&sql)?;
+            rows.query_map(params_from_iter(values), row_summary)?
+                .collect()
+        })())
     }
 
     fn step(&self, run: RunId, position: u32) -> Result<Step, StoreError> {

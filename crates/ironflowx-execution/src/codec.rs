@@ -18,6 +18,7 @@ const RUN_FAILED: u8 = 10;
 /// A run an event created: kind 2's fields with its event's ID in place of an input, so a run
 /// created with an input keeps the encoding kind 2 had before events created runs.
 const RUN_TRIGGERED: u8 = 11;
+const START_KEY: u8 = 12;
 
 /// Appends `entry` to `out`, led by its kind byte.
 pub fn encode(Stored(entry): &Stored, out: &mut Vec<u8>) {
@@ -121,6 +122,11 @@ pub fn encode(Stored(entry): &Stored, out: &mut Vec<u8>) {
             e.run(*run);
             e.bytes(error.code.as_bytes());
             e.bytes(error.message.as_bytes());
+        }
+        Entry::StartKey { key, run } => {
+            e.byte(START_KEY);
+            e.bytes(key.as_bytes());
+            e.run(*run);
         }
     }
 }
@@ -246,6 +252,10 @@ pub fn decode(bytes: &mut &[u8]) -> Option<Stored> {
                 message: d.text()?,
             },
         }),
+        START_KEY => Entry::StartKey {
+            key: d.text()?,
+            run: d.run()?,
+        },
         _ => return None,
     };
     Some(Stored(entry))
