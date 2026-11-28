@@ -524,25 +524,28 @@ impl ExecutionTables for Tables<'_> {
     }
 }
 
-/// The claim's query of `pairs` pairs: ?1 is the time, ?2 how many to skip, ?3 one more, and
-/// the pairs take ?4 on. Two branches per pair, one per index, each read in its index's order and
-/// no further than the claim can go, so none reads an ended run or one past those: a queued run is
-/// due at its due time, a running one at its deadline. `due` follows the columns `row_run` reads.
+/// The claim's query of `pairs` pairs: ?1 is the time, ?2 how many to skip, ?3 one more, ?4 the
+/// open's time, and the pairs take ?5 on. Two branches per pair, one per index, so none reads an
+/// ended run: a queued run is due at its due time, read in its index's order and no further than
+/// the claim can go; a running one at the later of its deadline and the open's time plus its
+/// lease's length (Opening), read by its index up to its deadline, so only lapsed leases are
+/// sorted. `due` follows the columns `row_run` reads.
 pub(crate) fn claim_sql(pairs: usize) -> String {
-    let branch = |name: usize, status: &str, due: &str| {
+    let branch = |name: usize, status: &str, reached: &str, due: &str| {
         let code = name + 1;
         format!(
             "SELECT * FROM (SELECT {RUN_FIELDS}, {due} AS due FROM runs
-             WHERE function = ?{name} AND code = ?{code} AND status = '{status}' AND {due} <= ?1
-             ORDER BY {due}, sequence LIMIT ?3)"
+             WHERE function = ?{name} AND code = ?{code} AND status = '{status}' AND {reached} <= ?1
+             AND {due} <= ?1 ORDER BY {due}, sequence LIMIT ?3)"
         )
     };
+    let protected = "MAX(lease_until, ?4 + lease_seconds * 1000)";
     let branches: Vec<_> = (0..pairs)
         .flat_map(|i| {
-            let name = 2 * i + 4;
+            let name = 2 * i + 5;
             [
-                branch(name, "queued", "due_at"),
-                branch(name, "running", "lease_until"),
+                branch(name, "queued", "due_at", "due_at"),
+                branch(name, "running", "lease_until", protected),
             ]
         })
         .collect();
@@ -753,15 +756,16 @@ impl ExecutionView for ReadStore<'_> {
         &self,
         pairs: &[(String, String)],
         now: Timestamp,
+        opened: Timestamp,
         skip: u32,
     ) -> Result<Option<Run>, StoreError> {
         if pairs.is_empty() {
             return Ok(None);
         }
         let sql = claim_sql(pairs.len());
-        let millis = now.as_millis();
+        let (millis, opened) = (now.as_millis(), opened.as_millis());
         let more = skip.saturating_add(1);
-        let mut values: Vec<&dyn ToSql> = vec![&millis, &skip, &more];
+        let mut values: Vec<&dyn ToSql> = vec![&millis, &skip, &more, &opened];
         for (name, code) in pairs {
             values.push(name);
             values.push(code);
@@ -776,27 +780,41 @@ impl ExecutionView for ReadStore<'_> {
 
 impl ReadStore<'_> {
     /// The earliest time a claim of one of `pairs` may take a run, due or not: a queued run's due
-    /// time, or a running run's lease deadline (a lapsed lease is due when it may be taken);
-    /// `None` when there is neither. What a waiting claim reads (D113).
+    /// time, or, for a running run, the later of its lease's deadline and `opened` plus its
+    /// length (a lapsed lease is due when it may be taken); `None` when there is neither. What a
+    /// waiting claim reads (D113).
     pub(crate) fn earliest_due(
         &self,
         pairs: &[(String, String)],
+        opened: Timestamp,
     ) -> Result<Option<Timestamp>, StoreError> {
         if pairs.is_empty() {
             return Ok(None);
         }
-        // Two indexed MINs per pair: an OR of pairs scans every queued run of them.
+        // Indexed MINs per pair: an OR of pairs scans every queued run of them. A deadline at
+        // least the longest lease past the open is the later of the two, so an indexed MIN finds
+        // it; only deadlines before that, of leases set near the open, are read one by one.
         let pair = |i: usize| {
-            let (name, code) = (2 * i + 1, 2 * i + 2);
+            let (name, code) = (2 * i + 3, 2 * i + 4);
+            let of = format!("FROM runs WHERE function = ?{name} AND code = ?{code}");
             format!(
-                "SELECT MIN(due_at) AS d FROM runs WHERE function = ?{name} AND code = ?{code} \
-                 AND status = 'queued' UNION ALL SELECT MIN(lease_until) FROM runs \
-                 WHERE function = ?{name} AND code = ?{code} AND status = 'running'"
+                "SELECT MIN(due_at) AS d {of} AND status = 'queued' \
+                 UNION ALL SELECT MIN(lease_until) {of} AND status = 'running' \
+                 AND lease_until >= ?2 \
+                 UNION ALL SELECT MIN(MAX(lease_until, ?1 + lease_seconds * 1000)) {of} \
+                 AND status = 'running' AND lease_until < ?2"
             )
         };
         let pairs_sql: Vec<_> = (0..pairs.len()).map(pair).collect();
         let sql = format!("SELECT MIN(d) FROM ({})", pairs_sql.join(" UNION ALL "));
-        let values = pairs.iter().flat_map(|(name, code)| [name, code]);
+        let opened = opened.as_millis();
+        let longest = i64::from(ironflowx_execution::MAX_LEASE_SECONDS) * 1_000;
+        let near = opened.saturating_add(longest);
+        let mut values: Vec<&dyn ToSql> = vec![&opened, &near];
+        for (name, code) in pairs {
+            values.push(name);
+            values.push(code);
+        }
         let due = self.0.query_row(&sql, params_from_iter(values), |r| {
             r.get::<_, Option<Millis>>(0)
         });

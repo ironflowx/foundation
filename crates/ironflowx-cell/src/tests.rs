@@ -2365,20 +2365,35 @@ fn the_claim_query_takes_a_queued_run_by_its_due_time_and_a_running_one_by_its_d
     drop(ledger);
 }
 
-/// Every run a claim of `pairs` may take at `millis`, in the order the read store gives them.
+/// Every run a claim of `pairs` may take at `millis`, in the order the read store gives them, by a
+/// ledger opened long before.
 fn claimable(
     conn: &rusqlite::Connection,
     pairs: &[(String, String)],
     millis: i64,
 ) -> Vec<ironflowx_core::RunId> {
+    claimable_after(conn, pairs, millis, 0)
+}
+
+/// As [`claimable`], by a ledger opened at `opened`.
+fn claimable_after(
+    conn: &rusqlite::Connection,
+    pairs: &[(String, String)],
+    millis: i64,
+    opened: i64,
+) -> Vec<ironflowx_core::RunId> {
     use ironflowx_execution::ExecutionView;
-    let at = Timestamp::from_millis(millis);
-    let next = |skip| ReadStore(conn).claimable(pairs, at, skip).unwrap();
+    let (at, opened) = (
+        Timestamp::from_millis(millis),
+        Timestamp::from_millis(opened),
+    );
+    let next = |skip| ReadStore(conn).claimable(pairs, at, opened, skip).unwrap();
     (0..).map_while(|skip| next(skip).map(|r| r.id)).collect()
 }
 
-/// The claim's order at the read store: the earliest due first, a running run due at its lease's
-/// deadline, then the first created; past the runs a claim skips.
+/// The claim's order at the read store: the earliest due first, a running run due at the later of
+/// its lease's deadline and the open's time plus its length, then the first created; past the
+/// runs a claim skips.
 #[test]
 fn the_claim_query_takes_the_earliest_due_then_the_first_created() {
     use ironflowx_execution::Entry;
@@ -2425,13 +2440,30 @@ fn the_claim_query_takes_the_earliest_due_then_the_first_created() {
         [id(2), id(3), id(4), id(1)]
     );
     assert_eq!(claimable(&conn, &pairs, T + 250), [id(2), id(3), id(4)]);
+    // Opening, at T + 250: run 1's 10 second lease is taken only once both its deadline and
+    // 10 seconds from the open are reached, and is due then, after the queued runs.
+    let opened = T + 250;
+    let at = |millis| claimable_after(&conn, &pairs, millis, opened);
+    assert_eq!(at(T + 10_249), [id(2), id(3), id(4)]);
+    assert_eq!(at(T + 10_250), [id(2), id(3), id(4), id(1)]);
+    // An open before the deadline less the lease's length leaves the deadline the later.
+    assert_eq!(
+        claimable_after(&conn, &pairs, T + 300, T - 9_700),
+        [id(2), id(3), id(4), id(1)]
+    );
+    assert_eq!(
+        claimable_after(&conn, &pairs, T + 299, T - 9_700),
+        [id(2), id(3), id(4)]
+    );
     drop(conn);
     drop(ledger);
 }
 
 /// The claim's query reads through its indexes, two branches per pair, whatever the ended runs and
-/// however many runs are due: SQLite's plan for it scans no table and sorts no index read, for one
-/// pair and for two.
+/// however many runs are due: SQLite's plan for it scans no table, for one pair and for two. A
+/// queued branch reads its index in order with no sort, so its limit stops it; a running branch
+/// reads its index up to the deadline, so it sorts only lapsed leases, by when each may be taken
+/// (Opening); then the few rows the branches return are sorted to merge them.
 #[test]
 fn the_claim_query_scans_no_table() {
     let dir = tempfile::tempdir().unwrap();
@@ -2440,7 +2472,7 @@ fn the_claim_query_scans_no_table() {
     for pairs in [1, 2] {
         let sql = crate::store::claim_sql(pairs);
         let mut plan = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
-        let mut values: Vec<rusqlite::types::Value> = vec![T.into(), 0.into(), 1.into()];
+        let mut values: Vec<rusqlite::types::Value> = vec![T.into(), 0.into(), 1.into(), T.into()];
         values.extend((0..pairs * 2).map(|i| format!("p{i}").into()));
         let steps: Vec<String> = plan
             .query_map(rusqlite::params_from_iter(values), |r| r.get(3))
@@ -2449,16 +2481,16 @@ fn the_claim_query_scans_no_table() {
             .unwrap();
         let steps = steps.join("; ");
         assert!(!steps.contains("SCAN runs"), "{steps}");
-        assert!(
-            steps.contains("runs_due") && steps.contains("runs_lapse"),
-            "{steps}"
-        );
-        // Each branch reads its index in order, with no sort of its own, so its limit stops it:
-        // only the few rows the branches return are sorted to merge them.
-        let searches = steps.matches("SEARCH runs").count();
-        assert_eq!(searches, 2 * pairs, "{steps}");
-        let unsorted = steps.matches("<?); SCAN (subquery").count();
-        assert_eq!(unsorted, searches, "{steps}");
+        let due = "USING INDEX runs_due (function=? AND code=? AND status=? AND due_at<?)";
+        let lapsed =
+            "USING INDEX runs_lapse (function=? AND code=? AND status=? AND lease_until<?)";
+        assert_eq!(steps.matches(due).count(), pairs, "{steps}");
+        assert_eq!(steps.matches(lapsed).count(), pairs, "{steps}");
+        assert_eq!(steps.matches("SEARCH runs").count(), 2 * pairs, "{steps}");
+        let unsorted = format!("{due}; SCAN (subquery");
+        assert_eq!(steps.matches(&unsorted).count(), pairs, "{steps}");
+        let sorted = format!("{lapsed}; USE TEMP B-TREE FOR ORDER BY; SCAN (subquery");
+        assert_eq!(steps.matches(&sorted).count(), pairs, "{steps}");
     }
     drop(conn);
     drop(ledger);
@@ -2781,7 +2813,8 @@ fn a_run_is_claimable_from_its_due_time() {
     crate::store::apply(&mut conn, applied, record, false).unwrap();
     let pairs = [("charge".to_owned(), "v1".to_owned())];
     let at = |millis| {
-        let taken = ReadStore(&conn).claimable(&pairs, Timestamp::from_millis(millis), 0);
+        let at = Timestamp::from_millis(millis);
+        let taken = ReadStore(&conn).claimable(&pairs, at, Timestamp::from_millis(0), 0);
         taken.unwrap().map(|r| r.id)
     };
     assert_eq!(at(T + 999), None);
@@ -2824,13 +2857,15 @@ fn the_earliest_due_time_is_of_a_pair_the_claim_names() {
         let record = Some((uuid::Uuid::now_v7(), &entries, &emitter()));
         crate::store::apply(&mut conn, applied, record, false).unwrap();
     }
-    let due = |conn: &rusqlite::Connection, pairs: &[(&str, &str)]| {
+    let due_after = |conn: &rusqlite::Connection, pairs: &[(&str, &str)], opened: i64| {
         let pairs: Vec<_> = pairs
             .iter()
             .map(|(n, c)| ((*n).to_owned(), (*c).to_owned()))
             .collect();
-        ReadStore(conn).earliest_due(&pairs).unwrap()
+        let opened = Timestamp::from_millis(opened);
+        ReadStore(conn).earliest_due(&pairs, opened).unwrap()
     };
+    let due = |conn: &rusqlite::Connection, pairs: &[(&str, &str)]| due_after(conn, pairs, 0);
     let at = |ms| Some(Timestamp::from_millis(T + ms));
     assert_eq!(due(&conn, &[("charge", "v1")]), at(1_000));
     assert_eq!(due(&conn, &[("charge", "v2"), ("refund", "v1")]), at(500));
@@ -2858,6 +2893,17 @@ fn the_earliest_due_time_is_of_a_pair_the_claim_names() {
     crate::store::apply(&mut conn, applied, record, false).unwrap();
     assert_eq!(due(&conn, &[("charge", "v1")]), at(700));
     assert_eq!(due(&conn, &[("refund", "v1")]), at(400));
+    // Opening: both 10 second leases, set before an open at T + 100, are due 10 seconds after it,
+    // after charge@v1's queued run.
+    assert_eq!(due_after(&conn, &[("charge", "v1")], T + 100), at(2_000));
+    assert_eq!(due_after(&conn, &[("refund", "v1")], T + 100), at(10_100));
+    // An open the longest lease before T + 700: that deadline, and T + 400, are past its
+    // protection, each read by its own branch.
+    let long_ago = T + 700 - 900_000;
+    assert_eq!(due_after(&conn, &[("charge", "v1")], long_ago), at(700));
+    assert_eq!(due_after(&conn, &[("refund", "v1")], long_ago), at(400));
+    // One millisecond later, the 10 second protection of either still ends before its deadline.
+    assert_eq!(due_after(&conn, &[("charge", "v1")], long_ago + 1), at(700));
     conn.execute(
         "UPDATE runs SET status = 'completed' WHERE sequence = 1",
         [],
@@ -3481,4 +3527,290 @@ async fn a_run_failed_by_lost_leases_creates_no_run() {
         2,
         "a loss and a failure: {entries:?}"
     );
+}
+
+/// Every record of the log in `dir`, as stored, and its watermark.
+fn log_bytes(dir: &Path) -> (Vec<Vec<u8>>, u64) {
+    let log = SegmentLog::open(dir.join("log"), Options::default()).unwrap();
+    let records = log.read(0, usize::MAX).unwrap();
+    (
+        records.into_iter().map(|r| r.payload).collect(),
+        log.watermark(),
+    )
+}
+
+/// A claim of charge@v1 with a lease of `seconds`.
+fn claim_for(seconds: u32) -> ironflowx_execution::Command {
+    ironflowx_execution::Command::Claim {
+        functions: vec!["charge@v1".into()],
+        lease_seconds: Some(seconds),
+        wait_seconds: None,
+    }
+}
+
+/// What a claim answered: its lease, if any.
+async fn claimed_lease(ledger: &Ledger, seconds: u32) -> Option<ironflowx_core::Lease> {
+    match execute(ledger, claim_for(seconds)).await.unwrap() {
+        ironflowx_execution::Outcome::Claimed(claim) => claim.map(|c| c.lease),
+        other => panic!("a claim answered {other:?}"),
+    }
+}
+
+/// RUN-18: an open after ten lease lengths lapses no lease. It appends nothing, the run reads as
+/// it did, and a claim takes the run only once the lease's whole length has passed from the open:
+/// not at its last protected millisecond, and at the next. A waiting claim's read naps until then.
+/// The future time is the open's own: the clock is stepped past the deadline while it is closed.
+#[tokio::test]
+async fn an_open_lapses_no_lease() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = new_env_ref();
+    let clock = clock();
+    let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    execute(&ledger, put("charge", "v1", &[])).await.unwrap();
+    let run = started(&ledger, "charge").await;
+    let lease = claimed_lease(&ledger, 10).await.expect("a due run");
+    let before = ledger.get_run(&run.to_string()).await.unwrap();
+    assert_eq!(before.lease_until, Some(Timestamp::from_millis(T + 10_000)));
+    ledger.close().await;
+    let log = log_bytes(dir.path());
+    clock.step(10 * 10_000);
+    let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    assert_eq!(ledger.get_run(&run.to_string()).await.unwrap(), before);
+    let waiting = ledger.claimable(&claim_for(10), &clock).await.unwrap();
+    assert_eq!(waiting, Some(Duration::from_secs(10)));
+    clock.step(9_999);
+    assert_eq!(claimed_lease(&ledger, 10).await, None);
+    ledger.close().await;
+    assert_eq!(
+        log_bytes(dir.path()),
+        log,
+        "the open and an empty claim append nothing"
+    );
+    let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    // That open, at T + 109.999 s, protects the lease 10 seconds more: a second open before the
+    // first's protection ends starts it again.
+    clock.step(1);
+    assert_eq!(
+        claimed_lease(&ledger, 10).await,
+        None,
+        "the second open protects it"
+    );
+    clock.step(9_998);
+    assert_eq!(claimed_lease(&ledger, 10).await, None);
+    clock.step(1);
+    let taken = claimed_lease(&ledger, 10)
+        .await
+        .expect("the protection ended");
+    assert_eq!((taken.run, taken.execution), (lease.run, 2));
+    let read = ledger.get_run(&run.to_string()).await.unwrap();
+    assert_eq!((read.lost_leases, read.execution), (1, 2));
+    ledger.close().await;
+}
+
+/// RUN-18: an executor that gives its run back after an open makes it claimable at once; the
+/// open delays only a run that is still `running`.
+#[tokio::test]
+async fn a_run_given_back_after_an_open_is_claimed_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = new_env_ref();
+    let clock = clock();
+    let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    execute(&ledger, put("charge", "v1", &[])).await.unwrap();
+    started(&ledger, "charge").await;
+    let lease = claimed_lease(&ledger, 60).await.expect("a due run");
+    ledger.close().await;
+    clock.step(HOUR);
+    let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    assert_eq!(
+        claimed_lease(&ledger, 60).await,
+        None,
+        "the open protects it"
+    );
+    let release = ironflowx_execution::Command::Release {
+        lease: lease.to_string(),
+    };
+    execute(&ledger, release).await.unwrap();
+    let again = claimed_lease(&ledger, 60)
+        .await
+        .expect("a released run is due at once");
+    assert_eq!((again.run, again.execution), (lease.run, 2));
+    let read = ledger.get_run(&lease.run.to_string()).await.unwrap();
+    assert_eq!(read.lost_leases, 0, "a release counts no lost lease");
+    ledger.close().await;
+}
+
+/// RUN-18 with RUN-9: a run at its ninth lost lease keeps that count across an open, and fails at
+/// the next loss, once the open's protection has ended.
+#[tokio::test]
+async fn a_lost_lease_count_is_kept_across_an_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = new_env_ref();
+    let clock = clock();
+    let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    execute(&ledger, put("charge", "v1", &[])).await.unwrap();
+    let run = started(&ledger, "charge").await.to_string();
+    for _ in 0..10 {
+        claimed_lease(&ledger, 10).await.expect("the run is taken");
+        clock.step(10_000);
+    }
+    assert_eq!(ledger.get_run(&run).await.unwrap().lost_leases, 9);
+    ledger.close().await;
+    clock.step(HOUR);
+    let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    let read = ledger.get_run(&run).await.unwrap();
+    assert_eq!(
+        (read.status, read.lost_leases),
+        (ironflowx_execution::Status::Running, 9)
+    );
+    clock.step(9_999);
+    assert_eq!(claimed_lease(&ledger, 10).await, None);
+    assert_eq!(
+        ledger.get_run(&run).await.unwrap(),
+        read,
+        "the open's protection holds"
+    );
+    clock.step(1);
+    assert_eq!(
+        claimed_lease(&ledger, 10).await,
+        None,
+        "the tenth loss fails it"
+    );
+    let failed = ledger.get_run(&run).await.unwrap();
+    let code = failed.error.as_ref().map(|e| e.code.as_str());
+    assert_eq!(
+        (failed.status, failed.lost_leases, code),
+        (
+            ironflowx_execution::Status::Failed,
+            10,
+            Some("ironflowx.executor_lost")
+        )
+    );
+    ledger.close().await;
+}
+
+/// RUN-18: an open of a sealed log, with a running run in it, appends nothing and serves reads.
+#[tokio::test]
+async fn an_open_of_a_sealed_log_appends_nothing_and_serves_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = new_env_ref();
+    let clock = clock();
+    let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    execute(&ledger, put("charge", "v1", &[])).await.unwrap();
+    let run = started(&ledger, "charge").await.to_string();
+    claimed_lease(&ledger, 10).await.expect("a due run");
+    let before = ledger.get_run(&run).await.unwrap();
+    ledger.close().await;
+    SegmentLog::open(dir.path().join("log"), Options::default())
+        .unwrap()
+        .seal()
+        .unwrap();
+    let log = log_bytes(dir.path());
+    clock.step(HOUR);
+    let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    assert_eq!(ledger.get_run(&run).await.unwrap(), before);
+    ledger.close().await;
+    assert_eq!(log_bytes(dir.path()), log);
+}
+
+/// RUN-10: a clock set back delays reclaim until it passes the last committed time. The lease is
+/// taken with the clock an hour ahead, so its deadline is a real future time; set back, the event
+/// clock stands at the last record, and the run is claimed only once the clock passes the
+/// deadline: not a millisecond before. A waiting claim's read naps by the clock's distance.
+#[tokio::test]
+async fn a_clock_set_back_delays_reclaim_until_it_passes_the_last_committed_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = new_env_ref();
+    let clock = clock();
+    let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    execute(&ledger, put("charge", "v1", &[])).await.unwrap();
+    started(&ledger, "charge").await;
+    clock.step(HOUR);
+    let lease = claimed_lease(&ledger, 10).await.expect("a due run");
+    clock.step(-HOUR);
+    assert_eq!(claimed_lease(&ledger, 10).await, None);
+    let waiting = ledger.claimable(&claim_for(10), &clock).await.unwrap();
+    assert_eq!(waiting, Some(Duration::from_millis(3_610_000)));
+    clock.step(HOUR + 9_999);
+    assert_eq!(
+        claimed_lease(&ledger, 10).await,
+        None,
+        "its deadline is ahead"
+    );
+    clock.step(1);
+    let taken = claimed_lease(&ledger, 10)
+        .await
+        .expect("its deadline is reached");
+    assert_eq!((taken.run, taken.execution), (lease.run, 2));
+    ledger.close().await;
+}
+
+/// RUN-11: deleting `read.db` and reopening answers every run read the same: a queued run, one
+/// released, a running one, a completed one, and one failed by its tenth lost lease.
+#[tokio::test]
+async fn a_rebuilt_read_store_reads_runs_in_each_status_the_same() {
+    use ironflowx_execution::{Command, Status};
+    let dir = tempfile::tempdir().unwrap();
+    let env = new_env_ref();
+    let clock = clock();
+    let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    for name in ["queued", "released", "running", "completed", "failed"] {
+        execute(&ledger, put(name, "v1", &[])).await.unwrap();
+    }
+    let lease_of = async |name: &str, seconds| {
+        let cmd = Command::Claim {
+            functions: vec![format!("{name}@v1")],
+            lease_seconds: Some(seconds),
+            wait_seconds: None,
+        };
+        match execute(&ledger, cmd).await.unwrap() {
+            ironflowx_execution::Outcome::Claimed(Some(c)) => c.lease,
+            other => panic!("a claim of {name} answered {other:?}"),
+        }
+    };
+    let mut runs = Vec::new();
+    for name in ["queued", "released", "running", "completed", "failed"] {
+        runs.push(started(&ledger, name).await.to_string());
+    }
+    let released = lease_of("released", 60).await;
+    clock.step(1_000);
+    execute(
+        &ledger,
+        Command::Release {
+            lease: released.to_string(),
+        },
+    )
+    .await
+    .unwrap();
+    lease_of("running", 900).await;
+    let completed = lease_of("completed", 60).await;
+    let complete = Command::Complete {
+        lease: completed.to_string(),
+        steps: 0,
+        output: Some(b"{\"ok\":true}".to_vec()),
+    };
+    execute(&ledger, complete).await.unwrap();
+    for _ in 0..10 {
+        lease_of("failed", 10).await;
+        clock.step(10_000);
+    }
+    let cmd = Command::Claim {
+        functions: vec!["failed@v1".into()],
+        lease_seconds: Some(10),
+        wait_seconds: None,
+    };
+    execute(&ledger, cmd).await.unwrap();
+    let mut read = Vec::new();
+    for run in &runs {
+        read.push(ledger.get_run(run).await.unwrap());
+    }
+    let statuses: Vec<_> = read.iter().map(|r| r.status).collect();
+    use Status::{Completed, Failed, Queued, Running};
+    assert_eq!(statuses, [Queued, Queued, Running, Completed, Failed]);
+    ledger.close().await;
+    std::fs::remove_file(dir.path().join("read.db")).unwrap();
+    let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    for (run, before) in runs.iter().zip(&read) {
+        assert_eq!(&ledger.get_run(run).await.unwrap(), before);
+    }
+    ledger.close().await;
 }

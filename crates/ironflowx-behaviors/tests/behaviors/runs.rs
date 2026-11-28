@@ -28,8 +28,8 @@ use super::adapter::{Adapter, SERVED, runs_remotely};
 /// example; and how many are pending, on the engine and through the door.
 pub const FUNCTION_RUNS: (usize, usize) = (33, 33);
 pub const FUNCTION_PENDING: (usize, usize) = (13, 13);
-pub const EXECUTION_RUNS: (usize, usize) = (26, 19);
-pub const EXECUTION_PENDING: (usize, usize) = (56, 49);
+pub const EXECUTION_RUNS: (usize, usize) = (28, 19);
+pub const EXECUTION_PENDING: (usize, usize) = (54, 49);
 
 const T: i64 = 1_800_000_000_000;
 
@@ -1494,6 +1494,104 @@ async fn completes_lease(w: &mut Runs, lease: String) {
 fn not_found(w: &mut Runs) {
     let e = w.refused(ErrorKind::NotFound);
     assert_eq!(e.message, "run not found");
+}
+
+// ---- Restarts and clocks ----
+
+const HOUR: i64 = 3_600_000;
+
+#[given("the clock was set an hour ahead, an event was emitted, and the clock was set back")]
+async fn clock_set_back(w: &mut Runs) {
+    w.clock.step(HOUR);
+    w.emit(EmitRequest {
+        name: "order.placed".into(),
+        data: None,
+        metadata: None,
+        version: None,
+        idempotency_key: None,
+    })
+    .await;
+    w.clock.step(-HOUR);
+}
+
+/// The run is due at its start, stamped by the event clock an hour ahead of the clock, and the
+/// claim reads that same event clock (RUN-10).
+#[when(regex = r#"^the builder starts "charge" and the executor claims without waiting$"#)]
+async fn starts_and_claims(w: &mut Runs) {
+    w.start().await;
+    w.claim = Some(w.claim(&w.executor(), &["charge@v1"]).await);
+}
+
+#[then("it gets that run")]
+async fn gets_that_run(w: &mut Runs) {
+    let claim = w.claim.as_ref().expect("a claim").as_ref().unwrap();
+    let claim = claim.as_ref().expect("the run is due");
+    assert_eq!(Some(claim.lease.run.to_string()), w.run_id);
+    let run = w.run().await;
+    let ahead = Timestamp::from_millis(w.clock.now().as_millis() + HOUR);
+    assert!(
+        run.created_at >= ahead,
+        "stamped by the event clock: {run:?}"
+    );
+}
+
+#[given(
+    regex = r#"^the executor claimed a run with a 10 second lease and began step 1 "email" as once$"#
+)]
+async fn claimed_and_began_once(w: &mut Runs) {
+    w.start().await;
+    let claim = w.claim_for(&w.executor(), &["charge@v1"], Some(10)).await;
+    let lease = claim.unwrap().expect("a due run").lease.to_string();
+    let req = BeginStepRequest {
+        lease: lease.clone(),
+        position: 1,
+        name: "email".into(),
+        once: true,
+        input: None,
+    };
+    let begun = w.ops().begin_step(&w.executor(), req).await.unwrap();
+    assert_eq!(begun, BeginStepResponse::Run { attempt: 1 });
+    w.lease = Some(lease);
+}
+
+/// A restart in the test's process: the engine closes, its clock moves on while it is down, and it
+/// opens on the same root and keys.
+#[when("the engine is closed, 60 seconds pass, and it is opened again")]
+async fn closed_and_opened(w: &mut Runs) {
+    assert!(!w.remote, "a restart is @local");
+    w.ops.take().expect("an engine").close().await;
+    w.clock.step(60_000);
+    let clock = Told::new(w.clock.clone(), &w.told);
+    let opened = Engine::open(w.dir.path(), clock, None).await.unwrap();
+    assert!(
+        opened.minted.is_none(),
+        "an open of an engine mints nothing"
+    );
+    w.ops = Some(Adapter::Engine(opened.engine));
+}
+
+#[then("the first executor completes step 1 and the run, in execution 1")]
+async fn first_completes(w: &mut Runs) {
+    let lease = w.lease.clone().expect("the first lease");
+    let req = CompleteStepRequest {
+        lease: lease.clone(),
+        position: 1,
+        output: Some(b"\"sent\"".to_vec()),
+    };
+    let completed = w.ops().complete_step(&w.executor(), req).await.unwrap();
+    let output = b"\"sent\"".to_vec();
+    assert_eq!(completed, CompleteStepResponse::Completed { output });
+    let req = CompleteRunRequest {
+        lease,
+        steps: 1,
+        output: None,
+    };
+    w.ops().complete_run(&w.executor(), req).await.unwrap();
+    let run = w.run().await;
+    assert_eq!(
+        (run.status, run.execution, run.lost_leases),
+        (RunStatus::Completed, 1, 0)
+    );
 }
 
 /// Runs `file` through the door or on the engine, its pending cases apart: whether a case failed,
