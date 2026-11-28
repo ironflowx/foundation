@@ -469,11 +469,11 @@ impl Ledger {
 
     /// How long until a run that `claim` may take is due, by the event clock, in the read store as
     /// it is: zero when one is due now, `None` when no run of its pairs is queued or running (a
-    /// running run is due at its lease's deadline). It waits for no
-    /// fold: a commit it does not see is folded later, and `changes` tells of it. The claim is
-    /// checked as a submission's is. `clock` is the one the ledger was opened with: it is read
-    /// after the snapshot, and the event time is the later of it and the snapshot's last record
-    /// (D7), as a submission's is.
+    /// running run is due at the later of its lease's deadline and this open's time plus the
+    /// lease's length). It waits for no fold: a commit it does not see is folded later, and
+    /// `changes` tells of it. The claim is checked as a submission's is. `clock` is the one the
+    /// ledger was opened with: it is read after the snapshot, and the event time is the later of
+    /// it and the snapshot's last record (D7), as a submission's is.
     ///
     /// # Errors
     ///

@@ -535,17 +535,19 @@ pub(crate) fn claim_sql(pairs: usize) -> String {
         let code = name + 1;
         format!(
             "SELECT * FROM (SELECT {RUN_FIELDS}, {due} AS due FROM runs
-             WHERE function = ?{name} AND code = ?{code} AND status = '{status}' AND {reached} <= ?1
-             AND {due} <= ?1 ORDER BY {due}, sequence LIMIT ?3)"
+             WHERE function = ?{name} AND code = ?{code} AND status = '{status}' AND {reached}
+             ORDER BY {due}, sequence LIMIT ?3)"
         )
     };
+    // The deadline bounds the index read; the later of the two decides.
+    let lapsed = "lease_until <= ?1 AND MAX(lease_until, ?4 + lease_seconds * 1000) <= ?1";
     let protected = "MAX(lease_until, ?4 + lease_seconds * 1000)";
     let branches: Vec<_> = (0..pairs)
         .flat_map(|i| {
             let name = 2 * i + 5;
             [
-                branch(name, "queued", "due_at", "due_at"),
-                branch(name, "running", "lease_until", protected),
+                branch(name, "queued", "due_at <= ?1", "due_at"),
+                branch(name, "running", lapsed, protected),
             ]
         })
         .collect();

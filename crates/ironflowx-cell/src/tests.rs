@@ -3814,3 +3814,278 @@ async fn a_rebuilt_read_store_reads_runs_in_each_status_the_same() {
     }
     ledger.close().await;
 }
+
+/// RUN-18, the claim's order: after an open, a lapsed lease is due when it may be taken, the
+/// later of its deadline and the open's time plus its length, not at its deadline. A lease of
+/// 10 s taken at T lapses at T + 10 s; an open at T + 5 s protects it until T + 15 s, so a run
+/// started at T + 12 s is due first.
+#[tokio::test]
+async fn after_an_open_a_lapsed_lease_is_due_when_it_may_be_taken() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = new_env_ref();
+    let clock = clock();
+    let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    execute(&ledger, put("charge", "v1", &[])).await.unwrap();
+    let first = started(&ledger, "charge").await;
+    claimed_lease(&ledger, 10).await.expect("a due run");
+    ledger.close().await;
+    clock.step(5_000);
+    let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    clock.step(7_000);
+    let second = started(&ledger, "charge").await;
+    clock.step(3_000);
+    let taken = claimed_lease(&ledger, 10).await.expect("both are due");
+    assert_eq!(taken.run, second, "the started run was due first");
+    let taken = claimed_lease(&ledger, 10).await.expect("the lapsed lease");
+    assert_eq!((taken.run, taken.execution), (first, 2));
+    ledger.close().await;
+}
+
+/// The kind byte each entry is stored with: one arm per entry and origin, so a new entry kind does
+/// not compile here until it has its arm, and a step in
+/// `a_restart_after_a_record_of_each_entry_kind_keeps_or_rebuilds_its_read_store` that makes it.
+/// Kind 0, an event, is the ledger's own.
+fn entry_kind(entry: &ironflowx_execution::Entry) -> u8 {
+    use ironflowx_execution::{Entry, Origin};
+    match entry {
+        Entry::FunctionPut(_) => 1,
+        Entry::RunCreated {
+            origin: Origin::Input(_),
+            ..
+        } => 2,
+        Entry::Claimed { .. } => 3,
+        Entry::StepBegan { .. } => 4,
+        Entry::StepCompleted { .. } => 5,
+        Entry::RunCompleted(_) => 6,
+        Entry::LeaseRenewed { .. } => 7,
+        Entry::LeaseLost { .. } => 8,
+        Entry::Released { .. } => 9,
+        Entry::RunFailed(_) => 10,
+        Entry::RunCreated {
+            origin: Origin::Event(_),
+            ..
+        } => 11,
+    }
+}
+
+/// The highest entry kind; a new kind raises it, with its arm in `entry_kind` and its step.
+const LAST_KIND: u8 = 11;
+
+/// The kinds of the entries of the log's last record, events as 0, in order.
+fn last_record_kinds(dir: &Path) -> (Vec<u8>, uuid::Uuid) {
+    let (records, _) = log_records(dir);
+    let Some(record::Decoded::Entries { id, entries, .. }) = records.last() else {
+        panic!("a record of entries");
+    };
+    let mut kinds = vec![0; entries.record.events.len()];
+    for stored in &entries.execution {
+        let mut bytes = Vec::new();
+        ironflowx_execution::encode(stored, &mut bytes);
+        kinds.push(bytes[0]);
+    }
+    (kinds, *id)
+}
+
+/// What a restart must read the same: every event, and each run.
+async fn snapshot(
+    ledger: &Ledger,
+    runs: &[String],
+) -> (Vec<String>, Vec<ironflowx_execution::Run>) {
+    let mut read = Vec::new();
+    for run in runs {
+        read.push(ledger.get_run(run).await.unwrap());
+    }
+    (names(ledger).await, read)
+}
+
+/// LED-8, LED-12 extended (D117): after a record that holds each entry kind, a restart keeps the
+/// read store whose last record ID matches the log's record at its position, and rebuilds one
+/// whose ID does not; either way it reads every event and run the same, and appends nothing. Each
+/// execution step is decided first against the read store, so each entry it holds goes through
+/// `entry_kind`, whose kinds the stored record must hold; every kind on `main` is covered.
+#[tokio::test]
+async fn a_restart_after_a_record_of_each_entry_kind_keeps_or_rebuilds_its_read_store() {
+    use ironflowx_execution::{Command, Draws, Outcome as Answer};
+    enum Step {
+        Emit(&'static str),
+        Execute(Command),
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let env = new_env_ref();
+    let clock = clock();
+    let mut ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    // The clock only goes on here, so the ledger opens at its reading then.
+    let mut opened = T;
+    let mut runs: Vec<String> = Vec::new();
+    let mut covered = BTreeSet::new();
+    let mut lease = String::new();
+    let heartbeat = |lease: &str| Command::Heartbeat {
+        leases: vec![lease.to_owned()],
+    };
+    // The triggered run is claimed at step 11, then loses ten 10 s leases, the tenth failing it.
+    for i in 0..22 {
+        let step = match i {
+            0 => Step::Emit("a"),
+            1 => Step::Execute(put("charge", "v1", &["order.placed"])),
+            2 => Step::Execute(start("charge")),
+            3 => Step::Emit("order.placed"),
+            4 => Step::Execute(claim_for(10)),
+            5 => Step::Execute(heartbeat(&lease)),
+            6 => Step::Execute(Command::BeginStep {
+                lease: lease.clone(),
+                position: 1,
+                name: "pay".into(),
+                once: false,
+                input: None,
+            }),
+            7 => Step::Execute(Command::CompleteStep {
+                lease: lease.clone(),
+                position: 1,
+                output: Some(b"1".to_vec()),
+            }),
+            8 => Step::Execute(Command::Complete {
+                lease: lease.clone(),
+                steps: 1,
+                output: None,
+            }),
+            9 => Step::Execute(claim_for(10)),
+            10 => Step::Execute(Command::Release {
+                lease: lease.clone(),
+            }),
+            _ => {
+                if i > 11 {
+                    clock.step(10_000);
+                }
+                Step::Execute(claim_for(10))
+            }
+        };
+        let decided = match &step {
+            Step::Emit(name) => {
+                emit(&ledger, named(name)).await.unwrap();
+                None
+            }
+            Step::Execute(cmd) => {
+                let preview = {
+                    let conn = ledger.store.lock().unwrap();
+                    let opened = ironflowx_core::SequencedTime::from_event_clock(
+                        Timestamp::from_millis(opened),
+                    );
+                    let at = ironflowx_core::SequencedTime::from_event_clock(
+                        ironflowx_core::Clock::now(&clock),
+                    );
+                    let draws = Draws {
+                        run_ids: &mut std::iter::repeat_with(|| {
+                            uuid::Uuid::now_v7().to_string().parse().unwrap()
+                        }),
+                    };
+                    let by = Emitter::from(embedder());
+                    let decided =
+                        ironflowx_execution::decide(&ReadStore(&conn), cmd, &by, at, opened, draws);
+                    decided.unwrap_or_else(|e| panic!("step {i}: {e:?}"))
+                };
+                let (_, entries, _) = preview.into_parts();
+                match execute(&ledger, cmd.clone()).await.unwrap() {
+                    Answer::RunStarted { run, .. } => runs.push(run.to_string()),
+                    Answer::Claimed(Some(c)) => {
+                        lease = c.lease.to_string();
+                        let run = c.lease.run.to_string();
+                        if !runs.contains(&run) {
+                            runs.push(run);
+                        }
+                    }
+                    _ => {}
+                }
+                Some(entries.iter().map(entry_kind).collect::<Vec<_>>())
+            }
+        };
+        let before = snapshot(&ledger, &runs).await;
+        ledger.close().await;
+        let (kinds, id) = last_record_kinds(dir.path());
+        if let Some(decided) = decided {
+            assert_eq!(
+                kinds
+                    .iter()
+                    .filter(|k| **k != 0)
+                    .copied()
+                    .collect::<Vec<_>>(),
+                decided,
+                "step {i}"
+            );
+        }
+        covered.extend(kinds.iter().copied());
+        let log = log_bytes(dir.path());
+        let db = dir.path().join("read.db");
+        let mut reads = Vec::new();
+        for open_ in ["keeps", "rebuilds"] {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch("CREATE TABLE IF NOT EXISTS sentinel (x)")
+                .unwrap();
+            if open_ == "rebuilds" {
+                // Another record's ID at the same position: a diverged copy's store.
+                let other = uuid::Uuid::now_v7().to_string();
+                conn.execute("UPDATE meta SET record_id = ?1", [other])
+                    .unwrap();
+            }
+            drop(conn);
+            let opened = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+            let (last, kept) = {
+                let conn = opened.store.lock().unwrap();
+                let sentinel = "SELECT count(*) FROM sqlite_master WHERE name = 'sentinel'";
+                let kept: u64 = conn.query_row(sentinel, [], |r| r.get(0)).unwrap();
+                (crate::store::last_record(&conn).unwrap(), kept)
+            };
+            assert_eq!(last, Some(id.to_string()), "step {i}, {open_}");
+            assert_eq!(kept, u64::from(open_ == "keeps"), "step {i}, {open_}");
+            reads.push(snapshot(&opened, &runs).await);
+            opened.close().await;
+        }
+        assert_eq!(reads, [before.clone(), before], "step {i}");
+        assert_eq!(
+            log_bytes(dir.path()),
+            log,
+            "step {i}: a restart appends nothing"
+        );
+        ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+        opened = ironflowx_core::Clock::now(&clock).as_millis();
+    }
+    let failed = ledger.get_run(&runs[1]).await.unwrap();
+    assert_eq!(failed.status, ironflowx_execution::Status::Failed);
+    ledger.close().await;
+    assert_eq!(
+        covered,
+        (0..=LAST_KIND).collect(),
+        "every entry kind has a step"
+    );
+}
+
+/// RUN-18, the claim's order among equals: after an open, two 10 s leases are due alike, at the
+/// open's time plus 10 s, and the first created is taken first, though its deadline, renewed a
+/// second later, is the later one.
+#[tokio::test]
+async fn after_an_open_leases_due_alike_are_taken_in_creation_order() {
+    use ironflowx_execution::Command;
+    let dir = tempfile::tempdir().unwrap();
+    let env = new_env_ref();
+    let clock = clock();
+    let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    execute(&ledger, put("charge", "v1", &[])).await.unwrap();
+    let first = started(&ledger, "charge").await;
+    let second = started(&ledger, "charge").await;
+    let lease = claimed_lease(&ledger, 10).await.expect("the first run");
+    assert_eq!(lease.run, first);
+    claimed_lease(&ledger, 10).await.expect("the second run");
+    clock.step(1_000);
+    let heartbeat = Command::Heartbeat {
+        leases: vec![lease.to_string()],
+    };
+    execute(&ledger, heartbeat).await.unwrap();
+    ledger.close().await;
+    clock.step(HOUR);
+    let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    clock.step(10_000);
+    let taken = claimed_lease(&ledger, 10).await.expect("both are due");
+    assert_eq!(taken.run, first, "the first created");
+    let taken = claimed_lease(&ledger, 10).await.expect("the other");
+    assert_eq!(taken.run, second);
+    ledger.close().await;
+}
