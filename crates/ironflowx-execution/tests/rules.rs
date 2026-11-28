@@ -1910,7 +1910,8 @@ fn an_open_delays_a_claim_of_a_running_run_by_its_lease_length() {
     s.time += 9_999;
     assert_eq!(claim_10(&mut s, &key(1)), None, "its deadline is ahead");
     s.time += 1;
-    assert!(claim_10(&mut s, &key(1)).is_some(), "its deadline passed");
+    let taken = claim_10(&mut s, &key(1)).expect("its deadline passed");
+    assert_eq!((taken.run, taken.execution), (before.id, 3));
 }
 
 /// RUN-9: the tenth lost lease in a row fails the run with `ironflowx.executor_lost`, with its

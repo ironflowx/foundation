@@ -116,7 +116,8 @@ CREATE TABLE runs (
     error_message TEXT,
     ended_at INTEGER
 );
--- The claim's query, one branch each: a pair queued by due time, and running by lease deadline.
+-- The claim's query: a pair queued by due time, and running by lease deadline, which its two
+-- running branches, before and past the open's protection, share.
 CREATE INDEX runs_due ON runs (function, code, status, due_at, sequence);
 CREATE INDEX runs_lapse ON runs (function, code, status, lease_until, sequence);
 CREATE TABLE steps (
@@ -579,6 +580,28 @@ pub(crate) fn claim_sql(pairs: usize) -> String {
     )
 }
 
+/// The waiting claim's query of `pairs` pairs: ?1 is the open's time, ?2 that time plus the
+/// longest lease, and the pairs take ?3 on. Indexed MINs per pair: an OR of pairs scans every
+/// queued run of them. A deadline at least the longest lease past the open is the later of the
+/// two, so an indexed MIN finds it; only deadlines before that, of leases set near or before the
+/// open, are read one by one.
+pub(crate) fn earliest_due_sql(pairs: usize) -> String {
+    let pair = |i: usize| {
+        let (name, code) = (2 * i + 3, 2 * i + 4);
+        let of = format!("FROM runs WHERE function = ?{name} AND code = ?{code}");
+        format!(
+            "SELECT MIN(due_at) AS d {of} AND status = 'queued' \
+             UNION ALL SELECT MIN(lease_until) {of} AND status = 'running' \
+             AND lease_until >= ?2 \
+             UNION ALL SELECT MIN({}) {of} \
+             AND status = 'running' AND lease_until < ?2",
+            may_take("?1")
+        )
+    };
+    let pairs_sql: Vec<_> = (0..pairs).map(pair).collect();
+    format!("SELECT MIN(d) FROM ({})", pairs_sql.join(" UNION ALL "))
+}
+
 const FUNCTION_COLUMNS: &str = "name, code, max_attempts, first_delay_seconds, \
     max_delay_seconds, put_at, put_by FROM functions";
 
@@ -816,23 +839,7 @@ impl ReadStore<'_> {
         if pairs.is_empty() {
             return Ok(None);
         }
-        // Indexed MINs per pair: an OR of pairs scans every queued run of them. A deadline at
-        // least the longest lease past the open is the later of the two, so an indexed MIN finds
-        // it; only deadlines before that, of leases set near the open, are read one by one.
-        let pair = |i: usize| {
-            let (name, code) = (2 * i + 3, 2 * i + 4);
-            let of = format!("FROM runs WHERE function = ?{name} AND code = ?{code}");
-            format!(
-                "SELECT MIN(due_at) AS d {of} AND status = 'queued' \
-                 UNION ALL SELECT MIN(lease_until) {of} AND status = 'running' \
-                 AND lease_until >= ?2 \
-                 UNION ALL SELECT MIN({}) {of} \
-                 AND status = 'running' AND lease_until < ?2",
-                may_take("?1")
-            )
-        };
-        let pairs_sql: Vec<_> = (0..pairs.len()).map(pair).collect();
-        let sql = format!("SELECT MIN(d) FROM ({})", pairs_sql.join(" UNION ALL "));
+        let sql = earliest_due_sql(pairs.len());
         let opened = opened.as_millis();
         let near = opened.saturating_add(longest_lease());
         let mut values: Vec<&dyn ToSql> = vec![&opened, &near];

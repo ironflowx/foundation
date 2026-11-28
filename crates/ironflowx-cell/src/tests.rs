@@ -3863,35 +3863,39 @@ async fn after_an_open_a_lapsed_lease_is_due_when_it_may_be_taken() {
     ledger.close().await;
 }
 
-/// The kind byte each entry is stored with: one arm per entry and origin, so a new entry kind does
-/// not compile here until it has its arm, and a step in
-/// `a_restart_after_a_record_of_each_entry_kind_keeps_or_rebuilds_its_read_store` that makes it.
-/// Kind 0, an event, is the ledger's own.
-fn entry_kind(entry: &ironflowx_execution::Entry) -> u8 {
-    use ironflowx_execution::{Entry, Origin};
-    match entry {
-        Entry::FunctionPut(_) => 1,
-        Entry::RunCreated {
-            origin: Origin::Input(_),
-            ..
-        } => 2,
-        Entry::Claimed { .. } => 3,
-        Entry::StepBegan { .. } => 4,
-        Entry::StepCompleted { .. } => 5,
-        Entry::RunCompleted(_) => 6,
-        Entry::LeaseRenewed { .. } => 7,
-        Entry::LeaseLost { .. } => 8,
-        Entry::Released { .. } => 9,
-        Entry::RunFailed(_) => 10,
-        Entry::RunCreated {
-            origin: Origin::Event(_),
-            ..
-        } => 11,
-    }
+/// One row per entry kind: its pattern, the byte it is stored with, and the step of
+/// `a_restart_after_a_record_of_each_entry_kind_keeps_or_rebuilds_its_read_store` whose record
+/// holds it. The table makes both `entry_kind`, an exhaustive match, and `KINDS`, which the test
+/// checks step by step, so a new kind does not compile until it has a row, and its row fails
+/// until its step makes a record that holds it.
+macro_rules! entry_kinds {
+    ($($pattern:pat => $kind:literal at step $step:literal,)*) => {
+        /// The kind byte each entry is stored with.
+        fn entry_kind(entry: &ironflowx_execution::Entry) -> u8 {
+            use ironflowx_execution::{Entry, Origin};
+            match entry {
+                $($pattern => $kind,)*
+            }
+        }
+
+        /// Each kind and the step whose record holds it; kind 0, an event, is the ledger's own.
+        const KINDS: &[(u8, usize)] = &[(0, 0), $(($kind, $step),)*];
+    };
 }
 
-/// The highest entry kind; a new kind raises it, with its arm in `entry_kind` and its step.
-const LAST_KIND: u8 = 11;
+entry_kinds! {
+    Entry::FunctionPut(_) => 1 at step 1,
+    Entry::RunCreated { origin: Origin::Input(_), .. } => 2 at step 2,
+    Entry::Claimed { .. } => 3 at step 4,
+    Entry::StepBegan { .. } => 4 at step 6,
+    Entry::StepCompleted { .. } => 5 at step 7,
+    Entry::RunCompleted(_) => 6 at step 8,
+    Entry::LeaseRenewed { .. } => 7 at step 5,
+    Entry::LeaseLost { .. } => 8 at step 12,
+    Entry::Released { .. } => 9 at step 10,
+    Entry::RunFailed(_) => 10 at step 21,
+    Entry::RunCreated { origin: Origin::Event(_), .. } => 11 at step 3,
+}
 
 /// The kinds of the entries of the log's last record, events as 0, in order.
 fn last_record_kinds(dir: &Path) -> (Vec<u8>, uuid::Uuid) {
@@ -3932,7 +3936,8 @@ async fn snapshot(ledger: &Ledger) -> (Vec<Event>, Vec<ironflowx_execution::Run>
 /// read store whose last record ID matches the log's record at its position, and rebuilds one
 /// whose ID does not; either way it reads every event and run the same, and appends nothing. Each
 /// execution step is decided first against the read store, so each entry it holds goes through
-/// `entry_kind`, whose kinds the stored record must hold; every kind on `main` is covered.
+/// `entry_kind`, whose kinds the stored record must hold; each kind's row in `entry_kinds!` names
+/// the step whose record holds it.
 #[tokio::test]
 async fn a_restart_after_a_record_of_each_entry_kind_keeps_or_rebuilds_its_read_store() {
     use ironflowx_execution::{Command, Draws, Outcome as Answer};
@@ -3947,7 +3952,7 @@ async fn a_restart_after_a_record_of_each_entry_kind_keeps_or_rebuilds_its_read_
     // The clock only goes on here, so the ledger opens at its reading then.
     let mut opened = T;
     let mut runs: Vec<String> = Vec::new();
-    let mut covered = BTreeSet::new();
+    let mut held: Vec<Vec<u8>> = Vec::new();
     let mut lease = String::new();
     let heartbeat = |lease: &str| Command::Heartbeat {
         leases: vec![lease.to_owned()],
@@ -4042,7 +4047,7 @@ async fn a_restart_after_a_record_of_each_entry_kind_keeps_or_rebuilds_its_read_
                 "step {i}"
             );
         }
-        covered.extend(kinds.iter().copied());
+        held.push(kinds.clone());
         let log = log_bytes(dir.path());
         let db = dir.path().join("read.db");
         let mut reads = Vec::new();
@@ -4081,11 +4086,16 @@ async fn a_restart_after_a_record_of_each_entry_kind_keeps_or_rebuilds_its_read_
     let failed = ledger.get_run(&runs[1]).await.unwrap();
     assert_eq!(failed.status, ironflowx_execution::Status::Failed);
     ledger.close().await;
-    assert_eq!(
-        covered,
-        (0..=LAST_KIND).collect(),
-        "every entry kind has a step"
-    );
+    for &(kind, step) in KINDS {
+        let at = held.get(step).map(Vec::as_slice);
+        assert!(
+            at.is_some_and(|k| k.contains(&kind)),
+            "kind {kind} at step {step}: {at:?}"
+        );
+    }
+    let rows: BTreeSet<u8> = KINDS.iter().map(|(kind, _)| *kind).collect();
+    let stored: BTreeSet<u8> = held.iter().flatten().copied().collect();
+    assert_eq!(stored, rows, "every kind stored has its row");
 }
 
 /// RUN-18, the claim's order among equals: after an open, two 10 s leases are due alike, at the
@@ -4180,4 +4190,38 @@ async fn an_open_behind_its_last_record_protects_from_that_records_time() {
         .expect("the protection ended");
     assert_eq!(taken.run, run);
     ledger.close().await;
+}
+
+/// The waiting claim's query reads through its indexes too, for one pair and for two: per pair,
+/// an indexed MIN of queued due times, an indexed MIN of the deadlines at least the longest lease
+/// past the open, and only the deadlines before that read one by one; no table scan.
+#[test]
+fn the_waiting_claims_query_scans_no_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Ledger::open_blocking(dir.path(), new_env_ref(), clock()).unwrap();
+    let conn = ledger.store.lock().unwrap();
+    for pairs in [1, 2] {
+        let sql = crate::store::earliest_due_sql(pairs);
+        let mut plan = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let mut values: Vec<rusqlite::types::Value> = vec![T.into(), (T + 900_000).into()];
+        values.extend((0..pairs * 2).map(|i| format!("p{i}").into()));
+        let steps: Vec<String> = plan
+            .query_map(rusqlite::params_from_iter(values), |r| r.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let steps = steps.join("; ");
+        assert!(!steps.contains("SCAN runs"), "{steps}");
+        let of = "(function=? AND code=? AND status=?";
+        for search in [
+            format!("COVERING INDEX runs_due {of})"),
+            format!("COVERING INDEX runs_lapse {of} AND lease_until>?)"),
+            format!("INDEX runs_lapse {of} AND lease_until<?)"),
+        ] {
+            let search = format!("SEARCH runs USING {search}");
+            assert_eq!(steps.matches(&search).count(), pairs, "{search}: {steps}");
+        }
+    }
+    drop(conn);
+    drop(ledger);
 }
