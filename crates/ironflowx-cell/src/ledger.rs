@@ -873,7 +873,9 @@ fn append(
                 payload,
             }],
         })
-        // Every other append error cannot happen by construction: a fault all the same.
+        // Every other append error cannot happen by construction, on a store within the caps: a
+        // fault all the same. Over a name's cap, a log of a pre-caps development build only, an
+        // emit's record can pass the append cap (architecture.md, "Functions").
         .map_err(|_: AppendError| SubmitError::Unavailable)?;
     match pending.wait() {
         Ok(mut c) => Ok(c.records.remove(0)),
