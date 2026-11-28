@@ -1,4 +1,8 @@
 pub mod ironflowx_core
+pub mod ironflowx_core::cursor
+pub fn ironflowx_core::cursor::read(&str, ironflowx_core::IncarnationToken) -> core::option::Option<&str>
+pub fn ironflowx_core::cursor::read_sequence(&str, ironflowx_core::IncarnationToken) -> core::option::Option<u64>
+pub fn ironflowx_core::cursor::write(ironflowx_core::IncarnationToken, impl core::fmt::Display) -> alloc::string::String
 pub mod ironflowx_core::limits
 pub const ironflowx_core::limits::MAX_BATCH_BYTES: usize
 pub const ironflowx_core::limits::MAX_BATCH_EVENTS: usize

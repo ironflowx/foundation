@@ -15,6 +15,9 @@ pub use ironflowx_cell::Origin
 pub use ironflowx_cell::Refusal
 pub use ironflowx_cell::Run
 pub use ironflowx_cell::RunEnd
+pub use ironflowx_cell::RunFilter
+pub use ironflowx_cell::RunPage
+pub use ironflowx_cell::RunSummary
 pub use ironflowx_cell::Status
 pub enum ironflowx_cell::LedgerState
 pub ironflowx_cell::LedgerState::Open
@@ -147,6 +150,7 @@ pub async fn ironflowx_cell::Ledger::get_function(&self, &str) -> core::result::
 pub async fn ironflowx_cell::Ledger::get_run(&self, &str) -> core::result::Result<ironflowx_execution::Run, ironflowx_cell::ReadError>
 pub async fn ironflowx_cell::Ledger::list_events(&self, core::option::Option<core::num::nonzero::NonZeroU32>, core::option::Option<&str>) -> core::result::Result<ironflowx_events::EventPage, ironflowx_cell::ReadError>
 pub async fn ironflowx_cell::Ledger::list_functions(&self, core::option::Option<core::num::nonzero::NonZeroU32>, core::option::Option<&str>) -> core::result::Result<ironflowx_execution::FunctionPage, ironflowx_cell::ReadError>
+pub async fn ironflowx_cell::Ledger::list_runs(&self, ironflowx_execution::RunFilter, core::option::Option<core::num::nonzero::NonZeroU32>, core::option::Option<&str>) -> core::result::Result<ironflowx_execution::RunPage, ironflowx_cell::ReadError>
 pub async fn ironflowx_cell::Ledger::open(&std::path::Path, ironflowx_core::id::EnvRef, impl ironflowx_core::time::Clock + core::marker::Send + 'static) -> core::result::Result<Self, ironflowx_cell::OpenError>
 pub fn ironflowx_cell::Ledger::open_blocking(&std::path::Path, ironflowx_core::id::EnvRef, impl ironflowx_core::time::Clock + core::marker::Send + 'static) -> core::result::Result<Self, ironflowx_cell::OpenError>
 pub fn ironflowx_cell::Ledger::open_existing_blocking(&std::path::Path, ironflowx_core::id::EnvRef, impl ironflowx_core::time::Clock + core::marker::Send + 'static) -> core::result::Result<Self, ironflowx_cell::OpenError>
