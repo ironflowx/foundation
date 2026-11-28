@@ -979,7 +979,7 @@ fn a_page_of_runs_crosses_whole_or_does_not_decode() {
     };
     let sent = wire::ListRunsResponse::from(page.clone());
     assert_eq!(ironflowx_proto::RunPage::try_from(sent), Ok(page));
-    let changes: [(&str, Spoil); 10] = [
+    let changes: [(&str, Spoil); 9] = [
         ("run ID", |r| r.run_id = "x".into()),
         ("status", |r| r.status = "done".into()),
         ("event ID", |r| r.event_id = Some("x".into())),
@@ -991,10 +991,6 @@ fn a_page_of_runs_crosses_whole_or_does_not_decode() {
         ("due", |r| r.due_at.get_or_insert_default().nanos = 1),
         ("lease", |r| r.lease_until.get_or_insert_default().nanos = 1),
         ("end", |r| r.ended_at.get_or_insert_default().nanos = 1),
-        // A listed error has no message: one that has is no listed error.
-        ("a message", |r| {
-            r.error.get_or_insert_default().message = "m".into()
-        }),
     ];
     for (why, change) in changes {
         let mut bad = wire::RunSummary::from(summary(true));

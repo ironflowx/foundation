@@ -770,7 +770,7 @@ Package `ironflowx.v1`, in `crates/ironflowx-proto/proto/ironflowx/v1/`, so the 
 | `event.proto` | `EventService`: `Emit`, `EmitBatch`, `GetEvent` and `ListEvents`, likewise, `Event`, which is `GetEvent`'s answer, and `EmitBatchItem` |
 | `key.proto` | `KeyService`: `CreateKey`, `ListKeys` and `RevokeKey`, likewise, and `KeyInfo` |
 | `function.proto` | `FunctionService`: `PutFunction`, `GetFunction` and `ListFunctions`, likewise, and `Function` |
-| `run.proto` | `RunService`: `StartRun`, `GetRun` and `ListRuns`, likewise, `Run`, with its `event_id` or its `input`, `RunSummary`, a listed run with its `event_id` if any and its error's code and step, `RunError` (with its `StepRef`) and `RunEnd` (with its error) |
+| `run.proto` | `RunService`: `StartRun`, `GetRun` and `ListRuns`, likewise, `Run`, with its `event_id` or its `input`, `RunSummary`, a listed run with its `event_id` if any and its error as a `ListedError` (its code and `StepRef`, no message), `RunError` (with its `StepRef`) and `RunEnd` (with its error) |
 | `execution.proto` | `ExecutionService`: `ClaimRun`, `BeginStep`, `CompleteStep`, `CompleteRun`, `Heartbeat` and `ReleaseRun`, likewise, `Claim`, whose `event` is an `Event` of `event.proto`, the run's whole event, or whose `input` a started run's, and the answers' shapes |
 | `options.proto` | The custom options, which the generator reads |
 | `error.proto` | `ErrorInfo { kind, message, hint }`, the error a call fails with |

@@ -4021,13 +4021,19 @@ async fn runs_list_by_filter_across_reopen_and_rebuild() {
     ledger.close().await;
 }
 
-/// A run row a list cannot read, one with both an input and an event's ID, or neither, fails the
-/// list, and the ledger, rather than drop out of a page.
+/// A run row a list cannot read, one with both an input and an event's ID, or neither, or an
+/// error's step position without its name, fails the list, and the ledger, rather than drop out of
+/// a page or show an invented step.
 #[tokio::test]
 async fn a_run_the_read_store_cannot_list_fails_the_list() {
     for (why, sql) in [
         ("both", "UPDATE runs SET event_id = (SELECT id FROM events)"),
         ("neither", "UPDATE runs SET input = NULL"),
+        // An error's step position without its name (Astra, post-round-2 check).
+        (
+            "a step without its name",
+            "UPDATE runs SET error_code = 'x', error_message = 'm', error_step_position = 1",
+        ),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let env = new_env_ref();
@@ -4915,5 +4921,48 @@ async fn the_largest_stored_sequence_is_listed() {
             .unwrap();
         assert_eq!(run_ids(&page), expected, "{cursor:?}");
     }
+    ledger.close().await;
+}
+
+/// D102 at the writer: a start whose record is appended but not yet folded holds back a repeat of
+/// its key, which the writer decides only after the fold, so the repeat answers the first run and
+/// appends nothing, never a second run (Astra, post-round-2 check: a contention the test controls).
+#[tokio::test]
+async fn a_repeated_key_waits_for_the_first_starts_fold() {
+    use ironflowx_execution::Outcome as Answer;
+    let dir = tempfile::tempdir().unwrap();
+    let env = new_env_ref();
+    let ledger = open(dir.path(), env).await;
+    execute(&ledger, put("charge", "v1", &[])).await.unwrap();
+    ledger.hold_fold();
+    let keyed = start_with("charge", None, Some("k-1"));
+    let Answer::RunStarted {
+        run,
+        duplicate: false,
+    } = execute(&ledger, keyed.clone()).await.unwrap()
+    else {
+        panic!("a first run");
+    };
+    let first = Answer::RunStarted {
+        run,
+        duplicate: true,
+    };
+    {
+        let again = execute(&ledger, keyed);
+        tokio::pin!(again);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut again)
+                .await
+                .is_err(),
+            "the repeat waits for the first start's fold"
+        );
+        ledger.release_fold();
+        assert_eq!(again.await.unwrap(), first);
+    }
+    let all = ledger
+        .list_runs(crate::RunFilter::default(), None, None)
+        .await
+        .unwrap();
+    assert_eq!(run_ids(&all), [run]);
     ledger.close().await;
 }

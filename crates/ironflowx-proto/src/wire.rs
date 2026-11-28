@@ -30,11 +30,11 @@ pub use generated::ironflowx::v1::{
     GetFunctionRequest, GetRunRequest, HeartbeatRequest, HeartbeatResponse, HeartbeatResult,
     KeyInfo, ListEnvironmentsRequest, ListEnvironmentsResponse, ListEventsRequest,
     ListEventsResponse, ListFunctionsRequest, ListFunctionsResponse, ListKeysRequest,
-    ListKeysResponse, ListRunsRequest, ListRunsResponse, PutFunctionRequest, PutFunctionResponse,
-    ReleaseRunRequest, ReleaseRunResponse, Renewed, RevokeKeyRequest, RevokeKeyResponse, Run,
-    RunEnd, RunError, RunSummary, StartRunRequest, StartRunResponse, StepCompleted, StepFailed,
-    StepRef, StepRun, WhoamiRequest, WhoamiResponse, begin_step_response, complete_step_response,
-    emit_batch_item, heartbeat_result,
+    ListKeysResponse, ListRunsRequest, ListRunsResponse, ListedError, PutFunctionRequest,
+    PutFunctionResponse, ReleaseRunRequest, ReleaseRunResponse, Renewed, RevokeKeyRequest,
+    RevokeKeyResponse, Run, RunEnd, RunError, RunSummary, StartRunRequest, StartRunResponse,
+    StepCompleted, StepFailed, StepRef, StepRun, WhoamiRequest, WhoamiResponse,
+    begin_step_response, complete_step_response, emit_batch_item, heartbeat_result,
 };
 #[cfg(feature = "server")]
 pub use generated::ironflowx::v1::{
@@ -892,7 +892,7 @@ impl TryFrom<RunSummary> for crate::RunSummary {
             steps: r.steps,
             step: r.step,
             lost_leases: r.lost_leases,
-            error: r.error.into_option().map(read_listed_error).transpose()?,
+            error: r.error.into_option().map(read_listed_error),
             ended_at: time(r.ended_at.into_option())?,
         })
     }
@@ -1341,25 +1341,29 @@ fn read_run_error(e: RunError) -> crate::RunError {
     }
 }
 
-/// A listed error is a run's error with no message.
-fn listed_error(e: crate::ListedError) -> RunError {
-    run_error(crate::RunError {
+fn listed_error(e: crate::ListedError) -> ListedError {
+    ListedError {
         code: e.code,
-        message: String::new(),
-        step: e.step,
-    })
+        step: e
+            .step
+            .map(|s| StepRef {
+                position: s.position,
+                name: s.name,
+                ..StepRef::default()
+            })
+            .into(),
+        ..ListedError::default()
+    }
 }
 
-/// A listed error carries no message: one that does is no listed error.
-fn read_listed_error(e: RunError) -> Result<crate::ListedError, Undecodable> {
-    let e = read_run_error(e);
-    if !e.message.is_empty() {
-        return Err(Undecodable);
-    }
-    Ok(crate::ListedError {
+fn read_listed_error(e: ListedError) -> crate::ListedError {
+    crate::ListedError {
         code: e.code,
-        step: e.step,
-    })
+        step: e.step.into_option().map(|s| crate::StepRef {
+            position: s.position,
+            name: s.name,
+        }),
+    }
 }
 
 fn failed(error: crate::RunError) -> StepFailed {
