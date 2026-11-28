@@ -705,8 +705,8 @@ fn heartbeat<V: ExecutionView>(
         )));
     }
     let mut named = BTreeSet::new();
-    if let Some(twice) = leases.iter().find(|l| !named.insert(l.as_str())) {
-        return Err(invalid(format!("{twice:?} is named twice")));
+    if !leases.iter().all(|l| named.insert(l.as_str())) {
+        return Err(invalid("a lease is named twice"));
     }
     let mut entries = Vec::new();
     let mut results = Vec::new();

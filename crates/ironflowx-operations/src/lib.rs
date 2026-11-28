@@ -610,7 +610,8 @@ impl Operations for Engine {
                     if let Some(claim) = execution::claim_answer(execution::outcome(o)) {
                         return Ok(Some(claim));
                     }
-                    // Another claim took it first: wait for the next change.
+                    // Another claim took it first, or the claim only failed runs that kept losing
+                    // their executor: wait for the next change.
                 }
                 Some(until) => nap = nap.min(until),
                 None => {}

@@ -2251,14 +2251,14 @@ async fn a_steps_output_sets_the_lost_leases_back_to_0() {
     let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
     execute(&ledger, put("charge", "v1", &[])).await.unwrap();
     let run = started(&ledger, "charge").await;
-    let claim = || Command::Claim {
+    let claim = |seconds| Command::Claim {
         functions: vec!["charge@v1".into()],
-        lease_seconds: Some(10),
+        lease_seconds: Some(seconds),
         wait_seconds: None,
     };
-    execute(&ledger, claim()).await.unwrap();
+    execute(&ledger, claim(10)).await.unwrap();
     clock.step(10_000);
-    let Answer::Claimed(Some(c)) = execute(&ledger, claim()).await.unwrap() else {
+    let Answer::Claimed(Some(c)) = execute(&ledger, claim(20)).await.unwrap() else {
         panic!("the lapsed lease is taken");
     };
     let id = run.to_string();
@@ -2272,8 +2272,11 @@ async fn a_steps_output_sets_the_lost_leases_back_to_0() {
         input: None,
     };
     execute(&ledger, begin).await.unwrap();
-    let lost = ledger.get_run(&id).await.unwrap().lost_leases;
-    assert_eq!(lost, 1, "a begin is no progress");
+    let begun = ledger.get_run(&id).await.unwrap();
+    assert_eq!(begun.lost_leases, 1, "a begin is no progress");
+    // The begin renewed the second claim's lease by its own length, as the store holds it.
+    let renewed = Timestamp::from_millis(T + 10_000 + 20_000);
+    assert_eq!(begun.lease_until, Some(renewed));
     let complete = Command::CompleteStep {
         lease,
         position: 1,

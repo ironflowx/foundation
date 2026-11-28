@@ -362,7 +362,7 @@ async fn the_tenth_lost_lease_fails_the_run_with_its_event() {
 }
 
 /// RUN-2, TEN-6: a run's end is `ironflowx.run.completed`, emitted as the key that completed it,
-/// naming the run, its function and code label, and no output.
+/// naming the run, its function and code label, and no output. Its execution is over then.
 #[tokio::test]
 async fn a_completed_run_is_an_event_of_its_executor() {
     let f = fixture().await;
@@ -417,6 +417,16 @@ async fn a_completed_run_is_an_event_of_its_executor() {
     assert_eq!(run.output.as_deref(), Some(br#"{"ok": true}"#.as_slice()));
     assert_eq!(run.ended_at, Some(Timestamp::from_millis(T)));
     assert_eq!((run.execution, run.lease_until), (1, None));
+    // Its execution is over: a heartbeat of its lease and its release change nothing.
+    let over = (ErrorKind::Conflict, Some("this execution is over"));
+    for call in ["heartbeat", "release"] {
+        let err = f
+            .call(call, &f.executor, &lease.to_string())
+            .await
+            .unwrap_err();
+        assert_eq!((err.kind, err.hint.as_deref()), over, "{call}");
+        assert_eq!(f.run(&run_id).await, run, "{call}");
+    }
     f.engine.close().await;
 }
 
