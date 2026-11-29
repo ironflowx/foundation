@@ -2,6 +2,10 @@
 
 Each release lists what it adds and changes. All published crates share one version. Foundation crates are 0.x with no semver-stability promise.
 
+## Unreleased
+
+- **CI: `ci/stable.sh`** ([#246](https://github.com/ironflowx/foundation/issues/246)): runs one test, or with `BEHAVIORS_TAG=@<ID>` one behaviors scenario, 1000 times with twice the CPUs at once, fails at the first failure and prints the PR's row. A PR that adds or changes a test with a wait, a barrier, a spawned task or a real-time bound records it (CODING_STANDARDS.md). `ci/purity.sh` proves it against `ci/fixtures/stable`. No crate changes.
+
 ## 0.4.0 - Runs
 
 Functions trigger durable runs, and an executor in any language can claim a run and replay its

@@ -5,7 +5,8 @@
 # engine, engine_event outside event and execution rules (RUN-14), the key digest codec outside
 # the control plane (TEN-4), every crate-wide ban in every clippy.toml; the doors' engine crates
 # (SRV-1); what the generator refuses (SRV-2, SRV-12); the crash test's fault points in no
-# published build; ci/red.sh, which records test checks landing red; ci/app-ref.sh, which reads
+# published build; ci/red.sh, which records test checks landing red; ci/stable.sh, which runs a
+# test many times under load; ci/app-ref.sh, which reads
 # the app branch conformance tests (D122); and each check rejecting its fixture. The clippy job
 # enforces the call bans on the real crates.
 set -euo pipefail
@@ -231,6 +232,26 @@ grep -qx ok "$red/value.txt" || {
   echo "purity: ci/red.sh did not restore $red/value.txt"
   exit 1
 }
+
+# ci/stable.sh prints its row for a test that passes every run, fails at the first failure (the
+# fixture fails its seventh run, however many run at once) and refuses what it cannot check.
+row=$(cd ci/fixtures/stable && RUNS=20 P=4 ../../stable.sh stable-fixture runs --exact always_passes)
+# shellcheck disable=SC2016 # the backticks are the row's
+[ "$row" = '| `ci/stable.sh stable-fixture runs --exact always_passes` | 20 at P=4 | stable |' ] || {
+  echo "$row"
+  echo "purity: ci/stable.sh does not print its row for ci/fixtures/stable's always_passes"
+  exit 1
+}
+runs=$(mktemp -d)
+(cd ci/fixtures/stable && STABLE_FIXTURE_DIR=$runs RUNS=20 P=4 ../../must-reject.sh \
+  "failed at run" -- ../../stable.sh stable-fixture runs --exact fails_on_the_seventh)
+rm -rf "$runs"
+(cd ci/fixtures/stable && ../../must-reject.sh "ran no test or more than one" -- \
+  ../../stable.sh stable-fixture runs --exact always_passe)
+(cd ci/fixtures/stable && RUNS=0 ../../must-reject.sh "RUNS must be" -- \
+  ../../stable.sh stable-fixture runs --exact always_passes)
+(cd ci/fixtures/stable && P=x ../../must-reject.sh "P must be" -- \
+  ../../stable.sh stable-fixture runs --exact always_passes)
 
 # ci/app-ref.sh: one fixture per refusal, and a branch read as its full ref (D122).
 app=ci/fixtures/app-ref

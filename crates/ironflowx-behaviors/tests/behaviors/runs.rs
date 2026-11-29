@@ -27,7 +27,7 @@ use ironflowx_proto::{
 };
 use tempfile::TempDir;
 
-use super::adapter::{Adapter, SERVED, runs_remotely};
+use super::adapter::{Adapter, SERVED, runs_remotely, tagged};
 
 /// How many cases of each file pass on the engine, and through the door, an outline once per
 /// example; and how many are pending, on the engine and through the door.
@@ -2426,7 +2426,8 @@ pub async fn run(file: &'static str, remote: bool) -> (bool, usize, usize) {
             })
             .max_concurrent_scenarios(if remote { SERVED } else { 64 });
         let filter = move |_: &_, _: Option<&_>, scenario: &cucumber::gherkin::Scenario| {
-            (!remote || runs_remotely(scenario))
+            tagged(scenario)
+                && (!remote || runs_remotely(scenario))
                 && scenario.tags.iter().any(|t| t == "pending") == pending
         };
         // A pending case is not built: a step it needs may be missing, so it is not failed for

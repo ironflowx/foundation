@@ -26,6 +26,15 @@ use tokio::task::JoinHandle;
 /// How many scenarios run at once through the door, each with an engine and a door of its own.
 pub const SERVED: usize = 8;
 
+/// Whether a scenario runs: one with the tag `BEHAVIORS_TAG` names (`@EXE-006`), or any when it is
+/// unset. `ci/stable.sh` runs one scenario so.
+pub fn tagged(scenario: &Scenario) -> bool {
+    std::env::var("BEHAVIORS_TAG").map_or(true, |tag| {
+        let tag = tag.trim_start_matches('@');
+        scenario.tags.iter().any(|t| t == tag)
+    })
+}
+
 /// Whether a scenario runs through the door: not one tagged `@local`.
 pub fn runs_remotely(scenario: &Scenario) -> bool {
     !scenario.tags.iter().any(|tag| tag == "local")

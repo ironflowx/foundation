@@ -15,7 +15,7 @@ mod tenancy;
 use std::collections::BTreeSet;
 use std::fmt;
 
-use adapter::{Adapter, SERVED, runs_remotely};
+use adapter::{Adapter, SERVED, runs_remotely, tagged};
 use cucumber::feature::Ext as _;
 use cucumber::gherkin::{Feature, GherkinEnv};
 use cucumber::writer::Stats as _;
@@ -852,7 +852,7 @@ async fn events(remote: bool) -> (bool, usize) {
                 env!("CARGO_MANIFEST_DIR"),
                 "/../../docs/behaviors/events.feature"
             ),
-            move |_, _, scenario| !remote || runs_remotely(scenario),
+            move |_, _, scenario| tagged(scenario) && (!remote || runs_remotely(scenario)),
         )
         .await;
     let passed = writer.scenarios_stats().passed;
@@ -862,6 +862,7 @@ async fn events(remote: bool) -> (bool, usize) {
 #[tokio::main]
 async fn main() {
     discover();
+    let tag = std::env::var("BEHAVIORS_TAG").ok();
     let mut runs = Vec::new();
     for (remote, adapter) in [(false, "the engine"), (true, "the door")] {
         let count = |engine, door| if remote { door } else { engine };
@@ -886,12 +887,23 @@ async fn main() {
             let (failed, passed, not_built) = runs::run(path(file), remote).await;
             let pending = count(pending.0, pending.1);
             println!("{}: {not_built} cases pending", of(file));
-            assert_eq!(not_built, pending, "{}: cases pending", of(file));
+            if tag.is_none() {
+                assert_eq!(not_built, pending, "{}: cases pending", of(file));
+            }
             runs.push((of(file), (failed, passed), count(built.0, built.1)));
         }
     }
-    for (file, (failed, passed), expected) in runs {
+    for (file, (failed, _), _) in &runs {
         assert!(!failed, "{file} failed");
+    }
+    // A tagged run checks only what it ran; ci/stable.sh reads the line it prints.
+    if let Some(tag) = tag {
+        let passed: usize = runs.iter().map(|(_, (_, passed), _)| passed).sum();
+        assert!(passed > 0, "no scenario is tagged {tag}");
+        println!("behaviors: {passed} tagged scenarios passed");
+        return;
+    }
+    for (file, (_, passed), expected) in runs {
         assert_eq!(passed, expected, "{file}: scenarios run");
     }
 }
