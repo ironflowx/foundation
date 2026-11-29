@@ -67,3 +67,9 @@ pub fn holds_a_thread_id(_id: std::thread::ThreadId) {}
 pub fn reads_the_parallelism() -> bool {
     std::thread::available_parallelism().is_ok()
 }
+
+pub fn prints_a_thread(thread: &std::thread::Thread) -> String {
+    format!("{thread:?}")
+}
+
+pub fn holds_a_join_handle(_handle: std::thread::JoinHandle<()>) {}
