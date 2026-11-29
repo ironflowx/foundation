@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
-# Usage: [RUNS=n] [P=n] ci/stable.sh <package> <test-target> [args...]
+# Usage: [RUNS=n] [P=n] ci/stable.sh <package> <test-target|--lib> [args...]
 # Runs one test RUNS times (1000 by default), P at once (twice the CPUs by default), and fails at
 # the first failure (CODING_STANDARDS.md, "Interleavings are named"). The copies are the load. It
-# builds the target once and runs its binary with <args>: `--exact <path::name>` for a #[test];
-# for a behaviors scenario, none, with BEHAVIORS_TAG=@<ID> set. One run goes first, alone, and must
-# pass one test (libtest's `1 passed`) or the tagged behaviors scenarios, or it cannot check.
+# builds the target, or with `--lib` the library's unit tests, once and runs its binary with
+# <args>: `--exact <path::name>` for a #[test]; for a behaviors scenario, none, with
+# BEHAVIORS_TAG=@<ID> set. One run goes first, alone, and must pass one test (libtest's
+# `1 passed`) or the tagged behaviors scenarios, or it cannot check.
 # Exits 0 stable, printing a row for the PR; 1 at a failure, printing that run's output; 2 when it
 # cannot check.
 # Zero failures in n runs puts the failure rate below about 3/n at 95% confidence.
 set -uo pipefail
 if [ $# -lt 2 ]; then
-  echo "usage: [RUNS=n] [P=n] ci/stable.sh <package> <test-target> [args...]"
+  echo "usage: [RUNS=n] [P=n] ci/stable.sh <package> <test-target|--lib> [args...]"
   exit 2
 fi
 package=$1 target=$2
@@ -26,10 +27,14 @@ case $p in '' | *[!0-9]* | 0* | ??????????*)
 command -v jq >/dev/null || { echo "stable: needs jq"; exit 2; }
 # Parallel cargo calls would wait on its build lock: the binary runs alone, as cargo runs it, in
 # its package's directory with CARGO_MANIFEST_DIR set. Diagnostics go to stderr, not into jq.
-artifact=$(cargo test --locked -p "$package" --test "$target" --no-run \
-  --message-format=json-render-diagnostics | jq -r --arg t "$target" 'select(.reason ==
-    "compiler-artifact" and .target.name == $t and .target.kind == ["test"])
-    | .manifest_path, .executable') && [ -n "$artifact" ] || {
+# shortcut: `--lib` finds a library of the default crate type only; upgrade if one sets another.
+build=(--test "$target") kind=test
+[ "$target" = --lib ] && build=(--lib) kind=lib
+artifact=$(cargo test --locked -p "$package" "${build[@]}" --no-run \
+  --message-format=json-render-diagnostics | jq -r --arg t "$target" --arg k "$kind" 'select(
+    .reason == "compiler-artifact" and .profile.test and .target.kind == [$k]
+    and ($k == "lib" or .target.name == $t)) | .manifest_path, .executable') \
+  && [ -n "$artifact" ] || {
   echo "stable: cannot build $package's test target $target"
   exit 2
 }

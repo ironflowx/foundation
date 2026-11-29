@@ -9,3 +9,6 @@ publish = false
 [[test]]
 name = "tagged"
 harness = false
+
+[dev-dependencies]
+stable-fixture-dep = { path = "dep" }

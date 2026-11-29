@@ -5,3 +5,10 @@ version = 4
 [[package]]
 name = "stable-fixture"
 version = "0.1.0"
+dependencies = [
+ "stable-fixture-dep",
+]
+
+[[package]]
+name = "stable-fixture-dep"
+version = "0.1.0"
