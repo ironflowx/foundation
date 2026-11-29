@@ -363,6 +363,7 @@ rm -rf "$tmp"
 wc_dir=$(mktemp -d)
 cat >"$wc_dir/wc" <<'EOF'
 #!/bin/sh
+cat >/dev/null
 printf '%s\n' "$STABLE_WC_OUT"
 exit "${STABLE_WC_CODE:-0}"
 EOF
