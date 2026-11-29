@@ -321,6 +321,10 @@ stable_exits 0 "| \`ci/stable.sh stable-fixture runs --exact always_passes\` | 1
 # shellcheck disable=SC2016 # the backticks are the row's
 stable_exits 0 '| `BEHAVIORS_TAG=@X ci/stable.sh stable-fixture tagged` | 3 at P=2 | stable |' \
   env BEHAVIORS_TAG=@X RUNS=3 P=2 $stable stable-fixture tagged
+# `--lib`: a unit test in the library's own test binary.
+# shellcheck disable=SC2016 # the backticks are the row's
+stable_exits 0 '| `ci/stable.sh stable-fixture --lib --exact tests::passes_in_the_lib` | 3 at P=2 | stable |' \
+  env RUNS=3 P=2 $stable stable-fixture --lib --exact tests::passes_in_the_lib
 # At the seventh run's failure it prints that run's output and starts no more runs: each worker
 # can have started one later run, which sleeps 30 s unless the helper kills it. The seventh fails
 # only once it has seen a sleeper (saw_sleeper), so the kill is always needed.
