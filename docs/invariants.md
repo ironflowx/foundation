@@ -110,8 +110,8 @@ A public-API check compares `cargo-public-api` output for every workspace crate 
 The `seeded_execution_model` test in `ironflowx-cell` checks RUN-1 through RUN-11 through
 the ledger. Each history runs both a generated walk and cases that reach the Steps and fence
 tables. It checks every expected commit against the decoded log, checks the original and
-rebuilt `GetRun` and paged `ListRuns` answers against the model, and checks recorded steps and
-start keys. Separate cases exercise step 1,001 and position zero in a failure report.
+rebuilt `GetRun` and paged `ListRuns` answers against the model. It also checks recorded steps,
+start keys, and claim queries with the same open and query times on both stores. Separate cases exercise step 1,001 and position zero in a failure report.
 `execution_model_fences_admitted_keys` complements the ledger test with admitted execute keys.
 
 The test job runs 8 seeded histories per platform, and the soak runs 128 (D123). The first

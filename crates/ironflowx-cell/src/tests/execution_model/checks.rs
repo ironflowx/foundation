@@ -177,10 +177,70 @@ impl Model {
         self
     }
 
+    /// Run the same claim queries with explicit clocks on both stores. Opening the rebuilt
+    /// ledger would otherwise protect leases for a new interval.
+    fn claim_queries(&self, opened: Timestamp, now: Timestamp) {
+        let conn = self.ledger.store.lock().unwrap();
+        let view = ReadStore(&conn);
+        let mut pairs: Vec<_> = self
+            .runs
+            .iter()
+            .map(|run| (run.function.clone(), run.code.clone()))
+            .collect();
+        pairs.sort();
+        pairs.dedup();
+        let absent = [("absent".to_owned(), "v1".to_owned())];
+        let choices = std::iter::once(pairs.as_slice())
+            .chain(pairs.iter().map(std::slice::from_ref))
+            .chain(std::iter::once(absent.as_slice()));
+        for choice in choices {
+            let mut due: Vec<_> = self
+                .runs
+                .iter()
+                .filter_map(|run| {
+                    if !choice
+                        .iter()
+                        .any(|(name, code)| *name == run.function && *code == run.code)
+                    {
+                        return None;
+                    }
+                    let time = Self::due(run, opened)?;
+                    Some((time, run))
+                })
+                .collect();
+            due.sort_unstable_by_key(|(time, run)| (*time, run.sequence));
+            let first = due.first().map(|(time, _)| *time);
+            assert_eq!(
+                view.earliest_due(choice, opened).unwrap(),
+                first,
+                "RUN-11 earliest due for {choice:?}"
+            );
+            for at in [
+                now,
+                first.map_or(now, |time| plus(time, -1)),
+                first.unwrap_or(now),
+            ] {
+                let expected = due
+                    .first()
+                    .filter(|(time, _)| *time <= at)
+                    .map(|(_, run)| *run);
+                let found = view.claimable(choice, at, opened, 0).unwrap();
+                assert_eq!(
+                    found.as_ref(),
+                    expected,
+                    "RUN-11 claim query for {choice:?} at {at:?}"
+                );
+            }
+        }
+    }
+
     pub(super) async fn verify(self) {
         let before = self.queries().await;
+        let (opened, now) = (self.opened, self.now());
+        self.claim_queries(opened, now);
         let rebuilt = self.reopen(true).await;
         assert_eq!(rebuilt.queries().await, before, "RUN-11 rebuilt queries");
+        rebuilt.claim_queries(opened, now);
         rebuilt.ledger.close().await;
         let (records, _) = log_records(rebuilt.dir.path());
         let mut records = records.into_iter();

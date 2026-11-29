@@ -149,12 +149,13 @@ async fn check_over(m: &Model, who: usize, lease: &Lease, state: Over<'_>) {
     m.check_run(lease.run).await;
 }
 
-fn order_event(key: &str, data: Vec<u8>) -> Emit {
+fn order_event(key: Option<&str>, data: Vec<u8>) -> Emit {
     Emit {
         data: Some(data),
         metadata: Some(br#"{"trace": "model"}"#.to_vec()),
         version: Some(3),
-        ..keyed("order.placed", key)
+        idempotency_key: key.map(str::to_owned),
+        ..named("order.placed")
     }
 }
 
@@ -164,14 +165,11 @@ async fn creation(m: &mut Model, rng: &mut Seed) {
     m.put(def("audit", "v1", &["order.paid"])).await;
     m.put(def("charge", "v1", &["order.placed"])).await;
     let input = rng.bytes();
-    m.emit(order_event("shared-key", input.clone())).await;
-    m.emit(order_event("shared-key", rng.bytes())).await;
+    m.emit(order_event(Some("shared-key"), input.clone())).await;
+    m.emit(order_event(Some("shared-key"), rng.bytes())).await;
     m.put(def("charge", "v2", &[])).await;
     let id = m.start("charge", &input, Some("shared-key")).await;
-    assert_eq!(
-        m.start("charge", &rng.bytes(), Some("shared-key")).await,
-        id
-    );
+    m.start("charge", &rng.bytes(), Some("shared-key")).await;
     m.refused(
         0,
         start_with("notify", Some(&input), Some("shared-key")),
@@ -197,20 +195,22 @@ async fn creation(m: &mut Model, rng: &mut Seed) {
     }
     assert_eq!(m.claim(2, &["charge@v2"]).await.unwrap().run, id);
 
-    let new = order_event("batch-first", rng.bytes());
+    m.emit(order_event(None, rng.bytes())).await;
+    m.emit(order_event(None, rng.bytes())).await;
+    let new = order_event(Some("batch-first"), rng.bytes());
     m.batch(vec![
-        order_event("shared-key", rng.bytes()),
+        order_event(Some("shared-key"), rng.bytes()),
         named(""),
         new.clone(),
         new,
-        order_event("batch-last", rng.bytes()),
+        order_event(Some("batch-last"), rng.bytes()),
     ])
     .await;
 }
 
 async fn step_order(m: &mut Model, rng: &mut Seed) {
     m.put(def("order", "v1", &[])).await;
-    for mismatch in [true, false] {
+    for begun_before_mismatch in [Some(1), Some(2), None] {
         m.start("order", &rng.bytes(), None).await;
         let lease = m.claim(0, &["order@v1"]).await.unwrap();
         let text = lease.to_string();
@@ -233,9 +233,12 @@ async fn step_order(m: &mut Model, rng: &mut Seed) {
         m.invalid(0, complete(&text, 1, b"null")).await;
         m.check_run(lease.run).await;
         let reference = Some(step_ref(1));
-        if mismatch {
+        if let Some(begun) = begun_before_mismatch {
             m.record_output(0, &lease, 1, &rng.bytes()).await;
             m.invalid(0, fail_from_step(&text, 1)).await;
+            if begun == 2 {
+                m.open_step(0, &lease, 2, false, &rng.bytes()).await;
+            }
             let cmd = Command::BeginStep {
                 lease: text.clone(),
                 position: 1,
@@ -375,21 +378,13 @@ async fn retry_and_replay(m: &mut Model, rng: &mut Seed) {
         .await;
 }
 
-async fn jitter_and_attempts(m: &mut Model, rng: &mut Seed) {
+/// Ask the rule with fixed draws to pin the policy's delay independently of the writer's
+/// random draw. The recorded retries use a requested minimum that dominates jitter.
+fn check_retry_draws(m: &Model, who: usize, lease: &Lease, delays: [i64; 3]) {
     use ironflowx_core::SequencedTime;
     use ironflowx_execution::{Draws, Entry, decide};
 
-    let pair = ["jitter@v1"];
-    m.put(def("jitter", "v1", &[])).await;
-    m.start("jitter", &rng.bytes(), None).await;
-    let lease = m.claim(0, &pair).await.unwrap();
-    let text = lease.to_string();
-    m.open_step(0, &lease, 1, false, &rng.bytes()).await;
-    m.check_run(lease.run).await;
-
-    // Calibrate the retry rule with known draws. The real writer draws from the OS.
-    // The recorded retries above use a requested minimum that is later than all three.
-    let mut cmd = fail_step(&text, 1, false);
+    let mut cmd = fail_step(&lease.to_string(), 1, false);
     if let Command::FailStep {
         retry_after_seconds,
         ..
@@ -397,37 +392,44 @@ async fn jitter_and_attempts(m: &mut Model, rng: &mut Seed) {
     {
         *retry_after_seconds = None;
     }
-    {
-        let conn = m.ledger.store.lock().unwrap();
-        let at = SequencedTime::from_event_clock(m.now());
-        let open = SequencedTime::from_event_clock(m.opened);
-        for (draw, delay) in [(0, 900), (32_768, 1_000), (u16::MAX, 1_099)] {
-            let due_at = plus(m.now(), delay);
-            let draws = Draws {
-                run_ids: &mut std::iter::empty(),
-                retry_jitter: &mut std::iter::once(draw),
-            };
-            let (answer, entries, events) =
-                decide(&ReadStore(&conn), &cmd, &attributed(0), at, open, draws)
-                    .unwrap()
-                    .into_parts();
-            let error = run_error(None, "step could not finish", Some(step_ref(1)));
-            assert_eq!(
-                answer,
-                Answer::Retried { due_at },
-                "RUN-9/10 retry draw {draw}"
-            );
-            assert_eq!(
-                entries,
-                [Entry::RetryScheduled {
-                    run: lease.run,
-                    error,
-                    due_at
-                }]
-            );
-            assert!(events.is_empty(), "a retry does not end the run");
-        }
+    let conn = m.ledger.store.lock().unwrap();
+    let at = SequencedTime::from_event_clock(m.now());
+    let open = SequencedTime::from_event_clock(m.opened);
+    for (draw, delay) in [0, 32_768, u16::MAX].into_iter().zip(delays) {
+        let due_at = plus(m.now(), delay);
+        let draws = Draws {
+            run_ids: &mut std::iter::empty(),
+            retry_jitter: &mut std::iter::once(draw),
+        };
+        let (answer, entries, events) =
+            decide(&ReadStore(&conn), &cmd, &attributed(who), at, open, draws)
+                .unwrap()
+                .into_parts();
+        let error = run_error(None, "step could not finish", Some(step_ref(1)));
+        assert_eq!(
+            answer,
+            Answer::Retried { due_at },
+            "RUN-9/10 retry draw {draw}"
+        );
+        assert_eq!(
+            entries,
+            [Entry::RetryScheduled {
+                run: lease.run,
+                error,
+                due_at
+            }]
+        );
+        assert!(events.is_empty(), "a retry does not end the run");
     }
+}
+
+async fn jitter_and_attempts(m: &mut Model, rng: &mut Seed) {
+    let pair = ["jitter@v1"];
+    m.put(def("jitter", "v1", &[])).await;
+    m.start("jitter", &rng.bytes(), None).await;
+    let lease = m.claim(0, &pair).await.unwrap();
+    m.open_step(0, &lease, 1, false, &rng.bytes()).await;
+    check_retry_draws(m, 0, &lease, [900, 1_000, 1_099]);
 
     // Reclaim, release and reclaim again without spending the step's first attempt.
     m.clock.set(plus(m.now(), LEASE_MS));
@@ -436,8 +438,28 @@ async fn jitter_and_attempts(m: &mut Model, rng: &mut Seed) {
     m.released(1, &lease).await;
     let lease = m.claim(2, &pair).await.unwrap();
     m.open_step(2, &lease, 1, false, &rng.bytes()).await;
+    let error = run_error(None, "step could not finish", Some(step_ref(1)));
+    let cmd = fail_step(&lease.to_string(), 1, false);
+    let due = m.retried(2, &lease, RetryTarget::Step(1), cmd, error).await;
+    m.clock.set(due);
+    let lease = m.claim(2, &pair).await.unwrap();
+    m.open_step(2, &lease, 1, false, &rng.bytes()).await;
+
+    // Attempt two has a 2 s base doubled to 4 s, capped at 3 s by the current definition.
+    // The old definition would exhaust the step at attempt two. The run stays on v1.
+    m.put(Definition {
+        max_attempts: Some(3),
+        first_delay_seconds: Some(2),
+        max_delay_seconds: Some(3),
+        ..def("jitter", "v2", &[])
+    })
+    .await;
+    assert_eq!(
+        m.ledger.get_function("jitter").await.as_ref(),
+        Ok(&m.functions["jitter"]),
+    );
+    check_retry_draws(m, 2, &lease, [2_700, 3_000, 3_299]);
     m.record_output(2, &lease, 1, &rng.bytes()).await;
-    m.check_run(lease.run).await;
 
     // Explicit final report spends one attempt and keeps the execution live.
     m.open_step(2, &lease, 2, false, &rng.bytes()).await;

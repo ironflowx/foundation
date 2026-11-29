@@ -319,13 +319,13 @@ impl Model {
         self.run_mut(lease.run).lease_until = Some(deadline);
     }
 
-    fn due(&self, run: &Run) -> Option<Timestamp> {
+    fn due(run: &Run, opened: Timestamp) -> Option<Timestamp> {
         match run.status {
             Status::Queued => run.due_at,
             Status::Running => Some(
                 run.lease_until
                     .unwrap()
-                    .max(plus(self.opened, i64::from(run.lease_seconds) * 1_000)),
+                    .max(plus(opened, i64::from(run.lease_seconds) * 1_000)),
             ),
             Status::Completed | Status::Failed => None,
         }
@@ -340,7 +340,7 @@ impl Model {
             .runs
             .iter()
             .filter_map(|run| {
-                let due = self.due(run)?;
+                let due = Self::due(run, self.opened)?;
                 (due <= self.now()
                     && pairs.contains(&format!("{}@{}", run.function, run.code).as_str()))
                 .then_some((due, run.sequence, run.id))
@@ -815,11 +815,12 @@ impl Model {
                 );
                 continue;
             }
-            let previous = self
-                .events
-                .iter()
-                .chain(&new_events)
-                .find(|event| event.idempotency_key == emit.idempotency_key);
+            let previous = emit.idempotency_key.as_ref().and_then(|key| {
+                self.events
+                    .iter()
+                    .chain(&new_events)
+                    .find(|event| event.idempotency_key.as_ref() == Some(key))
+            });
             if let Some(previous) = previous {
                 assert_eq!(answer, ItemOutcome::Duplicate(previous.id), "RUN-6");
                 continue;
@@ -827,6 +828,13 @@ impl Model {
             let ItemOutcome::New(id) = answer else {
                 panic!("RUN-6 emit answered {answer:?}");
             };
+            assert!(
+                self.events
+                    .iter()
+                    .chain(&new_events)
+                    .all(|event| event.id != id),
+                "RUN-6 a new event has a fresh ID",
+            );
             new_events.push(Event {
                 sequence: u64::try_from(self.events.len() + new_events.len()).unwrap() + 1,
                 id,
