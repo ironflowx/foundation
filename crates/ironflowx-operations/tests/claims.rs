@@ -152,6 +152,7 @@ async fn a_ledger_fault_ends_fifty_waiting_claims_at_once() {
     let faulted = f.engine.faulted();
     let req = StartRunRequest {
         function: "charge".into(),
+        ..StartRunRequest::default()
     };
     // Acknowledged, then its fold fails.
     f.engine.start_run(&f.admin, req).await.unwrap();
@@ -369,6 +370,7 @@ async fn a_run_a_fault_a_drain_and_the_end_of_the_wait_at_one_barrier() {
                     f.fail_next_start().await;
                     let req = StartRunRequest {
                         function: "charge".into(),
+                        ..StartRunRequest::default()
                     };
                     f.engine.start_run(&f.admin, req).await.unwrap();
                     f.engine.faulted().await;
@@ -404,6 +406,7 @@ async fn a_fault_or_a_drain_during_the_last_read_is_no_empty_claim() {
             f.fail_next_start().await;
             let req = StartRunRequest {
                 function: "charge".into(),
+                ..StartRunRequest::default()
             };
             f.engine.start_run(&f.admin, req).await.unwrap();
             f.engine.faulted().await;

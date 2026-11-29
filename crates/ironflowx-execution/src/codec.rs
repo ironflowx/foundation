@@ -28,6 +28,8 @@ const RUN_FAILED_WITHOUT_CODE: u8 = 15;
 const RETRY_SCHEDULED: u8 = 16;
 const BODY_FAILED: u8 = 17;
 const STEP_FAILURE_REPORTED: u8 = 18;
+/// A start's idempotency key and the run it names.
+const START_KEY: u8 = 19;
 
 /// Appends `entry` to `out`, led by its kind byte.
 pub fn encode(Stored(entry): &Stored, out: &mut Vec<u8>) {
@@ -169,6 +171,11 @@ pub fn encode(Stored(entry): &Stored, out: &mut Vec<u8>) {
             } else {
                 STEP_FAILURE_REPORTED
             });
+            e.run(*run);
+        }
+        Entry::StartKey { key, run } => {
+            e.byte(START_KEY);
+            e.bytes(key.as_bytes());
             e.run(*run);
         }
     }
@@ -343,6 +350,10 @@ pub fn decode(bytes: &mut &[u8]) -> Option<Stored> {
         kind @ (BODY_FAILED | STEP_FAILURE_REPORTED) => Entry::TerminalFailureReported {
             run: d.run()?,
             body: kind == BODY_FAILED,
+        },
+        START_KEY => Entry::StartKey {
+            key: d.text()?,
+            run: d.run()?,
         },
         _ => return None,
     };

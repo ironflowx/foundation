@@ -17,9 +17,9 @@ use ironflowx_proto::{
     FailRunResponse, FailStepRequest, FailStepResponse, Function, FunctionPage, GetEventRequest,
     GetFunctionRequest, GetRunRequest, HeartbeatRequest, HeartbeatResponse, KeyInfo, KeyPage,
     KeyStatus, ListEnvironmentsRequest, ListEventsRequest, ListFunctionsRequest, ListKeysRequest,
-    OpError, Operation, Operations, PutFunctionRequest, PutFunctionResponse, ReleaseRunRequest,
-    RevokeKeyRequest, Run, RunEnd, RunStatus, StartRunRequest, StartRunResponse, Whoami,
-    WhoamiRequest, required_scope,
+    ListRunsRequest, OpError, Operation, Operations, PutFunctionRequest, PutFunctionResponse,
+    ReleaseRunRequest, RevokeKeyRequest, Run, RunEnd, RunPage, RunStatus, StartRunRequest,
+    StartRunResponse, Whoami, WhoamiRequest, required_scope,
 };
 
 const KEY: &str =
@@ -161,6 +161,13 @@ impl Operations for Fixed {
             error: None,
             ended_at: None,
             event_id: None,
+        })
+    }
+
+    async fn list_runs(&self, _cx: &Call, req: ListRunsRequest) -> Result<RunPage, OpError> {
+        Ok(RunPage {
+            runs: Vec::new(),
+            next: req.cursor,
         })
     }
 
@@ -368,6 +375,11 @@ impl Operations for Recording {
         Fixed.get_run(cx, req).await
     }
 
+    async fn list_runs(&self, cx: &Call, req: ListRunsRequest) -> Result<RunPage, OpError> {
+        self.record(Operation::ListRuns);
+        Fixed.list_runs(cx, req).await
+    }
+
     async fn claim_run(&self, cx: &Call, req: ClaimRunRequest) -> Result<Option<Claim>, OpError> {
         self.record(Operation::ClaimRun);
         Fixed.claim_run(cx, req).await
@@ -534,6 +546,7 @@ fn drive<O: Operations>(ops: &O) {
         &cx,
         StartRunRequest {
             function: "charge".into(),
+            ..StartRunRequest::default()
         },
     );
     let started = ready(assert_send(started)).unwrap();
@@ -544,6 +557,8 @@ fn drive<O: Operations>(ops: &O) {
         },
     );
     assert_eq!(ready(assert_send(run)).unwrap().run_id, started.run_id);
+    let runs = ops.list_runs(&cx, ListRunsRequest::default());
+    assert_eq!(ready(assert_send(runs)).unwrap().runs.len(), 0);
     let claim = ClaimRunRequest {
         functions: vec!["charge@v1".into()],
         ..ClaimRunRequest::default()
@@ -626,6 +641,7 @@ fn each_operation_requires_its_scope() {
         (Operation::ListFunctions, Some(Scope::Read)),
         (Operation::StartRun, Some(Scope::Write)),
         (Operation::GetRun, Some(Scope::Read)),
+        (Operation::ListRuns, Some(Scope::Read)),
         (Operation::ClaimRun, Some(Scope::Execute)),
         (Operation::BeginStep, Some(Scope::Execute)),
         (Operation::CompleteStep, Some(Scope::Execute)),
@@ -683,6 +699,7 @@ fn each_operation_has_its_rpc() {
             ),
             (Operation::StartRun, "ironflowx.v1.RunService/StartRun"),
             (Operation::GetRun, "ironflowx.v1.RunService/GetRun"),
+            (Operation::ListRuns, "ironflowx.v1.RunService/ListRuns"),
             (
                 Operation::ClaimRun,
                 "ironflowx.v1.ExecutionService/ClaimRun"

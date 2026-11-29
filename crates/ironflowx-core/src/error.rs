@@ -28,8 +28,8 @@ pub enum ErrorKind {
     /// A fault of the server, not of the request; or, from the proto client, an engine too old to
     /// have the operation.
     Internal,
-    /// The state the call relies on no longer holds: an executor that lost its run must stop
-    /// (D106). No operation answers it yet.
+    /// The state the call relies on no longer holds (D106): an executor that lost its run must
+    /// stop, or a start's idempotency key started a run of another function (D102).
     Conflict,
 }
 

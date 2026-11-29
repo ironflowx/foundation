@@ -109,6 +109,7 @@ async fn a_recorded_output_is_answered_byte_for_byte_on_every_protocol() {
             assert_ne!(first, second);
             let req = StartRunRequest {
                 function: "charge".into(),
+                ..StartRunRequest::default()
             };
             let run = engine
                 .start_run(&admin, req)
@@ -216,6 +217,7 @@ async fn a_committed_failure_repeats_its_due_time_after_the_door_loses_the_reply
         engine.put_function(&admin, put).await.unwrap();
         let start = StartRunRequest {
             function: "charge".into(),
+            ..StartRunRequest::default()
         };
         let run_id = engine.start_run(&admin, start).await.unwrap().run_id;
         let get = GetRunRequest {

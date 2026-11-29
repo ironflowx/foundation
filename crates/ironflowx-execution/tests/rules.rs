@@ -2,12 +2,13 @@
 
 use std::collections::BTreeMap;
 
-use ironflowx_core::limits::MAX_DATA_BYTES;
+use ironflowx_core::limits::{MAX_DATA_BYTES, MAX_IDEMPOTENCY_KEY_BYTES};
 use ironflowx_core::{Emitter, ErrorKind, EventId, Lease, RunId, SequencedTime, Timestamp};
 use ironflowx_execution::{
     Begun, Command, Decision, Definition, Draws, Entry, Error, Event, ExecutionTables,
-    ExecutionView, Function, Origin, Outcome, Refusal, RetryTarget, Run, RunEnd, RunError, Status,
-    Step, StepRef, claim_pairs, decide, decode, encode, fold,
+    ExecutionView, Function, ListedError, Origin, Outcome, Refusal, RetryTarget, Run, RunEnd,
+    RunError, RunFilter, RunPage, RunSummary, Status, Step, StepRef, claim_pairs, decide, decode,
+    encode, fold, list_runs,
 };
 
 const T: i64 = 1_800_000_000_000;
@@ -18,10 +19,40 @@ struct Store {
     functions: BTreeMap<String, Function>,
     runs: BTreeMap<String, Run>,
     steps: BTreeMap<(String, u32), Step>,
+    start_keys: BTreeMap<String, RunId>,
     time: i64,
     /// The event time of the ledger's open, which delays a claim of a running run (RUN-18).
     opened: i64,
     drawn: usize,
+}
+
+/// A run as a list shows it.
+fn summary(r: &Run) -> RunSummary {
+    RunSummary {
+        id: r.id,
+        sequence: r.sequence,
+        function: r.function.clone(),
+        code: r.code.clone(),
+        status: r.status,
+        event: match r.origin {
+            Origin::Event(id) => Some(id),
+            Origin::Input(_) => None,
+        },
+        created_at: r.created_at,
+        created_by: r.created_by.clone(),
+        due_at: r.due_at,
+        execution: r.execution,
+        lease_until: r.lease_until,
+        lost_leases: r.lost_leases,
+        steps: r.steps,
+        step: r.step.clone(),
+        error: r.error.as_ref().map(|e| ListedError {
+            code: e.code.clone(),
+            step: e.step.clone(),
+        }),
+        ended_at: r.ended_at,
+        body_failures: r.body_failures,
+    }
 }
 
 impl ExecutionView for Store {
@@ -52,6 +83,35 @@ impl ExecutionView for Store {
 
     fn run(&self, id: RunId) -> Result<Option<Run>, String> {
         Ok(self.runs.get(&id.to_string()).cloned())
+    }
+
+    fn started(&self, key: &str) -> Result<Option<(RunId, String)>, String> {
+        let Some(run) = self.start_keys.get(key) else {
+            return Ok(None);
+        };
+        let run = self.runs.get(&run.to_string());
+        let run = run.ok_or_else(|| format!("the run of start key {key:?} is lost"))?;
+        Ok(Some((run.id, run.function.clone())))
+    }
+
+    fn runs_before(
+        &self,
+        function: Option<&str>,
+        status: Option<Status>,
+        event: Option<EventId>,
+        before: Option<u64>,
+        limit: u32,
+    ) -> Result<Vec<RunSummary>, String> {
+        let mut runs: Vec<_> = self
+            .runs
+            .values()
+            .filter(|r| before.is_none_or(|b| r.sequence < b))
+            .filter(|r| function.is_none_or(|f| r.function == f))
+            .filter(|r| status.is_none_or(|s| r.status == s))
+            .filter(|r| event.is_none_or(|e| r.origin == Origin::Event(e)))
+            .collect();
+        runs.sort_by_key(|r| std::cmp::Reverse(r.sequence));
+        Ok(runs.into_iter().take(limit as usize).map(summary).collect())
     }
 
     fn step(&self, run: RunId, position: u32) -> Result<Step, String> {
@@ -261,6 +321,13 @@ impl ExecutionTables for Store {
         r.lease_until = None;
         Ok(())
     }
+
+    fn start_key(&mut self, key: &str, run: RunId) -> Result<(), String> {
+        assert!(self.runs.contains_key(&run.to_string()), "its run first");
+        let taken = self.start_keys.insert(key.to_owned(), run);
+        assert!(taken.is_none(), "a start key is taken once");
+        Ok(())
+    }
 }
 
 fn now(millis: i64) -> SequencedTime {
@@ -343,8 +410,14 @@ fn claimed() -> (Store, Lease) {
 }
 
 fn start() -> Command {
+    start_with("charge", None, None)
+}
+
+fn start_with(function: &str, input: Option<&[u8]>, key: Option<&str>) -> Command {
     Command::StartRun {
-        function: "charge".into(),
+        function: function.into(),
+        input: input.map(<[u8]>::to_vec),
+        idempotency_key: key.map(str::to_owned),
     }
 }
 
@@ -394,7 +467,7 @@ fn a_run_is_put_started_claimed_stepped_and_completed() {
     assert_eq!(
         run.origin,
         Origin::Input(b"null".to_vec()),
-        "a run's input is null until StartRun takes one"
+        "a start without an input stores null"
     );
     assert_eq!(run.lease_until, Some(Timestamp::from_millis(T + 60_000)));
     assert_eq!(run.claimed_by, Some(key(1)));
@@ -879,6 +952,10 @@ fn entries_round_trip() {
             origin,
         });
     }
+    entries.push(Entry::StartKey {
+        key: "k-é".into(),
+        run,
+    });
     // A release, a heartbeat's renewal, and a lapsed lease's loss, and the tenth's failure.
     let (mut s, lease) = claimed();
     let lease = lease.to_string();
@@ -2095,6 +2172,24 @@ impl ExecutionView for Failing<'_> {
         self.store.run(id)
     }
 
+    fn started(&self, key: &str) -> Result<Option<(RunId, String)>, String> {
+        self.fail("started", self.store.started(key))
+    }
+
+    fn runs_before(
+        &self,
+        function: Option<&str>,
+        status: Option<Status>,
+        event: Option<EventId>,
+        before: Option<u64>,
+        limit: u32,
+    ) -> Result<Vec<RunSummary>, String> {
+        let ok = self
+            .store
+            .runs_before(function, status, event, before, limit);
+        self.fail("runs_before", ok)
+    }
+
     fn step(&self, run: RunId, position: u32) -> Result<Step, String> {
         self.store.step(run, position)
     }
@@ -2341,13 +2436,7 @@ fn each_event_creates_a_run_of_each_function_it_triggers_in_name_order() {
         put_def(&mut s, named_fn(name, triggers)).unwrap();
     }
     // A run already: sequences go on from it.
-    s.outcome(
-        Command::StartRun {
-            function: "d".into(),
-        },
-        &key(1),
-    )
-    .unwrap();
+    s.outcome(start_with("d", None, None), &key(1)).unwrap();
     let events = [stored_event(&mut s, 1, "x"), stored_event(&mut s, 2, "y")];
     let drawn = s.drawn;
     let entries = s.trigger(&events, &key(2)).unwrap();
@@ -2868,6 +2957,479 @@ fn an_accepted_call_that_appends_renews_its_lease() {
     let until = Timestamp::from_millis(s.time + 60_000);
     assert_eq!(renewed(&entries), Some(until));
     assert_eq!(the_run(&s).lease_until, Some(until));
+}
+
+/// A store with "charge" and "refund" put, at time `T`.
+fn two_functions() -> Store {
+    let mut s = Store {
+        time: T,
+        ..Store::default()
+    };
+    put_def(&mut s, named_fn("charge", &[])).unwrap();
+    put_def(&mut s, named_fn("refund", &[])).unwrap();
+    s
+}
+
+fn started(o: Outcome) -> (RunId, bool) {
+    let Outcome::RunStarted { run, duplicate } = o else {
+        panic!("a start answers RunStarted: {o:?}");
+    };
+    (run, duplicate)
+}
+
+/// A started run stores its input byte for byte, and a claim carries it; a start without one
+/// stores `null`. A start with a key writes the run, then the key, in one decision.
+#[test]
+fn a_started_run_stores_its_input_and_its_key() {
+    let mut s = two_functions();
+    let input = br#"{"order":  7, "n": 12345678901234567890}"#;
+    let decision = s
+        .run_cmd(start_with("charge", Some(input), Some("k-1")), &key(1))
+        .unwrap();
+    let (outcome, entries, events) = decision.into_parts();
+    let (run, duplicate) = started(outcome);
+    assert!(!duplicate);
+    assert!(events.is_empty(), "a start writes no event (D102)");
+    assert_eq!(
+        entries,
+        [
+            Entry::RunCreated {
+                run,
+                sequence: 1,
+                function: "charge".into(),
+                code: "v1".into(),
+                origin: Origin::Input(input.to_vec()),
+            },
+            Entry::StartKey {
+                key: "k-1".into(),
+                run,
+            },
+        ]
+    );
+    assert_eq!(s.start_keys["k-1"], run);
+    let Outcome::Claimed(Some(claim)) = s.outcome(claim(&["charge@v1"]), &key(1)).unwrap() else {
+        panic!("a claim");
+    };
+    assert_eq!(claim.origin, Origin::Input(input.to_vec()));
+    // No input, no key: null, and the run alone.
+    let (_, entries, _) = s
+        .run_cmd(start_with("refund", None, None), &key(1))
+        .unwrap()
+        .into_parts();
+    let [Entry::RunCreated { origin, .. }] = entries.as_slice() else {
+        panic!("one run, no key: {entries:?}");
+    };
+    assert_eq!(*origin, Origin::Input(b"null".to_vec()));
+}
+
+/// A repeated key with the same function answers the first run, `duplicate`, whatever the input,
+/// and appends nothing; with another function it is `Conflict`, and appends nothing. Neither draws
+/// a run ID.
+#[test]
+fn a_start_key_answers_its_first_run_and_names_one_function() {
+    let mut s = two_functions();
+    let (first, _) = started(
+        s.outcome(start_with("charge", Some(b"1"), Some("k-1")), &key(1))
+            .unwrap(),
+    );
+    let drawn = s.drawn;
+    let (other_key_holder, _) = started(
+        s.outcome(start_with("charge", None, Some("k-2")), &key(2))
+            .unwrap(),
+    );
+    let drawn_after = s.drawn;
+    assert_eq!(drawn_after, drawn + 1);
+    for (input, by) in [(Some(&b"2"[..]), key(1)), (None, key(2))] {
+        let (outcome, entries, _) = s
+            .run_cmd(start_with("charge", input, Some("k-1")), &by)
+            .unwrap()
+            .into_parts();
+        assert_eq!(started(outcome), (first, true));
+        assert!(entries.is_empty(), "a duplicate appends nothing");
+    }
+    assert_ne!(other_key_holder, first);
+    let before = (s.runs.clone(), s.start_keys.clone());
+    let refused = s
+        .outcome(start_with("refund", Some(b"1"), Some("k-1")), &key(1))
+        .unwrap_err();
+    assert_eq!(
+        (refused.kind(), refused.message(), refused.hint()),
+        (
+            ErrorKind::Conflict,
+            "the idempotency key started a run of another function",
+            Some("a start key names one function: start this one with another key"),
+        )
+    );
+    assert_eq!((s.runs.clone(), s.start_keys.clone()), before);
+    assert_eq!(s.drawn, drawn_after, "no run ID is drawn for a repeat");
+    assert_eq!(s.runs.len(), 2);
+}
+
+/// A start checks every rule, then that the function exists, then the key.
+#[test]
+fn a_start_checks_its_rules_then_the_function_then_the_key() {
+    let mut s = two_functions();
+    s.outcome(start_with("charge", None, Some("k-1")), &key(1))
+        .unwrap();
+    let drawn = s.drawn;
+    let long = vec![b'1'; MAX_DATA_BYTES + 1];
+    let cases = [
+        // A bad input or key before an unknown function.
+        (start_with("nobody", Some(&long), None), ErrorKind::Invalid),
+        (start_with("nobody", None, Some("")), ErrorKind::Invalid),
+        // An unknown function before a key another function took.
+        (start_with("nobody", None, Some("k-1")), ErrorKind::NotFound),
+        // A bad input before a key another function took.
+        (
+            start_with("refund", Some(b"{"), Some("k-1")),
+            ErrorKind::Invalid,
+        ),
+        // A bad input with a key this function took: the rules first, not the first run.
+        (
+            start_with("charge", Some(b"{"), Some("k-1")),
+            ErrorKind::Invalid,
+        ),
+        (start_with("refund", None, Some("k-1")), ErrorKind::Conflict),
+    ];
+    for (cmd, kind) in cases {
+        let refused = s.outcome(cmd.clone(), &key(1)).unwrap_err();
+        assert_eq!(refused.kind(), kind, "{cmd:?}");
+    }
+    assert_eq!(s.drawn, drawn);
+    assert_eq!(s.runs.len(), 1);
+}
+
+/// A run input follows event data's rules at 524,288 bytes, and a key is 1 to 256 bytes with no
+/// NUL; each refusal says what it is about and names its limit, and none says "event data".
+#[test]
+fn the_edges_of_a_run_input_and_a_start_key() {
+    let mut s = two_functions();
+    // A JSON string of exactly `n` bytes.
+    let json = |n: usize| format!("\"{}\"", "a".repeat(n - 2)).into_bytes();
+    let taken = [
+        start_with("charge", Some(&json(MAX_DATA_BYTES)), None),
+        start_with("charge", Some(b"{}"), None),
+        start_with("charge", None, Some(&"k".repeat(MAX_IDEMPOTENCY_KEY_BYTES))),
+        start_with("charge", None, Some("k")),
+        start_with("charge", None, Some("ключ")),
+        // Bytes, not characters: 128 two-byte characters fit.
+        start_with("charge", None, Some(&"é".repeat(128))),
+    ];
+    for cmd in taken {
+        s.outcome(cmd.clone(), &key(1))
+            .unwrap_or_else(|r| panic!("{cmd:?}: {r:?}"));
+    }
+    let key_rule = "a start's idempotency key must be 1 to 256 bytes with no NUL";
+    let refused = [
+        (
+            start_with("charge", Some(&json(MAX_DATA_BYTES + 1)), None),
+            "run input exceeds 524288 bytes",
+        ),
+        (
+            start_with("charge", Some(br#"{"a": 1, "a": 2}"#), None),
+            "run input is invalid: ",
+        ),
+        (
+            start_with("charge", Some(b""), None),
+            "run input is invalid: ",
+        ),
+        (start_with("charge", None, Some("")), key_rule),
+        (
+            start_with(
+                "charge",
+                None,
+                Some(&"k".repeat(MAX_IDEMPOTENCY_KEY_BYTES + 1)),
+            ),
+            key_rule,
+        ),
+        (start_with("charge", None, Some("k\0")), key_rule),
+        (
+            start_with("charge", None, Some(&format!("{}x", "é".repeat(128)))),
+            key_rule,
+        ),
+    ];
+    for (cmd, message) in refused {
+        let r = s.outcome(cmd.clone(), &key(1)).unwrap_err();
+        assert_eq!(r.kind(), ErrorKind::Invalid, "{cmd:?}");
+        // A JSON refusal goes on with what the value breaks; every other message is exact.
+        if message.ends_with(": ") {
+            assert!(
+                r.message().len() > message.len(),
+                "{cmd:?}: {}",
+                r.message()
+            );
+            assert!(r.message().starts_with(message), "{cmd:?}: {}", r.message());
+        } else {
+            assert_eq!(r.message(), message, "{cmd:?}");
+        }
+        assert!(!r.message().contains("event"), "{}", r.message());
+    }
+}
+
+/// A failed read of the start keys is the store's error, never a second run.
+#[test]
+fn a_failed_read_of_a_start_key_is_the_stores_error() {
+    let mut s = two_functions();
+    s.outcome(start_with("charge", None, Some("k-1")), &key(1))
+        .unwrap();
+    let view = Failing {
+        store: &s,
+        read: "started",
+    };
+    let draws = Draws {
+        run_ids: &mut std::iter::empty(),
+        retry_jitter: &mut std::iter::empty(),
+    };
+    let cmd = start_with("charge", None, Some("k-1"));
+    let decided = decide(&view, &cmd, &key(1), now(T), now(T), draws);
+    assert_eq!(decided, Err(Error::Store("started failed".into())));
+    // A key whose run the store lacks.
+    s.runs.clear();
+    let draws = Draws {
+        run_ids: &mut std::iter::empty(),
+        retry_jitter: &mut std::iter::empty(),
+    };
+    let decided = decide(&s, &cmd, &key(1), now(T), now(T), draws);
+    assert!(matches!(decided, Err(Error::Store(_))), "{decided:?}");
+}
+
+/// A start key reads back as it was written: kind 19, its key, then its run, whose ID must parse.
+#[test]
+fn a_start_key_is_kind_19() {
+    let run: RunId = "0190b5f0-0000-7000-8000-000000000123".parse().unwrap();
+    let entry = Entry::StartKey {
+        key: "k-1".into(),
+        run,
+    };
+    let mut bytes = Vec::new();
+    encode(&entry.clone().into(), &mut bytes);
+    let mut expected = vec![19];
+    for field in [&b"k-1"[..], run.to_string().as_bytes()] {
+        expected.extend_from_slice(&u32::try_from(field.len()).unwrap().to_le_bytes());
+        expected.extend_from_slice(field);
+    }
+    assert_eq!(bytes, expected);
+    assert_eq!(decode(&mut bytes.as_slice()), Some(entry.into()));
+    // Its fields under the next kind, 20, which no entry is: none (Sol, step-5 check).
+    let mut next = bytes.clone();
+    next[0] = 20;
+    assert_eq!(decode(&mut next.as_slice()), None, "kind 20");
+    let last = bytes.len() - 1;
+    bytes[last] = b'x';
+    assert_eq!(
+        decode(&mut bytes.as_slice()),
+        None,
+        "a run ID that does not parse"
+    );
+}
+
+fn runs_page(s: &Store, filter: &RunFilter, limit: Option<u32>, cursor: Option<&str>) -> RunPage {
+    let limit = limit.map(|l| std::num::NonZeroU32::new(l).unwrap());
+    list_runs(s, token(1), filter, limit, cursor).unwrap()
+}
+
+fn sequences(page: &RunPage) -> Vec<u64> {
+    page.runs.iter().map(|r| r.sequence).collect()
+}
+
+/// Runs 1 to 6: "charge" 1, 3 and 5, "refund" 2, 4 and 6; 1 and 2 created by one event, 3
+/// completed.
+fn listed_runs() -> Store {
+    let mut s = Store {
+        time: T,
+        ..Store::default()
+    };
+    put_def(&mut s, named_fn("charge", &["x"])).unwrap();
+    put_def(&mut s, named_fn("refund", &["x"])).unwrap();
+    let event = stored_event(&mut s, 1, "x");
+    s.trigger(&[event], &key(1)).unwrap();
+    put_def(&mut s, named_fn("charge", &[])).unwrap();
+    put_def(&mut s, named_fn("refund", &[])).unwrap();
+    for f in ["charge", "refund", "charge", "refund"] {
+        s.outcome(start_with(f, Some(b"{}"), None), &key(1))
+            .unwrap();
+    }
+    // The claims take 1, which stays running, then 3, which completes.
+    for _ in 0..2 {
+        let Outcome::Claimed(Some(c)) = s.outcome(claim(&["charge@v1"]), &key(1)).unwrap() else {
+            panic!("a claim");
+        };
+        if c.lease.run == run_of(&s, 3) {
+            s.outcome(complete(&c.lease.to_string(), 0), &key(1))
+                .unwrap();
+        }
+    }
+    s
+}
+
+fn run_of(s: &Store, sequence: u64) -> RunId {
+    s.runs.values().find(|r| r.sequence == sequence).unwrap().id
+}
+
+/// Runs list newest first, by each filter alone and together, each as a list shows it.
+#[test]
+fn runs_list_newest_first_by_function_status_and_event() {
+    let s = listed_runs();
+    let event = Some(event_id(1).to_string());
+    let filter = |function: Option<&str>, status, event_id: &Option<String>| RunFilter {
+        function: function.map(str::to_owned),
+        status,
+        event_id: event_id.clone(),
+    };
+    let cases = [
+        (filter(None, None, &None), vec![6, 5, 4, 3, 2, 1]),
+        (filter(Some("charge"), None, &None), vec![5, 3, 1]),
+        (filter(Some("nobody"), None, &None), vec![]),
+        (filter(None, Some(Status::Completed), &None), vec![3]),
+        (filter(None, Some(Status::Running), &None), vec![1]),
+        (filter(None, Some(Status::Queued), &None), vec![6, 5, 4, 2]),
+        (filter(None, None, &event), vec![2, 1]),
+        (
+            filter(Some("refund"), Some(Status::Queued), &event),
+            vec![2],
+        ),
+        (filter(Some("charge"), Some(Status::Queued), &event), vec![]),
+        (
+            filter(Some("charge"), Some(Status::Running), &event),
+            vec![1],
+        ),
+        (filter(None, None, &Some(event_id(2).to_string())), vec![]),
+        (filter(None, None, &Some("not-an-id".into())), vec![]),
+        (
+            filter(Some("charge"), None, &Some("not-an-id".into())),
+            vec![],
+        ),
+    ];
+    for (f, expected) in cases {
+        let page = runs_page(&s, &f, None, None);
+        assert_eq!(sequences(&page), expected, "{f:?}");
+        assert_eq!(page.next, None, "{f:?}");
+        for listed in &page.runs {
+            let run = s.runs.values().find(|r| r.id == listed.id).unwrap();
+            assert_eq!(*listed, summary(run), "{f:?}");
+        }
+    }
+    // A completed run is listed without its output, and a started one without its input.
+    let completed = &runs_page(
+        &s,
+        &filter(None, Some(Status::Completed), &None),
+        None,
+        None,
+    )
+    .runs[0];
+    assert_eq!(
+        (completed.event, completed.status),
+        (None, Status::Completed)
+    );
+    let triggered = &runs_page(&s, &filter(None, None, &event), None, None).runs[1];
+    assert_eq!(triggered.event, Some(event_id(1)));
+}
+
+/// Runs page by page, the last page, full or not, without a cursor; a cursor names the last run's
+/// sequence, so runs created since are not listed on later pages.
+#[test]
+fn runs_list_page_by_page() {
+    let mut s = listed_runs();
+    let all = RunFilter::default();
+    let empty = runs_page(&Store::default(), &all, None, None);
+    assert_eq!((empty.runs.len(), empty.next), (0, None));
+    let first = runs_page(&s, &all, Some(4), None);
+    assert_eq!(sequences(&first), [6, 5, 4, 3]);
+    assert_eq!(first.next, Some(format!("{}.3", token(1))));
+    s.outcome(start_with("charge", None, None), &key(1))
+        .unwrap();
+    let second = runs_page(&s, &all, Some(4), first.next.as_deref());
+    assert_eq!(
+        (sequences(&second), second.next.clone()),
+        (vec![2, 1], None)
+    );
+    let full = runs_page(&s, &all, Some(7), None);
+    assert_eq!(
+        (sequences(&full), full.next.clone()),
+        (vec![7, 6, 5, 4, 3, 2, 1], None)
+    );
+    // A filter's pages hold its runs only.
+    let charge = RunFilter {
+        function: Some("charge".into()),
+        ..RunFilter::default()
+    };
+    let first = runs_page(&s, &charge, Some(2), None);
+    assert_eq!(sequences(&first), [7, 5]);
+    let second = runs_page(&s, &charge, Some(2), first.next.as_deref());
+    assert_eq!((sequences(&second), second.next), (vec![3, 1], None));
+}
+
+#[test]
+fn the_run_page_limit_defaults_to_20_and_clamps_at_200() {
+    let mut s = two_functions();
+    for _ in 0..250 {
+        s.outcome(start(), &key(1)).unwrap();
+    }
+    let all = RunFilter::default();
+    assert_eq!(runs_page(&s, &all, None, None).runs.len(), 20);
+    assert_eq!(runs_page(&s, &all, Some(200), None).runs.len(), 200);
+    assert_eq!(runs_page(&s, &all, Some(201), None).runs.len(), 200);
+    assert_eq!(runs_page(&s, &all, Some(1), None).runs.len(), 1);
+}
+
+/// A runs cursor that does not decode, or names another incarnation, is `Invalid`, before any
+/// filter: an event ID that does not parse does not hide it.
+#[test]
+fn a_run_cursor_that_does_not_decode_or_names_another_incarnation_is_invalid() {
+    let s = listed_runs();
+    let all = RunFilter::default();
+    let next = runs_page(&s, &all, Some(1), None).next.expect("more pages");
+    let other = list_runs(&s, token(2), &all, std::num::NonZeroU32::new(1), None)
+        .unwrap()
+        .next
+        .expect("more pages");
+    let bad = [
+        String::new(),
+        format!("{}", token(1)),
+        format!("{}.", token(1)),
+        format!("{}.-1", token(1)),
+        format!("{}.05", token(1)),
+        format!("{}.charge", token(1)),
+        format!("{}.18446744073709551616", token(1)),
+        format!("+{next}"),
+        other,
+    ];
+    let unparsed = RunFilter {
+        event_id: Some("not-an-id".into()),
+        ..RunFilter::default()
+    };
+    for cursor in &bad {
+        for filter in [&all, &unparsed] {
+            match list_runs(&s, token(1), filter, None, Some(cursor)) {
+                Err(Error::Refused(r)) => assert_eq!(
+                    (r.kind(), r.message()),
+                    (ErrorKind::Invalid, "invalid cursor"),
+                    "{cursor:?}"
+                ),
+                other => panic!("expected invalid for {cursor:?}, got {other:?}"),
+            }
+        }
+    }
+    // A cursor past every sequence lists from the newest; one of 0 lists none.
+    let past = format!("{}.{}", token(1), u64::MAX);
+    assert_eq!(
+        sequences(&runs_page(&s, &all, None, Some(&past))),
+        [6, 5, 4, 3, 2, 1]
+    );
+    let zero = format!("{}.0", token(1));
+    assert_eq!(runs_page(&s, &all, None, Some(&zero)).runs.len(), 0);
+}
+
+/// A failed read of a page of runs is the store's error, never an empty page.
+#[test]
+fn a_failed_read_of_a_run_page_is_the_stores_error() {
+    let s = listed_runs();
+    let view = Failing {
+        store: &s,
+        read: "runs_before",
+    };
+    let page = list_runs(&view, token(1), &RunFilter::default(), None, None);
+    assert_eq!(page, Err(Error::Store("runs_before failed".into())));
 }
 
 #[test]

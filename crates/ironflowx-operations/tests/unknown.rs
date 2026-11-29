@@ -184,6 +184,7 @@ async fn an_unknown_execution_calls_hint_says_what_a_retry_does() {
     for call in [
         "put",
         "start",
+        "start-keyed",
         "claim",
         "begin-step",
         "complete-step",
@@ -199,6 +200,7 @@ async fn an_unknown_execution_calls_hint_says_what_a_retry_does() {
         engine.put_function(&cx, put()).await.unwrap();
         let start = || StartRunRequest {
             function: "charge".into(),
+            ..StartRunRequest::default()
         };
         engine.start_run(&cx, start()).await.unwrap();
         let claim = || ClaimRunRequest {
@@ -207,7 +209,7 @@ async fn an_unknown_execution_calls_hint_says_what_a_retry_does() {
         };
         // Each step call needs what the one before it recorded.
         let mut lease_text = String::new();
-        if call != "put" && call != "start" && call != "claim" {
+        if !["put", "start", "start-keyed", "claim"].contains(&call) {
             let claimed = engine.claim_run(&cx, claim()).await.unwrap();
             lease_text = claimed.unwrap().lease.to_string();
         }
@@ -234,8 +236,20 @@ async fn an_unknown_execution_calls_hint_says_what_a_retry_does() {
             ),
             "start" => (
                 engine.start_run(&cx, start()).await.map(drop),
-                "reopen the engine, then check first what landed: a retry starts a second run",
+                "reopen the engine, then check first what landed: a retry without an idempotency \
+                 key starts a second run",
             ),
+            "start-keyed" => {
+                let keyed = StartRunRequest {
+                    idempotency_key: Some("k-1".into()),
+                    ..start()
+                };
+                (
+                    engine.start_run(&cx, keyed).await.map(drop),
+                    "reopen the engine, then start again with the same idempotency key: it \
+                     answers the run that landed, if one did",
+                )
+            }
             "claim" => (
                 engine.claim_run(&cx, claim()).await.map(drop),
                 "reopen the engine, then claim again: the run of a lost claim waits for its lease's \

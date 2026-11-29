@@ -450,13 +450,22 @@ fn with_key(name: &str, key: &str) -> Emit {
 
 #[test]
 fn an_idempotency_key_is_1_to_256_bytes_with_no_nul() {
-    for key in ["order-1", &"a".repeat(256), r"literal \\u0000", "订单"] {
+    // Bytes, not characters: 128 two-byte characters fit, and one more byte does not.
+    let wide = "é".repeat(128);
+    let wider = format!("{wide}x");
+    for key in [
+        "order-1",
+        &"a".repeat(256),
+        r"literal \\u0000",
+        "订单",
+        &wide,
+    ] {
         assert_eq!(
             assert_accepted(with_key("order.placed", key)).idempotency_key,
             Some(key.to_owned())
         );
     }
-    for key in ["", &"a".repeat(257), "k\0"] {
+    for key in ["", &"a".repeat(257), "k\0", &wider] {
         assert_refused(with_key("order.placed", key));
     }
 }

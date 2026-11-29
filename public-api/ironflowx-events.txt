@@ -192,6 +192,7 @@ pub fn ironflowx_events::EventsView::event_by_key(&self, &str) -> core::result::
 pub fn ironflowx_events::EventsView::events_before(&self, core::option::Option<u64>, &mut ironflowx_events::PageBudget) -> core::result::Result<alloc::vec::Vec<ironflowx_events::Event>, Self::Error>
 pub fn ironflowx_events::EventsView::last_sequence(&self) -> core::result::Result<u64, Self::Error>
 pub fn ironflowx_events::check_emit(&ironflowx_events::Emit) -> core::result::Result<(), ironflowx_events::Refusal>
+pub fn ironflowx_events::check_key(&str, &str) -> core::result::Result<(), ironflowx_events::Refusal>
 pub fn ironflowx_events::check_name(&str) -> core::result::Result<(), ironflowx_events::Refusal>
 pub fn ironflowx_events::check_value(&str, &[u8], usize) -> core::result::Result<(), ironflowx_events::Refusal>
 pub fn ironflowx_events::decide<V: ironflowx_events::EventsView>(&V, &ironflowx_events::Submission, ironflowx_core::time::SequencedTime, &mut impl core::iter::traits::iterator::Iterator<Item = ironflowx_core::id::EventId>) -> core::result::Result<ironflowx_events::Decision, ironflowx_events::Error<<V as ironflowx_events::EventsView>::Error>>

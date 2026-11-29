@@ -533,7 +533,7 @@ fn the_whole_proto_generates() {
         "{fail}"
     );
     // A page's limit is at least 1, as the wire mapping reads it.
-    for list in ["events list", "keys list", "functions list"] {
+    for list in ["events list", "keys list", "functions list", "runs list"] {
         let limit = r#"\"limit\":{\"maximum\":4294967295,\"minimum\":1,\"type\":\"integer\"}"#;
         assert!(line(list).contains(limit), "{list}: {}", line(list));
     }
@@ -541,8 +541,30 @@ fn the_whole_proto_generates() {
     let heartbeat = line("executions heartbeat");
     let results = r#"\"oneOf\":[{\"required\":[\"renewed\"]},{\"required\":[\"error\"]}]"#;
     assert!(heartbeat.contains(results), "{heartbeat}");
-    // One command per method of the proto: 9 of 0.3, and 13 of runs.
-    assert_eq!(cli.matches("    Command { path: ").count(), 22);
+    // A run's status is one of the four, in a list's filter and in what it lists; an event ID
+    // filter that does not parse lists none, so it has no pattern to refuse it by.
+    let runs = line("runs list");
+    let statuses = r#"\"enum\":[\"queued\",\"running\",\"completed\",\"failed\"]"#;
+    assert_eq!(runs.matches(statuses).count(), 2, "{runs}");
+    // A listed run's ID is a run ID, as `GetRun`'s is.
+    let run_id = r#"\"run_id\":{\"pattern\":\"^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$\",\"type\":\"string\"}"#;
+    assert!(runs.contains(run_id), "{runs}");
+    // A listed run's event ID is an event ID, unlike the filter's, and its creation time is always
+    // there, as the client reads it.
+    let event_id = run_id.replace("run_id", "event_id");
+    assert!(runs.contains(&event_id), "{runs}");
+    let required = r#"\"required\":[\"run_id\",\"function\",\"code\",\"status\",\"created_at\",\"created_by\""#;
+    assert!(runs.contains(required), "{runs}");
+    let filter = r#"\"cursor\":{\"type\":\"string\"},\"event_id\":{\"type\":\"string\"}"#;
+    assert!(runs.contains(filter), "{runs}");
+    // A start's input is JSON text, and its key a string.
+    let start = line("runs start");
+    assert!(
+        start.contains(r#"\"idempotency_key\":{\"type\":\"string\"}"#),
+        "{start}"
+    );
+    // One command per method of the proto: 9 of 0.3, and 14 of runs.
+    assert_eq!(cli.matches("    Command { path: ").count(), 23);
 }
 
 /// What a door sends of the embedder's call (D121): `Whoami`'s output still requires `key_id`,

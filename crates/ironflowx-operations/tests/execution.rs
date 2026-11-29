@@ -7,13 +7,14 @@ use std::sync::Arc;
 mod json_docs;
 
 use ironflowx_cell::ManualClock;
-use ironflowx_core::{ErrorKind, Lease, Scope, Timestamp};
+use ironflowx_core::{Clock, ErrorKind, Lease, Scope, Timestamp};
 use ironflowx_operations::Engine;
 use ironflowx_proto::{
     BeginStepRequest, Call, ClaimRunRequest, CompleteRunRequest, CompleteStepRequest,
     CreateKeyRequest, EmitRequest, FailRunRequest, FailStepRequest, GetEventRequest, GetRunRequest,
-    HeartbeatRequest, ListEventsRequest, ListFunctionsRequest, OpError, Operations,
-    PutFunctionRequest, ReleaseRunRequest, Run, RunStatus, StartRunRequest, WhoamiRequest,
+    HeartbeatRequest, ListEventsRequest, ListFunctionsRequest, ListRunsRequest, OpError,
+    Operations, PutFunctionRequest, ReleaseRunRequest, Run, RunStatus, StartRunRequest,
+    WhoamiRequest,
 };
 
 const T: i64 = 1_800_000_000_000;
@@ -65,6 +66,7 @@ impl Fixture {
     async fn start(&self) -> String {
         let req = StartRunRequest {
             function: "charge".into(),
+            ..StartRunRequest::default()
         };
         let started = self.engine.start_run(&self.admin, req).await.unwrap();
         started.run_id.to_string()
@@ -465,6 +467,7 @@ async fn a_started_run_reads_back_queued() {
     let f = fixture().await;
     let req = StartRunRequest {
         function: "charge".into(),
+        ..StartRunRequest::default()
     };
     let started = f.engine.start_run(&f.admin, req).await.unwrap();
     assert!(!started.duplicate);
@@ -481,6 +484,7 @@ async fn a_started_run_reads_back_queued() {
     assert_eq!((run.execution, run.steps, run.lease_until), (0, 0, None));
     let req = StartRunRequest {
         function: "refund".into(),
+        ..StartRunRequest::default()
     };
     let err = f.engine.start_run(&f.admin, req).await.unwrap_err();
     assert_eq!(
@@ -780,6 +784,324 @@ fn claim_req() -> ClaimRunRequest {
     }
 }
 
+/// A start through the engine stores its input byte for byte; with a key, a repeat answers the
+/// first run as a duplicate, and another function's start with it is `Conflict`; an input outside
+/// event data's rules is `Invalid` and names its limit.
+#[tokio::test]
+async fn a_start_takes_an_input_and_a_key() {
+    let f = fixture().await;
+    let put = PutFunctionRequest {
+        name: "refund".into(),
+        code: "v1".into(),
+        ..PutFunctionRequest::default()
+    };
+    f.engine.put_function(&f.admin, put).await.unwrap();
+    let start = |function: &str, input: &[u8], key: Option<&str>| StartRunRequest {
+        function: function.into(),
+        input: Some(input.to_vec()),
+        idempotency_key: key.map(str::to_owned),
+    };
+    let first = f
+        .engine
+        .start_run(&f.admin, start("charge", br#"{"order":  7}"#, Some("k-1")))
+        .await
+        .unwrap();
+    assert!(!first.duplicate);
+    let run = f.run(&first.run_id.to_string()).await;
+    assert_eq!(run.input.as_deref(), Some(br#"{"order":  7}"#.as_slice()));
+    let again = f
+        .engine
+        .start_run(&f.admin, start("charge", b"2", Some("k-1")))
+        .await
+        .unwrap();
+    assert_eq!((again.run_id, again.duplicate), (first.run_id, true));
+    let err = f
+        .engine
+        .start_run(&f.admin, start("refund", b"2", Some("k-1")))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (err.kind, err.message.as_str(), err.hint.as_deref()),
+        (
+            ErrorKind::Conflict,
+            "the idempotency key started a run of another function",
+            Some("a start key names one function: start this one with another key"),
+        )
+    );
+    let long = format!("\"{}\"", "a".repeat(524_288 - 1));
+    let err = f
+        .engine
+        .start_run(&f.admin, start("charge", long.as_bytes(), None))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (err.kind, err.message.as_str()),
+        (ErrorKind::Invalid, "run input exceeds 524288 bytes")
+    );
+    // A key past its limit is refused, one at it taken, and a refusal leaves the ledger serving.
+    let key = "k".repeat(257);
+    let err = f
+        .engine
+        .start_run(&f.admin, start("charge", b"null", Some(&key)))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (err.kind, err.message.as_str()),
+        (
+            ErrorKind::Invalid,
+            "a start's idempotency key must be 1 to 256 bytes with no NUL"
+        )
+    );
+    let taken = f
+        .engine
+        .start_run(&f.admin, start("charge", b"null", Some(&key[1..])))
+        .await
+        .unwrap();
+    assert!(!taken.duplicate);
+    f.engine.close().await;
+}
+
+async fn list(fx: &Fixture, req: ListRunsRequest) -> Result<ironflowx_proto::RunPage, OpError> {
+    fx.engine.list_runs(&fx.admin, req).await
+}
+
+/// The Errors row and criterion: `list_runs` with an event ID that does not exist or does not
+/// parse is an empty page, as is a function that does not exist; a cursor that does not decode, or
+/// another incarnation's, is `Invalid`; this engine's own continues the list.
+#[tokio::test]
+async fn a_list_of_runs_by_what_names_nothing_is_empty_and_a_bad_cursor_is_invalid() {
+    let f = fixture().await;
+    let other = fixture().await;
+    for fx in [&f, &other] {
+        for _ in 0..2 {
+            fx.start().await;
+        }
+    }
+    let all = list(&f, ListRunsRequest::default()).await.unwrap();
+    assert_eq!(all.runs.len(), 2);
+    for (event_id, function) in [
+        (Some("0190b5f0-0000-7000-8000-000000000999"), None),
+        (Some("not-an-id"), None),
+        (None, Some("refund")),
+        (None, Some("not a name")),
+    ] {
+        let req = ListRunsRequest {
+            event_id: event_id.map(str::to_owned),
+            function: function.map(str::to_owned),
+            ..ListRunsRequest::default()
+        };
+        let page = list(&f, req).await.unwrap();
+        assert_eq!(
+            (page.runs.len(), page.next),
+            (0, None),
+            "{event_id:?} {function:?}"
+        );
+    }
+    let first = ListRunsRequest {
+        limit: std::num::NonZeroU32::new(1),
+        ..ListRunsRequest::default()
+    };
+    let next = list(&f, first.clone())
+        .await
+        .unwrap()
+        .next
+        .expect("a next page");
+    let foreign = list(&other, first.clone())
+        .await
+        .unwrap()
+        .next
+        .expect("a next page");
+    for cursor in ["not-a-token".to_owned(), foreign] {
+        let req = ListRunsRequest {
+            cursor: Some(cursor.clone()),
+            ..first.clone()
+        };
+        let err = list(&f, req).await.unwrap_err();
+        assert_eq!(
+            (err.kind, err.message.as_str()),
+            (ErrorKind::Invalid, "invalid cursor"),
+            "{cursor}"
+        );
+    }
+    let rest = ListRunsRequest {
+        cursor: Some(next),
+        ..first
+    };
+    let rest = list(&f, rest).await.unwrap();
+    assert_eq!(rest.runs.len(), 1);
+    assert_eq!(rest.runs[0].run_id, all.runs[1].run_id);
+    assert_eq!(rest.next, None);
+    f.engine.close().await;
+    other.engine.close().await;
+}
+
+async fn claim_pair(f: &Fixture, pair: &str, lease_seconds: u32) -> Option<String> {
+    let req = ClaimRunRequest {
+        functions: vec![pair.into()],
+        lease_seconds: Some(lease_seconds),
+        wait_seconds: Some(0),
+    };
+    let claim = f.engine.claim_run(&f.admin, req).await.unwrap();
+    claim.map(|c| c.lease.to_string())
+}
+
+/// A list through the engine shows each field of a run as `GetRun` does, on runs whose fields
+/// differ from their defaults, a failure's code and step among them, and each status filter lists
+/// its own runs (Fable and Astra, review round 2).
+#[tokio::test]
+async fn a_list_through_the_engine_shows_every_field_and_filters_by_each_status() {
+    let f = fixture().await;
+    for name in ["refund", "notify", "audit"] {
+        let put = PutFunctionRequest {
+            name: name.into(),
+            code: "v1".into(),
+            ..PutFunctionRequest::default()
+        };
+        f.engine.put_function(&f.admin, put).await.unwrap();
+    }
+    let start = |function: &str| StartRunRequest {
+        function: function.into(),
+        ..StartRunRequest::default()
+    };
+    let begin = |lease: &str, name: &str| BeginStepRequest {
+        lease: lease.into(),
+        position: 1,
+        name: name.into(),
+        ..BeginStepRequest::default()
+    };
+    // "refund": failed by ten lost leases, an error that names no step.
+    let lost = f.engine.start_run(&f.admin, start("refund")).await.unwrap();
+    assert!(claim_pair(&f, "refund@v1", 10).await.is_some());
+    for n in 1..=10 {
+        f.clock.step(10_000);
+        let taken = claim_pair(&f, "refund@v1", 10).await;
+        assert_eq!(taken.is_some(), n < 10, "claim {n}");
+    }
+    // "notify": failed by a step asked for under another name, an error that names step 1.
+    let order = f.engine.start_run(&f.admin, start("notify")).await.unwrap();
+    let lease = claim_pair(&f, "notify@v1", 60).await.unwrap();
+    f.engine
+        .begin_step(&f.admin, begin(&lease, "pay"))
+        .await
+        .unwrap();
+    let req = CompleteStepRequest {
+        lease: lease.clone(),
+        position: 1,
+        output: Some(b"1".to_vec()),
+    };
+    f.engine.complete_step(&f.admin, req).await.unwrap();
+    f.engine
+        .begin_step(&f.admin, begin(&lease, "other"))
+        .await
+        .unwrap();
+    // "audit": failed outside any step, finally, without a code: an error of neither code nor
+    // step, which a list shows as `{}`.
+    let codeless = f.engine.start_run(&f.admin, start("audit")).await.unwrap();
+    let lease = claim_pair(&f, "audit@v1", 60).await.unwrap();
+    let fail = FailRunRequest {
+        lease,
+        failed_step: None,
+        code: None,
+        message: Some("it broke".into()),
+        final_failure: Some(true),
+        retry_after_seconds: None,
+    };
+    f.engine.fail_run(&f.admin, fail).await.unwrap();
+    // "charge": running in its second execution, one lost lease, step 1 open.
+    let running = f.engine.start_run(&f.admin, start("charge")).await.unwrap();
+    assert!(claim_pair(&f, "charge@v1", 10).await.is_some());
+    f.clock.step(10_000);
+    let lease = claim_pair(&f, "charge@v1", 60).await.unwrap();
+    f.engine
+        .begin_step(&f.admin, begin(&lease, "pay"))
+        .await
+        .unwrap();
+    let queued = f.engine.start_run(&f.admin, start("charge")).await.unwrap();
+    for (status, expected) in [
+        (
+            RunStatus::Failed,
+            vec![codeless.run_id, order.run_id, lost.run_id],
+        ),
+        (RunStatus::Running, vec![running.run_id]),
+        (RunStatus::Queued, vec![queued.run_id]),
+        (RunStatus::Completed, vec![]),
+    ] {
+        let req = ListRunsRequest {
+            status: Some(status),
+            ..ListRunsRequest::default()
+        };
+        let page = f.engine.list_runs(&f.admin, req).await.unwrap();
+        let ids: Vec<_> = page.runs.iter().map(|r| r.run_id).collect();
+        assert_eq!(ids, expected, "{status:?}");
+    }
+    let page = list(&f, ListRunsRequest::default()).await.unwrap();
+    let ids: Vec<_> = page.runs.iter().map(|r| r.run_id).collect();
+    let created = [
+        queued.run_id,
+        running.run_id,
+        codeless.run_id,
+        order.run_id,
+        lost.run_id,
+    ];
+    assert_eq!(ids, created);
+    for listed in &page.runs {
+        let req = GetRunRequest {
+            run_id: listed.run_id.to_string(),
+        };
+        let r = f.engine.get_run(&f.admin, req).await.unwrap();
+        let summary = ironflowx_proto::RunSummary {
+            run_id: r.run_id,
+            function: r.function,
+            code: r.code,
+            status: r.status,
+            event_id: r.event_id,
+            created_at: r.created_at,
+            created_by: r.created_by,
+            due_at: r.due_at,
+            execution: r.execution,
+            lease_until: r.lease_until,
+            steps: r.steps,
+            step: r.step,
+            lost_leases: r.lost_leases,
+            error: r.error.map(|e| ironflowx_proto::ListedError {
+                code: e.code,
+                step: e.step,
+            }),
+            ended_at: r.ended_at,
+            body_failures: r.body_failures,
+        };
+        assert_eq!(*listed, summary);
+    }
+    // What each run's fields hold, so a field the mapping swaps or drops is seen.
+    let charge = &page.runs[1];
+    assert_eq!(
+        (
+            charge.execution,
+            charge.steps,
+            charge.lost_leases,
+            charge.step.as_deref()
+        ),
+        (2, 1, 1, Some("pay"))
+    );
+    let deadline = Timestamp::from_millis(f.clock.now().as_millis() + 60_000);
+    assert_eq!((charge.lease_until, charge.due_at), (Some(deadline), None));
+    let error = |n: usize| {
+        let e = page.runs[n].error.as_ref().expect("an error");
+        (
+            e.code.as_deref(),
+            e.step.as_ref().map(|s| (s.position, s.name.as_str())),
+        )
+    };
+    assert_eq!(error(2), (None, None));
+    assert_eq!(page.runs[2].body_failures, 1);
+    assert_eq!(error(3), (Some("ironflowx.step_order"), Some((1, "pay"))));
+    assert_eq!(error(4), (Some("ironflowx.executor_lost"), None));
+    // The runs that have no error list none.
+    let none = (page.runs[0].error.is_none(), page.runs[1].error.is_none());
+    assert_eq!(none, (true, true));
+    f.engine.close().await;
+}
+
 #[tokio::test]
 async fn a_codeless_final_step_failure_stands_through_replay_and_rebuild() {
     use ironflowx_proto::{
@@ -800,6 +1122,7 @@ async fn a_codeless_final_step_failure_stands_through_replay_and_rebuild() {
             &admin,
             StartRunRequest {
                 function: "charge".into(),
+                ..StartRunRequest::default()
             },
         )
         .await

@@ -16,9 +16,9 @@ use ironflowx_proto::{
     FailRunResponse, FailStepRequest, FailStepResponse, Function, FunctionPage, GetEventRequest,
     GetFunctionRequest, GetRunRequest, HeartbeatRequest, HeartbeatResponse, KeyInfo, KeyPage,
     KeyStatus, ListEnvironmentsRequest, ListEventsRequest, ListFunctionsRequest, ListKeysRequest,
-    OpError, Operations, PutFunctionRequest, PutFunctionResponse, ReleaseRunRequest,
-    RevokeKeyRequest, Run, RunEnd, RunError, RunStatus, StartRunRequest, StartRunResponse, StepRef,
-    Whoami, WhoamiRequest,
+    ListRunsRequest, ListedError, OpError, Operations, PutFunctionRequest, PutFunctionResponse,
+    ReleaseRunRequest, RevokeKeyRequest, Run, RunEnd, RunError, RunPage, RunStatus, RunSummary,
+    StartRunRequest, StartRunResponse, StepRef, Whoami, WhoamiRequest,
 };
 use tokio::net::TcpListener;
 
@@ -203,6 +203,62 @@ pub fn started() -> StartRunResponse {
     StartRunResponse {
         run_id: run_id(),
         duplicate: false,
+    }
+}
+
+/// A started run's summary at every field's edge, one an event created whose error is a codeless
+/// body failure, `{}` on the wire, and one with no error.
+pub fn run_page() -> RunPage {
+    let started = RunSummary {
+        run_id: run_id(),
+        function: "charge".into(),
+        code: "v1".into(),
+        status: RunStatus::Failed,
+        event_id: None,
+        created_at: Timestamp::from_millis(1_700_000_000_003),
+        created_by: format!("key:{}", &KEY[4..40]).parse().unwrap(),
+        due_at: Some(Timestamp::from_millis(1_700_000_000_004)),
+        execution: u32::MAX,
+        lease_until: Some(Timestamp::from_millis(1_700_000_000_005)),
+        steps: 1_000,
+        step: Some("réserve\u{1}".into()),
+        lost_leases: u32::MAX,
+        error: Some(ListedError {
+            code: Some("ironflowx.step_order".into()),
+            step: Some(StepRef {
+                position: u32::MAX,
+                name: "réserve\u{1}".into(),
+            }),
+        }),
+        ended_at: Some(Timestamp::from_millis(1_700_000_000_006)),
+        body_failures: u32::MAX,
+    };
+    let triggered = RunSummary {
+        event_id: Some(EVENT_ID.parse().unwrap()),
+        status: RunStatus::Queued,
+        created_by: "embedder:app".parse().unwrap(),
+        due_at: None,
+        lease_until: None,
+        step: None,
+        error: Some(ListedError {
+            code: None,
+            step: None,
+        }),
+        ended_at: None,
+        execution: 0,
+        steps: 0,
+        lost_leases: 0,
+        body_failures: 1,
+        ..started.clone()
+    };
+    let clean = RunSummary {
+        error: None,
+        body_failures: 0,
+        ..triggered.clone()
+    };
+    RunPage {
+        runs: vec![started, triggered, clean],
+        next: Some("0123456789abcdef0123456789abcdef.7".into()),
     }
 }
 
@@ -448,6 +504,10 @@ impl Operations for Recording {
         let triggered = req.run_id == TRIGGERED;
         let answer = if triggered { triggered_run() } else { run() };
         self.record(cx, req).await.map(|_| answer)
+    }
+
+    async fn list_runs(&self, cx: &Call, req: ListRunsRequest) -> Result<RunPage, OpError> {
+        self.record(cx, req).await.map(|_| run_page())
     }
 
     async fn claim_run(&self, cx: &Call, req: ClaimRunRequest) -> Result<Option<Claim>, OpError> {

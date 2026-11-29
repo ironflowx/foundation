@@ -3,13 +3,15 @@
 
 use ironflowx_cell::Outcome;
 use ironflowx_core::Timestamp;
-use ironflowx_execution::{self as execution, Begun, Command, Definition, Origin, Status};
+use ironflowx_execution::{
+    self as execution, Begun, Command, Definition, Origin, RunFilter, Status,
+};
 use ironflowx_proto::{
     BeginStepRequest, BeginStepResponse, Claim, ClaimRunRequest, CompleteRunRequest,
     CompleteStepRequest, CompleteStepResponse, FailRunRequest, FailRunResponse, FailStepRequest,
-    FailStepResponse, Function, HeartbeatRequest, HeartbeatResponse, PutFunctionRequest,
-    PutFunctionResponse, ReleaseRunRequest, Run, RunEnd, RunError, RunStatus, StartRunRequest,
-    StartRunResponse, StepRef,
+    FailStepResponse, Function, HeartbeatRequest, HeartbeatResponse, ListRunsRequest, ListedError,
+    PutFunctionRequest, PutFunctionResponse, ReleaseRunRequest, Run, RunEnd, RunError, RunStatus,
+    RunSummary, StartRunRequest, StartRunResponse, StepRef,
 };
 
 use crate::events::refused;
@@ -17,8 +19,10 @@ use crate::events::refused;
 /// What to do about a call whose outcome is unknown.
 pub(crate) const PUT_IF_UNKNOWN: &str = "reopen the engine, then put again only if this definition should still replace the current \
      one: another put may have landed since";
-pub(crate) const START_IF_UNKNOWN: &str =
-    "reopen the engine, then check first what landed: a retry starts a second run";
+pub(crate) const START_KEYED_IF_UNKNOWN: &str = "reopen the engine, then start again with the same \
+     idempotency key: it answers the run that landed, if one did";
+pub(crate) const START_IF_UNKNOWN: &str = "reopen the engine, then check first what landed: a retry \
+     without an idempotency key starts a second run";
 pub(crate) const CLAIM_IF_UNKNOWN: &str =
     "reopen the engine, then claim again: the run of a lost claim waits for its lease's deadline";
 pub(crate) const LEASE_IF_UNKNOWN: &str =
@@ -38,6 +42,21 @@ pub(crate) fn put(req: PutFunctionRequest) -> Command {
 pub(crate) fn start(req: StartRunRequest) -> Command {
     Command::StartRun {
         function: req.function,
+        input: req.input,
+        idempotency_key: req.idempotency_key,
+    }
+}
+
+pub(crate) fn run_filter(req: &ListRunsRequest) -> RunFilter {
+    RunFilter {
+        function: req.function.clone(),
+        status: req.status.map(|s| match s {
+            RunStatus::Queued => Status::Queued,
+            RunStatus::Running => Status::Running,
+            RunStatus::Completed => Status::Completed,
+            RunStatus::Failed => Status::Failed,
+        }),
+        event_id: req.event_id.clone(),
     }
 }
 
@@ -260,6 +279,33 @@ pub(crate) fn function(f: execution::Function) -> Function {
         max_delay_seconds: d.max_delay_seconds,
         put_at: f.put_at,
         put_by: f.put_by,
+    }
+}
+
+pub(crate) fn summary(r: execution::RunSummary) -> RunSummary {
+    RunSummary {
+        run_id: r.id,
+        function: r.function,
+        code: r.code,
+        status: status(r.status),
+        event_id: r.event,
+        created_at: r.created_at,
+        created_by: r.created_by,
+        due_at: r.due_at,
+        execution: r.execution,
+        lease_until: r.lease_until,
+        steps: r.steps,
+        step: r.step,
+        lost_leases: r.lost_leases,
+        error: r.error.map(|e| ListedError {
+            code: e.code,
+            step: e.step.map(|s| StepRef {
+                position: s.position,
+                name: s.name,
+            }),
+        }),
+        ended_at: r.ended_at,
+        body_failures: r.body_failures,
     }
 }
 

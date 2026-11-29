@@ -18,8 +18,9 @@ use ironflowx_proto::{
     CompleteStepRequest, CompleteStepResponse, CreateKeyRequest, EmitBatchRequest, EmitRequest,
     EmitResponse, Event, FailRunRequest, FailRunResponse, FailStepRequest, FailStepResponse,
     GetFunctionRequest, GetRunRequest, HeartbeatRequest, HeartbeatResponse, ListEventsRequest,
-    ListFunctionsRequest, OpError, Operations, PutFunctionRequest, PutFunctionResponse,
-    ReleaseRunRequest, Run, RunEnd, RunError, RunStatus, StartRunRequest, StepRef, WhoamiRequest,
+    ListFunctionsRequest, ListRunsRequest, OpError, Operations, PutFunctionRequest,
+    PutFunctionResponse, ReleaseRunRequest, Run, RunEnd, RunError, RunStatus, RunSummary,
+    StartRunRequest, StartRunResponse, StepRef, WhoamiRequest,
 };
 use tempfile::TempDir;
 
@@ -27,10 +28,10 @@ use super::adapter::{Adapter, SERVED, runs_remotely};
 
 /// How many cases of each file pass on the engine, and through the door, an outline once per
 /// example; and how many are pending, on the engine and through the door.
-pub const FUNCTION_RUNS: (usize, usize) = (35, 35);
-pub const FUNCTION_PENDING: (usize, usize) = (11, 11);
-pub const EXECUTION_RUNS: (usize, usize) = (80, 66);
-pub const EXECUTION_PENDING: (usize, usize) = (2, 2);
+pub const FUNCTION_RUNS: (usize, usize) = (46, 46);
+pub const FUNCTION_PENDING: (usize, usize) = (0, 0);
+pub const EXECUTION_RUNS: (usize, usize) = (82, 68);
+pub const EXECUTION_PENDING: (usize, usize) = (0, 0);
 
 const T: i64 = 1_800_000_000_000;
 
@@ -99,6 +100,12 @@ pub struct Runs {
     /// last emit sent.
     emitted: Vec<EmitResponse>,
     sent: Option<EmitRequest>,
+    /// What the last call named: a "run" or a "function", which a refusal names.
+    subject: &'static str,
+    /// What the last start answered, when it was taken.
+    start: Option<StartRunResponse>,
+    /// The runs of each listing, in order, every page of it in turn.
+    listed: Vec<Vec<RunSummary>>,
 }
 
 impl fmt::Debug for Runs {
@@ -194,6 +201,9 @@ impl Runs {
             outcome: None,
             emitted: Vec::new(),
             sent: None,
+            subject: "run",
+            start: None,
+            listed: Vec::new(),
         }
     }
 
@@ -234,6 +244,7 @@ impl Runs {
         let builder = self.builder().await;
         let req = StartRunRequest {
             function: "charge".into(),
+            ..StartRunRequest::default()
         };
         let started = self.ops().start_run(&builder, req).await.unwrap();
         assert!(!started.duplicate);
@@ -640,7 +651,6 @@ async fn put_v2(w: &mut Runs) {
 
 #[when(regex = r#"^a client emits "([^"]+)"$"#)]
 async fn emits(w: &mut Runs, name: String) {
-    let builder = w.builder().await;
     let req = EmitRequest {
         name,
         data: None,
@@ -648,7 +658,7 @@ async fn emits(w: &mut Runs, name: String) {
         version: None,
         idempotency_key: None,
     };
-    w.ops().emit(&builder, req).await.unwrap();
+    w.emit(req).await;
 }
 
 #[then(regex = r#"^getting "charge" shows code "v2", no trigger and no number of attempts$"#)]
@@ -852,6 +862,7 @@ async fn key_calls(w: &mut Runs, operation: String) {
         "start a run" => {
             let req = StartRunRequest {
                 function: "charge".into(),
+                ..StartRunRequest::default()
             };
             ops.start_run(&cx, req).await.map(drop)
         }
@@ -860,6 +871,10 @@ async fn key_calls(w: &mut Runs, operation: String) {
                 run_id: "0190b5f0-0000-7000-8000-000000000001".into(),
             };
             ops.get_run(&cx, req).await.map(drop)
+        }
+        "list runs" => {
+            let req = ListRunsRequest::default();
+            ops.list_runs(&cx, req).await.map(drop)
         }
         "claim a run" => w.claim(&cx, &["charge@v1"]).await.map(drop),
         "begin a step" => {
@@ -1140,6 +1155,7 @@ async fn v2_and_another(w: &mut Runs) {
     let builder = w.builder().await;
     let req = StartRunRequest {
         function: "charge".into(),
+        ..StartRunRequest::default()
     };
     let started = w.ops().start_run(&builder, req).await.unwrap();
     w.other_run = Some(started.run_id.to_string());
@@ -1548,6 +1564,7 @@ async fn builder_starts(w: &mut Runs) {
         }
         let req = StartRunRequest {
             function: "charge".into(),
+            ..StartRunRequest::default()
         };
         let (claim, started) = tokio::join!(claim, ops.start_run(&builder, req));
         (claim, started.unwrap().run_id.to_string())
@@ -1621,8 +1638,13 @@ async fn another_completes(w: &mut Runs) {
 
 #[then("it is refused as a conflict")]
 fn conflict(w: &mut Runs) {
+    let hint = match w.subject {
+        // A start key another function's run holds.
+        "function" => "a start key names one function: start this one with another key",
+        _ => "another key holds this lease",
+    };
     let e = w.refused(ErrorKind::Conflict);
-    assert_eq!(e.hint.as_deref(), Some("another key holds this lease"));
+    assert_eq!(e.hint.as_deref(), Some(hint));
     assert!(!e.kind.retryable());
 }
 
@@ -1943,7 +1965,359 @@ async fn completes_lease(w: &mut Runs, lease: String) {
 #[then("it is refused as not found")]
 fn not_found(w: &mut Runs) {
     let e = w.refused(ErrorKind::NotFound);
-    assert_eq!(e.message, "run not found");
+    assert_eq!(e.message, format!("{} not found", w.subject));
+}
+
+// ---- Starting a run ----
+
+impl Runs {
+    /// The builder puts `name` at code "v1" with `triggers`.
+    async fn put_named(&mut self, name: &str, triggers: &[&str]) {
+        let req = PutFunctionRequest {
+            name: name.into(),
+            code: "v1".into(),
+            triggers: triggers.iter().map(|t| (*t).to_owned()).collect(),
+            ..PutFunctionRequest::default()
+        };
+        assert!(self.put_def(req).await.unwrap().changed);
+    }
+
+    /// The builder starts `function` with `input` and `key`: the call's outcome, and what it
+    /// answered, for the steps that follow.
+    async fn start_with(&mut self, function: &str, input: Option<Vec<u8>>, key: Option<&str>) {
+        let builder = self.builder().await;
+        let req = StartRunRequest {
+            function: function.into(),
+            input,
+            idempotency_key: key.map(str::to_owned),
+        };
+        self.subject = "function";
+        let answer = self.ops().start_run(&builder, req).await;
+        self.outcome = Some(answer.as_ref().map(drop).map_err(Clone::clone));
+        self.start = answer.ok();
+    }
+
+    /// Every run `req` lists, page by page, 2 at a time: each page but the last full and with
+    /// `next`, the last without it, every page after the first not empty, and at most 10 pages.
+    async fn list_all(&mut self, mut req: ListRunsRequest) -> Vec<RunSummary> {
+        let builder = self.builder().await;
+        req.limit = std::num::NonZeroU32::new(2);
+        let mut runs = Vec::new();
+        for _ in 0..10 {
+            let page = self.ops().list_runs(&builder, req.clone()).await.unwrap();
+            let len = page.runs.len();
+            // A page reached by a cursor holds a run: a full last page carries none.
+            assert!(
+                req.cursor.is_none() || len > 0,
+                "an empty page after a cursor"
+            );
+            runs.extend(page.runs);
+            match page.next {
+                Some(next) => {
+                    assert_eq!(len, 2, "a page with next is full");
+                    req.cursor = Some(next);
+                }
+                None => {
+                    assert!(len <= 2, "a page holds at most its limit");
+                    return runs;
+                }
+            }
+        }
+        panic!("the pages end within 10: {runs:?}");
+    }
+}
+
+/// A JSON string of exactly `n` bytes.
+fn json_of(n: usize) -> Vec<u8> {
+    format!("\"{}\"", "a".repeat(n - 2)).into_bytes()
+}
+
+#[given(
+    regex = r#"^functions "charge" and "notify" are triggered by "order.placed", and "audit" by "order.paid"$"#
+)]
+async fn three_triggered(w: &mut Runs) {
+    w.put_named("charge", &["order.placed"]).await;
+    w.put_named("notify", &["order.placed"]).await;
+    w.put_named("audit", &["order.paid"]).await;
+}
+
+#[then(
+    regex = r#"^listing runs of that event shows one queued run of "charge" and one of "notify"$"#
+)]
+async fn listed_of_event(w: &mut Runs) {
+    let [emitted] = w.emitted.as_slice() else {
+        panic!("one emit: {:?}", w.emitted);
+    };
+    let event = emitted.event_id;
+    let req = ListRunsRequest {
+        event_id: Some(event.to_string()),
+        ..ListRunsRequest::default()
+    };
+    let runs = w.list_all(req).await;
+    let shown: Vec<_> = runs
+        .iter()
+        .map(|r| (r.function.as_str(), r.status, r.event_id))
+        .collect();
+    // Created in function-name order, so listed newest first: "notify", then "charge".
+    let queued = RunStatus::Queued;
+    assert_eq!(
+        shown,
+        [
+            ("notify", queued, Some(event)),
+            ("charge", queued, Some(event))
+        ]
+    );
+}
+
+#[given(regex = r#"^function "charge" with no trigger$"#)]
+async fn charge_untriggered(w: &mut Runs) {
+    w.put_named("charge", &[]).await;
+}
+
+#[given(regex = r#"^functions "charge" and "refund" with no trigger$"#)]
+async fn two_untriggered(w: &mut Runs) {
+    w.put_named("charge", &[]).await;
+    w.put_named("refund", &[]).await;
+}
+
+#[when(regex = r#"^the builder starts "charge" with input (.+)$"#)]
+async fn starts_with_input(w: &mut Runs, input: String) {
+    let input = match input.as_str() {
+        "built: none" => None,
+        "built: JSON of 524,288 bytes" => Some(json_of(524_288)),
+        "built: JSON of 524,289 bytes" => Some(json_of(524_289)),
+        json => Some(json.as_bytes().to_vec()),
+    };
+    w.start_with("charge", input, None).await;
+    if let Some(started) = &w.start {
+        w.run_id = Some(started.run_id.to_string());
+    }
+}
+
+#[then(regex = r#"^a queued run of "charge" exists with input (.+) and no event$"#)]
+async fn queued_with_input(w: &mut Runs, input: String) {
+    let started = w.start.clone().expect("a run was started");
+    assert!(!started.duplicate);
+    let run = w.run().await;
+    assert_eq!(
+        (run.function.as_str(), run.status, run.event_id),
+        ("charge", RunStatus::Queued, None)
+    );
+    // Byte for byte as sent.
+    assert_eq!(run.input, Some(input.into_bytes()));
+}
+
+#[then("listing events shows none")]
+async fn no_events(w: &mut Runs) {
+    let builder = w.builder().await;
+    let req = ListEventsRequest {
+        limit: None,
+        cursor: None,
+    };
+    let page = w.ops().list_events(&builder, req).await.unwrap();
+    assert_eq!((page.events.len(), page.next), (0, None));
+}
+
+#[then("the run's input is null")]
+async fn input_null(w: &mut Runs) {
+    assert!(matches!(w.outcome, Some(Ok(()))), "{:?}", w.outcome);
+    let run = w.run().await;
+    assert_eq!(run.input.as_deref(), Some(b"null".as_slice()));
+}
+
+#[then("a run is created")]
+async fn run_created(w: &mut Runs) {
+    assert!(matches!(w.outcome, Some(Ok(()))), "{:?}", w.outcome);
+    let run = w.run().await;
+    assert_eq!(run.input, Some(json_of(524_288)));
+}
+
+#[given(regex = r#"^the builder started "charge" with key "k-1"$"#)]
+async fn started_keyed(w: &mut Runs) {
+    w.start_with("charge", None, Some("k-1")).await;
+    let started = w.start.clone().expect("a run was started");
+    assert!(!started.duplicate);
+    w.run_id = Some(started.run_id.to_string());
+}
+
+#[when(regex = r#"^the builder starts "charge" with key "k-1" and another input$"#)]
+async fn starts_keyed_again(w: &mut Runs) {
+    w.start_with("charge", Some(br#"{"other": true}"#.to_vec()), Some("k-1"))
+        .await;
+}
+
+#[then("the answer is the first run and a duplicate")]
+async fn first_and_duplicate(w: &mut Runs) {
+    let started = w.start.clone().expect("an answer");
+    assert_eq!(
+        (Some(started.run_id.to_string()), started.duplicate),
+        (w.run_id.clone(), true)
+    );
+    // The first run keeps the first start's input.
+    assert_eq!(w.run().await.input.as_deref(), Some(b"null".as_slice()));
+}
+
+#[when(regex = r#"^the builder starts "(refund|charge)" with key "k-1"$"#)]
+async fn starts_keyed(w: &mut Runs, function: String) {
+    w.start_with(&function, None, Some("k-1")).await;
+}
+
+#[then(regex = r#"^"refund" has no run$"#)]
+async fn refund_no_run(w: &mut Runs) {
+    let req = ListRunsRequest {
+        function: Some("refund".into()),
+        ..ListRunsRequest::default()
+    };
+    assert_eq!(w.list_all(req).await, []);
+}
+
+#[then("the answer is a new run")]
+async fn a_new_run(w: &mut Runs) {
+    let started = w.start.clone().expect("a run was started");
+    assert!(!started.duplicate);
+    w.run_id = Some(started.run_id.to_string());
+    let run = w.run().await;
+    assert_eq!(
+        (run.function.as_str(), run.status, run.event_id),
+        ("charge", RunStatus::Queued, None)
+    );
+    // The event's key named no run: it is the only one.
+    let all = w.list_all(ListRunsRequest::default()).await;
+    let ids: Vec<_> = all.iter().map(|r| r.run_id).collect();
+    assert_eq!(ids, [started.run_id]);
+}
+
+#[when(regex = r#"^the builder starts "nobody"$"#)]
+async fn starts_nobody(w: &mut Runs) {
+    w.start_with("nobody", None, None).await;
+}
+
+// ---- Reading runs ----
+
+#[given(
+    regex = r#"^runs of "charge" and "refund", some completed, some queued, two created by one event$"#
+)]
+async fn mixed_runs(w: &mut Runs) {
+    w.put_named("charge", &["order.placed"]).await;
+    w.put_named("refund", &["order.placed"]).await;
+    // Runs 1 ("charge") and 2 ("refund") of one event, then 3 to 6 started, "charge" and "refund"
+    // in turn.
+    let req = EmitRequest {
+        name: "order.placed".into(),
+        data: None,
+        metadata: None,
+        version: None,
+        idempotency_key: None,
+    };
+    w.emit(req).await;
+    for f in ["charge", "refund", "charge", "refund"] {
+        w.start_with(f, None, None).await;
+        let started = w.start.clone().expect("a run was started");
+        w.started.push(started.run_id.to_string());
+    }
+    // Each claim takes the first created run of its pair: 1, 2, then 3, each completed.
+    let mut first = Vec::new();
+    for pair in ["charge@v1", "refund@v1", "charge@v1"] {
+        let claim = w.executor_claims(&[pair]).await.expect("a due run");
+        let req = CompleteRunRequest {
+            lease: claim.lease.to_string(),
+            steps: 0,
+            output: Some(b"{}".to_vec()),
+        };
+        w.ops().complete_run(&w.executor(), req).await.unwrap();
+        first.push(claim.lease.run.to_string());
+    }
+    assert_eq!(first[2], w.started[0], "the third claim takes run 3");
+    // Runs 1 to 6, in creation order.
+    w.started.splice(0..0, first[..2].iter().cloned());
+}
+
+#[when("the builder lists runs by function, by status, by event, and by all three")]
+async fn lists_runs(w: &mut Runs) {
+    let event = w.emitted[0].event_id.to_string();
+    let queries = [
+        ListRunsRequest {
+            function: Some("charge".into()),
+            ..ListRunsRequest::default()
+        },
+        ListRunsRequest {
+            status: Some(RunStatus::Completed),
+            ..ListRunsRequest::default()
+        },
+        ListRunsRequest {
+            event_id: Some(event.clone()),
+            ..ListRunsRequest::default()
+        },
+        ListRunsRequest {
+            function: Some("charge".into()),
+            status: Some(RunStatus::Completed),
+            event_id: Some(event),
+            ..ListRunsRequest::default()
+        },
+    ];
+    for req in queries {
+        let runs = w.list_all(req).await;
+        w.listed.push(runs);
+    }
+}
+
+#[then("each page holds exactly the runs that match, newest first, without inputs or outputs")]
+async fn pages_match(w: &mut Runs) {
+    // Runs 1 to 6: "charge" 1, 3 and 5; 1 and 2 of the event; 1, 2 and 3 completed.
+    let run = |n: usize| w.started[n - 1].clone();
+    let expected = [
+        vec![run(5), run(3), run(1)],
+        vec![run(3), run(2), run(1)],
+        vec![run(2), run(1)],
+        vec![run(1)],
+    ];
+    let got: Vec<Vec<String>> = w
+        .listed
+        .iter()
+        .map(|runs| runs.iter().map(|r| r.run_id.to_string()).collect())
+        .collect();
+    assert_eq!(got, expected);
+    // A listed run is the run as it reads, less its input, output and error message, which a
+    // summary has no field for.
+    let bootstrap = call(w.bootstrap.as_ref().unwrap());
+    for listed in w.listed.iter().flatten() {
+        let req = GetRunRequest {
+            run_id: listed.run_id.to_string(),
+        };
+        let r = w.ops().get_run(&bootstrap, req).await.unwrap();
+        let summary = RunSummary {
+            run_id: r.run_id,
+            function: r.function,
+            code: r.code,
+            status: r.status,
+            event_id: r.event_id,
+            created_at: r.created_at,
+            created_by: r.created_by,
+            due_at: r.due_at,
+            execution: r.execution,
+            lease_until: r.lease_until,
+            steps: r.steps,
+            step: r.step,
+            lost_leases: r.lost_leases,
+            error: r.error.map(|e| ironflowx_proto::ListedError {
+                code: e.code,
+                step: e.step,
+            }),
+            ended_at: r.ended_at,
+            body_failures: r.body_failures,
+        };
+        assert_eq!(*listed, summary);
+    }
+}
+
+#[when("the builder gets a run that does not exist")]
+async fn gets_unknown_run(w: &mut Runs) {
+    let builder = w.builder().await;
+    let req = GetRunRequest {
+        run_id: "0190b5f0-0000-7000-8000-000000000999".into(),
+    };
+    w.subject = "run";
+    w.outcome = Some(w.ops().get_run(&builder, req).await.map(drop));
 }
 
 // ---- Restarts and clocks ----

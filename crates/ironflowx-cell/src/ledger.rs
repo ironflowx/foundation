@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use ironflowx_core::{Clock, Emitter, EnvRef, EventId, RunId, SequencedTime, SubmitAs, Timestamp};
 use ironflowx_events::{Error, Event, EventPage, ItemOutcome, Record, Refusal};
-use ironflowx_execution::{Command, Draws, Function, FunctionPage, Run};
+use ironflowx_execution::{Command, Draws, Function, FunctionPage, Run, RunFilter, RunPage};
 use rusqlite::Connection;
 use segment_log_core::{
     AppendError, CommitError, ExpectedRevision, NewRecord, Options, SegmentLog, Submit,
@@ -458,6 +458,55 @@ impl Ledger {
         let id = id.to_owned();
         self.read(move |v| ironflowx_execution::get_run(v, &id))
             .await
+    }
+
+    /// A page of the runs `filter` keeps, newest first, once the read store holds every write
+    /// acknowledged before this call. `limit` is 20 when `None` and at most 200; `cursor` is a
+    /// page's `next` from this ledger. An event ID that does not parse, or a function or event that
+    /// names nothing, gives an empty page.
+    ///
+    /// # Errors
+    ///
+    /// `Refused` with `Invalid` for a cursor that does not decode or names another incarnation;
+    /// `Unavailable` if the ledger failed.
+    ///
+    /// # Panics
+    ///
+    /// Outside a tokio runtime.
+    pub async fn list_runs(
+        &self,
+        filter: RunFilter,
+        limit: Option<NonZeroU32>,
+        cursor: Option<&str>,
+    ) -> Result<RunPage, ReadError> {
+        let (token, cursor) = (self.env.token(), cursor.map(str::to_owned));
+        self.read(move |v| {
+            ironflowx_execution::list_runs(v, token, &filter, limit, cursor.as_deref())
+        })
+        .await
+    }
+
+    /// How many submissions wait in the writer's queue, not yet taken: a test of an interleaving
+    /// at the writer waits for its second party here.
+    #[cfg(test)]
+    pub(crate) fn queued(&self) -> usize {
+        let jobs = self.jobs.as_ref().expect("set until drop");
+        QUEUE_CAPACITY - jobs.capacity()
+    }
+
+    /// Whether the writer waits on a held fold: a test of an interleaving at the writer checks
+    /// here that the hold it set is the one the writer is in.
+    #[cfg(test)]
+    pub(crate) fn fold_waiting(&self) -> bool {
+        self.faults.waiting()
+    }
+
+    /// Whether a committed record is not yet folded: a test of an interleaving at the writer
+    /// checks here that the fold it holds is still to come.
+    #[cfg(test)]
+    pub(crate) fn unfolded(&self) -> bool {
+        let p = self.progress.borrow();
+        p.applied < p.committed
     }
 
     /// What a waiting claim watches: it wakes once each commit is folded, and when the ledger
@@ -1147,6 +1196,10 @@ mod faults {
         released: Condvar,
         append: Mutex<Option<AppendFault>>,
         fold: AtomicBool,
+        /// The writer waits on a held fold: set at each check of the hold, under its lock, which
+        /// only the wait gives up, so a release seen after it reaches the waiting writer; a
+        /// release clears it.
+        waiting: AtomicBool,
     }
 
     impl Faults {
@@ -1155,13 +1208,28 @@ mod faults {
         }
 
         pub fn release_fold(&self) {
-            *self.held.lock().unwrap() = false;
+            let mut held = self.held.lock().unwrap();
+            *held = false;
+            // Under the lock, so a release that has returned leaves no wait recorded.
+            self.waiting.store(false, Ordering::SeqCst);
+            drop(held);
             self.released.notify_all();
         }
 
         pub fn wait_while_held(&self) {
             let held = self.held.lock().unwrap();
-            drop(self.released.wait_while(held, |h| *h).unwrap());
+            // Each check of the hold, under its lock, records whether the writer waits: a hold set
+            // again before the writer wakes is recorded too.
+            let held = self.released.wait_while(held, |h| {
+                self.waiting.store(*h, Ordering::SeqCst);
+                *h
+            });
+            drop(held.unwrap());
+        }
+
+        #[cfg(test)]
+        pub fn waiting(&self) -> bool {
+            self.waiting.load(Ordering::SeqCst)
         }
 
         pub fn fail_append(&self, fault: AppendFault) {

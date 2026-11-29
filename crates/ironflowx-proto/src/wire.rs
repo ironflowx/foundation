@@ -31,11 +31,12 @@ pub use generated::ironflowx::v1::{
     GetFunctionRequest, GetRunRequest, HeartbeatRequest, HeartbeatResponse, HeartbeatResult,
     KeyInfo, ListEnvironmentsRequest, ListEnvironmentsResponse, ListEventsRequest,
     ListEventsResponse, ListFunctionsRequest, ListFunctionsResponse, ListKeysRequest,
-    ListKeysResponse, PutFunctionRequest, PutFunctionResponse, ReleaseRunRequest,
-    ReleaseRunResponse, Renewed, Retry, RevokeKeyRequest, RevokeKeyResponse, Run, RunEnd, RunError,
-    StartRunRequest, StartRunResponse, StepCompleted, StepFailed, StepRef, StepRun, WhoamiRequest,
-    WhoamiResponse, begin_step_response, complete_step_response, emit_batch_item,
-    fail_run_response, fail_step_response, heartbeat_result,
+    ListKeysResponse, ListRunsRequest, ListRunsResponse, ListedError, PutFunctionRequest,
+    PutFunctionResponse, ReleaseRunRequest, ReleaseRunResponse, Renewed, Retry, RevokeKeyRequest,
+    RevokeKeyResponse, Run, RunEnd, RunError, RunSummary, StartRunRequest, StartRunResponse,
+    StepCompleted, StepFailed, StepRef, StepRun, WhoamiRequest, WhoamiResponse,
+    begin_step_response, complete_step_response, emit_batch_item, fail_run_response,
+    fail_step_response, heartbeat_result,
 };
 #[cfg(feature = "server")]
 pub use generated::ironflowx::v1::{
@@ -734,6 +735,8 @@ impl TryFrom<StartRunRequest> for crate::StartRunRequest {
     fn try_from(r: StartRunRequest) -> Result<Self, OpError> {
         Ok(Self {
             function: r.function,
+            input: r.input.map(String::into_bytes),
+            idempotency_key: r.idempotency_key,
         })
     }
 }
@@ -744,6 +747,8 @@ impl TryFrom<crate::StartRunRequest> for StartRunRequest {
     fn try_from(r: crate::StartRunRequest) -> Result<Self, OpError> {
         Ok(Self {
             function: r.function,
+            input: json_text(r.input, "a run input is not UTF-8")?,
+            idempotency_key: r.idempotency_key,
             ..Self::default()
         })
     }
@@ -785,6 +790,114 @@ impl TryFrom<crate::GetRunRequest> for GetRunRequest {
         Ok(Self {
             run_id: r.run_id,
             ..Self::default()
+        })
+    }
+}
+
+impl TryFrom<ListRunsRequest> for crate::ListRunsRequest {
+    type Error = OpError;
+
+    fn try_from(r: ListRunsRequest) -> Result<Self, OpError> {
+        let status = r.status.as_deref().map(|s| {
+            read_run_status(s)
+                .map_err(|_| invalid("a status is queued, running, completed or failed"))
+        });
+        Ok(Self {
+            function: r.function,
+            status: status.transpose()?,
+            event_id: r.event_id,
+            limit: read_limit(r.limit)?,
+            cursor: r.cursor,
+        })
+    }
+}
+
+impl TryFrom<crate::ListRunsRequest> for ListRunsRequest {
+    type Error = OpError;
+
+    fn try_from(r: crate::ListRunsRequest) -> Result<Self, OpError> {
+        Ok(Self {
+            function: r.function,
+            status: r.status.map(|s| run_status(s).to_owned()),
+            event_id: r.event_id,
+            limit: r.limit.map(NonZeroU32::get),
+            cursor: r.cursor,
+            ..Self::default()
+        })
+    }
+}
+
+impl From<crate::RunPage> for ListRunsResponse {
+    fn from(a: crate::RunPage) -> Self {
+        Self {
+            runs: a.runs.into_iter().map(RunSummary::from).collect(),
+            next: a.next,
+            ..Self::default()
+        }
+    }
+}
+
+impl TryFrom<ListRunsResponse> for crate::RunPage {
+    type Error = Undecodable;
+
+    fn try_from(a: ListRunsResponse) -> Result<Self, Undecodable> {
+        let runs = a.runs.into_iter().map(TryInto::try_into);
+        Ok(Self {
+            runs: runs.collect::<Result<_, _>>()?,
+            next: a.next,
+        })
+    }
+}
+
+impl From<crate::RunSummary> for RunSummary {
+    fn from(r: crate::RunSummary) -> Self {
+        Self {
+            run_id: r.run_id.to_string(),
+            function: r.function,
+            code: r.code,
+            status: run_status(r.status).to_owned(),
+            event_id: r.event_id.map(|id| id.to_string()),
+            created_at: Some(sent_time(r.created_at)).into(),
+            created_by: r.created_by.to_string(),
+            due_at: r.due_at.map(sent_time).into(),
+            execution: r.execution,
+            lease_until: r.lease_until.map(sent_time).into(),
+            steps: r.steps,
+            step: r.step,
+            lost_leases: r.lost_leases,
+            error: r.error.map(listed_error).into(),
+            ended_at: r.ended_at.map(sent_time).into(),
+            body_failures: r.body_failures,
+            ..Self::default()
+        }
+    }
+}
+
+impl TryFrom<RunSummary> for crate::RunSummary {
+    type Error = Undecodable;
+
+    fn try_from(r: RunSummary) -> Result<Self, Undecodable> {
+        let time = |t: Option<WireTime>| t.map(read_time).transpose();
+        Ok(Self {
+            run_id: r.run_id.parse().map_err(|_| Undecodable)?,
+            function: r.function,
+            code: r.code,
+            status: read_run_status(&r.status)?,
+            event_id: r
+                .event_id
+                .map(|id| id.parse().map_err(|_| Undecodable))
+                .transpose()?,
+            created_at: read_time(r.created_at.into_option().ok_or(Undecodable)?)?,
+            created_by: r.created_by.parse().map_err(|_| Undecodable)?,
+            due_at: time(r.due_at.into_option())?,
+            execution: r.execution,
+            lease_until: time(r.lease_until.into_option())?,
+            steps: r.steps,
+            step: r.step,
+            lost_leases: r.lost_leases,
+            error: r.error.into_option().map(read_listed_error),
+            ended_at: time(r.ended_at.into_option())?,
+            body_failures: r.body_failures,
         })
     }
 }
@@ -1362,6 +1475,31 @@ fn read_run_error(e: RunError) -> crate::RunError {
     crate::RunError {
         code: e.code,
         message: e.message,
+        step: e.step.into_option().map(|s| crate::StepRef {
+            position: s.position,
+            name: s.name,
+        }),
+    }
+}
+
+fn listed_error(e: crate::ListedError) -> ListedError {
+    ListedError {
+        code: e.code,
+        step: e
+            .step
+            .map(|s| StepRef {
+                position: s.position,
+                name: s.name,
+                ..StepRef::default()
+            })
+            .into(),
+        ..ListedError::default()
+    }
+}
+
+fn read_listed_error(e: ListedError) -> crate::ListedError {
+    crate::ListedError {
+        code: e.code,
         step: e.step.into_option().map(|s| crate::StepRef {
             position: s.position,
             name: s.name,

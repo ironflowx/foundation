@@ -372,8 +372,10 @@ async fn a_read_store_without_an_execution_table_is_rebuilt() {
         "DROP TABLE triggers",
         "DROP TABLE runs",
         "DROP TABLE steps",
+        "DROP TABLE start_keys",
         // A column a lookup reads but does not return.
         "ALTER TABLE steps RENAME COLUMN run_id TO lost",
+        "ALTER TABLE start_keys RENAME COLUMN run_id TO lost",
     ] {
         let dir = tempfile::tempdir().unwrap();
         let env = new_env_ref();
@@ -391,6 +393,11 @@ async fn a_read_store_without_an_execution_table_is_rebuilt() {
             input: None,
         };
         execute(&ledger, begin.clone()).await.unwrap();
+        let keyed = start_with("charge", None, Some("k-1"));
+        let Ok(Answer::RunStarted { run: first, .. }) = execute(&ledger, keyed.clone()).await
+        else {
+            panic!("a keyed start");
+        };
         let function = ledger.get_function("charge").await.unwrap();
         let read = ledger.get_run(&run.to_string()).await.unwrap();
         ledger.close().await;
@@ -414,6 +421,11 @@ async fn a_read_store_without_an_execution_table_is_rebuilt() {
             open_step,
             "{damage}"
         );
+        let again = Answer::RunStarted {
+            run: first,
+            duplicate: true,
+        };
+        assert_eq!(execute(&ledger, keyed).await.unwrap(), again, "{damage}");
         ledger.close().await;
     }
 }
@@ -792,6 +804,10 @@ fn execution_entries(run: ironflowx_core::RunId) -> Vec<ironflowx_execution::Sto
                 }),
             },
         },
+        Entry::StartKey {
+            key: "ключ-1".into(),
+            run,
+        },
     ];
     // A failure that names its step: the position between the message and the name.
     let mut at_step = vec![13];
@@ -879,8 +895,8 @@ fn records_round_trip() {
         panic!("a terminal report decodes");
     };
     assert_eq!(back, single);
-    // Change only the tag of the valid entry. Kind 19 is the next unassigned kind.
-    for byte in [19, 0xFF] {
+    // Change only the tag of the valid entry. Kind 20 is the next unassigned kind.
+    for byte in [20, 0xFF] {
         unknown[kind] = byte;
         assert_eq!(record::decode(&unknown), None, "kind {byte}");
     }
@@ -2151,9 +2167,7 @@ async fn a_runs_end_and_its_event_are_one_record() {
         max_delay_seconds: None,
     });
     execute(&ledger, put).await.unwrap();
-    let start = Command::StartRun {
-        function: "charge".into(),
-    };
+    let start = start("charge");
     let Answer::RunStarted { run, .. } = execute(&ledger, start).await.unwrap() else {
         panic!("a run");
     };
@@ -2567,9 +2581,7 @@ async fn a_replayed_step_appends_nothing() {
         max_delay_seconds: None,
     });
     execute(&ledger, put).await.unwrap();
-    let start = Command::StartRun {
-        function: "charge".into(),
-    };
+    let start = start("charge");
     execute(&ledger, start).await.unwrap();
     let claim = ironflowx_execution::Command::Claim {
         functions: vec!["charge@v1".into()],
@@ -2625,8 +2637,18 @@ fn put(name: &str, code: &str, triggers: &[&str]) -> ironflowx_execution::Comman
 }
 
 fn start(function: &str) -> ironflowx_execution::Command {
+    start_with(function, None, None)
+}
+
+fn start_with(
+    function: &str,
+    input: Option<&[u8]>,
+    key: Option<&str>,
+) -> ironflowx_execution::Command {
     ironflowx_execution::Command::StartRun {
         function: function.into(),
+        input: input.map(<[u8]>::to_vec),
+        idempotency_key: key.map(str::to_owned),
     }
 }
 
@@ -3800,6 +3822,327 @@ async fn a_run_failed_by_lost_leases_creates_no_run() {
     );
 }
 
+fn run_filter(
+    function: Option<&str>,
+    status: Option<crate::Status>,
+    event: Option<String>,
+) -> crate::RunFilter {
+    crate::RunFilter {
+        function: function.map(str::to_owned),
+        status,
+        event_id: event,
+    }
+}
+
+/// The run IDs of a page, in order.
+fn run_ids(page: &crate::RunPage) -> Vec<ironflowx_core::RunId> {
+    page.runs.iter().map(|r| r.id).collect()
+}
+
+/// D102: a start's key is its own space, beside the events' keys. It commits in the record of the
+/// run it created, right after it; a repeat answers that run and appends nothing, after a reopen
+/// and a rebuilt read store too; another function's start with it is `Conflict`.
+#[tokio::test]
+async fn a_start_key_names_its_run_across_reopen_and_rebuild() {
+    use ironflowx_execution::{Entry, Origin, Outcome as Answer};
+    let dir = tempfile::tempdir().unwrap();
+    let env = new_env_ref();
+    let ledger = open(dir.path(), env).await;
+    execute(&ledger, put("charge", "v1", &[])).await.unwrap();
+    execute(&ledger, put("refund", "v1", &[])).await.unwrap();
+    emit(&ledger, keyed("order.placed", "k-1")).await.unwrap();
+    let keyed = start_with("charge", Some(br#"{"order":  7}"#), Some("k-1"));
+    let Answer::RunStarted {
+        run,
+        duplicate: false,
+    } = execute(&ledger, keyed.clone()).await.unwrap()
+    else {
+        panic!("a new run, whatever the events' keys");
+    };
+    ledger.close().await;
+    let entries = last_entries(dir.path());
+    let records = log_records(dir.path()).0.len();
+    let ledger = open(dir.path(), env).await;
+    assert!(entries.record.events.is_empty(), "a start stores no event");
+    assert_eq!(entries.execution.len(), 2);
+    assert_eq!(
+        entries.execution[0],
+        Entry::RunCreated {
+            run,
+            sequence: 1,
+            function: "charge".into(),
+            code: "v1".into(),
+            origin: Origin::Input(br#"{"order":  7}"#.to_vec()),
+        }
+    );
+    assert_eq!(
+        entries.execution[1],
+        Entry::StartKey {
+            key: "k-1".into(),
+            run
+        }
+    );
+    let read = ledger.get_run(&run.to_string()).await.unwrap();
+    assert_eq!(read.origin, Origin::Input(br#"{"order":  7}"#.to_vec()));
+    let first = Answer::RunStarted {
+        run,
+        duplicate: true,
+    };
+    assert_eq!(execute(&ledger, keyed.clone()).await.unwrap(), first);
+    ledger.close().await;
+    assert_eq!(
+        log_records(dir.path()).0.len(),
+        records,
+        "a repeat appends nothing"
+    );
+    for rebuild in [false, true] {
+        if rebuild {
+            std::fs::remove_file(dir.path().join("read.db")).unwrap();
+        }
+        let ledger = open(dir.path(), env).await;
+        let other = start_with("charge", Some(b"2"), Some("k-1"));
+        assert_eq!(execute(&ledger, other).await.unwrap(), first, "{rebuild}");
+        let Err(SubmitError::Refused(r)) =
+            execute(&ledger, start_with("refund", None, Some("k-1"))).await
+        else {
+            panic!("another function's start took the key");
+        };
+        assert_eq!(r.kind(), ErrorKind::Conflict, "{rebuild}");
+        let all = ledger
+            .list_runs(crate::RunFilter::default(), None, None)
+            .await
+            .unwrap();
+        assert_eq!(run_ids(&all), [run], "{rebuild}");
+        ledger.close().await;
+    }
+}
+
+/// Runs list from the read store newest first, by each filter alone and all together, each as
+/// `get_run` reads it less its input and output; a cursor stays valid across a reopen and a rebuilt
+/// read store, and another incarnation's is refused.
+#[tokio::test]
+async fn runs_list_by_filter_across_reopen_and_rebuild() {
+    use crate::Status;
+    use ironflowx_execution::{Command, Outcome as Answer};
+    let dir = tempfile::tempdir().unwrap();
+    let env = new_env_ref();
+    let ledger = open(dir.path(), env).await;
+    let empty = ledger
+        .list_runs(crate::RunFilter::default(), None, None)
+        .await
+        .unwrap();
+    assert_eq!((empty.runs.len(), empty.next), (0, None));
+    execute(&ledger, put("charge", "v1", &["order.placed"]))
+        .await
+        .unwrap();
+    execute(&ledger, put("refund", "v1", &["order.placed"]))
+        .await
+        .unwrap();
+    let event = emit(&ledger, named("order.placed")).await.unwrap();
+    // Runs 1 (charge) and 2 (refund) of the event; 3 to 6 started, charge and refund in turn.
+    let mut runs: Vec<_> = Vec::new();
+    for f in ["charge", "refund", "charge", "refund"] {
+        runs.push(started(&ledger, f).await);
+    }
+    // The claims take run 1, left running, then run 3, which completes.
+    let one = claim_of(&ledger, &["charge@v1"]).await.unwrap();
+    let three = claim_of(&ledger, &["charge@v1"]).await.unwrap();
+    assert_eq!(three, runs[0]);
+    let complete = Command::Complete {
+        lease: format!("{three}.1"),
+        steps: 0,
+        output: Some(b"{}".to_vec()),
+    };
+    assert!(matches!(
+        execute(&ledger, complete).await.unwrap(),
+        Answer::RunEnded(_)
+    ));
+    let all = ledger
+        .list_runs(crate::RunFilter::default(), None, None)
+        .await
+        .unwrap();
+    let two = all.runs[4].id;
+    let mut ids = vec![one, two];
+    ids.extend(&runs);
+    ids.reverse();
+    assert_eq!(run_ids(&all), ids, "newest first");
+    for listed in &all.runs {
+        let run = ledger.get_run(&listed.id.to_string()).await.unwrap();
+        let expected = crate::RunSummary {
+            id: run.id,
+            sequence: run.sequence,
+            function: run.function,
+            code: run.code,
+            status: run.status,
+            event: match run.origin {
+                ironflowx_execution::Origin::Event(id) => Some(id),
+                ironflowx_execution::Origin::Input(_) => None,
+            },
+            created_at: run.created_at,
+            created_by: run.created_by,
+            due_at: run.due_at,
+            execution: run.execution,
+            lease_until: run.lease_until,
+            lost_leases: run.lost_leases,
+            steps: run.steps,
+            step: run.step,
+            error: run.error.map(|e| crate::ListedError {
+                code: e.code,
+                step: e.step,
+            }),
+            ended_at: run.ended_at,
+            body_failures: run.body_failures,
+        };
+        assert_eq!(*listed, expected);
+    }
+    let event = Some(event.to_string());
+    let cases = [
+        (
+            run_filter(Some("charge"), None, None),
+            vec![runs[2], runs[0], one],
+        ),
+        (
+            run_filter(None, Some(Status::Completed), None),
+            vec![runs[0]],
+        ),
+        (run_filter(None, Some(Status::Running), None), vec![one]),
+        (
+            run_filter(None, Some(Status::Queued), None),
+            vec![runs[3], runs[2], runs[1], two],
+        ),
+        (run_filter(None, None, event.clone()), vec![two, one]),
+        (
+            run_filter(Some("charge"), Some(Status::Running), event.clone()),
+            vec![one],
+        ),
+        (
+            run_filter(Some("charge"), Some(Status::Queued), event.clone()),
+            vec![],
+        ),
+        (run_filter(Some("nobody"), None, None), vec![]),
+        (run_filter(None, None, Some("not-an-id".into())), vec![]),
+    ];
+    for (filter, expected) in &cases {
+        let page = ledger.list_runs(filter.clone(), None, None).await.unwrap();
+        assert_eq!(run_ids(&page), *expected, "{filter:?}");
+    }
+    let first = ledger
+        .list_runs(crate::RunFilter::default(), 4.try_into().ok(), None)
+        .await
+        .unwrap();
+    assert_eq!(run_ids(&first), ids[..4]);
+    assert_eq!(first.next, Some(format!("{}.3", env.token())));
+    ledger.close().await;
+    std::fs::remove_file(dir.path().join("read.db")).unwrap();
+    let ledger = open(dir.path(), env).await;
+    let rest = ledger
+        .list_runs(
+            crate::RunFilter::default(),
+            4.try_into().ok(),
+            first.next.as_deref(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (run_ids(&rest), rest.next.clone()),
+        (ids[4..].to_vec(), None)
+    );
+    for (filter, expected) in &cases {
+        let page = ledger.list_runs(filter.clone(), None, None).await.unwrap();
+        assert_eq!(run_ids(&page), *expected, "rebuilt: {filter:?}");
+    }
+    let rebuilt = ledger
+        .list_runs(crate::RunFilter::default(), None, None)
+        .await
+        .unwrap();
+    assert_eq!(rebuilt, all, "rebuilt alike");
+    ledger.close().await;
+
+    let other = tempfile::tempdir().unwrap();
+    let ledger = open(other.path(), new_env_ref()).await;
+    let Err(ReadError::Refused(r)) = ledger
+        .list_runs(crate::RunFilter::default(), None, first.next.as_deref())
+        .await
+    else {
+        panic!("another incarnation's cursor was accepted");
+    };
+    assert_eq!(
+        (r.kind(), r.message()),
+        (ErrorKind::Invalid, "invalid cursor")
+    );
+    ledger.close().await;
+}
+
+/// A run row a list cannot read, one with both an input and an event's ID, or neither, or an
+/// error's step position without its name, fails the list, and the ledger, rather than drop out of
+/// a page or show an invented step.
+#[tokio::test]
+async fn a_run_the_read_store_cannot_list_fails_the_list() {
+    for (why, sql) in [
+        ("both", "UPDATE runs SET event_id = (SELECT id FROM events)"),
+        ("neither", "UPDATE runs SET input = NULL"),
+        // A code without a message: a store that tells an error by its message has failed.
+        (
+            "a code without a message",
+            "UPDATE runs SET error_code = 'x'",
+        ),
+        // An error's step position without its name (Astra, post-round-2 check).
+        (
+            "a step without its name",
+            "UPDATE runs SET error_code = 'x', error_message = 'm', error_step_position = 1",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let env = new_env_ref();
+        let ledger = open(dir.path(), env).await;
+        execute(&ledger, put("charge", "v1", &[])).await.unwrap();
+        emit(&ledger, named("a")).await.unwrap();
+        started(&ledger, "charge").await;
+        ledger.close().await;
+        let conn = rusqlite::Connection::open(dir.path().join("read.db")).unwrap();
+        conn.execute(sql, []).unwrap();
+        drop(conn);
+        let ledger = open(dir.path(), env).await;
+        assert_eq!(
+            ledger
+                .list_runs(crate::RunFilter::default(), None, None)
+                .await,
+            Err(ReadError::Unavailable),
+            "{why}"
+        );
+        // The ledger has failed, not only the list (Sol, post-round-2 check).
+        assert_eq!(ledger.state(), LedgerState::Unavailable, "{why}");
+        ledger.close().await;
+    }
+}
+
+/// A start key whose run the read store lacks fails the start, and the ledger, rather than start
+/// a second run under it.
+#[tokio::test]
+async fn a_start_key_without_its_run_fails_the_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = new_env_ref();
+    let ledger = open(dir.path(), env).await;
+    execute(&ledger, put("charge", "v1", &[])).await.unwrap();
+    execute(&ledger, start_with("charge", None, Some("k-1")))
+        .await
+        .unwrap();
+    ledger.close().await;
+    let conn = rusqlite::Connection::open(dir.path().join("read.db")).unwrap();
+    conn.execute("DELETE FROM runs", []).unwrap();
+    drop(conn);
+    let records = log_records(dir.path()).0.len();
+    let ledger = open(dir.path(), env).await;
+    let again = execute(&ledger, start_with("charge", None, Some("k-1"))).await;
+    assert!(matches!(again, Err(SubmitError::Unavailable)), "{again:?}");
+    assert_eq!(
+        ledger.get_function("charge").await,
+        Err(ReadError::Unavailable)
+    );
+    ledger.close().await;
+    assert_eq!(log_records(dir.path()).0.len(), records, "no second run");
+}
+
 /// Every record of the log in `dir`, as stored, and its watermark.
 fn log_bytes(dir: &Path) -> (Vec<Vec<u8>>, u64) {
     let log = SegmentLog::open(dir.join("log"), Options::default()).unwrap();
@@ -4154,6 +4497,7 @@ entry_kinds! {
     Entry::RetryScheduled { .. } => 16 at step 31,
     Entry::TerminalFailureReported { body: true, .. } => 17 at step 35,
     Entry::TerminalFailureReported { body: false, .. } => 18 at step 40,
+    Entry::StartKey { .. } => 19 at step 41,
 }
 
 /// The kinds of the entries of the log's last record, events as 0, in order.
@@ -4171,9 +4515,9 @@ fn last_record_kinds(dir: &Path) -> (Vec<u8>, uuid::Uuid) {
     (kinds, *id)
 }
 
-/// What a restart must read the same: every event, whole, and every run the store holds, by
-/// `get_run`, in creation order.
-async fn snapshot(ledger: &Ledger) -> (Vec<Event>, Vec<ironflowx_execution::Run>) {
+/// What a restart must read the same: every event, whole, every run the store holds, by
+/// `get_run`, in creation order, every page of `list_runs`, and every start key with its run.
+async fn snapshot(ledger: &Ledger) -> Snapshot {
     // A read first: it waits for every acknowledged record to be folded, which the store's own
     // connection, read below, does not.
     let events = all(ledger).await.unwrap();
@@ -4191,8 +4535,31 @@ async fn snapshot(ledger: &Ledger) -> (Vec<Event>, Vec<ironflowx_execution::Run>
     for id in &ids {
         runs.push(ledger.get_run(id).await.unwrap());
     }
-    (events, runs)
+    let listed = ledger
+        .list_runs(crate::RunFilter::default(), 200.try_into().ok(), None)
+        .await
+        .unwrap();
+    assert_eq!(listed.next, None, "one page holds them");
+    let keys = {
+        let conn = ledger.store.lock().unwrap();
+        let mut keys = conn
+            .prepare("SELECT key, run_id FROM start_keys ORDER BY key")
+            .unwrap();
+        keys.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    (events, runs, listed.runs, keys)
 }
+
+/// Events, runs, listed runs and start keys, as `snapshot` reads them.
+type Snapshot = (
+    Vec<Event>,
+    Vec<ironflowx_execution::Run>,
+    Vec<crate::RunSummary>,
+    Vec<(String, String)>,
+);
 
 /// LED-8, LED-12 extended (D117): after a record that holds each entry kind, a restart keeps the
 /// read store whose last record ID matches the log's record at its position, and rebuilds one
@@ -4222,7 +4589,8 @@ async fn a_restart_after_a_record_of_each_entry_kind_keeps_or_rebuilds_its_read_
     // The triggered run is claimed at step 11, then loses ten 10 s leases, the tenth failing it.
     // A third run, from step 22, leaves a once step open, so its next execution's begin fails
     // the step (step 27) and a begin under another name fails the run, naming the step (28).
-    for i in 0..41 {
+    // Step 41 starts a run with a key.
+    for i in 0..42 {
         let step = match i {
             0 => Step::Emit("a"),
             1 => Step::Execute(put("charge", "v1", &["order.placed"])),
@@ -4288,6 +4656,7 @@ async fn a_restart_after_a_record_of_each_entry_kind_keeps_or_rebuilds_its_read_
                 final_failure: None,
                 retry_after_seconds: None,
             }),
+            41 => Step::Execute(start_with("charge", Some(b"{}"), Some("k-1"))),
             _ => {
                 if i > 11 {
                     clock.step(10_000);
@@ -4527,6 +4896,246 @@ fn the_waiting_claims_query_scans_no_table() {
     }
     drop(conn);
     drop(ledger);
+}
+
+/// A list reads through the index of its most selective filters (an event ID; else a function,
+/// with its status if one is set; else a status), and the sequence's own index with none, each
+/// newest first with no sort of its own: with a status beside another filter, SQLite would
+/// otherwise read through `runs_by_status`, all of a status most runs share (Fable, review round
+/// 1), and a function's runs of a rare status are found through both (Astra, review round 2).
+#[test]
+fn a_list_of_runs_reads_through_its_most_selective_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Ledger::open_blocking(dir.path(), new_env_ref(), clock()).unwrap();
+    let conn = ledger.store.lock().unwrap();
+    for bits in 0..16u8 {
+        let (function, status, event, before) =
+            (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0);
+        let sql = crate::store::runs_sql(function, status, event, before);
+        let mut plan = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let values: Vec<rusqlite::types::Value> =
+            (0..plan.parameter_count()).map(|_| 1i64.into()).collect();
+        let steps: Vec<String> = plan
+            .query_map(rusqlite::params_from_iter(values), |r| r.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let (index, columns): (_, &[&str]) = match (event, function, status) {
+            (true, ..) => ("runs_by_event", &["event_id"]),
+            (false, true, true) => ("runs_by_function_status", &["function", "status"]),
+            (false, true, false) => ("runs_by_function", &["function"]),
+            (false, false, true) => ("runs_by_status", &["status"]),
+            (false, false, false) => ("sqlite_autoindex_runs_2", &[]),
+        };
+        let mut terms: Vec<String> = columns.iter().map(|c| format!("{c}=?")).collect();
+        if before {
+            terms.push("sequence<?".into());
+        }
+        let read = if terms.is_empty() {
+            format!("SCAN runs USING INDEX {index}")
+        } else {
+            format!("SEARCH runs USING INDEX {index} ({})", terms.join(" AND "))
+        };
+        assert_eq!(steps, [read], "{sql}");
+    }
+    drop(conn);
+    drop(ledger);
+}
+
+/// A failed run is listed with its error's code, and nothing of its message, before and after a
+/// rebuilt read store (Astra, review round 1).
+#[tokio::test]
+async fn a_failed_run_is_listed_with_its_error_code_across_a_rebuild() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = new_env_ref();
+    let clock = clock();
+    let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    execute(&ledger, put("charge", "v1", &[])).await.unwrap();
+    let run = started(&ledger, "charge").await;
+    claimed_lease(&ledger, 10).await.expect("a due run");
+    // Ten lost leases in a row: the tenth claim fails the run, and takes nothing.
+    for lost in 1..=10 {
+        clock.step(10_000);
+        let taken = claimed_lease(&ledger, 10).await;
+        assert_eq!(taken.is_some(), lost < 10, "claim {lost}");
+    }
+    let failed = run_filter(None, Some(crate::Status::Failed), None);
+    let listed = ledger.list_runs(failed.clone(), None, None).await.unwrap();
+    let shown: Vec<_> = listed
+        .runs
+        .iter()
+        .map(|r| {
+            (
+                r.id,
+                r.status,
+                r.error.as_ref().map(|e| (e.code.as_deref(), &e.step)),
+            )
+        })
+        .collect();
+    let expected = [(
+        run,
+        crate::Status::Failed,
+        Some((Some("ironflowx.executor_lost"), &None)),
+    )];
+    assert_eq!(shown, expected);
+    ledger.close().await;
+    std::fs::remove_file(dir.path().join("read.db")).unwrap();
+    let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    let rebuilt = ledger.list_runs(failed, None, None).await.unwrap();
+    assert_eq!(rebuilt, listed, "rebuilt alike");
+    ledger.close().await;
+}
+
+/// The largest sequence SQLite stores is listed on a first page, and below a cursor past it, and
+/// not below its own (Astra, review round 1).
+#[tokio::test]
+async fn the_largest_stored_sequence_is_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = new_env_ref();
+    let ledger = open(dir.path(), env).await;
+    execute(&ledger, put("charge", "v1", &[])).await.unwrap();
+    let first = started(&ledger, "charge").await;
+    let last = started(&ledger, "charge").await;
+    ledger.close().await;
+    let conn = rusqlite::Connection::open(dir.path().join("read.db")).unwrap();
+    let max = "UPDATE runs SET sequence = 9223372036854775807 WHERE id = ?1";
+    conn.execute(max, [last.to_string()]).unwrap();
+    drop(conn);
+    let ledger = open(dir.path(), env).await;
+    let token = env.token();
+    for (cursor, expected) in [
+        (None, vec![last, first]),
+        (Some(format!("{token}.{}", u64::MAX)), vec![last, first]),
+        (Some(format!("{token}.{}", i64::MAX)), vec![first]),
+    ] {
+        let page = ledger
+            .list_runs(crate::RunFilter::default(), None, cursor.as_deref())
+            .await
+            .unwrap();
+        assert_eq!(run_ids(&page), expected, "{cursor:?}");
+    }
+    ledger.close().await;
+}
+
+/// D102 at the writer: a start whose record is appended but not yet folded holds back a repeat of
+/// its key, which the writer decides only after the fold, so the repeat answers the first run and
+/// appends nothing, never a second run. The fold is released only once the repeat waits in the
+/// writer's queue while the first start's record is still unfolded and the writer waits in the
+/// hold, so a repeat that comes late, or a writer that is only late, cannot pass it (Astra,
+/// post-round-2 checks). Each wait has a
+/// deadline, so an ordering that blocks fails rather than hangs.
+#[tokio::test]
+async fn a_repeated_key_waits_for_the_first_starts_fold() {
+    use ironflowx_execution::Outcome as Answer;
+    const BOUND: Duration = Duration::from_secs(10);
+    let dir = tempfile::tempdir().unwrap();
+    let env = new_env_ref();
+    let ledger = open(dir.path(), env).await;
+    execute(&ledger, put("charge", "v1", &[])).await.unwrap();
+    // A read waits for the put's fold, so the hold below is the first start's.
+    ledger.get_function("charge").await.unwrap();
+    ledger.hold_fold();
+    let keyed = start_with("charge", None, Some("k-1"));
+    let first = tokio::time::timeout(BOUND, execute(&ledger, keyed.clone()));
+    let Answer::RunStarted {
+        run,
+        duplicate: false,
+    } = first.await.expect("the first start answers").unwrap()
+    else {
+        panic!("a first run");
+    };
+    // The writer is in the hold, not only late (Astra, check of cd84aad).
+    let deadline = tokio::time::Instant::now() + BOUND;
+    while !ledger.fold_waiting() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the writer waits on the held fold within 10 s"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(ledger.unfolded(), "the first start's fold is held");
+    let first = Answer::RunStarted {
+        run,
+        duplicate: true,
+    };
+    {
+        let again = execute(&ledger, keyed);
+        tokio::pin!(again);
+        // The repeat is sent, and waits in the queue behind the held fold.
+        let deadline = tokio::time::Instant::now() + BOUND;
+        while ledger.queued() == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the repeat reaches the queue within 10 s"
+            );
+            tokio::select! {
+                biased;
+                early = &mut again => panic!("the repeat answered before the fold: {early:?}"),
+                () = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+        }
+        // All at once: the repeat queued, the first start not yet folded, the writer in the hold.
+        let state = (ledger.queued(), ledger.unfolded(), ledger.fold_waiting());
+        assert_eq!(state, (1, true, true));
+        ledger.release_fold();
+        assert!(!ledger.fold_waiting(), "a release leaves no wait recorded");
+        let again = tokio::time::timeout(BOUND, again);
+        assert_eq!(again.await.expect("the repeat answers").unwrap(), first);
+    }
+    let all = ledger
+        .list_runs(crate::RunFilter::default(), None, None)
+        .await
+        .unwrap();
+    assert_eq!(run_ids(&all), [run]);
+    ledger.close().await;
+}
+
+/// A run failed by a step asked for under another name is listed with its error's code and the
+/// step it names, before and after a rebuilt read store (Fable, post-round-2 check).
+#[tokio::test]
+async fn a_failure_at_a_step_is_listed_with_its_step_across_a_rebuild() {
+    use ironflowx_execution::{Command, StepRef};
+    let dir = tempfile::tempdir().unwrap();
+    let env = new_env_ref();
+    let ledger = open(dir.path(), env).await;
+    execute(&ledger, put("charge", "v1", &[])).await.unwrap();
+    let run = started(&ledger, "charge").await;
+    let lease = claimed_lease(&ledger, 60)
+        .await
+        .expect("a due run")
+        .to_string();
+    let begin = |name: &str| Command::BeginStep {
+        lease: lease.clone(),
+        position: 1,
+        name: name.into(),
+        once: false,
+        input: None,
+    };
+    execute(&ledger, begin("pay")).await.unwrap();
+    let complete = Command::CompleteStep {
+        lease: lease.clone(),
+        position: 1,
+        output: Some(b"1".to_vec()),
+    };
+    execute(&ledger, complete).await.unwrap();
+    execute(&ledger, begin("other")).await.unwrap();
+    let failed = run_filter(None, Some(crate::Status::Failed), None);
+    let listed = ledger.list_runs(failed.clone(), None, None).await.unwrap();
+    let expected = crate::ListedError {
+        code: Some("ironflowx.step_order".into()),
+        step: Some(StepRef {
+            position: 1,
+            name: "pay".into(),
+        }),
+    };
+    assert_eq!(run_ids(&listed), [run]);
+    assert_eq!(listed.runs[0].error, Some(expected));
+    ledger.close().await;
+    std::fs::remove_file(dir.path().join("read.db")).unwrap();
+    let ledger = open(dir.path(), env).await;
+    let rebuilt = ledger.list_runs(failed, None, None).await.unwrap();
+    assert_eq!(rebuilt, listed, "rebuilt alike");
+    ledger.close().await;
 }
 
 /// D7: the absolute retry time uses the writer's monotonic event time. Moving its clock back
@@ -4876,4 +5485,94 @@ async fn a_reported_retry_resets_lost_leases() {
         assert_eq!(ledger.get_run(&id).await.unwrap().lost_leases, 1);
         ledger.close().await;
     }
+}
+
+/// A run that has an error lists one whatever its code: a codeless failure outside any step lists
+/// an error of neither code nor step, `{}` on the wire, and a codeless step failure keeps its step;
+/// a run with no error lists none. The same after a rebuilt read store (#225's handoff).
+#[tokio::test]
+async fn a_codeless_failure_is_listed_as_an_error_across_a_rebuild() {
+    use ironflowx_execution::{Command, StepRef};
+    let dir = tempfile::tempdir().unwrap();
+    let env = new_env_ref();
+    let ledger = open(dir.path(), env).await;
+    execute(&ledger, put("charge", "v1", &[])).await.unwrap();
+    // Outside any step: a final body failure without a code.
+    let body = started(&ledger, "charge").await;
+    let lease = claimed_lease(&ledger, 60).await.unwrap().to_string();
+    let fail = Command::FailRun {
+        lease,
+        failed_step: None,
+        code: None,
+        message: Some("it broke".into()),
+        final_failure: Some(true),
+        retry_after_seconds: None,
+    };
+    execute(&ledger, fail).await.unwrap();
+    // At step 1: a final step failure without a code, which the run's failure names.
+    let step = started(&ledger, "charge").await;
+    let lease = claimed_lease(&ledger, 60).await.unwrap().to_string();
+    let begin = Command::BeginStep {
+        lease: lease.clone(),
+        position: 1,
+        name: "pay".into(),
+        once: false,
+        input: None,
+    };
+    execute(&ledger, begin).await.unwrap();
+    let fail_step = Command::FailStep {
+        lease: lease.clone(),
+        position: 1,
+        code: None,
+        message: "declined".into(),
+        final_failure: true,
+        retry_after_seconds: None,
+    };
+    execute(&ledger, fail_step).await.unwrap();
+    let fail = Command::FailRun {
+        lease,
+        failed_step: Some(1),
+        code: None,
+        message: None,
+        final_failure: None,
+        retry_after_seconds: None,
+    };
+    execute(&ledger, fail).await.unwrap();
+    let clean = started(&ledger, "charge").await;
+    let expected = [
+        (clean, None),
+        (
+            step,
+            Some(crate::ListedError {
+                code: None,
+                step: Some(StepRef {
+                    position: 1,
+                    name: "pay".into(),
+                }),
+            }),
+        ),
+        (
+            body,
+            Some(crate::ListedError {
+                code: None,
+                step: None,
+            }),
+        ),
+    ];
+    let all = ledger
+        .list_runs(crate::RunFilter::default(), None, None)
+        .await
+        .unwrap();
+    let shown: Vec<_> = all.runs.iter().map(|r| (r.id, r.error.clone())).collect();
+    assert_eq!(shown, expected);
+    assert_eq!(all.runs[2].body_failures, 1);
+    ledger.close().await;
+    std::fs::remove_file(dir.path().join("read.db")).unwrap();
+    let ledger = open(dir.path(), env).await;
+    let rebuilt = ledger
+        .list_runs(crate::RunFilter::default(), None, None)
+        .await
+        .unwrap();
+    assert_eq!(rebuilt, all, "rebuilt alike");
+    ledger.close().await;
 }

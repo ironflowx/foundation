@@ -4,7 +4,8 @@
 //! [`decide`] checks a [`Command`] against the current state and returns what to append: entries,
 //! and the engine's own events, which the ledger sequences with event rules; [`fold`] applies an
 //! appended entry to the read store; [`trigger`] makes the runs an emit's new events create;
-//! [`get_function`], [`list_functions`] and [`get_run`] read back, and [`claim_pairs`] checks a
+//! [`get_function`], [`list_functions`], [`get_run`] and [`list_runs`] read back, and
+//! [`claim_pairs`] checks a
 //! waiting claim before it reads. Nothing here does I/O, reads a
 //! clock or draws randomness (LED-15): state comes through [`ExecutionView`], goes out through
 //! [`ExecutionTables`], and IDs and jitter come from the caller's [`Draws`].
@@ -24,10 +25,12 @@ use ironflowx_core::limits::{
     MAX_DATA_BYTES, MAX_ERROR_CODE_BYTES, MAX_ERROR_MESSAGE_BYTES, MAX_FUNCTION_NAME_BYTES,
     MAX_STEP_INPUT_BYTES, MAX_STEP_NAME_BYTES,
 };
-use ironflowx_core::{Emitter, EventId, IncarnationToken, Lease, RunId, SequencedTime, Timestamp};
+use ironflowx_core::{
+    Emitter, EventId, IncarnationToken, Lease, RunId, SequencedTime, Timestamp, cursor,
+};
 /// The types this crate's API names from event rules, so a caller needs no `ironflowx-events`.
 pub use ironflowx_events::{EngineEmit, Error, Event, NewEvent, Refusal};
-use ironflowx_events::{EngineEvent, check_name, check_value, engine_event};
+use ironflowx_events::{EngineEvent, check_key, check_name, check_value, engine_event};
 
 pub use codec::{decode, encode};
 
@@ -40,7 +43,7 @@ const MAX_FUNCTIONS: u64 = 1_000;
 const MAX_ATTEMPTS: RangeInclusive<u32> = 1..=100;
 const FIRST_DELAY_SECONDS: RangeInclusive<u32> = 1..=3_600;
 const MAX_DELAY_SECONDS: RangeInclusive<u32> = 1..=86_400;
-/// A page of functions: 20 when no limit is asked, at most 200.
+/// A page of functions or runs: 20 when no limit is asked, at most 200.
 const DEFAULT_PAGE: u32 = 20;
 const MAX_PAGE: u32 = 200;
 /// The most `name@code` pairs a claim names.
@@ -66,7 +69,7 @@ const STEP_ORDER: &str = "ironflowx.step_order";
 const TOO_MANY_STEPS: &str = "ironflowx.too_many_steps";
 /// The engine's error code for a `once` step an earlier execution began and left open (D93).
 const UNKNOWN_OUTCOME: &str = "ironflowx.unknown_outcome";
-/// A started run's input until `StartRun` takes one (#222), and an absent output: JSON `null`.
+/// An absent run input, step output or run output: JSON `null`.
 const NULL: &[u8] = b"null";
 
 /// A function's definition, as put. The policy fields are `None` when not put: a default is
@@ -222,9 +225,12 @@ impl Step {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     PutFunction(Definition),
-    /// The run's input is `null` until `StartRun` takes one (#222).
+    /// A run of `function`, with `input`, JSON text (`null` when `None`). A start with an
+    /// idempotency key that started a run of the same function answers that run.
     StartRun {
         function: String,
+        input: Option<Vec<u8>>,
+        idempotency_key: Option<String>,
     },
     /// Takes at most one due run of the pairs it names. It never waits (#226 adds the wait).
     Claim {
@@ -343,6 +349,12 @@ pub enum Entry {
     },
     RunCompleted(RunCompleted),
     RunFailed(RunFailed),
+    /// A start's idempotency key names `run`, which the same record created, for as long as the
+    /// run lasts. Start keys are a space of their own, beside events' keys (D102).
+    StartKey {
+        key: String,
+        run: RunId,
+    },
 }
 
 /// A run's completion. Only [`decide`] makes one, in the [`Decision`] that holds its end event
@@ -523,6 +535,19 @@ pub trait ExecutionView {
         limit: u32,
     ) -> Result<Vec<Function>, Self::Error>;
     fn run(&self, id: RunId) -> Result<Option<Run>, Self::Error>;
+    /// The run a start's idempotency key names, and its function: a store that holds the key but
+    /// lacks its run has failed.
+    fn started(&self, key: &str) -> Result<Option<(RunId, String)>, Self::Error>;
+    /// Up to `limit` runs, newest first, each with a sequence below `before`, or from the newest
+    /// when `None`, that match each filter that is `Some`.
+    fn runs_before(
+        &self,
+        function: Option<&str>,
+        status: Option<Status>,
+        event: Option<EventId>,
+        before: Option<u64>,
+        limit: u32,
+    ) -> Result<Vec<RunSummary>, Self::Error>;
     /// A step the run counts among those begun: a store that lacks it has failed.
     fn step(&self, run: RunId, position: u32) -> Result<Step, Self::Error>;
     /// The `(name, code)` of each function with `event` among its triggers, in name order.
@@ -593,6 +618,8 @@ pub trait ExecutionTables {
     -> Result<(), Self::Error>;
     /// The run is failed with `error`, ended `at`.
     fn fail_run(&mut self, run: RunId, error: &RunError, at: Timestamp) -> Result<(), Self::Error>;
+    /// The start key `key` names `run`. A key already taken is a store that has failed.
+    fn start_key(&mut self, key: &str, run: RunId) -> Result<(), Self::Error>;
 }
 
 fn refused<E>(r: Refusal) -> Error<E> {
@@ -625,29 +652,17 @@ pub fn decide<V: ExecutionView>(
     let now = now.timestamp();
     match cmd {
         Command::PutFunction(definition) => put_function(view, definition, now, by),
-        Command::StartRun { function } => {
-            let function = view
-                .function(function)
-                .map_err(Error::Store)?
-                .ok_or_else(|| refused(Refusal::not_found("function not found")))?;
-            let sequence = view.last_run_sequence().map_err(Error::Store)?;
-            let sequence = sequence
-                .checked_add(1)
-                .ok_or_else(|| invalid("run sequences are used up"))?;
-            let run = draws.run_ids.next().expect("draws yield a run ID per run");
-            let entry = Entry::RunCreated {
-                run,
-                sequence,
-                function: function.definition.name,
-                code: function.definition.code,
-                origin: Origin::Input(NULL.to_vec()),
-            };
-            let outcome = Outcome::RunStarted {
-                run,
-                duplicate: false,
-            };
-            answer(outcome, vec![entry])
-        }
+        Command::StartRun {
+            function,
+            input,
+            idempotency_key,
+        } => start_run(
+            view,
+            function,
+            input.as_deref(),
+            idempotency_key.as_deref(),
+            draws,
+        ),
         Command::Claim {
             functions,
             lease_seconds,
@@ -771,6 +786,66 @@ pub fn decide<V: ExecutionView>(
             }
         }
     }
+}
+
+/// `StartRun`: every rule, then the function exists, then the key (architecture.md, "Creating
+/// runs"). A key that started a run of this function answers that run, whatever the input; one
+/// that started a run of another function is `Conflict` (D102).
+fn start_run<V: ExecutionView>(
+    view: &V,
+    function: &str,
+    input: Option<&[u8]>,
+    key: Option<&str>,
+    draws: Draws<'_>,
+) -> Result<Decision, Error<V::Error>> {
+    let input = input.unwrap_or(NULL);
+    check_value("run input", input, MAX_DATA_BYTES).map_err(refused)?;
+    if let Some(key) = key {
+        check_key("a start's idempotency key", key).map_err(refused)?;
+    }
+    let function = view
+        .function(function)
+        .map_err(Error::Store)?
+        .ok_or_else(|| refused(Refusal::not_found("function not found")))?;
+    let started = match key {
+        Some(key) => view.started(key).map_err(Error::Store)?,
+        None => None,
+    };
+    if let Some((first, of)) = started {
+        if of != function.definition.name {
+            let r = Refusal::conflict("the idempotency key started a run of another function")
+                .with_hint("a start key names one function: start this one with another key");
+            return Err(refused(r));
+        }
+        let outcome = Outcome::RunStarted {
+            run: first,
+            duplicate: true,
+        };
+        return answer(outcome, Vec::new());
+    }
+    let sequence = view.last_run_sequence().map_err(Error::Store)?;
+    let sequence = sequence
+        .checked_add(1)
+        .ok_or_else(|| invalid("run sequences are used up"))?;
+    let run = draws.run_ids.next().expect("draws yield a run ID per run");
+    let mut entries = vec![Entry::RunCreated {
+        run,
+        sequence,
+        function: function.definition.name,
+        code: function.definition.code,
+        origin: Origin::Input(input.to_vec()),
+    }];
+    if let Some(key) = key {
+        entries.push(Entry::StartKey {
+            key: key.to_owned(),
+            run,
+        });
+    }
+    let outcome = Outcome::RunStarted {
+        run,
+        duplicate: false,
+    };
+    answer(outcome, entries)
 }
 
 /// A claim after its request's checks: the first run it may take, in the view's order. Taking a
@@ -1744,6 +1819,7 @@ pub fn fold<T: ExecutionTables>(
             tables.complete_run(completed.run, &completed.output, time)
         }
         Entry::RunFailed(failed) => tables.fail_run(failed.run, &failed.error, time),
+        Entry::StartKey { key, run } => tables.start_key(key, *run),
     }
 }
 
@@ -1779,7 +1855,11 @@ pub fn list_functions<V: ExecutionView>(
     cursor: Option<&str>,
 ) -> Result<FunctionPage, Error<V::Error>> {
     let after = cursor
-        .map(|cursor| decode_cursor(cursor, token).ok_or_else(|| invalid("invalid cursor")))
+        .map(|c| {
+            // Only the form this module writes: a name a put takes.
+            let name = cursor::read(c, token).filter(|name| is_label(name));
+            name.ok_or_else(|| invalid("invalid cursor"))
+        })
         .transpose()?;
     let limit = limit.map_or(DEFAULT_PAGE, |l| l.get().min(MAX_PAGE));
     // One more than the page holds tells whether a page follows, so a full last page carries no
@@ -1790,17 +1870,8 @@ pub fn list_functions<V: ExecutionView>(
     let more = functions.len() > limit as usize;
     functions.truncate(limit as usize);
     let last = functions.last().filter(|_| more);
-    let next = last.map(|f| format!("{token}.{}", f.definition.name));
+    let next = last.map(|f| cursor::write(token, &f.definition.name));
     Ok(FunctionPage { functions, next })
-}
-
-/// A cursor is `<incarnation token>.<last function name returned>`: an encoding, not a
-/// signature. The token holds no `.`; a name may.
-fn decode_cursor(cursor: &str, token: IncarnationToken) -> Option<&str> {
-    let (t, name) = cursor.split_once('.')?;
-    // Only the form this module writes: this incarnation's token as it prints, and a name a put
-    // takes.
-    (is_label(name) && t == token.to_string()).then_some(name)
 }
 
 /// Reads one run by ID. An unknown ID, or one that does not parse, is `NotFound`.
@@ -1812,6 +1883,107 @@ pub fn get_run<V: ExecutionView>(view: &V, id: &str) -> Result<Run, Error<V::Err
     let not_found = || refused(Refusal::not_found("run not found"));
     let id = id.parse().map_err(|_| not_found())?;
     view.run(id).map_err(Error::Store)?.ok_or_else(not_found)
+}
+
+/// A run as a list shows it: without its input or output, and its error without its message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunSummary {
+    pub id: RunId,
+    /// Creation order: a number per environment from 1.
+    pub sequence: u64,
+    pub function: String,
+    pub code: String,
+    pub status: Status,
+    /// The event that created it; `None` for a started run.
+    pub event: Option<EventId>,
+    pub created_at: Timestamp,
+    pub created_by: Emitter,
+    /// While queued.
+    pub due_at: Option<Timestamp>,
+    /// The current execution's number; 0 before the first claim.
+    pub execution: u32,
+    /// While running.
+    pub lease_until: Option<Timestamp>,
+    pub lost_leases: u32,
+    pub steps: u32,
+    /// The open step's name, if one is open.
+    pub step: Option<String>,
+    /// The last error, once one is recorded: its code, if it has one, and the step it names.
+    pub error: Option<ListedError>,
+    pub ended_at: Option<Timestamp>,
+    /// Failures reported outside steps.
+    pub body_failures: u32,
+}
+
+/// A run's error as a list shows it: its code and the step it names, without its message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedError {
+    /// Absent when the failure was reported without one.
+    pub code: Option<String>,
+    pub step: Option<StepRef>,
+}
+
+/// Which runs a list holds: those that match each filter that is set. The function and the event
+/// ID are text as sent: one that names nothing, or does not parse, matches no run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunFilter {
+    pub function: Option<String>,
+    pub status: Option<Status>,
+    pub event_id: Option<String>,
+}
+
+/// One page of runs, newest first. `next` continues after the last one; `None` on the last page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunPage {
+    pub runs: Vec<RunSummary>,
+    pub next: Option<String>,
+}
+
+/// Lists the runs `filter` keeps, newest first by run sequence. `limit` is 20 when `None` and at
+/// most 200. A cursor that does not decode, or names an incarnation other than `token`, is
+/// `Invalid`, as an events cursor is; a cursor is checked before the filters. An event ID that does
+/// not parse matches no run: the page is empty.
+///
+/// # Errors
+///
+/// `Invalid` for a bad cursor, or the view's error.
+pub fn list_runs<V: ExecutionView>(
+    view: &V,
+    token: IncarnationToken,
+    filter: &RunFilter,
+    limit: Option<NonZeroU32>,
+    cursor: Option<&str>,
+) -> Result<RunPage, Error<V::Error>> {
+    let before = cursor
+        .map(|c| cursor::read_sequence(c, token).ok_or_else(|| invalid("invalid cursor")))
+        .transpose()?;
+    let limit = limit.map_or(DEFAULT_PAGE, |l| l.get().min(MAX_PAGE));
+    let event = match filter.event_id.as_deref().map(str::parse) {
+        None => None,
+        Some(Ok(id)) => Some(id),
+        Some(Err(_)) => {
+            return Ok(RunPage {
+                runs: Vec::new(),
+                next: None,
+            });
+        }
+    };
+    // One more than the page holds tells whether a page follows, so a full last page carries no
+    // cursor.
+    let mut runs = view
+        .runs_before(
+            filter.function.as_deref(),
+            filter.status,
+            event,
+            before,
+            limit + 1,
+        )
+        .map_err(Error::Store)?;
+    let more = runs.len() > limit as usize;
+    runs.truncate(limit as usize);
+    let last = runs.last().filter(|_| more);
+    let next = last.map(|r| cursor::write(token, r.sequence));
+    Ok(RunPage { runs, next })
 }
 
 /// A claim's `(name, code)` pairs, in order, for a claim that waits to read with (D113): the

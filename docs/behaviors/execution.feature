@@ -405,13 +405,13 @@ Feature: Running a function step by step
 
   # ---- Reading runs ----
 
-  @EXE-050 @release-0.4 @pending
+  @EXE-050 @release-0.4
   Scenario: Runs list newest first, filtered by function, status and event
     Given runs of "charge" and "refund", some completed, some queued, two created by one event
     When the builder lists runs by function, by status, by event, and by all three
     Then each page holds exactly the runs that match, newest first, without inputs or outputs
 
-  @EXE-051 @release-0.4 @pending
+  @EXE-051 @release-0.4
   Scenario: An unknown run is not found
     When the builder gets a run that does not exist
     Then it is refused as not found

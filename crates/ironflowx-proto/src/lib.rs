@@ -139,6 +139,13 @@ pub trait Operations: Send + Sync {
         req: GetRunRequest,
     ) -> impl Future<Output = Result<Run, OpError>> + Send;
 
+    /// Lists a page of runs, newest first, without inputs or outputs.
+    fn list_runs(
+        &self,
+        cx: &Call,
+        req: ListRunsRequest,
+    ) -> impl Future<Output = Result<RunPage, OpError>> + Send;
+
     /// Claims one due run of the functions named, under a lease; `None` when none is due.
     fn claim_run(
         &self,
@@ -214,6 +221,7 @@ pub enum Operation {
     ListFunctions,
     StartRun,
     GetRun,
+    ListRuns,
     ClaimRun,
     BeginStep,
     CompleteStep,
@@ -241,6 +249,7 @@ impl Operation {
         Self::ListFunctions,
         Self::StartRun,
         Self::GetRun,
+        Self::ListRuns,
         Self::ClaimRun,
         Self::BeginStep,
         Self::CompleteStep,
@@ -268,6 +277,7 @@ impl Operation {
             Self::ListFunctions => "ironflowx.v1.FunctionService/ListFunctions",
             Self::StartRun => "ironflowx.v1.RunService/StartRun",
             Self::GetRun => "ironflowx.v1.RunService/GetRun",
+            Self::ListRuns => "ironflowx.v1.RunService/ListRuns",
             Self::ClaimRun => "ironflowx.v1.ExecutionService/ClaimRun",
             Self::BeginStep => "ironflowx.v1.ExecutionService/BeginStep",
             Self::CompleteStep => "ironflowx.v1.ExecutionService/CompleteStep",
@@ -304,7 +314,8 @@ impl Operation {
             | Self::ListKeys
             | Self::GetFunction
             | Self::ListFunctions
-            | Self::GetRun => false,
+            | Self::GetRun
+            | Self::ListRuns => false,
         }
     }
 }
@@ -321,7 +332,8 @@ pub const fn required_scope(op: Operation) -> Option<Scope> {
         | Operation::ListEnvironments
         | Operation::GetFunction
         | Operation::ListFunctions
-        | Operation::GetRun => Some(Scope::Read),
+        | Operation::GetRun
+        | Operation::ListRuns => Some(Scope::Read),
         Operation::Whoami => None,
         Operation::CreateKey | Operation::ListKeys | Operation::RevokeKey => Some(Scope::Admin),
         Operation::ClaimRun
@@ -661,17 +673,22 @@ pub struct Function {
 }
 
 /// A run to start.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StartRunRequest {
     /// The function's name; one that does not exist is answered `NotFound`.
     pub function: String,
+    /// The run's input, JSON text under event data's rules; `None`: `null`.
+    pub input: Option<Vec<u8>>,
+    /// 1 to 256 bytes, no NUL. A start again with it answers the run it started, of the same
+    /// function; of another function it is `Conflict`. Start keys do not meet events' keys.
+    pub idempotency_key: Option<String>,
 }
 
 /// The answer to a start.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartRunResponse {
     pub run_id: RunId,
-    /// Always false until starts take an idempotency key.
+    /// True when the start's idempotency key had started this run already: nothing was appended.
     pub duplicate: bool,
 }
 
@@ -680,6 +697,61 @@ pub struct StartRunResponse {
 pub struct GetRunRequest {
     /// The ID as text; one that does not parse is answered `NotFound`.
     pub run_id: String,
+}
+
+/// Which page of runs to list, and which runs: those that match each filter that is set.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListRunsRequest {
+    /// Only runs of this function.
+    pub function: Option<String>,
+    pub status: Option<RunStatus>,
+    /// Only runs this event created, as text; one that does not exist or does not parse lists
+    /// none.
+    pub event_id: Option<String>,
+    /// `None` takes execution rules' default; zero cannot be expressed.
+    pub limit: Option<NonZeroU32>,
+    /// The `next` of the previous page; `None` starts at the newest run.
+    pub cursor: Option<String>,
+}
+
+/// A page of runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunPage {
+    /// Newest first.
+    pub runs: Vec<RunSummary>,
+    /// The cursor for the next page; `None` on the last page.
+    pub next: Option<String>,
+}
+
+/// A run as a list shows it: without its input or output, and its error without its message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunSummary {
+    pub run_id: RunId,
+    pub function: String,
+    /// The function's code label when the run was created.
+    pub code: String,
+    pub status: RunStatus,
+    /// The event that created the run; `None` for a started run.
+    pub event_id: Option<EventId>,
+    pub created_at: Timestamp,
+    pub created_by: Emitter,
+    /// While queued.
+    pub due_at: Option<Timestamp>,
+    /// The current execution's number; 0 before the first claim.
+    pub execution: u32,
+    /// While running.
+    pub lease_until: Option<Timestamp>,
+    /// How many steps have been begun.
+    pub steps: u32,
+    /// The open step's name, if one is open.
+    pub step: Option<String>,
+    /// Leases lost in a row without progress; the tenth fails the run.
+    pub lost_leases: u32,
+    /// The last error, once one is recorded: its code, if it has one, and the step it names.
+    pub error: Option<ListedError>,
+    pub ended_at: Option<Timestamp>,
+    /// Failures reported outside steps.
+    pub body_failures: u32,
 }
 
 /// A run's status. It changes only when a record commits.
@@ -732,6 +804,14 @@ pub struct RunError {
     pub code: Option<String>,
     pub message: String,
     /// The step it is about: of a step's failure, or of a step-order mismatch.
+    pub step: Option<StepRef>,
+}
+
+/// A run's error as a list shows it: its code and the step it names, without its message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedError {
+    /// Absent when the failure was reported without one.
+    pub code: Option<String>,
     pub step: Option<StepRef>,
 }
 

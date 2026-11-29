@@ -25,10 +25,10 @@ use ironflowx_proto::wire::{
     GetEventRequest, GetFunctionRequest, GetRunRequest, HeartbeatRequest, HeartbeatResponse,
     IdentityService, IdentityServiceServer, KeyService, KeyServiceServer, ListEnvironmentsRequest,
     ListEnvironmentsResponse, ListEventsRequest, ListEventsResponse, ListFunctionsRequest,
-    ListFunctionsResponse, ListKeysRequest, ListKeysResponse, PutFunctionRequest,
-    PutFunctionResponse, ReleaseRunRequest, ReleaseRunResponse, RevokeKeyRequest,
-    RevokeKeyResponse, Run, RunService, RunServiceServer, StartRunRequest, StartRunResponse,
-    WhoamiRequest, WhoamiResponse,
+    ListFunctionsResponse, ListKeysRequest, ListKeysResponse, ListRunsRequest, ListRunsResponse,
+    PutFunctionRequest, PutFunctionResponse, ReleaseRunRequest, ReleaseRunResponse,
+    RevokeKeyRequest, RevokeKeyResponse, Run, RunService, RunServiceServer, StartRunRequest,
+    StartRunResponse, WhoamiRequest, WhoamiResponse,
 };
 use ironflowx_proto::{Call, OpError, Operation, Operations};
 
@@ -323,6 +323,7 @@ handlers!(FunctionService {
 handlers!(RunService {
     start_run(StartRunRequest) -> StartRunResponse;
     get_run(GetRunRequest) -> Run;
+    list_runs(ListRunsRequest) -> ListRunsResponse;
 });
 
 handlers!(ExecutionService {

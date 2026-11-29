@@ -33,9 +33,10 @@ use crate::{
     EmitBatchResponse, EmitRequest, EmitResponse, Environment, Event, EventPage, FailRunRequest,
     FailRunResponse, FailStepRequest, FailStepResponse, Function, FunctionPage, GetEventRequest,
     GetFunctionRequest, GetRunRequest, HeartbeatRequest, HeartbeatResponse, KeyPage,
-    ListEnvironmentsRequest, ListEventsRequest, ListFunctionsRequest, ListKeysRequest, OpError,
-    Operation, Operations, PutFunctionRequest, PutFunctionResponse, ReleaseRunRequest,
-    RevokeKeyRequest, Run, RunEnd, StartRunRequest, StartRunResponse, Whoami, WhoamiRequest,
+    ListEnvironmentsRequest, ListEventsRequest, ListFunctionsRequest, ListKeysRequest,
+    ListRunsRequest, OpError, Operation, Operations, PutFunctionRequest, PutFunctionResponse,
+    ReleaseRunRequest, RevokeKeyRequest, Run, RunEnd, RunPage, StartRunRequest, StartRunResponse,
+    Whoami, WhoamiRequest,
 };
 
 /// [`Operations`] over the network. It holds no key: each call sends its [`Call`]'s as the Bearer
@@ -394,7 +395,10 @@ const RETRY_CREATE: &str = "the key may be stored: list the keys before the retr
 const RETRY_REVOKE: &str =
     "retry: revoking a revoked key succeeds, and one that revoked itself is refused";
 const RETRY_PUT: &str = "retry only if this definition should still replace the current one: another put may have landed since";
-const RETRY_START: &str = "check first what landed: a retry starts a second run";
+const RETRY_START_KEYED: &str =
+    "retry with the same idempotency key: it answers the run that landed, if one did";
+const RETRY_START: &str =
+    "check first what landed: a retry without an idempotency key starts a second run";
 const RETRY_CLAIM: &str = "claim again: the run of a lost claim waits for its lease's deadline";
 const RETRY_LEASE: &str = "send the same call again, with the same lease: it repeats no work";
 
@@ -697,16 +701,21 @@ impl Operations for Client {
     ///
     /// # Errors
     ///
-    /// As [`Client`].
+    /// As [`Client`]; `Invalid`, with nothing sent, for an input that is not UTF-8, which the wire
+    /// does not carry.
     async fn start_run(
         &self,
         cx: &Call,
         req: StartRunRequest,
     ) -> Result<StartRunResponse, OpError> {
+        let hint = match req.idempotency_key {
+            Some(_) => RETRY_START_KEYED,
+            None => RETRY_START,
+        };
         let req = fits(req.try_into()?)?;
         let answer = self.runs.start_run_with_options(req, self.options(cx));
         let answer = answer.await.map(UnaryResponse::into_owned);
-        answered(Operation::StartRun, Some(RETRY_START), answer)
+        answered(Operation::StartRun, Some(hint), answer)
     }
 
     /// Reads one run by ID.
@@ -719,6 +728,18 @@ impl Operations for Client {
         let answer = self.runs.get_run_with_options(req, self.options(cx));
         let answer = answer.await.map(UnaryResponse::into_owned);
         answered(Operation::GetRun, None, answer)
+    }
+
+    /// Lists a page of runs, newest first, without inputs or outputs.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client`].
+    async fn list_runs(&self, cx: &Call, req: ListRunsRequest) -> Result<RunPage, OpError> {
+        let req = fits(req.try_into()?)?;
+        let answer = self.runs.list_runs_with_options(req, self.options(cx));
+        let answer = answer.await.map(UnaryResponse::into_owned);
+        answered(Operation::ListRuns, None, answer)
     }
 
     /// Claims one due run of the functions named, under a lease; `None` when none is due.

@@ -21,7 +21,7 @@ use ironflowx_core::{ErrorKind, Scope, Timestamp};
 use ironflowx_doors::{Slot, WaitingOn};
 use ironflowx_proto::wire::{
     self, EnvironmentServiceClient, EventServiceClient, FunctionServiceClient,
-    IdentityServiceClient, KeyServiceClient, WhoamiRequest, WhoamiResponse,
+    IdentityServiceClient, KeyServiceClient, RunServiceClient, WhoamiRequest, WhoamiResponse,
 };
 use ironflowx_proto::{
     CreatedKey, EmitBatchResponse, EmitRequest, EmitResponse, Environment, Event, EventPage,
@@ -76,6 +76,11 @@ fn functions_of(protocol: &str, addr: SocketAddr) -> FunctionServiceClient<HttpC
     FunctionServiceClient::new(http, config)
 }
 
+fn runs_of(protocol: &str, addr: SocketAddr) -> RunServiceClient<HttpClient> {
+    let (http, config) = transport(protocol, addr);
+    RunServiceClient::new(http, config)
+}
+
 /// Sends one HTTP/1.0 request, whose answer is not chunked, and reads the answer to its end: its
 /// head and its body.
 async fn send(
@@ -120,8 +125,10 @@ async fn an_operation_is_served_at_its_rpc() {
         r#"PutFunctionRequest { name: "", code: "", triggers: [], max_attempts: None, first_delay_seconds: None, max_delay_seconds: None }"#.to_owned(),
         r#"GetFunctionRequest { name: "" }"#.to_owned(),
         "ListFunctionsRequest { limit: None, cursor: None }".to_owned(),
-        r#"StartRunRequest { function: "" }"#.to_owned(),
+        r#"StartRunRequest { function: "", input: None, idempotency_key: None }"#.to_owned(),
         r#"GetRunRequest { run_id: "" }"#.to_owned(),
+        "ListRunsRequest { function: None, status: None, event_id: None, limit: None, cursor: None }"
+            .to_owned(),
         "ClaimRunRequest { functions: [], lease_seconds: None, wait_seconds: None }".to_owned(),
         r#"BeginStepRequest { lease: "", position: 0, name: "", once: false, input: None }"#
             .to_owned(),
@@ -460,8 +467,33 @@ async fn a_request_the_wire_cannot_carry_is_invalid_before_its_key_is_read() {
                 .await
                 .err()
                 .unwrap();
+            assert_eq!(wire::op_error(&e), Some(refused.clone()), "{protocol}");
+            assert_eq!(e.code, ErrorCode::InvalidArgument, "{protocol}");
+            let request = wire::ListRunsRequest {
+                limit: Some(0),
+                ..Default::default()
+            };
+            let e = runs_of(protocol, addr)
+                .list_runs_with_options(request, bearer())
+                .await
+                .err()
+                .unwrap();
             assert_eq!(wire::op_error(&e), Some(refused), "{protocol}");
             assert_eq!(e.code, ErrorCode::InvalidArgument, "{protocol}");
+            // A status is one of the four, as it prints.
+            for status in ["", "Queued", "done", " queued"] {
+                let request = wire::ListRunsRequest {
+                    status: Some(status.into()),
+                    ..Default::default()
+                };
+                let e = runs_of(protocol, addr)
+                    .list_runs_with_options(request, bearer())
+                    .await
+                    .err()
+                    .unwrap();
+                let refused = invalid("a status is queued, running, completed or failed");
+                assert_eq!(wire::op_error(&e), Some(refused), "{protocol} {status:?}");
+            }
         }
         // A JSON text that is no time does not decode.
         for time in [
@@ -600,6 +632,7 @@ async fn the_json_names_are_the_protos() {
         ),
         ("EventService/EmitBatch", "{}".to_owned()),
         ("EventService/GetEvent", EVENT.to_owned()),
+        ("RunService/ListRuns", RUNS.to_owned()),
         (
             "EventService/ListEvents",
             format!(
@@ -621,6 +654,27 @@ const EVENT: &str = concat!(
     r#""version":"9223372036854775807","idempotency_key":"clé\u0001","#,
     r#""time":"2023-11-14T22:13:20.120Z","#,
     r#""emitted_by":"key:0190b5f0-0000-7000-8000-000000000001"}"#,
+);
+
+/// A started run at every field's edge, a run an event created whose error is a codeless body
+/// failure, `{}`, and one with no error, which has no `error`.
+const RUNS: &str = concat!(
+    r#"{"runs":[{"run_id":"0190b5f0-0000-7000-8000-000000000006","function":"charge","#,
+    r#""code":"v1","status":"failed","created_at":"2023-11-14T22:13:20.003Z","#,
+    r#""created_by":"key:0190b5f0-0000-7000-8000-000000000001","#,
+    r#""due_at":"2023-11-14T22:13:20.004Z","execution":4294967295,"#,
+    r#""lease_until":"2023-11-14T22:13:20.005Z","steps":1000,"step":"réserve\u0001","#,
+    r#""lost_leases":4294967295,"error":{"code":"ironflowx.step_order","#,
+    r#""step":{"position":4294967295,"name":"réserve\u0001"}},"#,
+    r#""ended_at":"2023-11-14T22:13:20.006Z","body_failures":4294967295},"#,
+    r#"{"run_id":"0190b5f0-0000-7000-8000-000000000006","function":"charge","code":"v1","#,
+    r#""status":"queued","event_id":"0190b5f0-0000-7000-8000-000000000005","#,
+    r#""created_at":"2023-11-14T22:13:20.003Z","created_by":"embedder:app","#,
+    r#""error":{},"body_failures":1},"#,
+    r#"{"run_id":"0190b5f0-0000-7000-8000-000000000006","function":"charge","code":"v1","#,
+    r#""status":"queued","event_id":"0190b5f0-0000-7000-8000-000000000005","#,
+    r#""created_at":"2023-11-14T22:13:20.003Z","created_by":"embedder:app"}],"#,
+    r#""next":"0123456789abcdef0123456789abcdef.7"}"#,
 );
 
 const INFO: &str = r#"{"key_id":"0190b5f0-0000-7000-8000-000000000002","label":"agent é","scopes":["read","write"],"origin":"created","created_by":"0190b5f0-0000-7000-8000-000000000001","created_at":"2023-11-14T22:13:20.001Z","expires_at":"2027-01-15T08:00:00.120Z","status":"active"}"#;

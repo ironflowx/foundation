@@ -94,6 +94,7 @@ pub ironflowx_proto::Operation::ListEnvironments
 pub ironflowx_proto::Operation::ListEvents
 pub ironflowx_proto::Operation::ListFunctions
 pub ironflowx_proto::Operation::ListKeys
+pub ironflowx_proto::Operation::ListRuns
 pub ironflowx_proto::Operation::PutFunction
 pub ironflowx_proto::Operation::ReleaseRun
 pub ironflowx_proto::Operation::RevokeKey
@@ -214,6 +215,7 @@ pub async fn ironflowx_proto::Client::list_environments(&self, &ironflowx_proto:
 pub async fn ironflowx_proto::Client::list_events(&self, &ironflowx_proto::Call, ironflowx_proto::ListEventsRequest) -> core::result::Result<ironflowx_proto::EventPage, ironflowx_proto::OpError>
 pub async fn ironflowx_proto::Client::list_functions(&self, &ironflowx_proto::Call, ironflowx_proto::ListFunctionsRequest) -> core::result::Result<ironflowx_proto::FunctionPage, ironflowx_proto::OpError>
 pub async fn ironflowx_proto::Client::list_keys(&self, &ironflowx_proto::Call, ironflowx_proto::ListKeysRequest) -> core::result::Result<ironflowx_proto::KeyPage, ironflowx_proto::OpError>
+pub async fn ironflowx_proto::Client::list_runs(&self, &ironflowx_proto::Call, ironflowx_proto::ListRunsRequest) -> core::result::Result<ironflowx_proto::RunPage, ironflowx_proto::OpError>
 pub async fn ironflowx_proto::Client::put_function(&self, &ironflowx_proto::Call, ironflowx_proto::PutFunctionRequest) -> core::result::Result<ironflowx_proto::PutFunctionResponse, ironflowx_proto::OpError>
 pub async fn ironflowx_proto::Client::release_run(&self, &ironflowx_proto::Call, ironflowx_proto::ReleaseRunRequest) -> core::result::Result<ironflowx_core::time::Timestamp, ironflowx_proto::OpError>
 pub async fn ironflowx_proto::Client::revoke_key(&self, &ironflowx_proto::Call, ironflowx_proto::RevokeKeyRequest) -> core::result::Result<(), ironflowx_proto::OpError>
@@ -579,6 +581,35 @@ pub fn ironflowx_proto::ListKeysRequest::default() -> Self
 impl core::fmt::Debug for ironflowx_proto::ListKeysRequest
 pub fn ironflowx_proto::ListKeysRequest::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for ironflowx_proto::ListKeysRequest
+pub struct ironflowx_proto::ListRunsRequest
+pub ironflowx_proto::ListRunsRequest::cursor: core::option::Option<alloc::string::String>
+pub ironflowx_proto::ListRunsRequest::event_id: core::option::Option<alloc::string::String>
+pub ironflowx_proto::ListRunsRequest::function: core::option::Option<alloc::string::String>
+pub ironflowx_proto::ListRunsRequest::limit: core::option::Option<core::num::nonzero::NonZeroU32>
+pub ironflowx_proto::ListRunsRequest::status: core::option::Option<ironflowx_proto::RunStatus>
+impl core::clone::Clone for ironflowx_proto::ListRunsRequest
+pub fn ironflowx_proto::ListRunsRequest::clone(&self) -> Self
+impl core::cmp::Eq for ironflowx_proto::ListRunsRequest
+pub fn ironflowx_proto::ListRunsRequest::assert_fields_are_eq(&self)
+impl core::cmp::PartialEq for ironflowx_proto::ListRunsRequest
+pub fn ironflowx_proto::ListRunsRequest::eq(&self, &Self) -> bool
+impl core::default::Default for ironflowx_proto::ListRunsRequest
+pub fn ironflowx_proto::ListRunsRequest::default() -> Self
+impl core::fmt::Debug for ironflowx_proto::ListRunsRequest
+pub fn ironflowx_proto::ListRunsRequest::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for ironflowx_proto::ListRunsRequest
+pub struct ironflowx_proto::ListedError
+pub ironflowx_proto::ListedError::code: core::option::Option<alloc::string::String>
+pub ironflowx_proto::ListedError::step: core::option::Option<ironflowx_proto::StepRef>
+impl core::clone::Clone for ironflowx_proto::ListedError
+pub fn ironflowx_proto::ListedError::clone(&self) -> Self
+impl core::cmp::Eq for ironflowx_proto::ListedError
+pub fn ironflowx_proto::ListedError::assert_fields_are_eq(&self)
+impl core::cmp::PartialEq for ironflowx_proto::ListedError
+pub fn ironflowx_proto::ListedError::eq(&self, &Self) -> bool
+impl core::fmt::Debug for ironflowx_proto::ListedError
+pub fn ironflowx_proto::ListedError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for ironflowx_proto::ListedError
 pub struct ironflowx_proto::OpError
 pub ironflowx_proto::OpError::hint: core::option::Option<alloc::string::String>
 pub ironflowx_proto::OpError::kind: ironflowx_core::error::ErrorKind
@@ -703,14 +734,56 @@ pub fn ironflowx_proto::RunError::eq(&self, &Self) -> bool
 impl core::fmt::Debug for ironflowx_proto::RunError
 pub fn ironflowx_proto::RunError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for ironflowx_proto::RunError
+pub struct ironflowx_proto::RunPage
+pub ironflowx_proto::RunPage::next: core::option::Option<alloc::string::String>
+pub ironflowx_proto::RunPage::runs: alloc::vec::Vec<ironflowx_proto::RunSummary>
+impl core::clone::Clone for ironflowx_proto::RunPage
+pub fn ironflowx_proto::RunPage::clone(&self) -> Self
+impl core::cmp::Eq for ironflowx_proto::RunPage
+pub fn ironflowx_proto::RunPage::assert_fields_are_eq(&self)
+impl core::cmp::PartialEq for ironflowx_proto::RunPage
+pub fn ironflowx_proto::RunPage::eq(&self, &Self) -> bool
+impl core::fmt::Debug for ironflowx_proto::RunPage
+pub fn ironflowx_proto::RunPage::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for ironflowx_proto::RunPage
+pub struct ironflowx_proto::RunSummary
+pub ironflowx_proto::RunSummary::body_failures: u32
+pub ironflowx_proto::RunSummary::code: alloc::string::String
+pub ironflowx_proto::RunSummary::created_at: ironflowx_core::time::Timestamp
+pub ironflowx_proto::RunSummary::created_by: ironflowx_core::who::Emitter
+pub ironflowx_proto::RunSummary::due_at: core::option::Option<ironflowx_core::time::Timestamp>
+pub ironflowx_proto::RunSummary::ended_at: core::option::Option<ironflowx_core::time::Timestamp>
+pub ironflowx_proto::RunSummary::error: core::option::Option<ironflowx_proto::ListedError>
+pub ironflowx_proto::RunSummary::event_id: core::option::Option<ironflowx_core::id::EventId>
+pub ironflowx_proto::RunSummary::execution: u32
+pub ironflowx_proto::RunSummary::function: alloc::string::String
+pub ironflowx_proto::RunSummary::lease_until: core::option::Option<ironflowx_core::time::Timestamp>
+pub ironflowx_proto::RunSummary::lost_leases: u32
+pub ironflowx_proto::RunSummary::run_id: ironflowx_core::id::RunId
+pub ironflowx_proto::RunSummary::status: ironflowx_proto::RunStatus
+pub ironflowx_proto::RunSummary::step: core::option::Option<alloc::string::String>
+pub ironflowx_proto::RunSummary::steps: u32
+impl core::clone::Clone for ironflowx_proto::RunSummary
+pub fn ironflowx_proto::RunSummary::clone(&self) -> Self
+impl core::cmp::Eq for ironflowx_proto::RunSummary
+pub fn ironflowx_proto::RunSummary::assert_fields_are_eq(&self)
+impl core::cmp::PartialEq for ironflowx_proto::RunSummary
+pub fn ironflowx_proto::RunSummary::eq(&self, &Self) -> bool
+impl core::fmt::Debug for ironflowx_proto::RunSummary
+pub fn ironflowx_proto::RunSummary::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for ironflowx_proto::RunSummary
 pub struct ironflowx_proto::StartRunRequest
 pub ironflowx_proto::StartRunRequest::function: alloc::string::String
+pub ironflowx_proto::StartRunRequest::idempotency_key: core::option::Option<alloc::string::String>
+pub ironflowx_proto::StartRunRequest::input: core::option::Option<alloc::vec::Vec<u8>>
 impl core::clone::Clone for ironflowx_proto::StartRunRequest
 pub fn ironflowx_proto::StartRunRequest::clone(&self) -> Self
 impl core::cmp::Eq for ironflowx_proto::StartRunRequest
 pub fn ironflowx_proto::StartRunRequest::assert_fields_are_eq(&self)
 impl core::cmp::PartialEq for ironflowx_proto::StartRunRequest
 pub fn ironflowx_proto::StartRunRequest::eq(&self, &Self) -> bool
+impl core::default::Default for ironflowx_proto::StartRunRequest
+pub fn ironflowx_proto::StartRunRequest::default() -> Self
 impl core::fmt::Debug for ironflowx_proto::StartRunRequest
 pub fn ironflowx_proto::StartRunRequest::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for ironflowx_proto::StartRunRequest
@@ -781,6 +854,7 @@ pub fn ironflowx_proto::Operations::list_environments(&self, &ironflowx_proto::C
 pub fn ironflowx_proto::Operations::list_events(&self, &ironflowx_proto::Call, ironflowx_proto::ListEventsRequest) -> impl core::future::future::Future<Output = core::result::Result<ironflowx_proto::EventPage, ironflowx_proto::OpError>> + core::marker::Send
 pub fn ironflowx_proto::Operations::list_functions(&self, &ironflowx_proto::Call, ironflowx_proto::ListFunctionsRequest) -> impl core::future::future::Future<Output = core::result::Result<ironflowx_proto::FunctionPage, ironflowx_proto::OpError>> + core::marker::Send
 pub fn ironflowx_proto::Operations::list_keys(&self, &ironflowx_proto::Call, ironflowx_proto::ListKeysRequest) -> impl core::future::future::Future<Output = core::result::Result<ironflowx_proto::KeyPage, ironflowx_proto::OpError>> + core::marker::Send
+pub fn ironflowx_proto::Operations::list_runs(&self, &ironflowx_proto::Call, ironflowx_proto::ListRunsRequest) -> impl core::future::future::Future<Output = core::result::Result<ironflowx_proto::RunPage, ironflowx_proto::OpError>> + core::marker::Send
 pub fn ironflowx_proto::Operations::put_function(&self, &ironflowx_proto::Call, ironflowx_proto::PutFunctionRequest) -> impl core::future::future::Future<Output = core::result::Result<ironflowx_proto::PutFunctionResponse, ironflowx_proto::OpError>> + core::marker::Send
 pub fn ironflowx_proto::Operations::release_run(&self, &ironflowx_proto::Call, ironflowx_proto::ReleaseRunRequest) -> impl core::future::future::Future<Output = core::result::Result<ironflowx_core::time::Timestamp, ironflowx_proto::OpError>> + core::marker::Send
 pub fn ironflowx_proto::Operations::revoke_key(&self, &ironflowx_proto::Call, ironflowx_proto::RevokeKeyRequest) -> impl core::future::future::Future<Output = core::result::Result<(), ironflowx_proto::OpError>> + core::marker::Send
@@ -804,6 +878,7 @@ pub async fn ironflowx_proto::Client::list_environments(&self, &ironflowx_proto:
 pub async fn ironflowx_proto::Client::list_events(&self, &ironflowx_proto::Call, ironflowx_proto::ListEventsRequest) -> core::result::Result<ironflowx_proto::EventPage, ironflowx_proto::OpError>
 pub async fn ironflowx_proto::Client::list_functions(&self, &ironflowx_proto::Call, ironflowx_proto::ListFunctionsRequest) -> core::result::Result<ironflowx_proto::FunctionPage, ironflowx_proto::OpError>
 pub async fn ironflowx_proto::Client::list_keys(&self, &ironflowx_proto::Call, ironflowx_proto::ListKeysRequest) -> core::result::Result<ironflowx_proto::KeyPage, ironflowx_proto::OpError>
+pub async fn ironflowx_proto::Client::list_runs(&self, &ironflowx_proto::Call, ironflowx_proto::ListRunsRequest) -> core::result::Result<ironflowx_proto::RunPage, ironflowx_proto::OpError>
 pub async fn ironflowx_proto::Client::put_function(&self, &ironflowx_proto::Call, ironflowx_proto::PutFunctionRequest) -> core::result::Result<ironflowx_proto::PutFunctionResponse, ironflowx_proto::OpError>
 pub async fn ironflowx_proto::Client::release_run(&self, &ironflowx_proto::Call, ironflowx_proto::ReleaseRunRequest) -> core::result::Result<ironflowx_core::time::Timestamp, ironflowx_proto::OpError>
 pub async fn ironflowx_proto::Client::revoke_key(&self, &ironflowx_proto::Call, ironflowx_proto::RevokeKeyRequest) -> core::result::Result<(), ironflowx_proto::OpError>

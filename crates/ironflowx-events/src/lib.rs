@@ -22,7 +22,7 @@ use ironflowx_core::limits::{
     MAX_IDEMPOTENCY_KEY_BYTES, MAX_METADATA_BYTES,
 };
 use ironflowx_core::{
-    Emitter, ErrorKind, EventId, IncarnationToken, RunId, SequencedTime, Timestamp,
+    Emitter, ErrorKind, EventId, IncarnationToken, RunId, SequencedTime, Timestamp, cursor,
 };
 
 // Not in `limits`: a page's bytes bound an answer, not what a caller sends.
@@ -370,11 +370,23 @@ pub fn check_emit(emit: &Emit) -> Result<(), Refusal> {
     {
         return Err(Refusal::invalid("event version is outside 1 to 2147483647"));
     }
-    if let Some(key) = &emit.idempotency_key
-        && (key.is_empty() || key.len() > MAX_IDEMPOTENCY_KEY_BYTES || key.contains('\0'))
-    {
+    if let Some(key) = &emit.idempotency_key {
+        check_key("idempotency key", key)?;
+    }
+    Ok(())
+}
+
+/// An idempotency key's rules, an event's or, as execution rules check one, a start's: 1 to
+/// [`MAX_IDEMPOTENCY_KEY_BYTES`] bytes with no NUL. `what` names the key in the refusal, which
+/// names the limit too.
+///
+/// # Errors
+///
+/// `Invalid` for a key outside the rules.
+pub fn check_key(what: &str, key: &str) -> Result<(), Refusal> {
+    if key.is_empty() || key.len() > MAX_IDEMPOTENCY_KEY_BYTES || key.contains('\0') {
         return Err(Refusal::invalid(format!(
-            "idempotency key must be 1 to {MAX_IDEMPOTENCY_KEY_BYTES} bytes with no NUL"
+            "{what} must be 1 to {MAX_IDEMPOTENCY_KEY_BYTES} bytes with no NUL"
         )));
     }
     Ok(())
@@ -601,7 +613,7 @@ pub fn list_events<V: EventsView>(
 ) -> Result<EventPage, Error<V::Error>> {
     let before = cursor
         .map(|cursor| {
-            decode_cursor(cursor, token)
+            cursor::read_sequence(cursor, token)
                 .ok_or_else(|| Error::Refused(Refusal::invalid("invalid cursor")))
         })
         .transpose()?;
@@ -616,18 +628,8 @@ pub fn list_events<V: EventsView>(
         .map_err(Error::Store)?;
     // Refused: an event is left. So a full last page carries no cursor.
     let last = events.last().filter(|_| budget.refused);
-    let next = last.map(|e| format!("{token}.{}", e.sequence));
+    let next = last.map(|e| cursor::write(token, e.sequence));
     Ok(EventPage { events, next })
-}
-
-/// A cursor is `<incarnation token>.<last event sequence returned>`: an encoding, not a
-/// signature.
-fn decode_cursor(cursor: &str, token: IncarnationToken) -> Option<u64> {
-    let (t, sequence) = cursor.split_once('.')?;
-    let sequence: u64 = sequence.parse().ok()?;
-    // Only the form this module writes: no sign, no leading zeros.
-    (t.parse::<IncarnationToken>().ok()? == token && cursor == format!("{token}.{sequence}"))
-        .then_some(sequence)
 }
 
 /// Reads one event by ID. An unknown ID, or one that does not parse, is `NotFound`.

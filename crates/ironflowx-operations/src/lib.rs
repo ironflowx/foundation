@@ -35,8 +35,9 @@ use ironflowx_proto::{
     FailRunResponse, FailStepRequest, FailStepResponse, Function, FunctionPage, GetEventRequest,
     GetFunctionRequest, GetRunRequest, HeartbeatRequest, HeartbeatResponse, KeyInfo, KeyPage,
     KeyStatus, ListEnvironmentsRequest, ListEventsRequest, ListFunctionsRequest, ListKeysRequest,
-    OpError, Operation, Operations, PutFunctionRequest, PutFunctionResponse, ReleaseRunRequest,
-    RevokeKeyRequest, Run, RunEnd, StartRunRequest, StartRunResponse, Whoami, WhoamiRequest,
+    ListRunsRequest, OpError, Operation, Operations, PutFunctionRequest, PutFunctionResponse,
+    ReleaseRunRequest, RevokeKeyRequest, Run, RunEnd, RunPage, StartRunRequest, StartRunResponse,
+    Whoami, WhoamiRequest,
 };
 use ironflowx_store::{ControlPlane, EnvironmentRecord, KeyChangeError, KeyRow, NewKey};
 use tokio::sync::watch;
@@ -526,21 +527,27 @@ impl Operations for Engine {
     }
 
     /// Starts a run of a function, attributed to the calling key: queued, due at once, with the
-    /// function's code label and a `null` input.
+    /// function's code label and the input sent, `null` when none was. A start with an
+    /// idempotency key that started a run of the same function appends nothing and answers that
+    /// run, `duplicate: true`.
     ///
     /// # Errors
     ///
-    /// As [`Engine::put_function`]; `NotFound` for an unknown function.
+    /// As [`Engine::put_function`]; `Invalid` for an input or a key outside execution rules;
+    /// `NotFound` for an unknown function; `Conflict` for a key that started a run of another
+    /// function.
     async fn start_run(
         &self,
         cx: &Call,
         req: StartRunRequest,
     ) -> Result<StartRunResponse, OpError> {
+        let if_unknown = match req.idempotency_key {
+            Some(_) => execution::START_KEYED_IF_UNKNOWN,
+            None => execution::START_IF_UNKNOWN,
+        };
         let cmd = execution::start(req);
         let op = Operation::StartRun;
-        let outcome = self
-            .execute(cx, op, cmd, execution::START_IF_UNKNOWN)
-            .await?;
+        let outcome = self.execute(cx, op, cmd, if_unknown).await?;
         Ok(execution::start_answer(outcome))
     }
 
@@ -556,6 +563,29 @@ impl Operations for Engine {
             .await
             .map(execution::run)
             .map_err(events::read_error)
+    }
+
+    /// Lists a page of the key's environment's runs, newest first, without inputs or outputs.
+    ///
+    /// # Errors
+    ///
+    /// As [`Engine::whoami`]; `PermissionDenied` without `read`; `Invalid` for a bad cursor;
+    /// `Unavailable` if the ledger failed.
+    async fn list_runs(&self, cx: &Call, req: ListRunsRequest) -> Result<RunPage, OpError> {
+        let a = self.admit(cx, Operation::ListRuns).await?;
+        let page = self
+            .ledger(&a)
+            .list_runs(
+                execution::run_filter(&req),
+                req.limit,
+                req.cursor.as_deref(),
+            )
+            .await
+            .map_err(events::read_error)?;
+        Ok(RunPage {
+            runs: page.runs.into_iter().map(execution::summary).collect(),
+            next: page.next,
+        })
     }
 
     /// Claims one due run of the pairs named, under a lease held by the calling key, waiting up to

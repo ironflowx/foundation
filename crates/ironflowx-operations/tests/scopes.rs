@@ -11,9 +11,9 @@ use ironflowx_proto::{
     BeginStepRequest, Call, ClaimRunRequest, CompleteRunRequest, CompleteStepRequest,
     CreateKeyRequest, EmitBatchRequest, EmitRequest, FailRunRequest, FailStepRequest,
     GetEventRequest, GetFunctionRequest, GetRunRequest, HeartbeatRequest, ListEnvironmentsRequest,
-    ListEventsRequest, ListFunctionsRequest, ListKeysRequest, OpError, Operation, Operations,
-    PutFunctionRequest, ReleaseRunRequest, RevokeKeyRequest, StartRunRequest, WhoamiRequest,
-    required_scope,
+    ListEventsRequest, ListFunctionsRequest, ListKeysRequest, ListRunsRequest, OpError, Operation,
+    Operations, PutFunctionRequest, ReleaseRunRequest, RevokeKeyRequest, StartRunRequest,
+    WhoamiRequest, required_scope,
 };
 
 /// Every operation. A new one fails to compile in `call` until it joins this list too.
@@ -130,6 +130,7 @@ async fn call(engine: &Engine, op: Operation, cx: &Call, t: &Targets) -> Result<
         Operation::StartRun => {
             let req = StartRunRequest {
                 function: "charge".into(),
+                ..StartRunRequest::default()
             };
             engine.start_run(cx, req).await.map(drop)
         }
@@ -139,6 +140,10 @@ async fn call(engine: &Engine, op: Operation, cx: &Call, t: &Targets) -> Result<
             };
             engine.get_run(cx, req).await.map(drop)
         }
+        Operation::ListRuns => engine
+            .list_runs(cx, ListRunsRequest::default())
+            .await
+            .map(drop),
         Operation::ClaimRun => engine.claim_run(cx, claim()).await.map(drop),
         Operation::BeginStep => {
             let req = BeginStepRequest {
@@ -229,6 +234,7 @@ async fn every_operation_admits_exactly_the_keys_holding_its_scope() {
     engine.put_function(&admin, charge()).await.unwrap();
     let req = StartRunRequest {
         function: "charge".into(),
+        ..StartRunRequest::default()
     };
     let run_id = engine.start_run(&admin, req.clone()).await.unwrap().run_id;
     let second = engine.start_run(&admin, req).await.unwrap().run_id;

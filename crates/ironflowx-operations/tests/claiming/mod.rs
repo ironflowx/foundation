@@ -185,6 +185,7 @@ impl Fixture {
     pub async fn start(&self) -> String {
         let req = StartRunRequest {
             function: "charge".into(),
+            ..StartRunRequest::default()
         };
         let started = self.engine.start_run(&self.admin, req).await.unwrap();
         started.run_id.to_string()
