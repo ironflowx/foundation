@@ -72,8 +72,12 @@ impl<O: Operations, R: Readiness> Slot<O, R> {
 
 // The guard that the door tests run. It lives in the library, not in `tests/`, so a package
 // `exclude` or `include` list and `autotests = false` cannot drop it. It stops accidents, not
-// evasion: `test = false` or `harness = false` on `[lib]`, a `[[test]]` written as an inline array
-// of tables, or `cargo test --test http` run alone skip it. The manifest has none.
+// evasion. Still past it: `test = false` on `[lib]`, or `cargo test --test http` run alone, which
+// skip the guard; a key escape such as `"te\u0073t" = false`, which the reader does not decode; a
+// `'''` or `"""` string holding an odd count of its quote, which hides the keys after it; and a
+// file-level `#![cfg(...)]` that empties a test. It refuses some manifests Cargo runs in full:
+// door tests left to auto-discovery or written as an inline `test = [{ … }]`, a quoted header
+// such as `[["test"]]`, and a `\u` escape in a name or path.
 #[cfg(test)]
 mod tests {
     /// The manifest this build read: the workspace's, or Cargo's normalized one in a `.crate`.
@@ -82,8 +86,8 @@ mod tests {
     /// The test targets that need the door, each of which every build of the tests must run.
     const DOOR_TESTS: [&str; 2] = ["client", "http"];
 
-    /// The features the guard requires on, so the only ones a door test may require.
-    const ENABLED: [&str; 1] = ["http"];
+    /// The one feature the guard requires on, so the only one a door test may require.
+    const ENABLED: &str = "http";
 
     #[test]
     #[expect(
@@ -96,37 +100,44 @@ mod tests {
             "the feature `http` is off, so Cargo skipped the `http` and `client` tests: \
              run with `--features http`"
         );
-        if let Err(why) = check(MANIFEST, &ENABLED) {
+        if let Err(why) = check(MANIFEST) {
             panic!("{why}");
         }
     }
 
-    /// Whether Cargo runs every door test, given the manifest and the features on in this build.
-    fn check(manifest: &str, enabled: &[&str]) -> Result<(), String> {
+    /// Whether Cargo runs every door test, from its file, given only `http` on.
+    fn check(manifest: &str) -> Result<(), String> {
         let targets = test_targets(manifest);
-        for want in DOOR_TESTS {
-            if !targets.iter().any(|t| t.name.as_deref() == Some(want)) {
-                return Err(format!(
-                    "Cargo.toml has no `[[test]]` named `{want}`, so Cargo cannot run it: \
-                     does the package exclude tests/{want}.rs?"
-                ));
-            }
-        }
-        for target in &targets {
-            let name = target.name.as_deref().unwrap_or("?");
-            if !target.test {
-                return Err(format!(
-                    "the test `{name}` has `test = false`, so Cargo skips it"
-                ));
-            }
-            if let Some(f) = target
-                .required
+        for name in DOOR_TESTS {
+            let found: Vec<_> = targets
                 .iter()
-                .find(|f| !enabled.contains(&f.as_str()))
-            {
+                .filter(|t| t.name.as_deref() == Some(name))
+                .collect();
+            if found.is_empty() {
                 return Err(format!(
-                    "the test `{name}` requires the feature `{f}`, off here, so Cargo skips it"
+                    "Cargo.toml has no `[[test]]` named `{name}`, so Cargo cannot run it: \
+                     does the package exclude tests/{name}.rs?"
                 ));
+            }
+            let default = format!("tests/{name}.rs");
+            for target in found {
+                if !target.test {
+                    return Err(format!(
+                        "door test `{name}` has `test = false`, so Cargo skips it"
+                    ));
+                }
+                if let Some(path) = target.path.as_deref().filter(|p| *p != default) {
+                    return Err(format!(
+                        "door test `{name}` has `path = \"{path}\"`, not `{default}`, \
+                         so Cargo builds another file"
+                    ));
+                }
+                if let Some(f) = target.required.iter().find(|f| *f != ENABLED) {
+                    return Err(format!(
+                        "door test `{name}` requires feature `{f}`; \
+                         the door tests must run with `{ENABLED}` alone"
+                    ));
+                }
             }
         }
         Ok(())
@@ -134,6 +145,7 @@ mod tests {
 
     struct Target {
         name: Option<String>,
+        path: Option<String>,
         test: bool,
         required: Vec<String>,
     }
@@ -149,6 +161,7 @@ mod tests {
                 if in_test {
                     targets.push(Target {
                         name: None,
+                        path: None,
                         test: true,
                         required: Vec::new(),
                     });
@@ -161,13 +174,9 @@ mod tests {
             ) else {
                 continue;
             };
-            match key
-                .trim()
-                .trim_matches(['"', '\''])
-                .replace('_', "-")
-                .as_str()
-            {
+            match key.trim().trim_matches(['"', '\'']) {
                 "name" => target.name = strings(value).into_iter().next(),
+                "path" => target.path = strings(value).into_iter().next(),
                 "test" => target.test = value.trim() != "false",
                 "required-features" => target.required = strings(value),
                 _ => {}
@@ -203,8 +212,8 @@ mod tests {
                 _ => {
                     match c {
                         '"' | '\'' => quote = Some(c),
-                        '[' | '{' => depth += 1,
-                        ']' | '}' => depth = depth.saturating_sub(1),
+                        '[' => depth += 1,
+                        ']' => depth = depth.saturating_sub(1),
                         _ => {}
                     }
                     current.push(c);
@@ -212,34 +221,26 @@ mod tests {
             }
         }
         out.push(current);
-        out.into_iter()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .collect()
+        out.into_iter().map(|s| s.trim().to_owned()).collect()
     }
 
-    /// The quoted strings in a value, in order.
+    /// The quoted strings in a value, in order. An escape is kept as written: no name, path or
+    /// feature the guard accepts has one.
     fn strings(value: &str) -> Vec<String> {
         let mut out = Vec::new();
         let mut chars = value.chars();
         while let Some(q) = chars.next() {
-            if q != '"' && q != '\'' {
-                continue;
+            if q == '"' || q == '\'' {
+                out.push(chars.by_ref().take_while(|&c| c != q).collect());
             }
-            let mut s = String::new();
-            while let Some(c) = chars.next() {
-                match c {
-                    _ if c == q => break,
-                    '\\' if q == '"' => s.extend(chars.next()),
-                    _ => s.push(c),
-                }
-            }
-            out.push(s);
         }
         out
     }
 
-    /// A manifest like Cargo's normalized one, with the door tests in both array styles.
+    /// A manifest like Cargo's normalized one, sent with CRLF and no final newline. Each line a
+    /// reader rule handles is one that rule's loss would misread: comments and strings holding
+    /// `[`, `#` and `=`, a `\` that ends a literal string, an indented header with spaces, quoted
+    /// keys and values, a non-door `[[test]]`, and a `[[bin]]` after the last `[[test]]`.
     const VALID: &str = r#"
 [package]
 name = "http" # a package name, not a test
@@ -254,44 +255,64 @@ http = [
     "dep:axum", # a comment in an array: ] [[test]]
 ]
 
-[[bin]]
-name = "tool"
-test = false
-
 [[test]]
+# a [ in a comment
+description = "a \"[door\" # ] ="
+dir = 'C:\[door # ]\'
 name = "client"
 path = "tests/client.rs"
 required-features = ["http"]
+
+[[test]]
+name = "other" # not a door test, so the guard ignores it
+path = "tests/other.rs"
+test = false
+required-features = ["tls"]
 
 # [[test]]
 # name = "skipped"
 # test = false
 
-[[test]]
-name = 'http'
-"required-features" = [
-    "http", # the one feature
-]
+  [[ test ]]
+  name = 'http'
+  "required-features" = [
+      'http', # the one feature
+  ]
+
+[[bin]]
+name = "tool"
+required-features = ["tls"]
+test = false
 "#;
+
+    fn crlf(manifest: &str) -> String {
+        manifest.trim_end().replace('\n', "\r\n")
+    }
 
     fn with(from: &str, to: &str) -> String {
         assert!(VALID.contains(from), "the fixture has no {from:?}");
-        VALID.replacen(from, to, 1)
+        crlf(&VALID.replacen(from, to, 1))
     }
 
     #[test]
     fn the_manifest_check_passes_both_door_tests() {
-        assert_eq!(check(VALID, &ENABLED), Ok(()));
+        assert_eq!(check(&crlf(VALID)), Ok(()));
+    }
+
+    #[test]
+    fn the_manifest_check_passes_an_explicit_default_path() {
+        let manifest = with(
+            "  name = 'http'",
+            "  name = 'http'\n  path = 'tests/http.rs'",
+        );
+        assert_eq!(check(&manifest), Ok(()));
     }
 
     #[test]
     fn the_manifest_check_fails_without_the_client_test() {
-        let manifest = with(
-            "[[test]]\nname = \"client\"",
-            "[[example]]\nname = \"client\"",
-        );
+        let manifest = with("[[test]]\n# a [", "[[example]]\n# a [");
         assert_eq!(
-            check(&manifest, &ENABLED),
+            check(&manifest),
             Err(
                 "Cargo.toml has no `[[test]]` named `client`, so Cargo cannot run it: \
                  does the package exclude tests/client.rs?"
@@ -304,7 +325,7 @@ name = 'http'
     fn the_manifest_check_fails_without_the_http_test() {
         let manifest = with("name = 'http'", "name = 'other'");
         assert_eq!(
-            check(&manifest, &ENABLED),
+            check(&manifest),
             Err(
                 "Cargo.toml has no `[[test]]` named `http`, so Cargo cannot run it: \
                  does the package exclude tests/http.rs?"
@@ -315,22 +336,47 @@ name = 'http'
 
     #[test]
     fn the_manifest_check_fails_on_test_false() {
-        let manifest = with("path = \"tests/client.rs\"", "test = false");
+        let manifest = with(
+            "path = \"tests/client.rs\"",
+            "path = \"tests/client.rs\"\ntest = false",
+        );
         assert_eq!(
-            check(&manifest, &ENABLED),
-            Err("the test `client` has `test = false`, so Cargo skips it".to_owned())
+            check(&manifest),
+            Err("door test `client` has `test = false`, so Cargo skips it".to_owned())
+        );
+    }
+
+    #[test]
+    fn the_manifest_check_fails_on_a_redirected_path() {
+        let manifest = with("tests/client.rs", "tests/other.rs");
+        assert_eq!(
+            check(&manifest),
+            Err(
+                "door test `client` has `path = \"tests/other.rs\"`, not `tests/client.rs`, \
+                 so Cargo builds another file"
+                    .to_owned()
+            )
         );
     }
 
     #[test]
     fn the_manifest_check_fails_on_a_second_required_feature() {
-        let manifest = with("\"http\", # the one feature", "\"http\",\n    \"tls\",");
+        let manifest = with("'http', # the one feature", "'http',\n      \"tls\",");
         assert_eq!(
-            check(&manifest, &ENABLED),
+            check(&manifest),
             Err(
-                "the test `http` requires the feature `tls`, off here, so Cargo skips it"
+                "door test `http` requires feature `tls`; the door tests must run with `http` alone"
                     .to_owned()
             )
+        );
+    }
+
+    #[test]
+    fn the_manifest_check_reads_every_door_test_to_the_last_line() {
+        let manifest = with("[[bin]]\nname = \"tool\"", "[[test]]\nname = \"http\"");
+        assert_eq!(
+            check(&manifest),
+            Err("door test `http` has `test = false`, so Cargo skips it".to_owned())
         );
     }
 }
