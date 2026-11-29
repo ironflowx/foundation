@@ -10,7 +10,7 @@ mod json_docs;
 
 use claim::claim_after_fold;
 use ironflowx_cell::ManualClock;
-use ironflowx_core::{Clock, ErrorKind, Lease, Scope, Timestamp};
+use ironflowx_core::{Clock, ErrorKind, Lease, RunId, Scope, Timestamp};
 use ironflowx_operations::Engine;
 use ironflowx_proto::{
     BeginStepRequest, Call, ClaimRunRequest, CompleteRunRequest, CompleteStepRequest,
@@ -938,13 +938,21 @@ async fn a_list_of_runs_by_what_names_nothing_is_empty_and_a_bad_cursor_is_inval
     other.engine.close().await;
 }
 
-async fn claim_pair(f: &Fixture, pair: &str, lease_seconds: u32) -> Option<String> {
+async fn claim_pair(f: &Fixture, run_id: RunId, pair: &str, lease_seconds: u32) -> Option<String> {
     let req = ClaimRunRequest {
         functions: vec![pair.into()],
         lease_seconds: Some(lease_seconds),
         wait_seconds: Some(0),
     };
-    let claim = f.engine.claim_run(&f.admin, req).await.unwrap();
+    let claim = claim_after_fold(
+        &f.engine,
+        &f.admin,
+        Some(&run_id.to_string()),
+        &f.admin,
+        req,
+    )
+    .await
+    .unwrap();
     claim.map(|c| c.lease.to_string())
 }
 
@@ -974,15 +982,15 @@ async fn a_list_through_the_engine_shows_every_field_and_filters_by_each_status(
     };
     // "refund": failed by ten lost leases, an error that names no step.
     let lost = f.engine.start_run(&f.admin, start("refund")).await.unwrap();
-    assert!(claim_pair(&f, "refund@v1", 10).await.is_some());
+    assert!(claim_pair(&f, lost.run_id, "refund@v1", 10).await.is_some());
     for n in 1..=10 {
         f.clock.step(10_000);
-        let taken = claim_pair(&f, "refund@v1", 10).await;
+        let taken = claim_pair(&f, lost.run_id, "refund@v1", 10).await;
         assert_eq!(taken.is_some(), n < 10, "claim {n}");
     }
     // "notify": failed by a step asked for under another name, an error that names step 1.
     let order = f.engine.start_run(&f.admin, start("notify")).await.unwrap();
-    let lease = claim_pair(&f, "notify@v1", 60).await.unwrap();
+    let lease = claim_pair(&f, order.run_id, "notify@v1", 60).await.unwrap();
     f.engine
         .begin_step(&f.admin, begin(&lease, "pay"))
         .await
@@ -1000,7 +1008,9 @@ async fn a_list_through_the_engine_shows_every_field_and_filters_by_each_status(
     // "audit": failed outside any step, finally, without a code: an error of neither code nor
     // step, which a list shows as `{}`.
     let codeless = f.engine.start_run(&f.admin, start("audit")).await.unwrap();
-    let lease = claim_pair(&f, "audit@v1", 60).await.unwrap();
+    let lease = claim_pair(&f, codeless.run_id, "audit@v1", 60)
+        .await
+        .unwrap();
     let fail = FailRunRequest {
         lease,
         failed_step: None,
@@ -1012,9 +1022,15 @@ async fn a_list_through_the_engine_shows_every_field_and_filters_by_each_status(
     f.engine.fail_run(&f.admin, fail).await.unwrap();
     // "charge": running in its second execution, one lost lease, step 1 open.
     let running = f.engine.start_run(&f.admin, start("charge")).await.unwrap();
-    assert!(claim_pair(&f, "charge@v1", 10).await.is_some());
+    assert!(
+        claim_pair(&f, running.run_id, "charge@v1", 10)
+            .await
+            .is_some()
+    );
     f.clock.step(10_000);
-    let lease = claim_pair(&f, "charge@v1", 60).await.unwrap();
+    let lease = claim_pair(&f, running.run_id, "charge@v1", 60)
+        .await
+        .unwrap();
     f.engine
         .begin_step(&f.admin, begin(&lease, "pay"))
         .await
