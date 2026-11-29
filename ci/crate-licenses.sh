@@ -3,8 +3,8 @@
 # Fails if the archive `cargo package` makes of a published member of the workspace at <dir>
 # (Cargo's `publish` is not `false`, set or inherited) holds no `LICENSE` at its root, or one
 # whose text is not <LICENSE>'s. It reads the archive's own entry, whatever put it there: a copy,
-# a symlink, `license-file` or a `readme` of that name. A crates.io archive carries no file from
-# outside its package, so each crate keeps a copy of the root licence.
+# a symlink, `license-file` or a `readme` of that name. This repo keeps a copy of the root licence
+# in each crate's directory.
 # Refused, and not in this repo: the licence under another name (`LICENSE-MIT`, `LICENSE.md`,
 # `LICENSE.txt`, `LICENCE`, `COPYING`).
 # Passes locally only: an untracked `LICENSE`, packaged under `--allow-dirty`; a CI checkout has
@@ -12,6 +12,8 @@
 set -euo pipefail
 dir=$1
 license=$2
+# Checked first: a missing reference would read as every crate's text being wrong.
+[ -f "$license" ] || { echo "$license: no licence to compare with"; exit 2; }
 
 # Cargo's members, path dependencies it adds included, not a glob of directories. `[]` is
 # unpublished. One line per crate: its name and version.

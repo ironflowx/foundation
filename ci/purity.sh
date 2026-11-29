@@ -198,6 +198,11 @@ done
     "crate 'license-file-other': its packaged LICENSE is not the text of $licenses/LICENSE" \
     "crate 'readme-other': its packaged LICENSE is not the text of $licenses/LICENSE" -- \
     ci/crate-licenses.sh "$licenses" "$licenses/LICENSE"
+  ci/must-reject.sh "$licenses/absent: no licence to compare with" -- \
+    ci/crate-licenses.sh "$licenses" "$licenses/absent"
+  # A workspace with nothing published has nothing to check: a wrong <dir>, not a pass.
+  ci/must-reject.sh "ci/fixtures/crate-licenses-none: no published crate" -- \
+    ci/crate-licenses.sh ci/fixtures/crate-licenses-none "$licenses/LICENSE"
 }
 
 # An exempt file with no use, or with its helper's one, passes.
