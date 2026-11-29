@@ -1,6 +1,8 @@
 //! The HTTP door in front of a recording `Operations`.
 
 mod common;
+#[path = "http/run_replies.rs"]
+mod run_replies;
 
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
@@ -153,18 +155,6 @@ async fn an_operation_is_served_at_its_rpc() {
     assert_eq!(operations.take_requests(), [""; 0]);
 }
 
-const ORIGINAL_OPERATIONS: [Operation; 9] = [
-    Operation::Whoami,
-    Operation::ListEnvironments,
-    Operation::CreateKey,
-    Operation::ListKeys,
-    Operation::RevokeKey,
-    Operation::Emit,
-    Operation::EmitBatch,
-    Operation::GetEvent,
-    Operation::ListEvents,
-];
-
 /// SRV-1: one call in, unchanged, and its answer out, for each operation.
 async fn call_and_answer(protocol: &str) {
     let (addr, operations) = serving(Ok(whoami())).await;
@@ -280,11 +270,6 @@ async fn call_and_answer(protocol: &str) {
     let answer = EventPage::try_from(answer.into_owned()).unwrap();
     assert_eq!(answer, event_page(), "{protocol}");
 
-    assert_eq!(
-        operations.take(),
-        vec![Some(KEY.to_owned()); ORIGINAL_OPERATIONS.len()],
-        "{protocol}"
-    );
     let item = EmitRequest {
         name: "commande.passée".into(),
         data: Some(DATA.into()),
@@ -344,6 +329,11 @@ async fn call_and_answer(protocol: &str) {
             }
         ),
     ];
+    assert_eq!(
+        operations.take(),
+        vec![Some(KEY.to_owned()); asked.len()],
+        "{protocol}"
+    );
     assert_eq!(operations.take_requests(), asked, "{protocol}");
     record_run_operations(protocol, addr, &operations).await;
 }
@@ -383,7 +373,7 @@ async fn record_run_operations(protocol: &str, addr: SocketAddr, recording: &Rec
     }
 
     macro_rules! crossed {
-        ($service:ident, $method:ident, $request:expr, $wire:expr, $answer:expr) => {{
+        ($service:ident, $method:ident, $request:expr, $wire:expr, $wire_answer:expr, $answer:expr) => {{
             let request = $request;
             let sent = format!("{request:?}");
             let answer = $service
@@ -391,6 +381,12 @@ async fn record_run_operations(protocol: &str, addr: SocketAddr, recording: &Rec
                 .await
                 .unwrap()
                 .into_owned();
+            assert_eq!(
+                answer,
+                $wire_answer,
+                "{protocol} {} wire reply",
+                stringify!($method)
+            );
             check_answer(answer, $answer, protocol, stringify!($method));
             assert_eq!(
                 recording.take(),
@@ -438,6 +434,7 @@ async fn record_run_operations(protocol: &str, addr: SocketAddr, recording: &Rec
                     max_delay_seconds: Some(90),
                     ..Default::default()
                 },
+                run_replies::put(),
                 common::put()
             ),
             Operation::GetFunction => crossed!(
@@ -450,6 +447,7 @@ async fn record_run_operations(protocol: &str, addr: SocketAddr, recording: &Rec
                     name: "charge".into(),
                     ..Default::default()
                 },
+                run_replies::function(),
                 common::function()
             ),
             Operation::ListFunctions => crossed!(
@@ -464,6 +462,7 @@ async fn record_run_operations(protocol: &str, addr: SocketAddr, recording: &Rec
                     cursor: Some("f.next".into()),
                     ..Default::default()
                 },
+                run_replies::functions(),
                 common::function_page()
             ),
             Operation::StartRun => crossed!(
@@ -480,6 +479,7 @@ async fn record_run_operations(protocol: &str, addr: SocketAddr, recording: &Rec
                     idempotency_key: Some("start:clé".into()),
                     ..Default::default()
                 },
+                run_replies::started(),
                 common::started()
             ),
             Operation::GetRun => {
@@ -493,6 +493,7 @@ async fn record_run_operations(protocol: &str, addr: SocketAddr, recording: &Rec
                         run_id: common::run().run_id.to_string(),
                         ..Default::default()
                     },
+                    run_replies::run(false),
                     common::run()
                 );
                 crossed!(
@@ -505,6 +506,7 @@ async fn record_run_operations(protocol: &str, addr: SocketAddr, recording: &Rec
                         run_id: common::TRIGGERED.into(),
                         ..Default::default()
                     },
+                    run_replies::run(true),
                     common::triggered_run()
                 );
             }
@@ -526,6 +528,7 @@ async fn record_run_operations(protocol: &str, addr: SocketAddr, recording: &Rec
                     cursor: Some("0123456789abcdef0123456789abcdef.12".into()),
                     ..Default::default()
                 },
+                run_replies::runs(),
                 common::run_page()
             ),
             Operation::ClaimRun => {
@@ -547,6 +550,7 @@ async fn record_run_operations(protocol: &str, addr: SocketAddr, recording: &Rec
                             wait_seconds: Some(8),
                             ..Default::default()
                         },
+                        run_replies::claim(pair == common::TRIGGERED),
                         answer
                     );
                 }
@@ -569,6 +573,7 @@ async fn record_run_operations(protocol: &str, addr: SocketAddr, recording: &Rec
                     input: Some(DATA.into()),
                     ..Default::default()
                 },
+                run_replies::begun(),
                 common::begun()
             ),
             Operation::CompleteStep => crossed!(
@@ -585,6 +590,7 @@ async fn record_run_operations(protocol: &str, addr: SocketAddr, recording: &Rec
                     output: Some(METADATA.into()),
                     ..Default::default()
                 },
+                run_replies::step_output(),
                 common::step_output()
             ),
             Operation::FailStep => crossed!(
@@ -607,6 +613,7 @@ async fn record_run_operations(protocol: &str, addr: SocketAddr, recording: &Rec
                     retry_after_seconds: Some(17),
                     ..Default::default()
                 },
+                run_replies::step_failure(),
                 api::FailStepResponse::Failed {
                     error: common::error()
                 }
@@ -625,6 +632,7 @@ async fn record_run_operations(protocol: &str, addr: SocketAddr, recording: &Rec
                     output: Some(DATA.into()),
                     ..Default::default()
                 },
+                run_replies::run_end(),
                 common::run_end()
             ),
             Operation::FailRun => {
@@ -648,6 +656,7 @@ async fn record_run_operations(protocol: &str, addr: SocketAddr, recording: &Rec
                         retry_after_seconds: Some(17),
                         ..Default::default()
                     },
+                    run_replies::run_failure(),
                     api::FailRunResponse::Retry {
                         due_at: common::released()
                     }
@@ -665,6 +674,7 @@ async fn record_run_operations(protocol: &str, addr: SocketAddr, recording: &Rec
                         failed_step: Some(2),
                         ..Default::default()
                     },
+                    run_replies::run_failure(),
                     api::FailRunResponse::Retry {
                         due_at: common::released()
                     }
@@ -680,6 +690,7 @@ async fn record_run_operations(protocol: &str, addr: SocketAddr, recording: &Rec
                     leases: vec!["first.7".into(), "second.8".into()],
                     ..Default::default()
                 },
+                run_replies::renewed(),
                 common::renewed()
             ),
             Operation::ReleaseRun => crossed!(
@@ -692,6 +703,7 @@ async fn record_run_operations(protocol: &str, addr: SocketAddr, recording: &Rec
                     lease: "lease.7".into(),
                     ..Default::default()
                 },
+                run_replies::released(),
                 common::released()
             ),
         }
@@ -1025,9 +1037,9 @@ const RUNS: &str = concat!(
     r#""created_by":"key:0190b5f0-0000-7000-8000-000000000001","#,
     r#""due_at":"2023-11-14T22:13:20.004Z","execution":4294967295,"#,
     r#""lease_until":"2023-11-14T22:13:20.005Z","steps":1000,"step":"réserve\u0001","#,
-    r#""lost_leases":4294967295,"error":{"code":"ironflowx.step_order","#,
+    r#""lost_leases":4294967294,"error":{"code":"ironflowx.step_order","#,
     r#""step":{"position":4294967295,"name":"réserve\u0001"}},"#,
-    r#""ended_at":"2023-11-14T22:13:20.006Z","body_failures":4294967295},"#,
+    r#""ended_at":"2023-11-14T22:13:20.006Z","body_failures":4294967293},"#,
     r#"{"run_id":"0190b5f0-0000-7000-8000-000000000006","function":"charge","code":"v1","#,
     r#""status":"queued","event_id":"0190b5f0-0000-7000-8000-000000000005","#,
     r#""created_at":"2023-11-14T22:13:20.003Z","created_by":"embedder:app","#,

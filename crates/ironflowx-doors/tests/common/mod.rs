@@ -171,7 +171,7 @@ pub fn function() -> Function {
         triggers: vec!["commande.passée".into(), "order.paid".into()],
         max_attempts: Some(u32::MAX),
         first_delay_seconds: Some(3),
-        max_delay_seconds: Some(0),
+        max_delay_seconds: Some(91),
         put_at: Timestamp::from_millis(1_700_000_000_002),
         put_by: "embedder:a b".parse().unwrap(),
     }
@@ -223,7 +223,7 @@ pub fn run_page() -> RunPage {
         lease_until: Some(Timestamp::from_millis(1_700_000_000_005)),
         steps: 1_000,
         step: Some("réserve\u{1}".into()),
-        lost_leases: u32::MAX,
+        lost_leases: u32::MAX - 1,
         error: Some(ListedError {
             code: Some("ironflowx.step_order".into()),
             step: Some(StepRef {
@@ -232,7 +232,7 @@ pub fn run_page() -> RunPage {
             }),
         }),
         ended_at: Some(Timestamp::from_millis(1_700_000_000_006)),
-        body_failures: u32::MAX,
+        body_failures: u32::MAX - 2,
     };
     let triggered = RunSummary {
         event_id: Some(EVENT_ID.parse().unwrap()),
@@ -277,7 +277,7 @@ pub fn run() -> Run {
         lease_until: Some(Timestamp::from_millis(1_700_000_000_005)),
         steps: 1_000,
         step: Some("réserve\u{1}".into()),
-        lost_leases: u32::MAX,
+        lost_leases: u32::MAX - 1,
         body_failures: 2,
         output: Some(METADATA.into()),
         error: Some(error()),

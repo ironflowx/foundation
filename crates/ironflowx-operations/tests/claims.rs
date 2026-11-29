@@ -318,11 +318,11 @@ async fn a_clock_set_past_a_retry_due_time_wakes_the_waiting_claim() {
 /// With the clock at the retry record, the first read chooses the due timer, which is shorter
 /// than the periodic recheck. The clock step still makes the retry available without a commit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_retry_due_timer_takes_the_run_within_five_seconds_of_a_clock_step() {
+async fn a_retry_due_timer_takes_the_run_within_four_seconds_of_a_clock_step() {
     let clock = Probe::at(T);
     let f = fixture(clock.clone()).await;
     let (run, due) = schedule_retry(&f).await;
-    claim_after_clock_step(&f, &clock, &run, due, Duration::from_secs(5)).await;
+    claim_after_clock_step(&f, &clock, &run, due, Duration::from_secs(4)).await;
     f.close().await;
 }
 

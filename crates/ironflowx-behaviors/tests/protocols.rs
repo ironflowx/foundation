@@ -1,5 +1,6 @@
 //! RUN-3 on every protocol: an engine served through its door, called over Connect JSON, Connect
 //! binary, gRPC and gRPC-Web, answers a recorded step output byte for byte to every later call.
+//! RUN-13 compares the real replies to lease calls and their repeats after a proxy loses replies.
 
 #[path = "../../ironflowx-operations/tests/json_docs/mod.rs"]
 mod json_docs;
