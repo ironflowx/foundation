@@ -741,6 +741,9 @@ pub fn decide<V: ExecutionView>(
                         && final_failure.is_none()
                         && retry_after_seconds.is_none() =>
                 {
+                    if *position == 0 {
+                        return Err(invalid("a step position is from 1"));
+                    }
                     RunFailure::Step(*position)
                 }
                 (Some(_), _) => {
@@ -1546,12 +1549,9 @@ fn report_run<V: ExecutionView>(
     }
     let (error, body) = match failure {
         RunFailure::Step(position) => {
-            let error = if position == 0 {
-                None
-            } else {
-                begun_step(view, run, position)?.and_then(|step| step.error)
-            }
-            .ok_or_else(|| invalid(format!("step {position} has no recorded failure")))?;
+            let error = begun_step(view, run, position)?
+                .and_then(|step| step.error)
+                .ok_or_else(|| invalid(format!("step {position} has no recorded failure")))?;
             (error, false)
         }
         RunFailure::Body(failure) => {
