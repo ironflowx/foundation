@@ -576,6 +576,14 @@ async fn a_released_execution_is_over_until_the_next_claim() {
         assert_eq!(f.run(&run_id).await, before, "{call}");
     }
     let before = f.run(&run_id).await;
+    let err = f
+        .engine
+        .fail_run(&f.executor, fail_run_at(&lease, 1))
+        .await
+        .unwrap_err();
+    assert_eq!((err.kind, err.hint.as_deref()), (ErrorKind::Conflict, over));
+    assert_eq!(f.run(&run_id).await, before);
+    let before = f.run(&run_id).await;
     assert_eq!(f.engine.release_run(&f.executor, req()).await, Ok(due_at));
     assert_eq!(f.run(&run_id).await, before, "a release sent again");
     let next = f.claim_as(&f.other, &run_id).await.expect("due at once");
@@ -1927,6 +1935,13 @@ async fn a_retried_execution_only_repeats_its_retry_or_a_recorded_step_outcome()
             over(f.engine.fail_run(&f.executor, body).await.unwrap_err());
         } else {
             over(f.engine.fail_step(&f.executor, step).await.unwrap_err());
+        }
+        assert_eq!(f.run(&id).await, before);
+        let failed_step = f.engine.fail_run(&f.executor, fail_run_at(&lease, 2)).await;
+        if step_retry {
+            over(failed_step.unwrap_err());
+        } else {
+            assert_eq!(failed_step.unwrap(), FailRunResponse::Retry { due_at });
         }
         assert_eq!(f.run(&id).await, before);
         f.clock.step(5_000);

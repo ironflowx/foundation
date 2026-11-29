@@ -2169,7 +2169,7 @@ impl ExecutionView for Failing<'_> {
     }
 
     fn run(&self, id: RunId) -> Result<Option<Run>, String> {
-        self.store.run(id)
+        self.fail("run", self.store.run(id))
     }
 
     fn started(&self, key: &str) -> Result<Option<(RunId, String)>, String> {
@@ -2865,6 +2865,40 @@ fn a_heartbeat_renews_each_running_lease_and_refuses_the_rest() {
         panic!("renewals");
     };
     assert_eq!(results.len(), 100, "100 leases are taken");
+}
+
+#[test]
+fn a_heartbeat_checks_the_batch_before_reading_any_run() {
+    let (s, lease) = claimed();
+    let current = lease.to_string();
+    let view = Failing {
+        store: &s,
+        read: "run",
+    };
+    let decide_heartbeat = |cmd| {
+        let draws = Draws {
+            run_ids: &mut std::iter::empty(),
+            retry_jitter: &mut std::iter::empty(),
+        };
+        decide(&view, &cmd, &key(1), now(T), now(T), draws)
+    };
+    assert_eq!(
+        decide_heartbeat(heartbeat(&[&current])),
+        Err(Error::Store("run failed".into())),
+    );
+    let oversized = (1..=101).map(|n| format!("{}.{n}", lease.run)).collect();
+    for (leases, message) in [
+        (vec![], "a heartbeat names 1 to 100 leases"),
+        (vec![current.clone(), current], "a lease is named twice"),
+        (oversized, "a heartbeat names 1 to 100 leases"),
+    ] {
+        let count = leases.len();
+        let actual = decide_heartbeat(Command::Heartbeat { leases });
+        let Err(Error::Refused(r)) = actual else {
+            panic!("heartbeat with {count} leases must be refused before any read: {actual:?}");
+        };
+        assert_eq!((r.kind(), r.message()), (ErrorKind::Invalid, message));
+    }
 }
 
 /// `ReleaseRun`: the run is queued, due now, nothing counted; sent again it answers the same and
