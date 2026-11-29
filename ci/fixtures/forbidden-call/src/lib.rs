@@ -1,5 +1,6 @@
 //! Purity fixture: a pure crate that reads the clock, the filesystem, the network and OS
-//! randomness and the environment, spawns a thread, prints and keeps a HashMap.
+//! randomness, the environment, the parent process and the thread, spawns a thread, prints and
+//! keeps a HashMap.
 //! `ci/must-reject.sh` requires clippy to refuse it. Its header matches the pure crates' lib.rs.
 
 // Purity (LED-15): forbid, so an inner #[allow] cannot switch these off.
@@ -51,4 +52,18 @@ pub fn reads_the_process() -> usize {
     std::env::args().count() + std::env::args_os().count() + std::process::id() as usize
         + usize::from(home)
         + usize::from(exe)
+}
+
+pub fn reads_the_parent_process() -> u32 {
+    std::os::unix::process::parent_id()
+}
+
+pub fn reads_the_thread() {
+    let _id = std::thread::current().id();
+}
+
+pub fn holds_a_thread_id(_id: std::thread::ThreadId) {}
+
+pub fn reads_the_parallelism() -> bool {
+    std::thread::available_parallelism().is_ok()
 }

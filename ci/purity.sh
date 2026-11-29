@@ -75,7 +75,12 @@ grep -qF "checked: ci/fixtures/fault-points-forwarded/forwards/Cargo.toml" <<<"$
     'disallowed method `std::env::current_exe`' \
     'disallowed method `std::env::args`' \
     'disallowed method `std::env::args_os`' \
-    'disallowed method `std::process::id`' -- \
+    'disallowed method `std::process::id`' \
+    'disallowed method `std::os::unix::process::parent_id`' \
+    'disallowed method `std::thread::current`' \
+    'disallowed method `std::thread::Thread::id`' \
+    'disallowed type `std::thread::ThreadId`' \
+    'disallowed method `std::thread::available_parallelism`' -- \
     cargo clippy --locked --manifest-path ci/fixtures/forbidden-call/Cargo.toml -- -D warnings
   # The same calls under execution rules' copy of the bans (LED-15, extended).
   ci/must-reject.sh \
@@ -93,7 +98,12 @@ grep -qF "checked: ci/fixtures/fault-points-forwarded/forwards/Cargo.toml" <<<"$
     'disallowed method `std::env::current_exe`' \
     'disallowed method `std::env::args`' \
     'disallowed method `std::env::args_os`' \
-    'disallowed method `std::process::id`' -- \
+    'disallowed method `std::process::id`' \
+    'disallowed method `std::os::unix::process::parent_id`' \
+    'disallowed method `std::thread::current`' \
+    'disallowed method `std::thread::Thread::id`' \
+    'disallowed type `std::thread::ThreadId`' \
+    'disallowed method `std::thread::available_parallelism`' -- \
     cargo clippy --locked --manifest-path ci/fixtures/forbidden-call-execution/Cargo.toml -- -D warnings
   ci/must-reject.sh \
     "engine-dep/direct/Cargo.toml: engine crate: 'ironflowx-operations'" \

@@ -70,6 +70,7 @@ disallowed-methods = [
   { path = "std::env::home_dir", reason = "pure crates read no ambient state" },
   { path = "std::env::current_exe", reason = "pure crates read no ambient state" },
   { path = "std::process::id", reason = "pure crates read no ambient state" },
+  { path = "std::os::unix::process::parent_id", reason = "pure crates read no ambient state" },
   { path = "std::io::stdin", reason = "pure crates do no I/O" },
   { path = "std::io::stdout", reason = "pure crates do no I/O" },
   { path = "std::io::stderr", reason = "pure crates do no I/O" },
@@ -79,6 +80,13 @@ disallowed-methods = [
   { path = "std::thread::spawn", reason = "pure crates start no threads" },
   { path = "std::thread::scope", reason = "pure crates start no threads" },
   { path = "std::thread::sleep", reason = "pure crates do not block" },
+  # The current thread, its ID and the CPU count. std::thread::current_id is unstable, so no
+  # crate here can call it; naming the ThreadId it returns is banned below.
+  # shortcut: a thread_local!'s address still tells threads apart, and no pure crate has one;
+  # upgrade if a pure crate needs thread-local state.
+  { path = "std::thread::current", reason = "pure crates read no ambient state" },
+  { path = "std::thread::Thread::id", reason = "pure crates read no ambient state" },
+  { path = "std::thread::available_parallelism", reason = "pure crates read no ambient state" },
 
   { path = "getrandom::fill", reason = "pure crates read no OS randomness" },
   { path = "getrandom::fill_uninit", reason = "pure crates read no OS randomness" },
@@ -103,4 +111,5 @@ disallowed-types = [
   { path = "std::os::unix::net::UnixStream", reason = "pure crates do no I/O" },
   { path = "std::process::Command", reason = "pure crates do no I/O" },
   { path = "std::thread::Builder", reason = "pure crates start no threads" },
+  { path = "std::thread::ThreadId", reason = "pure crates read no ambient state" },
 ]
