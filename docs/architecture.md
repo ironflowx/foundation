@@ -355,7 +355,7 @@ fn decide<V: ExecutionView>(view: &V, cmd: &Command, by: &Emitter, now: Sequence
 //       | Complete { lease, steps, output } | Heartbeat { leases } | Release { lease }   // a lease and a name@code pair stay text
 // Decision::into_parts() -> (Outcome, Vec<Entry>, Vec<EngineEmit>)   // the ledger sequences the events into the same record
 // Entry FunctionPut(Definition) | RunCreated { run, sequence, function, code, origin }
-//     | Claimed { run, execution, lease_until } | LeaseRenewed { run, lease_until }   // fold: length = deadline - time
+//     | Claimed { run, execution, lease_until } | LeaseRenewed { run, lease_until }   // fold: length = deadline - time; Claimed's rounded up, clamped to 10–900 s (D127)
 //     | LeaseLost { run, lost_leases } | Released { run }
 //     | StepBegan { run, position, name, once, input, execution }   // again for a step left open: only execution changes
 //     | StepCompleted { run, position, output } | StepFailed { run, position, error }   // a final failure, the step's outcome
