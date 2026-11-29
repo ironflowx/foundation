@@ -1,0 +1,17 @@
+[package]
+name = "ban-check"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+ra-ap-rustc_lexer = "0.186"
+pulldown-cmark = { version = "0.13", default-features = false }
+toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
+syn = { version = "2", default-features = false, features = ["parsing"] }
+walkdir = "2"
+
+[dev-dependencies]
+tempfile = "3"

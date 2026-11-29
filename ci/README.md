@@ -5,6 +5,44 @@ Every check script here, except the snapshot comparison in `public-api.sh`, has 
 reject. Fixtures can be dedicated files under `fixtures/` or builds configured to trigger the
 check. `must-reject.sh` checks that each fixture fails for the expected reason.
 
+### Source ban checks
+
+Every CI check that enforces a ban by matching or counting source text uses the shared
+helper in `ci/ban-check`. This includes the key-attribution and digest-codec checks alongside the three named in
+[issue #245](https://github.com/ironflowx/foundation/issues/245).
+
+Rust checks match complete identifiers and token sequences, including in code behind disabled
+features. `from_event_clock_backup` is a different identifier. Two uses of `from_event_clock`
+on the same line count twice. Whitespace and comments can separate tokens, so
+`Self:: /* comment */ key` still matches the key-attribution rule.
+
+For the engine-event check, an import or use of `engine_event` counts in a Rust example in
+a doc comment or a Markdown file the check scans. Ignored examples and hidden setup lines
+count too. Explanatory prose, ordinary comments, and string literals may name the function.
+Rust examples written in a literal `#[doc = "..."]` attribute follow the same rule as `///` examples.
+The event-clock, key-attribution, and digest-codec checks skip documentation, including examples.
+
+A required Clippy path must appear as a ban in the TOML `disallowed-methods` array. Field order
+and formatting may vary. A matching path under another key or inside a multiline string
+does not satisfy the requirement.
+A crate can inherit the root config when it has none of its own. Any discovered config,
+including a symlink, must resolve to a readable regular file. A dangling link fails the check.
+
+Compare the parsed authz and execution Clippy configs with core's, allowing each copy its
+designated omission. Reordering bans, changing whitespace, or adding a comment is harmless.
+A duplicate or missing ban, a changed reason or `allow-invalid` value, or a change to an
+unrelated setting fails the copy check.
+
+A completed check exits 0 when it passes and 1 when it finds a violation. An incomplete check
+exits 2, even if it already found a violation. This includes errors reading an input or writing
+the report. A successful scan with zero matches returns a count of zero.
+
+The existing `purity` job runs the helper fixtures on Linux and macOS. The fixtures cover a directory
+passed as a file, an unreadable file, zero matches, two matches on one line, names in comments
+and literals, a ban-shaped line inside a TOML multiline string, and a full disk during output.
+
+### Running the checks
+
 `ci/check.sh` runs every job below but `soak` locally, in order, and stops at the first failure: run it
 before you push. `git config core.hooksPath .githooks` makes `git push` run it. Over SSH, also
 `git config core.sshCommand 'ssh -o ServerAliveInterval=30'`: GitHub closes the push's connection
