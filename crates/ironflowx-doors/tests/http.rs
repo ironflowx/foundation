@@ -156,6 +156,7 @@ async fn an_operation_is_served_at_its_rpc() {
 }
 
 /// A reply as received, compared with its expected protobuf, then as a domain value.
+#[track_caller]
 fn received<W, A>(answer: W, expected: W, protocol: &str, method: &str) -> A
 where
     W: PartialEq + std::fmt::Debug,
@@ -163,7 +164,7 @@ where
     A::Error: std::fmt::Debug,
 {
     assert_eq!(answer, expected, "{protocol} {method} wire reply");
-    A::try_from(answer).unwrap()
+    A::try_from(answer).unwrap_or_else(|e| panic!("{protocol} {method}: {e:?}"))
 }
 
 /// SRV-1: one call in, unchanged, and its answer out, for each operation.
