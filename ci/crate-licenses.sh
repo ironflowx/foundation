@@ -5,7 +5,10 @@
 # whose text is not <LICENSE>'s. It reads the archive's own entry, whatever put it there: a copy,
 # a symlink, `license-file` or a `readme` of that name. A crates.io archive carries no file from
 # outside its package, so each crate keeps a copy of the root licence.
-# Refused, and not in this repo: the licence under another name (`LICENSE-MIT`, `COPYING`).
+# Refused, and not in this repo: the licence under another name (`LICENSE-MIT`, `LICENSE.md`,
+# `LICENSE.txt`, `LICENCE`, `COPYING`).
+# Passes locally only: an untracked `LICENSE`, packaged under `--allow-dirty`; a CI checkout has
+# none.
 set -euo pipefail
 dir=$1
 license=$2
@@ -36,10 +39,12 @@ while read -r name version; do
   entries=$(tar -tzf "$archive")
   if ! grep -qx "$name-$version/LICENSE" <<<"$entries"; then
     echo "crate '$name': no LICENSE in its package"
-    status=1
   elif ! tar -xOzf "$archive" "$name-$version/LICENSE" | cmp -s - "$license"; then
     echo "crate '$name': its packaged LICENSE is not the text of $license"
-    status=1
+  else
+    continue
   fi
+  # One assignment for both findings, so a fixture of either fails without it.
+  status=1
 done <<<"$crates"
 exit $status

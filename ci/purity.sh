@@ -7,8 +7,7 @@
 # (SRV-1); what the generator refuses (SRV-2, SRV-12); the crash test's fault points in no
 # published build; the licence text in every published crate's package; ci/red.sh, which records
 # test checks landing red; ci/app-ref.sh, which reads the app branch conformance tests (D122); and
-# each check rejecting its fixture. The clippy job
-# enforces the call bans on the real crates.
+# each check rejecting its fixture. The clippy job enforces the call bans on the real crates.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
