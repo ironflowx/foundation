@@ -74,10 +74,13 @@ impl<O: Operations, R: Readiness> Slot<O, R> {
 // `exclude` or `include` list and `autotests = false` cannot drop it. It stops accidents, not
 // evasion. Still past it: `test = false` on `[lib]`, or `cargo test --test http` run alone, which
 // skip the guard; a key escape such as `"te\u0073t" = false`, which the reader does not decode; a
-// `'''` or `"""` string holding an odd count of its quote, which hides the keys after it; and a
-// file-level `#![cfg(...)]` that empties a test. It refuses some manifests Cargo runs in full:
-// door tests left to auto-discovery or written as an inline `test = [{ … }]`, a quoted header
-// such as `[["test"]]`, and a `\u` escape in a name or path.
+// `'''` or `"""` string holding an odd count of its quote, which hides the keys after it; a
+// file-level `#![cfg(...)]` that empties a test; and an omitted `path`, which pins no file: Cargo
+// may build `tests/<name>/main.rs` instead of `tests/<name>.rs`. It refuses some manifests Cargo
+// runs in full: door tests left to auto-discovery or written as an inline `test = [{ … }]`, a
+// quoted header such as `[["test"]]`, a `\u` escape in a name, path or feature such as
+// `"h\u0074tp"`, a triple-quoted feature such as `"""http"""`, an equivalent path such as
+// `path = "./tests/client.rs"`, and an odd-quote `'''` or `"""` string before the door tables.
 #[cfg(test)]
 mod tests {
     /// The manifest this build read: the workspace's, or Cargo's normalized one in a `.crate`.
@@ -128,8 +131,7 @@ mod tests {
                 }
                 if let Some(path) = target.path.as_deref().filter(|p| *p != default) {
                     return Err(format!(
-                        "door test `{name}` has `path = \"{path}\"`, not `{default}`, \
-                         so Cargo builds another file"
+                        "door test `{name}` sets path = `{path}`; expected `{default}`"
                     ));
                 }
                 if let Some(f) = target.required.iter().find(|f| *f != ENABLED) {
@@ -185,7 +187,8 @@ mod tests {
         targets
     }
 
-    /// The manifest's headers and `key = value` lines, a multi-line array joined, comments cut.
+    /// The manifest's headers and `key = value` lines, a multi-line array or inline table joined,
+    /// comments cut.
     fn statements(manifest: &str) -> Vec<String> {
         let mut out = Vec::new();
         let mut current = String::new();
@@ -212,8 +215,8 @@ mod tests {
                 _ => {
                     match c {
                         '"' | '\'' => quote = Some(c),
-                        '[' => depth += 1,
-                        ']' => depth = depth.saturating_sub(1),
+                        '[' | '{' => depth += 1,
+                        ']' | '}' => depth = depth.saturating_sub(1),
                         _ => {}
                     }
                     current.push(c);
@@ -352,8 +355,7 @@ test = false
         assert_eq!(
             check(&manifest),
             Err(
-                "door test `client` has `path = \"tests/other.rs\"`, not `tests/client.rs`, \
-                 so Cargo builds another file"
+                "door test `client` sets path = `tests/other.rs`; expected `tests/client.rs`"
                     .to_owned()
             )
         );
@@ -378,5 +380,26 @@ test = false
             check(&manifest),
             Err("door test `http` has `test = false`, so Cargo skips it".to_owned())
         );
+    }
+
+    #[test]
+    fn the_manifest_check_skips_a_test_key_in_a_multi_line_inline_table() {
+        let manifest = with(
+            "path = \"tests/client.rs\"",
+            "path = \"tests/client.rs\"\ntest = false\nmetadata = {\n  test = true\n}",
+        );
+        assert_eq!(
+            check(&manifest),
+            Err("door test `client` has `test = false`, so Cargo skips it".to_owned())
+        );
+    }
+
+    #[test]
+    fn the_manifest_check_passes_test_false_in_a_multi_line_inline_table() {
+        let manifest = with(
+            "path = \"tests/client.rs\"",
+            "path = \"tests/client.rs\"\nmetadata = {\n  test = false\n}",
+        );
+        assert_eq!(check(&manifest), Ok(()));
     }
 }
