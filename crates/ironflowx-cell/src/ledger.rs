@@ -1209,11 +1209,16 @@ mod faults {
 
         pub fn release_fold(&self) {
             let mut held = self.held.lock().unwrap();
+            self.release(&mut held);
+            drop(held);
+            self.released.notify_all();
+        }
+
+        /// A release's change to the hold, under its lock, which the caller holds.
+        fn release(&self, held: &mut bool) {
             *held = false;
             // Under the lock, so a release that has returned leaves no wait recorded.
             self.waiting.store(false, Ordering::SeqCst);
-            drop(held);
-            self.released.notify_all();
         }
 
         pub fn wait_while_held(&self) {
@@ -1246,6 +1251,91 @@ mod faults {
 
         pub fn take_fold(&self) -> bool {
             self.fold.swap(false, Ordering::SeqCst)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::sync::{Arc, mpsc};
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        const BOUND: Duration = Duration::from_secs(10);
+
+        /// The hold's schedule, fold by fold, as the writer meets it: no hold; a hold, which the
+        /// writer waits in; its release; a hold again; a hold set again after a release unlocks
+        /// but before the writer wakes, which the writer's check records (Astra, check of
+        /// `5b1ff6a`, in #259); and the last release. The test holds the hold's lock across that
+        /// release and hold, so the writer checks only after both, whenever it runs. Each wait is
+        /// for an event, `waiting` or the fold, with a deadline, so a broken hook fails rather than
+        /// hangs, and a late writer only delays it.
+        #[test]
+        fn the_writer_waits_through_hold_release_and_hold_again() {
+            let faults = Arc::new(Faults::default());
+            let (fold, folds) = mpsc::channel::<()>();
+            let (folded, done) = mpsc::channel();
+            let writer = thread::spawn({
+                let faults = faults.clone();
+                move || {
+                    for () in folds {
+                        faults.wait_while_held();
+                        folded.send(()).unwrap();
+                    }
+                }
+            });
+            let in_the_hold = |step: &str| {
+                let deadline = Instant::now() + BOUND;
+                while !faults.waiting() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "{step}: the writer waits within 10 s"
+                    );
+                    thread::yield_now();
+                }
+                assert!(
+                    done.try_recv().is_err(),
+                    "{step}: the writer waits, not folds"
+                );
+            };
+            let folds_once = |step: &str| {
+                let folded = done.recv_timeout(BOUND);
+                assert!(folded.is_ok(), "{step}: the writer folds within 10 s");
+                assert!(
+                    !faults.waiting(),
+                    "{step}: a fold that passed is not recorded waiting"
+                );
+            };
+
+            fold.send(()).unwrap();
+            folds_once("no hold");
+
+            faults.hold_fold();
+            fold.send(()).unwrap();
+            in_the_hold("hold");
+            faults.release_fold();
+            folds_once("release");
+
+            faults.hold_fold();
+            fold.send(()).unwrap();
+            in_the_hold("hold again");
+            {
+                // A release up to its unlock, then a hold: the writer cannot check in between.
+                let mut held = faults.held.lock().unwrap();
+                faults.release(&mut held);
+                assert!(
+                    !faults.waiting(),
+                    "the release clears the wait under the lock"
+                );
+                *held = true;
+            }
+            faults.released.notify_all();
+            in_the_hold("a hold set again before the writer wakes");
+            faults.release_fold();
+            folds_once("the last release");
+
+            drop(fold);
+            writer.join().unwrap();
         }
     }
 }
