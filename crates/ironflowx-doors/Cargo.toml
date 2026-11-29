@@ -30,6 +30,10 @@ required-features = ["http"]
 name = "http"
 required-features = ["http"]
 
+# Named, so `autotests = false` cannot drop it.
+[[test]]
+name = "feature"
+
 # No engine crate: ci/no-engine-deps.sh (SRV-1).
 [dependencies]
 ironflowx-core.workspace = true

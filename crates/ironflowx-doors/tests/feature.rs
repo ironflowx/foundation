@@ -1,7 +1,7 @@
 //! The `http` and `client` tests need the feature `http` (`required-features`), and Cargo skips
 //! them without an error when it is off. This target needs no feature, so it runs and fails then.
-//! It stops that accident, not others: `autotests = false`, which drops this target too,
-//! `test = false` on a target, or a new target gated on another feature. The manifest has none.
+//! It stops that accident, not others: `test = false` on a target, or a target gated on another
+//! feature as well or instead. The manifest has none.
 
 #[test]
 #[expect(
