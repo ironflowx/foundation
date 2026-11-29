@@ -3210,6 +3210,10 @@ fn a_start_key_is_kind_19() {
     }
     assert_eq!(bytes, expected);
     assert_eq!(decode(&mut bytes.as_slice()), Some(entry.into()));
+    // Its fields under the next kind, 20, which no entry is: none (Sol, step-5 check).
+    let mut next = bytes.clone();
+    next[0] = 20;
+    assert_eq!(decode(&mut next.as_slice()), None, "kind 20");
     let last = bytes.len() - 1;
     bytes[last] = b'x';
     assert_eq!(
