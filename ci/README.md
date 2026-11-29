@@ -7,9 +7,9 @@ check. `must-reject.sh` checks that each fixture fails for the expected reason.
 
 ### Source ban checks
 
-Every CI check that enforces a ban by matching or counting source text uses the shared
-helper in `ci/ban-check`. This includes the key-attribution and digest-codec checks alongside the three named in
-[issue #245](https://github.com/ironflowx/foundation/issues/245).
+The event-clock, engine-event, key-attribution, digest-codec, and Clippy config checks use
+`ci/ban-check` to read their inputs and report violations. Run the helper fixtures with
+`cargo test --locked --manifest-path ci/ban-check/Cargo.toml`.
 
 Rust checks match complete identifiers and token sequences, including in code behind disabled
 features. `from_event_clock_backup` is a different identifier. Two uses of `from_event_clock`
@@ -39,7 +39,7 @@ the report. A successful scan with zero matches returns a count of zero.
 
 The existing `purity` job runs the helper fixtures on Linux and macOS. The fixtures cover a directory
 passed as a file, an unreadable file, zero matches, two matches on one line, names in comments
-and literals, a ban-shaped line inside a TOML multiline string, and a full disk during output.
+and literals, a ban-shaped line inside a TOML multiline string, and a broken output pipe. Linux also tests a full disk by writing the report to `/dev/full`.
 
 ### Running the checks
 

@@ -1,15 +1,38 @@
 use super::{Result, Rule};
+use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
 use ra_ap_rustc_lexer::{FrontmatterAllowed, TokenKind, tokenize};
 use std::path::Path;
 
-fn identifiers(rule: Rule, source: &str, mut found: impl FnMut(usize)) {
+#[derive(Clone, Copy)]
+struct Token<'a> {
+    kind: TokenKind,
+    text: &'a str,
+    line: usize,
+    height: usize,
+}
+
+fn tokens(source: &str) -> impl Iterator<Item = Token<'_>> {
     let mut offset = 0;
-    let mut line = 0;
-    let mut colons = 0;
-    for token in tokenize(source, FrontmatterAllowed::No) {
+    let mut line = 1;
+    tokenize(source, FrontmatterAllowed::No).map(move |token| {
         let text = &source[offset..offset + token.len as usize];
+        let height = text.bytes().filter(|b| *b == b'\n').count();
+        let result = Token {
+            kind: token.kind,
+            text,
+            line,
+            height,
+        };
         offset += text.len();
-        let name = text.strip_prefix("r#").unwrap_or(text);
+        line += height;
+        result
+    })
+}
+
+fn identifiers(rule: Rule, source: &str, mut found: impl FnMut(usize)) {
+    let mut colons = 0;
+    for token in tokens(source) {
+        let name = token.text.strip_prefix("r#").unwrap_or(token.text);
         match token.kind {
             TokenKind::Colon => colons += 1,
             TokenKind::Whitespace
@@ -23,43 +46,51 @@ fn identifiers(rule: Rule, source: &str, mut found: impl FnMut(usize)) {
                     Rule::Engine => name == "engine_event",
                 };
                 if banned {
-                    found(line);
+                    found(token.line - 1);
                 }
                 colons = 0;
             }
             _ => colons = 0,
         }
-        line += text.bytes().filter(|b| *b == b'\n').count();
     }
 }
-
-use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
 
 fn rust_block(kind: &CodeBlockKind<'_>) -> bool {
     let CodeBlockKind::Fenced(info) = kind else {
         return true;
     };
-    info.split([',', ' ', '\t'])
-        .filter(|s| !s.is_empty())
-        .all(|s| {
-            matches!(
-                s,
-                "rust"
-                    | "ignore"
-                    | "no_run"
-                    | "should_panic"
-                    | "compile_fail"
-                    | "test_harness"
-                    | "standalone_crate"
-            ) || s.starts_with("ignore-")
-                || matches!(
-                    s,
-                    "edition2015" | "edition2018" | "edition2021" | "edition2024"
-                )
-                || (s.len() == 5
-                    && s.starts_with('E')
-                    && s[1..].bytes().all(|b| b.is_ascii_digit()))
-        })
+    // rustdoc permits parenthesized explanations and CSS classes in braces.
+    let mut flags = String::new();
+    let mut end = None;
+    for ch in info.chars() {
+        if let Some(close) = end {
+            if close == ch {
+                end = None;
+            }
+        } else if ch == '(' || ch == '{' {
+            end = Some(if ch == '(' { ')' } else { '}' });
+            flags.push(' ');
+        } else {
+            flags.push(ch);
+        }
+    }
+    let mut explicit = false;
+    let mut other_language = false;
+    for flag in flags.split([',', ' ', '\t']).filter(|s| !s.is_empty()) {
+        match flag {
+            "custom" => return false,
+            "rust" => explicit = true,
+            "ignore" | "no_run" | "should_panic" | "compile_fail" | "test_harness"
+            | "standalone_crate" | "edition2015" | "edition2018" | "edition2021"
+            | "edition2024" => {}
+            s if s.starts_with("ignore-") => {}
+            s if s.len() == 5
+                && s.starts_with('E')
+                && s[1..].bytes().all(|b| b.is_ascii_digit()) => {}
+            _ => other_language = true,
+        }
+    }
+    explicit || !other_language
 }
 
 // CommonMark supplies both the example text (without list/quote prefixes) and its source range.
@@ -109,29 +140,70 @@ impl Docs {
     }
 }
 
-fn doc_examples(source: &str, found: &mut Vec<usize>) -> Result<()> {
-    let mut offset = 0;
-    let mut line = 1;
-    let mut docs = Docs::default();
-    // Collect adjacent doc comments and literal doc attributes on the same item.
-    let mut tokens = tokenize(source, FrontmatterAllowed::No)
-        .filter_map(|token| {
-            let text = &source[offset..offset + token.len as usize];
-            let first = line;
-            offset += text.len();
-            let height = text.bytes().filter(|b| *b == b'\n').count();
-            line += height;
+// cfg_attr(predicate, attr, ...) can contribute doc attributes even in a disabled feature.
+fn attribute(docs: &mut Docs, attr: &[Token<'_>]) -> Result<()> {
+    if let [name, eq, value] = attr
+        && name.text == "doc"
+        && eq.kind == TokenKind::Eq
+        && matches!(value.kind, TokenKind::Literal { .. })
+    {
+        docs.append(
+            &syn::parse_str::<syn::LitStr>(value.text)?.value(),
+            value.line,
+            value.height,
+        );
+    }
+    if let [name, open, args @ .., close] = attr
+        && name.text == "cfg_attr"
+        && open.kind == TokenKind::OpenParen
+        && close.kind == TokenKind::CloseParen
+    {
+        let mut depth = 0;
+        let mut start = None;
+        for (i, token) in args.iter().enumerate() {
             match token.kind {
-                TokenKind::Whitespace
-                | TokenKind::LineComment { doc_style: None }
-                | TokenKind::BlockComment {
-                    doc_style: None, ..
-                } => None,
-                kind => Some((kind, text, first, height)),
+                TokenKind::OpenParen | TokenKind::OpenBrace | TokenKind::OpenBracket => depth += 1,
+                TokenKind::CloseParen | TokenKind::CloseBrace | TokenKind::CloseBracket => {
+                    depth -= 1
+                }
+                TokenKind::Comma if depth == 0 => {
+                    if let Some(start) = start {
+                        attribute(docs, &args[start..i])?;
+                    }
+                    start = Some(i + 1);
+                }
+                _ => {}
             }
+        }
+        if let Some(start) = start {
+            attribute(docs, &args[start..])?;
+        }
+    }
+    Ok(())
+}
+
+fn doc_examples(source: &str, found: &mut Vec<usize>) -> Result<()> {
+    let mut docs = Docs::default();
+    let mut tokens = tokens(source)
+        .filter(|t| {
+            !matches!(
+                t.kind,
+                TokenKind::Whitespace
+                    | TokenKind::LineComment { doc_style: None }
+                    | TokenKind::BlockComment {
+                        doc_style: None,
+                        ..
+                    }
+            )
         })
         .peekable();
-    while let Some((kind, text, first, height)) = tokens.next() {
+    while let Some(Token {
+        kind,
+        text,
+        line: first,
+        height,
+    }) = tokens.next()
+    {
         match kind {
             TokenKind::LineComment { doc_style: Some(_) } => {
                 let content = &text[3..];
@@ -147,20 +219,26 @@ fn doc_examples(source: &str, found: &mut Vec<usize>) -> Result<()> {
                 }
             }
             TokenKind::Pound => {
-                tokens.next_if(|t| t.1 == "!");
-                if tokens.next_if(|t| t.1 == "[").is_some()
-                    && tokens.next_if(|t| t.1 == "doc").is_some()
-                    && tokens.next_if(|t| t.1 == "=").is_some()
-                    && let Some((_, literal, first, height)) =
-                        tokens.next_if(|t| matches!(t.0, TokenKind::Literal { .. }))
-                    && tokens.next_if(|t| t.1 == "]").is_some()
+                tokens.next_if(|t| t.kind == TokenKind::Bang);
+                if tokens
+                    .next_if(|t| t.kind == TokenKind::OpenBracket)
+                    .is_some()
                 {
-                    docs.append(
-                        &syn::parse_str::<syn::LitStr>(literal)?.value(),
-                        first,
-                        height,
-                    );
-                } else if !docs.markdown.is_empty() {
+                    let mut attr = Vec::new();
+                    let mut depth = 1;
+                    for token in tokens.by_ref() {
+                        match token.kind {
+                            TokenKind::OpenBracket => depth += 1,
+                            TokenKind::CloseBracket => depth -= 1,
+                            _ => {}
+                        }
+                        if depth == 0 {
+                            break;
+                        }
+                        attr.push(token);
+                    }
+                    attribute(&mut docs, &attr)?;
+                } else {
                     docs.finish(found);
                 }
             }

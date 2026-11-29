@@ -34,6 +34,24 @@ fn reports_rust_examples_at_their_source_lines() {
             vec![3, 7],
         ),
         (
+            "attributes.rs",
+            r###"#[doc = "```rust"]
+#[allow(dead_code)]
+#[doc = "engine_event();"]
+#[doc = "```"]
+fn example() {}
+#[cfg_attr(docsrs, doc = r#"```rust
+engine_event();
+```"#)]
+fn conditional() {}"###,
+            vec![3, 7],
+        ),
+        (
+            "classes.md",
+            "```rust,{.example}\nengine_event()\n```\n```ignore (external setup)\nengine_event()\n```\n```custom,{.rust}\nengine_event()\n```",
+            vec![2, 5],
+        ),
+        (
             "doc.md",
             "engine_event\n\n```text\nengine_event\n```\n\n```\nengine_event();\n```",
             vec![8],
