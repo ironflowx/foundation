@@ -232,7 +232,7 @@ async fn call_and_answer(protocol: &str) {
         .revoke_key_with_options(request, bearer())
         .await
         .unwrap();
-    // No fields, but unknown ones would still differ.
+    // No fields, but an unknown one crosses the binary protocols; JSON drops it.
     let (): () = received(
         answer.into_owned(),
         wire::RevokeKeyResponse::default(),
