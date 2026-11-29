@@ -258,228 +258,282 @@ async fn the_fence_holds_every_call_that_names_a_lease() {
     f.engine.close().await;
 }
 
-#[tokio::test]
-async fn malformed_lease_calls_are_refused_before_not_found_or_conflict() {
+async fn assert_request_refusals<Request, Answer: std::fmt::Debug>(
+    requests: impl Fn(&str) -> Vec<(&'static str, Request)>,
+    execute: impl AsyncFn(&Engine, &Call, Request) -> Result<Answer, OpError>,
+) {
     let f = fixture().await;
     let id = f.start().await;
     let current = f.claim(&id).await;
-    let stale = Lease {
+    let mismatched = Lease {
         execution: current.execution + 1,
         ..current
     };
     let unknown = "0190b5f0-0000-7000-8000-000000000999.1";
-    let json_string = |len: usize| format!("\"{}\"", "x".repeat(len - 2)).into_bytes();
-    let large_input = json_string(MAX_STEP_INPUT_BYTES + 1);
-    let large_output = json_string(MAX_DATA_BYTES + 1);
-    let too_deep = format!("{}0{}", "[".repeat(128), "]".repeat(128));
-    let invalid_json = [
-        ("syntax", b"{".as_slice()),
-        ("extra value", b"0 0"),
-        ("UTF-8", b"\"\xff\""),
-        ("depth", too_deep.as_bytes()),
-        ("number range", b"1e400"),
-        ("duplicate key after unescaping", br#"{"x":0,"\u0078":1}"#),
-        ("NUL in a key", br#"{"\u0000":0}"#),
-        ("NUL in a string", br#""\u0000""#),
-        ("unpaired surrogate", br#""\uD800""#),
-        ("top-level reserved key", br#"{"\u0024redacted":0}"#),
-    ];
 
     for (lease, cx) in [
         (unknown.to_owned(), &f.executor),
-        (stale.to_string(), &f.executor),
+        (mismatched.to_string(), &f.executor),
         (current.to_string(), &f.other),
     ] {
-        macro_rules! invalid {
-            ($call:ident, $req:expr, $case:expr) => {{
-                let before = f.run(&id).await;
-                let answer = f.engine.$call(cx, $req).await;
-                assert_eq!(f.run(&id).await, before, "{}: {}", stringify!($call), $case);
-                assert_eq!(
-                    answer.unwrap_err().kind,
-                    ErrorKind::Invalid,
-                    "{}: {} with {lease}",
-                    stringify!($call),
-                    $case
-                );
-            }};
+        for (case, request) in requests(&lease) {
+            let before = f.run(&id).await;
+            let answer = execute(&f.engine, cx, request).await;
+            let context = format!("{case} with {lease}");
+            assert_eq!(f.run(&id).await, before, "{context}");
+            let err = answer.expect_err(&context);
+            assert_eq!(err.kind, ErrorKind::Invalid, "{context}");
         }
-
-        let begin = BeginStepRequest {
-            lease: lease.clone(),
-            position: 1,
-            name: "pay".into(),
-            ..BeginStepRequest::default()
-        };
-        let complete_step = CompleteStepRequest {
-            lease: lease.clone(),
-            position: 1,
-            output: None,
-        };
-        let complete = CompleteRunRequest {
-            lease: lease.clone(),
-            steps: 0,
-            output: None,
-        };
-        let fail_step = FailStepRequest {
-            lease: lease.clone(),
-            position: 1,
-            message: "refused".into(),
-            ..FailStepRequest::default()
-        };
-        invalid!(
-            begin_step,
-            BeginStepRequest {
-                position: 0,
-                ..begin.clone()
-            },
-            "zero position"
-        );
-        invalid!(
-            complete_step,
-            CompleteStepRequest {
-                position: 0,
-                ..complete_step.clone()
-            },
-            "zero position"
-        );
-        invalid!(
-            fail_step,
-            FailStepRequest {
-                position: 0,
-                ..fail_step.clone()
-            },
-            "zero position"
-        );
-
-        for (case, name) in [
-            ("empty name", String::new()),
-            (
-                "name exceeds byte limit",
-                "é".repeat(MAX_STEP_NAME_BYTES / 2) + "a",
-            ),
-            ("control character in name", "pay\u{0085}".into()),
-        ] {
-            invalid!(
-                begin_step,
-                BeginStepRequest {
-                    name,
-                    ..begin.clone()
-                },
-                case
-            );
-        }
-        for (case, input) in invalid_json
-            .into_iter()
-            .chain([("size", large_input.as_slice())])
-        {
-            invalid!(
-                begin_step,
-                BeginStepRequest {
-                    input: Some(input.to_vec()),
-                    ..begin.clone()
-                },
-                case
-            );
-        }
-        for (case, output) in invalid_json
-            .into_iter()
-            .chain([("size", large_output.as_slice())])
-        {
-            invalid!(
-                complete_step,
-                CompleteStepRequest {
-                    output: Some(output.to_vec()),
-                    ..complete_step.clone()
-                },
-                case
-            );
-            invalid!(
-                complete_run,
-                CompleteRunRequest {
-                    output: Some(output.to_vec()),
-                    ..complete.clone()
-                },
-                case
-            );
-        }
-
-        for (case, code, message, retry_after_seconds) in [
-            ("empty code", Some(String::new()), "m".into(), None),
-            (
-                "code exceeds byte limit",
-                Some("x".repeat(MAX_ERROR_CODE_BYTES + 1)),
-                "m".into(),
-                None,
-            ),
-            ("NUL in code", Some("c\0".into()), "m".into(), None),
-            (
-                "owned code",
-                Some("ironflowx.example".into()),
-                "m".into(),
-                None,
-            ),
-            ("empty message", None, String::new(), None),
-            (
-                "message exceeds byte limit",
-                None,
-                "x".repeat(MAX_ERROR_MESSAGE_BYTES + 1),
-                None,
-            ),
-            ("NUL in message", None, "m\0".into(), None),
-            ("retry delay exceeds limit", None, "m".into(), Some(86_401)),
-        ] {
-            invalid!(
-                fail_step,
-                FailStepRequest {
-                    code: code.clone(),
-                    message: message.clone(),
-                    retry_after_seconds,
-                    ..fail_step.clone()
-                },
-                case
-            );
-            invalid!(
-                fail_run,
-                FailRunRequest {
-                    lease: lease.clone(),
-                    code,
-                    message: Some(message),
-                    retry_after_seconds,
-                    ..FailRunRequest::default()
-                },
-                case
-            );
-        }
-
-        for (case, req) in fail_run_field_conflicts(&lease) {
-            invalid!(fail_run, req, case);
-        }
-        invalid!(
-            fail_run,
-            FailRunRequest {
-                lease: lease.clone(),
-                ..FailRunRequest::default()
-            },
-            "neither failed_step nor message"
-        );
-
-        // An item has only a lease. These are whole-request refusals.
-        for (case, leases) in [
-            ("empty batch", vec![]),
-            (
-                "oversized batch",
-                (1..=101)
-                    .map(|n| format!("{}.{n}", lease.rsplit_once('.').unwrap().0))
-                    .collect(),
-            ),
-            ("duplicate lease", vec![lease.clone(), lease.clone()]),
-        ] {
-            invalid!(heartbeat, HeartbeatRequest { leases }, case);
-        }
-        // ReleaseRun has no request-only refusal: its sole field is the lease.
     }
     f.engine.close().await;
+}
+
+fn invalid_json_values(max: usize) -> Vec<(&'static str, Vec<u8>)> {
+    vec![
+        ("syntax", b"{".to_vec()),
+        ("extra value", b"0 0".to_vec()),
+        ("UTF-8", b"\"\xff\"".to_vec()),
+        (
+            "depth",
+            format!("{}0{}", "[".repeat(128), "]".repeat(128)).into_bytes(),
+        ),
+        ("number range", b"1e400".to_vec()),
+        (
+            "duplicate key after unescaping",
+            br#"{"x":0,"\u0078":1}"#.to_vec(),
+        ),
+        ("NUL in a key", br#"{"\u0000":0}"#.to_vec()),
+        ("NUL in a string", br#""\u0000""#.to_vec()),
+        ("unpaired surrogate", br#""\uD800""#.to_vec()),
+        (
+            "top-level reserved key",
+            br#"{"\u0024redacted":0}"#.to_vec(),
+        ),
+        ("size", format!("\"{}\"", "x".repeat(max - 1)).into_bytes()),
+    ]
+}
+
+#[tokio::test]
+async fn malformed_begin_step_is_invalid_before_the_fence() {
+    assert_request_refusals(
+        |lease| {
+            let valid = BeginStepRequest {
+                lease: lease.into(),
+                position: 1,
+                name: "pay".into(),
+                ..BeginStepRequest::default()
+            };
+            let mut requests = vec![(
+                "zero position",
+                BeginStepRequest {
+                    position: 0,
+                    ..valid.clone()
+                },
+            )];
+            requests.extend(
+                [
+                    ("empty name", String::new()),
+                    (
+                        "name exceeds byte limit",
+                        "é".repeat(MAX_STEP_NAME_BYTES / 2) + "a",
+                    ),
+                    ("control character in name", "pay\u{0085}".into()),
+                ]
+                .map(|(case, name)| {
+                    (
+                        case,
+                        BeginStepRequest {
+                            name,
+                            ..valid.clone()
+                        },
+                    )
+                }),
+            );
+            requests.extend(invalid_json_values(MAX_STEP_INPUT_BYTES).into_iter().map(
+                |(case, input)| {
+                    (
+                        case,
+                        BeginStepRequest {
+                            input: Some(input),
+                            ..valid.clone()
+                        },
+                    )
+                },
+            ));
+            requests
+        },
+        async |engine, cx, request| engine.begin_step(cx, request).await,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn malformed_complete_step_is_invalid_before_the_fence() {
+    assert_request_refusals(
+        |lease| {
+            let mut requests = vec![(
+                "zero position",
+                CompleteStepRequest {
+                    lease: lease.into(),
+                    position: 0,
+                    output: None,
+                },
+            )];
+            requests.extend(invalid_json_values(MAX_DATA_BYTES).into_iter().map(
+                |(case, output)| {
+                    (
+                        case,
+                        CompleteStepRequest {
+                            lease: lease.into(),
+                            position: 1,
+                            output: Some(output),
+                        },
+                    )
+                },
+            ));
+            requests
+        },
+        async |engine, cx, request| engine.complete_step(cx, request).await,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn malformed_complete_run_is_invalid_before_the_fence() {
+    assert_request_refusals(
+        |lease| {
+            invalid_json_values(MAX_DATA_BYTES)
+                .into_iter()
+                .map(|(case, output)| {
+                    (
+                        case,
+                        CompleteRunRequest {
+                            lease: lease.into(),
+                            steps: 0,
+                            output: Some(output),
+                        },
+                    )
+                })
+                .collect()
+        },
+        async |engine, cx, request| engine.complete_run(cx, request).await,
+    )
+    .await;
+}
+
+fn malformed_failure_reports(lease: &str) -> impl Iterator<Item = (&'static str, FailStepRequest)> {
+    [
+        ("empty code", Some(String::new()), "m".into(), None),
+        (
+            "code exceeds byte limit",
+            Some("é".repeat(MAX_ERROR_CODE_BYTES / 2) + "a"),
+            "m".into(),
+            None,
+        ),
+        ("NUL in code", Some("c\0".into()), "m".into(), None),
+        (
+            "owned code",
+            Some("ironflowx.example".into()),
+            "m".into(),
+            None,
+        ),
+        ("empty message", None, String::new(), None),
+        (
+            "message exceeds byte limit",
+            None,
+            "é".repeat(MAX_ERROR_MESSAGE_BYTES / 2) + "a",
+            None,
+        ),
+        ("NUL in message", None, "m\0".into(), None),
+        ("retry delay exceeds limit", None, "m".into(), Some(86_401)),
+    ]
+    .into_iter()
+    .map(|(case, code, message, retry_after_seconds)| {
+        (
+            case,
+            FailStepRequest {
+                lease: lease.into(),
+                position: 1,
+                code,
+                message,
+                retry_after_seconds,
+                ..FailStepRequest::default()
+            },
+        )
+    })
+}
+
+#[tokio::test]
+async fn malformed_fail_step_is_invalid_before_the_fence() {
+    assert_request_refusals(
+        |lease| {
+            let zero = FailStepRequest {
+                lease: lease.into(),
+                position: 0,
+                message: "refused".into(),
+                ..FailStepRequest::default()
+            };
+            std::iter::once(("zero position", zero))
+                .chain(malformed_failure_reports(lease))
+                .collect()
+        },
+        async |engine, cx, request| engine.fail_step(cx, request).await,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn malformed_fail_run_is_invalid_before_the_fence() {
+    assert_request_refusals(
+        |lease| {
+            let missing = FailRunRequest {
+                lease: lease.into(),
+                ..FailRunRequest::default()
+            };
+            malformed_failure_reports(lease)
+                .map(|(case, step)| {
+                    (
+                        case,
+                        FailRunRequest {
+                            lease: step.lease,
+                            code: step.code,
+                            message: Some(step.message),
+                            retry_after_seconds: step.retry_after_seconds,
+                            ..FailRunRequest::default()
+                        },
+                    )
+                })
+                .chain(fail_run_field_conflicts(lease))
+                .chain([("neither failed_step nor message", missing)])
+                .collect()
+        },
+        async |engine, cx, request| engine.fail_run(cx, request).await,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn malformed_heartbeat_batch_is_invalid_before_the_fence() {
+    // These are whole-request refusals. An item and ReleaseRun have only a lease.
+    assert_request_refusals(
+        |lease| {
+            [
+                ("empty batch", vec![]),
+                (
+                    "oversized batch",
+                    (1..=101)
+                        .map(|n| format!("{}.{n}", lease.rsplit_once('.').unwrap().0))
+                        .collect(),
+                ),
+                ("duplicate lease", vec![lease.into(), lease.into()]),
+            ]
+            .into_iter()
+            .map(|(case, leases)| (case, HeartbeatRequest { leases }))
+            .collect()
+        },
+        async |engine, cx, request| engine.heartbeat(cx, request).await,
+    )
+    .await;
 }
 
 /// The fence's table for a released run: until the next claim its execution's calls are
