@@ -17,10 +17,11 @@ use ironflowx_core::{Address, ErrorKind, Scope, Secret, Timestamp};
 use ironflowx_doors::Slot;
 use ironflowx_proto::{
     BeginStepRequest, Call, ClaimRunRequest, Client, CompleteRunRequest, CompleteStepRequest,
-    CreateKeyRequest, EmitBatchRequest, EmitRequest, GetEventRequest, GetFunctionRequest,
-    GetRunRequest, HeartbeatRequest, ListEnvironmentsRequest, ListEventsRequest,
-    ListFunctionsRequest, ListKeysRequest, OpError, Operation, Operations, PutFunctionRequest,
-    ReleaseRunRequest, RevokeKeyRequest, StartRunRequest, Whoami, WhoamiRequest,
+    CreateKeyRequest, EmitBatchRequest, EmitRequest, FailRunRequest, FailRunResponse,
+    FailStepRequest, FailStepResponse, GetEventRequest, GetFunctionRequest, GetRunRequest,
+    HeartbeatRequest, ListEnvironmentsRequest, ListEventsRequest, ListFunctionsRequest,
+    ListKeysRequest, OpError, Operation, Operations, PutFunctionRequest, ReleaseRunRequest,
+    RevokeKeyRequest, StartRunRequest, Whoami, WhoamiRequest,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
@@ -211,6 +212,18 @@ async fn ask_one(client: &Client, cx: &Call, op: Operation) -> Result<String, Op
             let answer = client.complete_step(cx, request).await;
             answer.map(|a| format!("{a:?}"))
         }
+        Operation::FailStep => {
+            let request = FailStepRequest {
+                lease: "l".into(),
+                position: 2,
+                message: "failed".into(),
+                ..FailStepRequest::default()
+            };
+            client
+                .fail_step(cx, request)
+                .await
+                .map(|a| format!("{a:?}"))
+        }
         Operation::CompleteRun => {
             let request = CompleteRunRequest {
                 lease: "l".into(),
@@ -219,6 +232,15 @@ async fn ask_one(client: &Client, cx: &Call, op: Operation) -> Result<String, Op
             };
             let answer = client.complete_run(cx, request).await;
             answer.map(|a| format!("{a:?}"))
+        }
+        Operation::FailRun => {
+            let request = FailRunRequest {
+                lease: "l".into(),
+                message: Some("failed".into()),
+                final_failure: Some(false),
+                ..FailRunRequest::default()
+            };
+            client.fail_run(cx, request).await.map(|a| format!("{a:?}"))
         }
         Operation::Heartbeat => {
             let request = HeartbeatRequest {
@@ -259,7 +281,14 @@ async fn each_operation_crosses_to_the_engine_and_back() {
         format!("{:?}", claim()),
         format!("{:?}", begun()),
         format!("{:?}", step_output()),
+        format!(
+            "{:?}",
+            FailStepResponse::Failed {
+                error: common::error()
+            }
+        ),
         format!("{:?}", run_end()),
+        format!("{:?}", FailRunResponse::Retry { due_at: released() }),
         format!("{:?}", renewed()),
         format!("{:?}", released()),
     ];
@@ -289,7 +318,9 @@ async fn each_operation_crosses_to_the_engine_and_back() {
         r#"ClaimRunRequest { functions: ["f@v1"], lease_seconds: Some(10), wait_seconds: Some(0) }"#.to_owned(),
         format!(r#"BeginStepRequest {{ lease: "l", position: 2, name: "s", once: true, input: Some({:?}) }}"#, DATA.as_bytes()),
         format!(r#"CompleteStepRequest {{ lease: "l", position: 2, output: Some({:?}) }}"#, METADATA.as_bytes()),
+        r#"FailStepRequest { lease: "l", position: 2, code: None, message: "failed", final_failure: false, retry_after_seconds: None }"#.to_owned(),
         r#"CompleteRunRequest { lease: "l", steps: 3, output: None }"#.to_owned(),
+        r#"FailRunRequest { lease: "l", failed_step: None, code: None, message: Some("failed"), final_failure: Some(false), retry_after_seconds: None }"#.to_owned(),
         r#"HeartbeatRequest { leases: ["l", "m"] }"#.to_owned(),
         r#"ReleaseRunRequest { lease: "l" }"#.to_owned(),
     ];
@@ -615,7 +646,9 @@ fn unanswered(op: Operation) -> (ErrorKind, Option<&'static str>) {
         ),
         Operation::BeginStep
         | Operation::CompleteStep
+        | Operation::FailStep
         | Operation::CompleteRun
+        | Operation::FailRun
         | Operation::Heartbeat
         | Operation::ReleaseRun => (
             ErrorKind::Unknown,
@@ -1008,7 +1041,9 @@ async fn a_call_no_engine_answers_says_whether_it_may_have_run() {
                     | Operation::ClaimRun
                     | Operation::BeginStep
                     | Operation::CompleteStep
+                    | Operation::FailStep
                     | Operation::CompleteRun
+                    | Operation::FailRun
                     | Operation::ReleaseRun
             );
             let one = !matches!(op, Operation::EmitBatch | Operation::Heartbeat)

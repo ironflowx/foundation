@@ -31,12 +31,12 @@ use ironflowx_execution::Command;
 use ironflowx_proto::{
     BeginStepRequest, BeginStepResponse, Call, Claim, ClaimRunRequest, CompleteRunRequest,
     CompleteStepRequest, CompleteStepResponse, CreateKeyRequest, CreatedKey, EmitBatchRequest,
-    EmitBatchResponse, EmitRequest, EmitResponse, Environment, Event, EventPage, Function,
-    FunctionPage, GetEventRequest, GetFunctionRequest, GetRunRequest, HeartbeatRequest,
-    HeartbeatResponse, KeyInfo, KeyPage, KeyStatus, ListEnvironmentsRequest, ListEventsRequest,
-    ListFunctionsRequest, ListKeysRequest, OpError, Operation, Operations, PutFunctionRequest,
-    PutFunctionResponse, ReleaseRunRequest, RevokeKeyRequest, Run, RunEnd, StartRunRequest,
-    StartRunResponse, Whoami, WhoamiRequest,
+    EmitBatchResponse, EmitRequest, EmitResponse, Environment, Event, EventPage, FailRunRequest,
+    FailRunResponse, FailStepRequest, FailStepResponse, Function, FunctionPage, GetEventRequest,
+    GetFunctionRequest, GetRunRequest, HeartbeatRequest, HeartbeatResponse, KeyInfo, KeyPage,
+    KeyStatus, ListEnvironmentsRequest, ListEventsRequest, ListFunctionsRequest, ListKeysRequest,
+    OpError, Operation, Operations, PutFunctionRequest, PutFunctionResponse, ReleaseRunRequest,
+    RevokeKeyRequest, Run, RunEnd, StartRunRequest, StartRunResponse, Whoami, WhoamiRequest,
 };
 use ironflowx_store::{ControlPlane, EnvironmentRecord, KeyChangeError, KeyRow, NewKey};
 use tokio::sync::watch;
@@ -699,6 +699,28 @@ impl Operations for Engine {
             .execute(cx, op, cmd, execution::LEASE_IF_UNKNOWN)
             .await?;
         Ok(execution::complete_answer(outcome))
+    }
+
+    /// Reports a step's failure.
+    async fn fail_step(
+        &self,
+        cx: &Call,
+        req: FailStepRequest,
+    ) -> Result<FailStepResponse, OpError> {
+        let cmd = execution::fail_step(req);
+        let outcome = self
+            .execute(cx, Operation::FailStep, cmd, execution::LEASE_IF_UNKNOWN)
+            .await?;
+        Ok(execution::fail_step_answer(outcome))
+    }
+
+    /// Reports a run's failure.
+    async fn fail_run(&self, cx: &Call, req: FailRunRequest) -> Result<FailRunResponse, OpError> {
+        let cmd = execution::fail_run(req);
+        let outcome = self
+            .execute(cx, Operation::FailRun, cmd, execution::LEASE_IF_UNKNOWN)
+            .await?;
+        Ok(execution::fail_run_answer(outcome))
     }
 
     /// Renews the leases named that the calling key holds, in one record; each answers on its own.

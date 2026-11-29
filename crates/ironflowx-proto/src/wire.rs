@@ -26,14 +26,16 @@ pub use generated::ironflowx::v1::{
     BeginStepRequest, BeginStepResponse, Claim, ClaimRunRequest, ClaimRunResponse,
     CompleteRunRequest, CompleteRunResponse, CompleteStepRequest, CompleteStepResponse,
     CreateKeyRequest, CreateKeyResponse, EmitBatchItem, EmitBatchRequest, EmitBatchResponse,
-    EmitRequest, EmitResponse, Ended, Environment, ErrorInfo, Event, Function, GetEventRequest,
+    EmitRequest, EmitResponse, Ended, Environment, ErrorInfo, Event, FailRunRequest,
+    FailRunResponse, FailStepRequest, FailStepResponse, Function, GetEventRequest,
     GetFunctionRequest, GetRunRequest, HeartbeatRequest, HeartbeatResponse, HeartbeatResult,
     KeyInfo, ListEnvironmentsRequest, ListEnvironmentsResponse, ListEventsRequest,
     ListEventsResponse, ListFunctionsRequest, ListFunctionsResponse, ListKeysRequest,
     ListKeysResponse, PutFunctionRequest, PutFunctionResponse, ReleaseRunRequest,
-    ReleaseRunResponse, Renewed, RevokeKeyRequest, RevokeKeyResponse, Run, RunEnd, RunError,
+    ReleaseRunResponse, Renewed, Retry, RevokeKeyRequest, RevokeKeyResponse, Run, RunEnd, RunError,
     StartRunRequest, StartRunResponse, StepCompleted, StepFailed, StepRef, StepRun, WhoamiRequest,
-    WhoamiResponse, begin_step_response, complete_step_response, emit_batch_item, heartbeat_result,
+    WhoamiResponse, begin_step_response, complete_step_response, emit_batch_item,
+    fail_run_response, fail_step_response, heartbeat_result,
 };
 #[cfg(feature = "server")]
 pub use generated::ironflowx::v1::{
@@ -806,6 +808,7 @@ impl From<crate::Run> for Run {
             ended_at: r.ended_at.map(sent_time).into(),
             event_id: r.event_id.map(|id| id.to_string()),
             lost_leases: r.lost_leases,
+            body_failures: r.body_failures,
             error: r.error.map(run_error).into(),
             ..Self::default()
         }
@@ -841,6 +844,7 @@ impl TryFrom<Run> for crate::Run {
             steps: r.steps,
             step: r.step,
             lost_leases: r.lost_leases,
+            body_failures: r.body_failures,
             output: r.output.map(String::into_bytes),
             error: r.error.into_option().map(read_run_error),
             ended_at: time(r.ended_at.into_option())?,
@@ -1097,6 +1101,141 @@ impl TryFrom<CompleteRunResponse> for crate::RunEnd {
     fn try_from(a: CompleteRunResponse) -> Result<Self, Undecodable> {
         read_ended(a.ended.into_option().ok_or(Undecodable)?)
     }
+}
+
+impl TryFrom<FailStepRequest> for crate::FailStepRequest {
+    type Error = OpError;
+
+    fn try_from(r: FailStepRequest) -> Result<Self, OpError> {
+        Ok(Self {
+            lease: r.lease,
+            position: r.position,
+            code: r.code,
+            message: r.message,
+            final_failure: r.r#final,
+            retry_after_seconds: r.retry_after_seconds,
+        })
+    }
+}
+
+impl TryFrom<crate::FailStepRequest> for FailStepRequest {
+    type Error = OpError;
+
+    fn try_from(r: crate::FailStepRequest) -> Result<Self, OpError> {
+        Ok(Self {
+            lease: r.lease,
+            position: r.position,
+            code: r.code,
+            message: r.message,
+            r#final: r.final_failure,
+            retry_after_seconds: r.retry_after_seconds,
+            ..Self::default()
+        })
+    }
+}
+
+impl TryFrom<FailRunRequest> for crate::FailRunRequest {
+    type Error = OpError;
+
+    fn try_from(r: FailRunRequest) -> Result<Self, OpError> {
+        Ok(Self {
+            lease: r.lease,
+            failed_step: r.failed_step,
+            code: r.code,
+            message: r.message,
+            final_failure: r.r#final,
+            retry_after_seconds: r.retry_after_seconds,
+        })
+    }
+}
+
+impl TryFrom<crate::FailRunRequest> for FailRunRequest {
+    type Error = OpError;
+
+    fn try_from(r: crate::FailRunRequest) -> Result<Self, OpError> {
+        Ok(Self {
+            lease: r.lease,
+            failed_step: r.failed_step,
+            code: r.code,
+            message: r.message,
+            r#final: r.final_failure,
+            retry_after_seconds: r.retry_after_seconds,
+            ..Self::default()
+        })
+    }
+}
+
+impl From<crate::FailStepResponse> for FailStepResponse {
+    fn from(a: crate::FailStepResponse) -> Self {
+        use fail_step_response::Answer;
+        let answer = match a {
+            crate::FailStepResponse::Retry { due_at } => Answer::from(retry(due_at)),
+            crate::FailStepResponse::Completed { output } => Answer::from(completed(output)),
+            crate::FailStepResponse::Failed { error } => Answer::from(failed(error)),
+        };
+        Self {
+            answer: Some(answer),
+            ..Self::default()
+        }
+    }
+}
+
+impl TryFrom<FailStepResponse> for crate::FailStepResponse {
+    type Error = Undecodable;
+
+    fn try_from(a: FailStepResponse) -> Result<Self, Undecodable> {
+        use fail_step_response::Answer;
+        Ok(match a.answer.ok_or(Undecodable)? {
+            Answer::Retry(r) => Self::Retry {
+                due_at: read_retry(*r)?,
+            },
+            Answer::Completed(c) => Self::Completed {
+                output: read_completed(*c)?,
+            },
+            Answer::Failed(f) => Self::Failed {
+                error: read_failed(*f)?,
+            },
+        })
+    }
+}
+
+impl From<crate::FailRunResponse> for FailRunResponse {
+    fn from(a: crate::FailRunResponse) -> Self {
+        use fail_run_response::Answer;
+        let answer = match a {
+            crate::FailRunResponse::Retry { due_at } => Answer::from(retry(due_at)),
+            crate::FailRunResponse::Ended(end) => Answer::from(ended(end)),
+        };
+        Self {
+            answer: Some(answer),
+            ..Self::default()
+        }
+    }
+}
+
+impl TryFrom<FailRunResponse> for crate::FailRunResponse {
+    type Error = Undecodable;
+
+    fn try_from(a: FailRunResponse) -> Result<Self, Undecodable> {
+        use fail_run_response::Answer;
+        Ok(match a.answer.ok_or(Undecodable)? {
+            Answer::Retry(r) => Self::Retry {
+                due_at: read_retry(*r)?,
+            },
+            Answer::Ended(e) => Self::Ended(read_ended(*e)?),
+        })
+    }
+}
+
+fn retry(due_at: Timestamp) -> Retry {
+    Retry {
+        due_at: Some(sent_time(due_at)).into(),
+        ..Retry::default()
+    }
+}
+
+fn read_retry(r: Retry) -> Result<Timestamp, Undecodable> {
+    read_time(r.due_at.into_option().ok_or(Undecodable)?)
 }
 
 impl TryFrom<HeartbeatRequest> for crate::HeartbeatRequest {

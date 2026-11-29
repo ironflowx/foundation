@@ -6,8 +6,8 @@ use std::path::Path;
 use ironflowx_core::{Emitter, EnvRef, EventId, RunId, Timestamp};
 use ironflowx_events::{Event, EventTables, EventsView, PageBudget};
 use ironflowx_execution::{
-    Definition, ExecutionTables, ExecutionView, Function, Origin, Run, RunError, Status, Step,
-    StepRef,
+    Definition, ExecutionTables, ExecutionView, Function, Origin, RetryTarget, Run, RunError,
+    Status, Step, StepRef,
 };
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, Type, ValueRef};
 use rusqlite::{Connection, OptionalExtension, Transaction, params, params_from_iter};
@@ -118,7 +118,10 @@ CREATE TABLE runs (
     ended_at INTEGER,
     -- The step a run's error names, added after the columns a store already had.
     error_step_position INTEGER,
-    error_step_name TEXT
+    error_step_name TEXT,
+    body_failures INTEGER NOT NULL DEFAULT 0,
+    -- NULL after release or claim; 0 for a body retry; 1 or more for a step.
+    retry_target INTEGER
 );
 -- The claim's query: a pair queued by due time, and running by lease deadline, which its two
 -- running branches, before and past the open's protection, share.
@@ -135,6 +138,7 @@ CREATE TABLE steps (
     -- A final failure, the step's outcome; its error names the step itself.
     error_code TEXT,
     error_message TEXT,
+    failures INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (run_id, position)
 );
 ";
@@ -406,7 +410,7 @@ impl ExecutionTables for Tables<'_> {
 
     fn create_run(&mut self, r: &Run) -> rusqlite::Result<()> {
         self.0.execute(
-            &format!("INSERT INTO runs ({RUN_FIELDS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)"),
+            &format!("INSERT INTO runs ({RUN_FIELDS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)"),
             params![
                 r.id.to_string(),
                 r.sequence,
@@ -432,11 +436,16 @@ impl ExecutionTables for Tables<'_> {
                 r.steps,
                 r.step,
                 r.output,
-                r.error.as_ref().map(|e| &e.code),
+                r.error.as_ref().and_then(|e| e.code.as_ref()),
                 r.error.as_ref().map(|e| &e.message),
                 r.ended_at.map(Millis),
                 r.error.as_ref().and_then(|e| e.step.as_ref()).map(|s| s.position),
-                r.error.as_ref().and_then(|e| e.step.as_ref()).map(|s| &s.name)
+                r.error.as_ref().and_then(|e| e.step.as_ref()).map(|s| &s.name),
+                r.body_failures,
+                r.retry.map(|target| match target {
+                    RetryTarget::Body => 0,
+                    RetryTarget::Step(position) => position,
+                }),
             ],
         )?;
         Ok(())
@@ -452,7 +461,7 @@ impl ExecutionTables for Tables<'_> {
     ) -> rusqlite::Result<()> {
         one(self.0.execute(
             "UPDATE runs SET status = 'running', execution = ?2, lease_until = ?3,
-             lease_seconds = ?4, claimed_by = ?5, due_at = NULL WHERE id = ?1",
+             lease_seconds = ?4, claimed_by = ?5, due_at = NULL, retry_target = NULL WHERE id = ?1",
             params![
                 run.to_string(),
                 execution,
@@ -493,7 +502,7 @@ impl ExecutionTables for Tables<'_> {
             "INSERT INTO steps (run_id, position, name, once, input, execution)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT (run_id, position) DO UPDATE SET execution = excluded.execution
-             WHERE output IS NULL AND error_code IS NULL AND name = excluded.name",
+             WHERE output IS NULL AND error_message IS NULL AND name = excluded.name",
             params![id, s.position, s.name, s.once, s.input, s.execution],
         )?)?;
         one(self.0.execute(
@@ -506,7 +515,7 @@ impl ExecutionTables for Tables<'_> {
         let id = run.to_string();
         one(self.0.execute(
             "UPDATE steps SET output = ?3 WHERE run_id = ?1 AND position = ?2 AND output IS NULL
-             AND error_code IS NULL",
+             AND error_message IS NULL",
             params![id, position, output],
         )?)?;
         one(self.0.execute(
@@ -517,10 +526,14 @@ impl ExecutionTables for Tables<'_> {
 
     fn fail_step(&mut self, run: RunId, position: u32, error: &RunError) -> rusqlite::Result<()> {
         let id = run.to_string();
+        let reported = !error
+            .code
+            .as_deref()
+            .is_some_and(|code| code.starts_with("ironflowx."));
         one(self.0.execute(
-            "UPDATE steps SET error_code = ?3, error_message = ?4 WHERE run_id = ?1
-             AND position = ?2 AND output IS NULL AND error_code IS NULL",
-            params![id, position, error.code, error.message],
+            "UPDATE steps SET error_code = ?3, error_message = ?4, failures = failures + ?5
+             WHERE run_id = ?1 AND position = ?2 AND output IS NULL AND error_message IS NULL",
+            params![id, position, error.code, error.message, reported],
         )?)?;
         let step = error.step.as_ref();
         one(self.0.execute(
@@ -534,6 +547,35 @@ impl ExecutionTables for Tables<'_> {
                 step.map(|s| &s.name)
             ],
         )?)
+    }
+
+    fn retry(&mut self, run: RunId, error: &RunError, due_at: Timestamp) -> rusqlite::Result<()> {
+        let id = run.to_string();
+        let step = error.step.as_ref();
+        // At most one row by each primary key: the run, and for a step retry, its open step.
+        if let Some(step) = step {
+            one(self.0.execute(RETRY_STEP, params![id, step.position])?)?;
+        }
+        one(self.0.execute(
+            RETRY_RUN,
+            params![
+                id,
+                Millis(due_at),
+                step.map_or(0, |s| s.position),
+                step.is_none(),
+                error.code,
+                error.message,
+                step.map(|s| s.position),
+                step.map(|s| &s.name),
+            ],
+        )?)
+    }
+
+    fn terminal_failure_reported(&mut self, run: RunId, body: bool) -> rusqlite::Result<()> {
+        // One row by the run's primary key.
+        one(self
+            .0
+            .execute(RECORD_TERMINAL_REPORT, params![run.to_string(), body])?)
     }
 
     fn complete_run(&mut self, run: RunId, output: &[u8], at: Timestamp) -> rusqlite::Result<()> {
@@ -560,6 +602,15 @@ impl ExecutionTables for Tables<'_> {
         )?)
     }
 }
+
+const RETRY_STEP: &str = "UPDATE steps SET failures = failures + 1 WHERE run_id = ?1
+    AND position = ?2 AND output IS NULL AND error_message IS NULL";
+const RETRY_RUN: &str = "UPDATE runs SET status = 'queued', due_at = ?2, lease_until = NULL,
+    retry_target = ?3, body_failures = body_failures + ?4, lost_leases = 0, error_code = ?5,
+    error_message = ?6, error_step_position = ?7, error_step_name = ?8
+    WHERE id = ?1 AND status = 'running'";
+const RECORD_TERMINAL_REPORT: &str = "UPDATE runs SET body_failures = body_failures + ?2,
+    lost_leases = 0 WHERE id = ?1 AND status = 'running'";
 
 /// The longest lease, in milliseconds: past an open by that much, no lease is protected by it.
 fn longest_lease() -> i64 {
@@ -645,14 +696,13 @@ const FUNCTION_COLUMNS: &str = "name, code, max_attempts, first_delay_seconds, \
 
 const RUN_FIELDS: &str = "id, sequence, function, code, status, input, event_id, created_at, \
     created_by, due_at, execution, lease_until, lease_seconds, claimed_by, lost_leases, steps, step, \
-    output, error_code, error_message, ended_at, error_step_position, error_step_name";
+    output, error_code, error_message, ended_at, error_step_position, error_step_name, body_failures, retry_target";
 
 const RUN_COLUMNS: &str = "id, sequence, function, code, status, input, event_id, created_at, \
     created_by, due_at, execution, lease_until, lease_seconds, claimed_by, lost_leases, steps, step, \
-    output, error_code, error_message, ended_at, error_step_position, error_step_name FROM runs";
+    output, error_code, error_message, ended_at, error_step_position, error_step_name, body_failures, retry_target FROM runs";
 
-const STEP_COLUMNS: &str =
-    "position, name, once, input, execution, output, error_code, error_message FROM steps";
+const STEP_COLUMNS: &str = "position, name, once, input, execution, output, error_code, error_message, failures FROM steps";
 
 /// A status as stored, which only `Status::as_str` writes.
 struct StoredStatus(Status);
@@ -704,10 +754,10 @@ fn row_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
         step: r.get(16)?,
         output: r.get(17)?,
         // A code without its message, or a position without its name, is a store that has failed.
-        error: match r.get(18)? {
-            Some(code) => Some(RunError {
+        error: match error_text(r, 18, 19)? {
+            Some((code, message)) => Some(RunError {
                 code,
-                message: r.get(19)?,
+                message,
                 step: match r.get(21)? {
                     Some(position) => Some(StepRef {
                         position,
@@ -719,7 +769,29 @@ fn row_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
             None => None,
         },
         ended_at: r.get::<_, Option<Millis>>(20)?.map(|m| m.0),
+        body_failures: r.get(23)?,
+        retry: r.get::<_, Option<u32>>(24)?.map(|target| match target {
+            0 => RetryTarget::Body,
+            position => RetryTarget::Step(position),
+        }),
     })
+}
+
+fn error_text(
+    row: &rusqlite::Row<'_>,
+    code_column: usize,
+    message_column: usize,
+) -> rusqlite::Result<Option<(Option<String>, String)>> {
+    let code = row.get::<_, Option<String>>(code_column)?;
+    match row.get(message_column)? {
+        Some(message) => Ok(Some((code, message))),
+        None if code.is_none() => Ok(None),
+        None => Err(rusqlite::Error::InvalidColumnType(
+            message_column,
+            "error_message".into(),
+            Type::Null,
+        )),
+    }
 }
 
 impl ReadStore<'_> {
@@ -811,23 +883,21 @@ impl ExecutionView for ReadStore<'_> {
             .0
             .query_row(&sql, params![run.to_string(), position], |r| {
                 let (position, name): (u32, String) = (r.get(0)?, r.get(1)?);
-                let error = match r.get(6)? {
-                    Some(code) => Some(RunError {
-                        code,
-                        message: r.get(7)?,
-                        step: Some(StepRef {
-                            position,
-                            name: name.clone(),
-                        }),
+                let error = error_text(r, 6, 7)?.map(|(code, message)| RunError {
+                    code,
+                    message,
+                    step: Some(StepRef {
+                        position,
+                        name: name.clone(),
                     }),
-                    None => None,
-                };
+                });
                 Ok(Step {
                     position,
                     name,
                     once: r.get(2)?,
                     input: r.get(3)?,
                     execution: r.get(4)?,
+                    failures: r.get(8)?,
                     output: r.get(5)?,
                     error,
                 })
@@ -910,5 +980,39 @@ impl ReadStore<'_> {
             r.get::<_, Option<Millis>>(0)
         });
         store_err(due).map(|due| due.map(|m| m.0))
+    }
+}
+
+#[cfg(test)]
+mod retry_plan {
+    use super::*;
+
+    #[test]
+    fn retry_updates_find_only_the_run_and_its_step_by_primary_key() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        for (sql, expected) in [
+            (
+                RETRY_STEP,
+                "SEARCH steps USING INDEX sqlite_autoindex_steps_1 (run_id=? AND position=?)",
+            ),
+            (
+                RETRY_RUN,
+                "SEARCH runs USING INDEX sqlite_autoindex_runs_1 (id=?)",
+            ),
+            (
+                RECORD_TERMINAL_REPORT,
+                "SEARCH runs USING INDEX sqlite_autoindex_runs_1 (id=?)",
+            ),
+        ] {
+            let mut plan = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let values = std::iter::repeat_n(rusqlite::types::Null, plan.parameter_count());
+            let steps = plan
+                .query_map(params_from_iter(values), |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(steps, [expected], "{sql}");
+        }
     }
 }

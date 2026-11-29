@@ -207,6 +207,15 @@ A step's output, or its final failure, which never changes; asking about the ste
 **Once** (step):
 A step no second execution begins. One an earlier execution began and left open fails with `ironflowx.unknown_outcome` instead of running again.
 
+**Attempt**:
+A try at a step or the body that ends in a reported outcome. Failed attempts count against the current retry policy separately for each step and for the body. Losing or releasing a lease spends no attempt.
+
+**Body**:
+The function's code outside any step. Its failures have their own count.
+
+**Retry**:
+A queued run due after the recorded delay, with the execution that reported the failure over. The next executor starts from the top and replays recorded step outcomes.
+
 **Step order**:
 The names a run's code asks for, position by position. Asking for another name at a recorded position, or completing short of the steps begun, fails the run with `ironflowx.step_order`.
 

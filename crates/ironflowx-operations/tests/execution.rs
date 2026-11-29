@@ -11,9 +11,9 @@ use ironflowx_core::{ErrorKind, Lease, Scope, Timestamp};
 use ironflowx_operations::Engine;
 use ironflowx_proto::{
     BeginStepRequest, Call, ClaimRunRequest, CompleteRunRequest, CompleteStepRequest,
-    CreateKeyRequest, EmitRequest, GetEventRequest, GetRunRequest, HeartbeatRequest,
-    ListEventsRequest, ListFunctionsRequest, OpError, Operations, PutFunctionRequest,
-    ReleaseRunRequest, Run, RunStatus, StartRunRequest, WhoamiRequest,
+    CreateKeyRequest, EmitRequest, FailRunRequest, FailStepRequest, GetEventRequest, GetRunRequest,
+    HeartbeatRequest, ListEventsRequest, ListFunctionsRequest, OpError, Operations,
+    PutFunctionRequest, ReleaseRunRequest, Run, RunStatus, StartRunRequest, WhoamiRequest,
 };
 
 const T: i64 = 1_800_000_000_000;
@@ -112,6 +112,23 @@ impl Fixture {
                 };
                 self.engine.complete_step(cx, req).await.map(drop)
             }
+            "fail-step" => {
+                let req = FailStepRequest {
+                    lease,
+                    position: 1,
+                    message: "refused".into(),
+                    ..FailStepRequest::default()
+                };
+                self.engine.fail_step(cx, req).await.map(drop)
+            }
+            "fail" => {
+                let req = FailRunRequest {
+                    lease,
+                    message: Some("refused".into()),
+                    ..FailRunRequest::default()
+                };
+                self.engine.fail_run(cx, req).await.map(drop)
+            }
             "complete" => {
                 let req = CompleteRunRequest {
                     lease,
@@ -141,7 +158,15 @@ impl Fixture {
 }
 
 /// Every call that names a lease.
-const CALLS: [&str; 5] = ["begin", "complete-step", "complete", "heartbeat", "release"];
+const CALLS: [&str; 7] = [
+    "begin",
+    "complete-step",
+    "fail-step",
+    "complete",
+    "fail",
+    "heartbeat",
+    "release",
+];
 
 /// RUN-1: every call that names a lease meets the fence, in its order, and a refused one changes
 /// nothing a client can read.
@@ -149,6 +174,7 @@ const CALLS: [&str; 5] = ["begin", "complete-step", "complete", "heartbeat", "re
 async fn the_fence_holds_every_call_that_names_a_lease() {
     let f = fixture().await;
     let run_id = f.start().await;
+    f.run(&run_id).await;
     let lease = f.claim().await;
     // Step 1 open, so each call below would act if the fence let it.
     f.call("begin", &f.executor, &lease.to_string())
@@ -326,7 +352,7 @@ async fn the_tenth_lost_lease_fails_the_run_with_its_event() {
             run.status,
             run.execution,
             run.lost_leases,
-            error.code.as_str()
+            error.code.as_deref().unwrap()
         ),
         (RunStatus::Failed, 10, 10, "ironflowx.executor_lost")
     );
@@ -752,4 +778,552 @@ fn claim_req() -> ClaimRunRequest {
         wait_seconds: Some(0),
         ..ClaimRunRequest::default()
     }
+}
+
+#[tokio::test]
+async fn a_codeless_final_step_failure_stands_through_replay_and_rebuild() {
+    use ironflowx_proto::{
+        BeginStepResponse, CompleteStepResponse, FailRunResponse, FailStepResponse, RunEnd,
+        RunError, StepRef,
+    };
+
+    let Fixture {
+        mut engine,
+        admin,
+        executor,
+        clock,
+        _dir: dir,
+        ..
+    } = fixture().await;
+    let run = engine
+        .start_run(
+            &admin,
+            StartRunRequest {
+                function: "charge".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .run_id;
+    let get = GetRunRequest {
+        run_id: run.to_string(),
+    };
+    engine.get_run(&admin, get.clone()).await.unwrap();
+    let lease = engine
+        .claim_run(
+            &executor,
+            ClaimRunRequest {
+                functions: vec!["charge@v1".into()],
+                wait_seconds: Some(0),
+                ..ClaimRunRequest::default()
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .lease
+        .to_string();
+    let begin = BeginStepRequest {
+        lease: lease.clone(),
+        position: 1,
+        name: "pay".into(),
+        ..BeginStepRequest::default()
+    };
+    assert_eq!(
+        engine.begin_step(&executor, begin.clone()).await.unwrap(),
+        BeginStepResponse::Run { attempt: 1 }
+    );
+    let error = RunError {
+        code: None,
+        message: "payment refused".into(),
+        step: Some(StepRef {
+            position: 1,
+            name: "pay".into(),
+        }),
+    };
+    let expected = FailStepResponse::Failed {
+        error: error.clone(),
+    };
+    let fail = FailStepRequest {
+        lease: lease.clone(),
+        position: 1,
+        message: error.message.clone(),
+        final_failure: true,
+        ..FailStepRequest::default()
+    };
+    assert_eq!(engine.fail_step(&executor, fail).await.unwrap(), expected);
+    let recorded = engine.get_run(&admin, get.clone()).await.unwrap();
+    assert_eq!(
+        (
+            recorded.status,
+            recorded.step.as_ref(),
+            recorded.error.as_ref()
+        ),
+        (RunStatus::Running, None, Some(&error))
+    );
+
+    for rebuilt in [false, true] {
+        if rebuilt {
+            engine.close().await;
+            std::fs::remove_file(read_db(dir.path()).unwrap()).unwrap();
+            engine = Engine::open(dir.path(), clock.clone(), None)
+                .await
+                .unwrap()
+                .engine;
+        }
+        let complete = CompleteStepRequest {
+            lease: lease.clone(),
+            position: 1,
+            output: Some(b"2".to_vec()),
+        };
+        assert_eq!(
+            engine.complete_step(&executor, complete).await.unwrap(),
+            CompleteStepResponse::Failed {
+                error: error.clone()
+            }
+        );
+        let fail = FailStepRequest {
+            lease: lease.clone(),
+            position: 1,
+            code: Some("replacement".into()),
+            message: "a different error".into(),
+            ..FailStepRequest::default()
+        };
+        assert_eq!(engine.fail_step(&executor, fail).await.unwrap(), expected);
+        assert_eq!(
+            engine.begin_step(&executor, begin.clone()).await.unwrap(),
+            BeginStepResponse::Failed {
+                error: error.clone()
+            }
+        );
+        assert_eq!(engine.get_run(&admin, get.clone()).await.unwrap(), recorded);
+    }
+
+    // The terminal report must copy step 1, even after a different error became the last one.
+    let begin_later = BeginStepRequest {
+        lease: lease.clone(),
+        position: 2,
+        name: "notify".into(),
+        ..BeginStepRequest::default()
+    };
+    assert_eq!(
+        engine.begin_step(&executor, begin_later).await.unwrap(),
+        BeginStepResponse::Run { attempt: 1 },
+    );
+    let report_later = FailStepRequest {
+        lease: lease.clone(),
+        position: 2,
+        code: Some("notification".into()),
+        message: "notification refused".into(),
+        final_failure: true,
+        ..FailStepRequest::default()
+    };
+    let later = RunError {
+        code: report_later.code.clone(),
+        message: report_later.message.clone(),
+        step: Some(StepRef {
+            position: 2,
+            name: "notify".into(),
+        }),
+    };
+    assert_eq!(
+        engine.fail_step(&executor, report_later).await.unwrap(),
+        FailStepResponse::Failed {
+            error: later.clone()
+        },
+    );
+    assert_eq!(
+        engine.get_run(&admin, get.clone()).await.unwrap().error,
+        Some(later)
+    );
+    let fail_run = FailRunRequest {
+        lease,
+        failed_step: Some(1),
+        ..FailRunRequest::default()
+    };
+    let expected = FailRunResponse::Ended(RunEnd {
+        run_id: run,
+        status: RunStatus::Failed,
+        error: Some(error.clone()),
+    });
+    assert_eq!(
+        engine.fail_run(&executor, fail_run.clone()).await.unwrap(),
+        expected
+    );
+    let ended = engine.get_run(&admin, get.clone()).await.unwrap();
+    assert_eq!(
+        (ended.status, ended.body_failures, ended.error.as_ref()),
+        (RunStatus::Failed, 0, Some(&error))
+    );
+
+    let read_events = async |engine: &Engine| {
+        engine
+            .list_events(
+                &admin,
+                ListEventsRequest {
+                    limit: None,
+                    cursor: None,
+                },
+            )
+            .await
+            .unwrap()
+    };
+    let page = read_events(&engine).await;
+    let [event] = page.events.as_slice() else {
+        panic!("one end event: {page:?}");
+    };
+    assert_eq!(event.name, "ironflowx.run.failed");
+    let data = format!(
+        r#"{{"run_id":"{run}","function":"charge","code":"v1","error":{{"message":"payment refused"}}}}"#
+    );
+    assert_eq!(event.data, data.as_bytes());
+    engine.close().await;
+    std::fs::remove_file(read_db(dir.path()).unwrap()).unwrap();
+    let engine = Engine::open(dir.path(), clock, None).await.unwrap().engine;
+    assert_eq!(engine.get_run(&admin, get).await.unwrap(), ended);
+    assert_eq!(
+        engine.fail_run(&executor, fail_run).await.unwrap(),
+        expected
+    );
+    assert_eq!(read_events(&engine).await, page);
+    engine.close().await;
+}
+
+#[tokio::test]
+async fn fail_run_refuses_each_incompatible_field_even_when_set_to_its_default() {
+    let f = fixture().await;
+    let id = f.start().await;
+    f.run(&id).await;
+    let lease = f.claim().await.to_string();
+    let before = f.run(&id).await;
+    let step = FailRunRequest {
+        lease: lease.clone(),
+        failed_step: Some(1),
+        ..FailRunRequest::default()
+    };
+    for req in [
+        FailRunRequest {
+            final_failure: Some(false),
+            ..step.clone()
+        },
+        FailRunRequest {
+            retry_after_seconds: Some(0),
+            ..step.clone()
+        },
+        FailRunRequest {
+            message: Some(String::new()),
+            ..step.clone()
+        },
+        FailRunRequest {
+            code: Some(String::new()),
+            ..step
+        },
+    ] {
+        let err = f.engine.fail_run(&f.executor, req).await.unwrap_err();
+        assert_eq!(
+            (err.kind, err.message.as_str()),
+            (
+                ErrorKind::Invalid,
+                "failed_step cannot be sent with code, message, final or retry_after_seconds"
+            )
+        );
+        assert_eq!(f.run(&id).await, before);
+    }
+    let req = FailRunRequest {
+        lease: lease.clone(),
+        ..FailRunRequest::default()
+    };
+    let err = f.engine.fail_run(&f.executor, req).await.unwrap_err();
+    assert_eq!(
+        (err.kind, err.message.as_str()),
+        (ErrorKind::Invalid, "fail run needs failed_step or message")
+    );
+    assert_eq!(f.run(&id).await, before);
+    let req = FailRunRequest {
+        lease,
+        failed_step: Some(0),
+        ..FailRunRequest::default()
+    };
+    let err = f.engine.fail_run(&f.executor, req).await.unwrap_err();
+    assert_eq!(
+        (err.kind, err.message.as_str()),
+        (ErrorKind::Invalid, "step 0 has no recorded failure")
+    );
+    assert_eq!(f.run(&id).await, before);
+    f.engine.close().await;
+}
+
+#[tokio::test]
+async fn a_retried_execution_only_repeats_its_retry_or_a_recorded_step_outcome() {
+    use ironflowx_proto::{CompleteStepResponse, FailRunResponse, FailStepResponse};
+
+    for step_retry in [false, true] {
+        let f = fixture().await;
+        let id = f.start().await;
+        f.run(&id).await;
+        let lease = f.claim().await.to_string();
+        f.call("begin", &f.executor, &lease).await.unwrap();
+        f.call("complete-step", &f.executor, &lease).await.unwrap();
+        let begin = BeginStepRequest {
+            lease: lease.clone(),
+            position: 2,
+            name: "notify".into(),
+            ..BeginStepRequest::default()
+        };
+        assert_eq!(
+            f.engine.begin_step(&f.executor, begin).await.unwrap(),
+            ironflowx_proto::BeginStepResponse::Run { attempt: 1 },
+        );
+        let step = FailStepRequest {
+            lease: lease.clone(),
+            position: 2,
+            message: "later".into(),
+            retry_after_seconds: Some(5),
+            ..FailStepRequest::default()
+        };
+        let body = FailRunRequest {
+            lease: lease.clone(),
+            message: Some("later".into()),
+            retry_after_seconds: Some(5),
+            ..FailRunRequest::default()
+        };
+        let due_at = Timestamp::from_millis(T + 5_000);
+        if step_retry {
+            let expected = FailStepResponse::Retry { due_at };
+            assert_eq!(
+                f.engine.fail_step(&f.executor, step.clone()).await.unwrap(),
+                expected
+            );
+            assert_eq!(
+                f.engine.fail_step(&f.executor, step.clone()).await.unwrap(),
+                expected
+            );
+        } else {
+            let expected = FailRunResponse::Retry { due_at };
+            assert_eq!(
+                f.engine.fail_run(&f.executor, body.clone()).await.unwrap(),
+                expected
+            );
+            assert_eq!(
+                f.engine.fail_run(&f.executor, body.clone()).await.unwrap(),
+                expected
+            );
+        }
+        let before = f.run(&id).await;
+        assert_eq!(
+            (before.status, before.step.as_deref(), before.due_at),
+            (RunStatus::Queued, Some("notify"), Some(due_at))
+        );
+        let over = |e: OpError| {
+            assert_eq!(
+                (e.kind, e.hint.as_deref()),
+                (ErrorKind::Conflict, Some("this execution is over"))
+            );
+        };
+        for call in ["begin", "complete", "release", "heartbeat"] {
+            over(f.call(call, &f.executor, &lease).await.unwrap_err());
+        }
+        let incomplete = CompleteStepRequest {
+            lease: lease.clone(),
+            position: 2,
+            output: None,
+        };
+        over(
+            f.engine
+                .complete_step(&f.executor, incomplete)
+                .await
+                .unwrap_err(),
+        );
+        let different = FailStepRequest {
+            position: 3,
+            ..step.clone()
+        };
+        over(
+            f.engine
+                .fail_step(&f.executor, different)
+                .await
+                .unwrap_err(),
+        );
+        let output = b"null".to_vec();
+        let first = CompleteStepRequest {
+            lease: lease.clone(),
+            position: 1,
+            output: Some(b"2".to_vec()),
+        };
+        assert_eq!(
+            f.engine.complete_step(&f.executor, first).await.unwrap(),
+            CompleteStepResponse::Completed {
+                output: output.clone()
+            }
+        );
+        let first = FailStepRequest {
+            position: 1,
+            ..step.clone()
+        };
+        assert_eq!(
+            f.engine.fail_step(&f.executor, first).await.unwrap(),
+            FailStepResponse::Completed { output }
+        );
+        if step_retry {
+            over(f.engine.fail_run(&f.executor, body).await.unwrap_err());
+        } else {
+            over(f.engine.fail_step(&f.executor, step).await.unwrap_err());
+        }
+        assert_eq!(f.run(&id).await, before);
+        f.clock.step(5_000);
+        let next = f.claim().await;
+        assert_eq!((next.run.to_string(), next.execution), (id.clone(), 2));
+        let superseded = f.call("fail", &f.executor, &lease).await.unwrap_err();
+        assert_eq!(
+            (superseded.kind, superseded.hint.as_deref()),
+            (
+                ErrorKind::Conflict,
+                Some("this execution was superseded: stop working on this run")
+            ),
+        );
+        let release = ReleaseRunRequest {
+            lease: next.to_string(),
+        };
+        for _ in 0..2 {
+            assert_eq!(
+                f.engine
+                    .release_run(&f.executor, release.clone())
+                    .await
+                    .unwrap(),
+                due_at
+            );
+        }
+        over(
+            f.call("fail", &f.executor, &next.to_string())
+                .await
+                .unwrap_err(),
+        );
+        f.engine.close().await;
+    }
+}
+
+#[tokio::test]
+async fn ending_with_a_recorded_step_failure_resets_lost_leases() {
+    use ironflowx_proto::{FailRunResponse, FailStepResponse};
+
+    let f = fixture().await;
+    let id = f.start().await;
+    f.run(&id).await;
+    let lease = f.claim().await.to_string();
+    f.call("begin", &f.executor, &lease).await.unwrap();
+    let req = FailStepRequest {
+        lease,
+        position: 1,
+        message: "payment refused".into(),
+        final_failure: true,
+        ..FailStepRequest::default()
+    };
+    let FailStepResponse::Failed { error } = f.engine.fail_step(&f.executor, req).await.unwrap()
+    else {
+        panic!("a recorded failure");
+    };
+    f.run(&id).await;
+    f.clock.step(61_000);
+    let lease = f.claim_as(&f.other).await.unwrap();
+    let before = f.run(&id).await;
+    assert_eq!((before.execution, before.lost_leases), (2, 1));
+
+    let req = FailRunRequest {
+        lease: lease.to_string(),
+        failed_step: Some(1),
+        ..FailRunRequest::default()
+    };
+    let expected = ironflowx_proto::RunEnd {
+        run_id: lease.run,
+        status: RunStatus::Failed,
+        error: Some(error),
+    };
+    assert_eq!(
+        f.engine.fail_run(&f.other, req).await.unwrap(),
+        FailRunResponse::Ended(expected.clone())
+    );
+    let after = f.run(&id).await;
+    assert_eq!(
+        (
+            after.status,
+            after.error,
+            after.lost_leases,
+            after.body_failures
+        ),
+        (expected.status, expected.error, 0, 0)
+    );
+    f.engine.close().await;
+}
+
+#[tokio::test]
+async fn a_step_failure_requires_the_current_begin_and_renews_once() {
+    use ironflowx_proto::{BeginStepResponse, FailStepResponse, RunError, StepRef};
+
+    let f = fixture().await;
+    let id = f.start().await;
+    f.run(&id).await;
+    let first = f.claim().await.to_string();
+    f.call("begin", &f.executor, &first).await.unwrap();
+    f.run(&id).await;
+    f.clock.step(60_000);
+
+    let taken = f.claim_as(&f.other).await.unwrap();
+    assert_eq!((taken.run.to_string(), taken.execution), (id.clone(), 2));
+    let lease = taken.to_string();
+    let before = f.run(&id).await;
+    let failed = FailStepRequest {
+        lease: lease.clone(),
+        position: 1,
+        message: "payment refused".into(),
+        final_failure: true,
+        ..FailStepRequest::default()
+    };
+    let err = f
+        .engine
+        .fail_step(&f.other, failed.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (err.kind, err.message.as_str()),
+        (ErrorKind::Invalid, "step 1 is not open in this execution"),
+    );
+    assert_eq!(f.run(&id).await, before);
+
+    let begin = BeginStepRequest {
+        lease,
+        position: 1,
+        name: "pay".into(),
+        ..BeginStepRequest::default()
+    };
+    assert_eq!(
+        f.engine.begin_step(&f.other, begin).await.unwrap(),
+        BeginStepResponse::Run { attempt: 1 },
+    );
+    let began = f.run(&id).await;
+    assert_eq!(began.lease_until, Some(Timestamp::from_millis(T + 120_000)));
+    f.clock.step(321);
+    let expected = FailStepResponse::Failed {
+        error: RunError {
+            code: None,
+            message: "payment refused".into(),
+            step: Some(StepRef {
+                position: 1,
+                name: "pay".into(),
+            }),
+        },
+    };
+    assert_eq!(
+        f.engine.fail_step(&f.other, failed.clone()).await.unwrap(),
+        expected
+    );
+    let after = f.run(&id).await;
+    assert_eq!(after.lease_until, Some(Timestamp::from_millis(T + 120_321)));
+
+    f.clock.step(321);
+    assert_eq!(
+        f.engine.fail_step(&f.other, failed).await.unwrap(),
+        expected
+    );
+    assert_eq!(f.run(&id).await, after);
+    f.engine.close().await;
 }

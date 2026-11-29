@@ -30,12 +30,12 @@ use crate::wire::{
 use crate::{
     BeginStepRequest, BeginStepResponse, Call, Claim, ClaimRunRequest, CompleteRunRequest,
     CompleteStepRequest, CompleteStepResponse, CreateKeyRequest, CreatedKey, EmitBatchRequest,
-    EmitBatchResponse, EmitRequest, EmitResponse, Environment, Event, EventPage, Function,
-    FunctionPage, GetEventRequest, GetFunctionRequest, GetRunRequest, HeartbeatRequest,
-    HeartbeatResponse, KeyPage, ListEnvironmentsRequest, ListEventsRequest, ListFunctionsRequest,
-    ListKeysRequest, OpError, Operation, Operations, PutFunctionRequest, PutFunctionResponse,
-    ReleaseRunRequest, RevokeKeyRequest, Run, RunEnd, StartRunRequest, StartRunResponse, Whoami,
-    WhoamiRequest,
+    EmitBatchResponse, EmitRequest, EmitResponse, Environment, Event, EventPage, FailRunRequest,
+    FailRunResponse, FailStepRequest, FailStepResponse, Function, FunctionPage, GetEventRequest,
+    GetFunctionRequest, GetRunRequest, HeartbeatRequest, HeartbeatResponse, KeyPage,
+    ListEnvironmentsRequest, ListEventsRequest, ListFunctionsRequest, ListKeysRequest, OpError,
+    Operation, Operations, PutFunctionRequest, PutFunctionResponse, ReleaseRunRequest,
+    RevokeKeyRequest, Run, RunEnd, StartRunRequest, StartRunResponse, Whoami, WhoamiRequest,
 };
 
 /// [`Operations`] over the network. It holds no key: each call sends its [`Call`]'s as the Bearer
@@ -784,6 +784,28 @@ impl Operations for Client {
             .complete_run_with_options(req, self.options(cx));
         let answer = answer.await.map(UnaryResponse::into_owned);
         answered(Operation::CompleteRun, Some(RETRY_LEASE), answer)
+    }
+
+    /// Reports a step's failure.
+    async fn fail_step(
+        &self,
+        cx: &Call,
+        req: FailStepRequest,
+    ) -> Result<FailStepResponse, OpError> {
+        let req = fits(req.try_into()?)?;
+        let answer = self
+            .executions
+            .fail_step_with_options(req, self.options(cx));
+        let answer = answer.await.map(UnaryResponse::into_owned);
+        answered(Operation::FailStep, Some(RETRY_LEASE), answer)
+    }
+
+    /// Reports a run's failure.
+    async fn fail_run(&self, cx: &Call, req: FailRunRequest) -> Result<FailRunResponse, OpError> {
+        let req = fits(req.try_into()?)?;
+        let answer = self.executions.fail_run_with_options(req, self.options(cx));
+        let answer = answer.await.map(UnaryResponse::into_owned);
+        answered(Operation::FailRun, Some(RETRY_LEASE), answer)
     }
 
     /// Renews the leases named; one result per lease, in input order.

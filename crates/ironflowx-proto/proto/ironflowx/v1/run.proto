@@ -69,11 +69,13 @@ message Run {
   RunError error = 16;
   // The ID of the event that created the run. Absent for a started run.
   optional string event_id = 17 [json_name = "event_id"];
+  // Failures reported outside steps.
+  uint32 body_failures = 18 [json_name = "body_failures"];
 }
 
 // A run's error. A code that begins with "ironflowx." is the engine's own.
 message RunError {
-  string code = 1;
+  optional string code = 1;
   string message = 2;
   // The step it is about: of a step's failure, or of a step-order mismatch.
   StepRef step = 3;

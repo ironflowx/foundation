@@ -12,12 +12,13 @@ use ironflowx_doors::{Readiness, Slot, WaitingOn, router};
 use ironflowx_proto::{
     BeginStepRequest, BeginStepResponse, Call, Claim, ClaimRunRequest, CompleteRunRequest,
     CompleteStepRequest, CompleteStepResponse, CreateKeyRequest, CreatedKey, EmitBatchRequest,
-    EmitBatchResponse, EmitRequest, EmitResponse, Environment, Event, EventPage, Function,
-    FunctionPage, GetEventRequest, GetFunctionRequest, GetRunRequest, HeartbeatRequest,
-    HeartbeatResponse, KeyInfo, KeyPage, KeyStatus, ListEnvironmentsRequest, ListEventsRequest,
-    ListFunctionsRequest, ListKeysRequest, OpError, Operations, PutFunctionRequest,
-    PutFunctionResponse, ReleaseRunRequest, RevokeKeyRequest, Run, RunEnd, RunError, RunStatus,
-    StartRunRequest, StartRunResponse, StepRef, Whoami, WhoamiRequest,
+    EmitBatchResponse, EmitRequest, EmitResponse, Environment, Event, EventPage, FailRunRequest,
+    FailRunResponse, FailStepRequest, FailStepResponse, Function, FunctionPage, GetEventRequest,
+    GetFunctionRequest, GetRunRequest, HeartbeatRequest, HeartbeatResponse, KeyInfo, KeyPage,
+    KeyStatus, ListEnvironmentsRequest, ListEventsRequest, ListFunctionsRequest, ListKeysRequest,
+    OpError, Operations, PutFunctionRequest, PutFunctionResponse, ReleaseRunRequest,
+    RevokeKeyRequest, Run, RunEnd, RunError, RunStatus, StartRunRequest, StartRunResponse, StepRef,
+    Whoami, WhoamiRequest,
 };
 use tokio::net::TcpListener;
 
@@ -220,6 +221,7 @@ pub fn run() -> Run {
         steps: 1_000,
         step: Some("réserve\u{1}".into()),
         lost_leases: u32::MAX,
+        body_failures: 2,
         output: Some(METADATA.into()),
         error: Some(error()),
         ended_at: Some(Timestamp::from_millis(1_700_000_000_006)),
@@ -295,7 +297,7 @@ pub fn step_output() -> CompleteStepResponse {
 /// An error that names a step, every field set.
 pub fn error() -> RunError {
     RunError {
-        code: "ironflowx.step_order".into(),
+        code: Some("ironflowx.step_order".into()),
         message: "lost\u{1} ✗".into(),
         step: Some(StepRef {
             position: u32::MAX,
@@ -476,6 +478,22 @@ impl Operations for Recording {
 
     async fn complete_run(&self, cx: &Call, req: CompleteRunRequest) -> Result<RunEnd, OpError> {
         self.record(cx, req).await.map(|_| run_end())
+    }
+
+    async fn fail_step(
+        &self,
+        cx: &Call,
+        req: FailStepRequest,
+    ) -> Result<FailStepResponse, OpError> {
+        self.record(cx, req)
+            .await
+            .map(|_| FailStepResponse::Failed { error: error() })
+    }
+
+    async fn fail_run(&self, cx: &Call, req: FailRunRequest) -> Result<FailRunResponse, OpError> {
+        self.record(cx, req)
+            .await
+            .map(|_| FailRunResponse::Retry { due_at: released() })
     }
 
     async fn heartbeat(

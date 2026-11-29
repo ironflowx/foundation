@@ -93,7 +93,7 @@ Feature: Running a function step by step
     And another execution replays them
     Then it is answered 10, 20 and 30
 
-  @EXE-013 @release-0.4 @pending
+  @EXE-013 @release-0.4
   Scenario: The first outcome of a step stands
     Given an execution completed step 1 "reserve" with output 1
     When it completes step 1 with output 2
@@ -134,7 +134,7 @@ Feature: Running a function step by step
       | begins step 3 "x"      |
       | completes step 2       |
 
-    @pending
+
     Examples:
       | call                   |
       | fails step 2           |
@@ -147,7 +147,7 @@ Feature: Running a function step by step
     And beginning step 2 "check" answers run
     And a third execution, after a release, is answered the same failure for step 1
 
-  @EXE-019 @release-0.4 @pending
+  @EXE-019 @release-0.4
   Scenario: A once step's failure is final
     Given an execution began step 1 "email" as once
     When it fails step 1 with a failure that is not final
@@ -155,7 +155,7 @@ Feature: Running a function step by step
 
   # ---- Failure and retries ----
 
-  @EXE-020 @release-0.4 @pending
+  @EXE-020 @release-0.4
   Scenario: A failed step is retried later, and then goes on
     Given an execution completed step 1 "reserve" and failed step 2 "pay"
     Then the engine answered retry with a due time about 1 second later
@@ -163,21 +163,21 @@ Feature: Running a function step by step
     When the run is due and another execution replays step 1 and begins step 2 "pay"
     Then step 1 is answered completed, and step 2 is answered run, attempt 2
 
-  @EXE-021 @release-0.4 @pending
+  @EXE-021 @release-0.4
   Scenario: A failure outside any step retries the run on its own count
     Given the execution failed the run outside any step
     Then the engine answered retry
     When the run is due and another execution completes it
     Then the run reads as completed with 1 body failure
 
-  @EXE-022 @release-0.4 @local @pending
+  @EXE-022 @release-0.4 @local
   Scenario: Delays double up to the longest, give or take a tenth
     Given function "charge" with first delay 2 seconds and longest delay 10 seconds
     When step 1 fails 4 times, each once its run is due
     Then the delays were 2, 4, 8 and 10 seconds, each within 10 percent
     And the run cannot be claimed one second before its due time less that tenth
 
-  @EXE-023 @release-0.4 @pending
+  @EXE-023 @release-0.4
   Scenario: A step's last failure is an outcome the code may handle
     Given function "charge" with 2 attempts
     And step 1 "pay" failed once and its run came due
@@ -186,14 +186,14 @@ Feature: Running a function step by step
     And completing step 2 "notify" and the run succeeds
     And the run reads as completed
 
-  @EXE-024 @release-0.4 @pending
+  @EXE-024 @release-0.4
   Scenario: A final failure is not retried
     When the execution fails step 1 "pay" with a final failure
     Then the engine answers failed with that error
     When it fails the run with a final failure
     Then the run reads as failed with execution 1
 
-  @EXE-025 @release-0.4 @pending
+  @EXE-025 @release-0.4
   Scenario: A run out of attempts fails
     Given function "charge" with 2 attempts
     And the run failed outside any step once and came due
@@ -201,19 +201,19 @@ Feature: Running a function step by step
     Then the engine answers ended
     And the run reads as failed with that error
 
-  @EXE-026 @release-0.4 @pending
+  @EXE-026 @release-0.4
   Scenario: A failure can ask for a longer wait
     When the execution fails step 1 "pay", asking to retry after 3600 seconds
     Then the engine answers retry with a due time 3600 seconds later
 
-  @EXE-027 @release-0.4 @pending
+  @EXE-027 @release-0.4
   Scenario: A new policy reaches a run in flight
     Given function "charge" with 1 attempt, and a run of it was claimed
     And the builder put "charge" with code "v1" and 3 attempts
     When the execution fails step 1 "pay"
     Then the engine answers retry
 
-  @EXE-028 @release-0.4 @pending
+  @EXE-028 @release-0.4
   Scenario: Steps keep their own count
     Given function "charge" with 2 attempts
     When step 1 "a" fails once and then completes, and step 2 "b" fails once
@@ -236,7 +236,7 @@ Feature: Running a function step by step
       | completes the run |
       | releases the run  |
 
-    @pending
+
     Examples:
       | call              |
       | fails step 1      |
@@ -277,7 +277,7 @@ Feature: Running a function step by step
     Then its claim is empty
     And the run reads as failed with "ironflowx.executor_lost"
 
-  @EXE-036 @release-0.4 @pending
+  @EXE-036 @release-0.4
   Scenario Outline: A call whose answer was lost is repeated safely
     Given an execution that <did>
     When it sends the same call again
@@ -321,7 +321,7 @@ Feature: Running a function step by step
 
   # ---- The end of a run ----
 
-  @EXE-040 @release-0.4 @pending
+  @EXE-040 @release-0.4
   Scenario Outline: A run's end is an event
     When the executor claims a run of "charge" and <ends> it
     Then listing events shows one "<event>" that names the run, "charge" and "v1", emitted by the executor's key
@@ -332,7 +332,7 @@ Feature: Running a function step by step
       | completes                         | ironflowx.run.completed | holds no error and no output |
       | fails, with a final failure       | ironflowx.run.failed    | holds the error              |
 
-  @EXE-041 @release-0.4 @pending
+  @EXE-041 @release-0.4
   Scenario Outline: An ended run never changes
     Given the execution completed its run with output 1
     When it <call>
@@ -345,13 +345,13 @@ Feature: Running a function step by step
       | completes the run with output 2 |
       | fails the run                 |
 
-  @EXE-042 @release-0.4 @pending
+  @EXE-042 @release-0.4
   Scenario: An executor cannot use the engine's error codes
     When the execution fails step 1 "pay" with code "ironflowx.executor_lost"
     Then it is refused as invalid
     And step 1 is still open
 
-  @EXE-043 @release-0.4 @pending
+  @EXE-043 @release-0.4
   Scenario Outline: Outputs follow the event-data rules
     When the execution completes <what> with <output>
     Then it is refused as invalid
@@ -378,7 +378,7 @@ Feature: Running a function step by step
     Then the engine answers ended
     And the run reads as failed with "ironflowx.step_order"
 
-  @EXE-046 @release-0.4 @pending
+  @EXE-046 @release-0.4
   Scenario Outline: A run can fail with a step's recorded error
     Given step 1 "email" failed with <error>
     When the execution fails the run, naming step 1 as the failed step
@@ -391,7 +391,7 @@ Feature: Running a function step by step
       | a final failure of the executor's own       |
       | "ironflowx.unknown_outcome" of a once step  |
 
-  @EXE-047 @release-0.4 @pending
+  @EXE-047 @release-0.4
   Scenario Outline: Only a step that failed can be named
     Given an execution completed step 1 "reserve"
     When it fails the run, naming <step>
@@ -416,7 +416,7 @@ Feature: Running a function step by step
     When the builder gets a run that does not exist
     Then it is refused as not found
 
-  @EXE-052 @release-0.4 @local @pending
+  @EXE-052 @release-0.4 @local
   Scenario: An engine restart keeps every run where it was
     Given a run with a lease of 60 seconds and step 1 "pay" open, and a run due in 5 seconds
     When the engine is closed and opened again

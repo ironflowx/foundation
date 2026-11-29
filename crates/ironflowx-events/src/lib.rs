@@ -450,7 +450,7 @@ pub enum EngineEvent {
         run_id: RunId,
         function: String,
         code: String,
-        error_code: String,
+        error_code: Option<String>,
         error_message: String,
     },
 }
@@ -476,7 +476,7 @@ pub struct EngineEmit {
 }
 
 /// Makes an engine event: version 1, no metadata, no idempotency key, and data
-/// `{"run_id","function","code"}`, plus `"error":{"code","message"}` for a failure. Only
+/// `{"run_id","function","code"}`, plus an error object with a message and optional code. Only
 /// `ironflowx-execution` calls it (RUN-14; a clippy ban in every other crate).
 pub fn engine_event(event: EngineEvent) -> EngineEmit {
     let text = |s: &str| serde_json::Value::from(s).to_string();
@@ -506,11 +506,11 @@ pub fn engine_event(event: EngineEvent) -> EngineEmit {
         text(code)
     );
     if let Some((error_code, error_message)) = error {
-        data += &format!(
-            r#","error":{{"code":{},"message":{}}}"#,
-            text(error_code),
-            text(error_message)
-        );
+        data.push_str(r#","error":{"#);
+        if let Some(error_code) = error_code {
+            data += &format!(r#""code":{},"#, text(error_code));
+        }
+        data += &format!(r#""message":{}}}"#, text(error_message));
     }
     data.push('}');
     EngineEmit {
