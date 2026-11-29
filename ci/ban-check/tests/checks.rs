@@ -66,7 +66,7 @@ fn conditional() {}"###,
         assert_eq!(out.status.code(), Some(1));
         let expected: String = lines
             .iter()
-            .map(|n| format!("{file}:{n}: banned name\n"))
+            .map(|n| format!("{file}:{n}: {}\n", source.lines().nth(n - 1).unwrap()))
             .collect();
         assert_eq!(String::from_utf8(out.stdout).unwrap(), expected);
     }
@@ -172,7 +172,7 @@ fn key_check_matches_tokens_across_comments_and_skips_docs() {
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(
         String::from_utf8(out.stdout).unwrap(),
-        "who.rs:4: banned name\n"
+        "who.rs:4: Self:: /* nested /* : */ */ r#key();\n"
     );
 }
 

@@ -100,10 +100,16 @@ fn scan(rule: Rule, roots: &[PathBuf], output: &mut impl Write) -> Result<bool> 
                     )?;
                     failed = true;
                 }
-            } else {
-                for line in lines {
-                    writeln!(output, "{}:{line}: banned name", path.display())?;
-                    failed = true;
+            } else if !lines.is_empty() {
+                failed = true;
+                // Keep the original source line in diagnostics, including for doctests.
+                let mut hits = lines.into_iter().peekable();
+                for (index, text) in source.lines().enumerate() {
+                    let line = index + 1;
+                    if hits.next_if_eq(&line).is_some() {
+                        writeln!(output, "{}:{line}: {text}", path.display())?;
+                        while hits.next_if_eq(&line).is_some() {}
+                    }
                 }
             }
         }
