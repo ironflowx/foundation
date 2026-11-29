@@ -166,8 +166,7 @@ where
     A::try_from(answer).unwrap()
 }
 
-/// SRV-1: one call in, unchanged, and its answer out, for each operation. `RevokeKey` answers a
-/// message with no fields, so only its 0.4 neighbours' replies have contents to compare.
+/// SRV-1: one call in, unchanged, and its answer out, for each operation.
 async fn call_and_answer(protocol: &str) {
     let (addr, operations) = serving(Ok(whoami())).await;
     let client = client_of(protocol, addr);
@@ -229,9 +228,17 @@ async fn call_and_answer(protocol: &str) {
         key_id: "no ID".into(),
         ..Default::default()
     };
-    keys.revoke_key_with_options(request, bearer())
+    let answer = keys
+        .revoke_key_with_options(request, bearer())
         .await
         .unwrap();
+    // No fields, but unknown ones would still differ.
+    let (): () = received(
+        answer.into_owned(),
+        wire::RevokeKeyResponse::default(),
+        protocol,
+        "revoke_key",
+    );
 
     let events = events_of(protocol, addr);
     let item = wire::EmitRequest {
@@ -998,17 +1005,7 @@ async fn the_json_names_are_the_protos() {
         r#"{"ok":{"event_id":"0190b5f0-0000-7000-8000-000000000005"}}"#.to_owned(),
         r#"{"ok":{"event_id":"0190b5f0-0000-7000-8000-000000000005","duplicate":true}}"#.to_owned(),
     ];
-    for kind in [
-        "invalid",
-        "unauthenticated",
-        "permission_denied",
-        "not_found",
-        "unknown",
-        "resource_exhausted",
-        "unavailable",
-        "internal",
-        "conflict",
-    ] {
+    for kind in replies::KINDS {
         for hint in ["", r#","hint":"""#, r#","hint":"do\nthis""#] {
             items.push(format!(
                 r#"{{"error":{{"kind":"{kind}","message":"réfusé % \"x\""{hint}}}}}"#
@@ -1023,7 +1020,7 @@ async fn the_json_names_are_the_protos() {
     for (method, answer) in [
         (
             "EnvironmentService/ListEnvironments",
-            r#"{"environments":[{"env":"0190b5f0-0000-7000-8000-000000000003.00112233445566778899aabbccddeeff","name":"main","address":"default/main","project_id":"0190b5f0-0000-7000-8000-000000000004","created_at":"2023-11-14T22:13:20Z"}]}"#.to_owned(),
+            r#"{"environments":[{"env":"0190b5f0-0000-7000-8000-000000000003.00112233445566778899aabbccddeeff","name":"main","address":"default/main","project_id":"0190b5f0-0000-7000-8000-000000000004","created_at":"2023-11-14T22:13:20.009Z"}]}"#.to_owned(),
         ),
         (
             "KeyService/CreateKey",

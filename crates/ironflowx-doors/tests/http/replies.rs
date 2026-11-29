@@ -38,7 +38,7 @@ pub fn environments() -> wire::ListEnvironmentsResponse {
         address: "default/main".into(),
         project_id: "0190b5f0-0000-7000-8000-000000000004".into(),
         ..Default::default()
-    }; created_at = 0);
+    }; created_at = 9);
     wire::ListEnvironmentsResponse {
         environments: vec![main],
         ..Default::default()
@@ -89,6 +89,19 @@ pub fn emitted(duplicate: bool) -> wire::EmitResponse {
     }
 }
 
+/// Each error kind's name, as `common::KINDS` lists them.
+pub const KINDS: [&str; 9] = [
+    "invalid",
+    "unauthenticated",
+    "permission_denied",
+    "not_found",
+    "unknown",
+    "resource_exhausted",
+    "unavailable",
+    "internal",
+    "conflict",
+];
+
 /// A new event, a duplicate, then each kind of error without a hint, with an empty one and with
 /// one.
 pub fn batch() -> wire::EmitBatchResponse {
@@ -97,17 +110,7 @@ pub fn batch() -> wire::EmitBatchResponse {
         ..Default::default()
     };
     let mut items = vec![item(emitted(false).into()), item(emitted(true).into())];
-    for kind in [
-        "invalid",
-        "unauthenticated",
-        "permission_denied",
-        "not_found",
-        "unknown",
-        "resource_exhausted",
-        "unavailable",
-        "internal",
-        "conflict",
-    ] {
+    for kind in KINDS {
         for hint in [None, Some(""), Some("do\nthis")] {
             let error = wire::ErrorInfo {
                 kind: kind.into(),
