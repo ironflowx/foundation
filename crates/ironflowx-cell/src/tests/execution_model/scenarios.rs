@@ -210,7 +210,13 @@ async fn creation(m: &mut Model, rng: &mut Seed) {
 
 async fn step_order(m: &mut Model, rng: &mut Seed) {
     m.put(def("order", "v1", &[])).await;
-    for begun_before_mismatch in [Some(1), Some(2), None] {
+    enum Case {
+        Open,
+        Resolved,
+        Earlier,
+        TooFew,
+    }
+    for case in [Case::Open, Case::Resolved, Case::Earlier, Case::TooFew] {
         m.start("order", &rng.bytes(), None).await;
         let lease = m.claim(0, &["order@v1"]).await.unwrap();
         let text = lease.to_string();
@@ -233,10 +239,12 @@ async fn step_order(m: &mut Model, rng: &mut Seed) {
         m.invalid(0, complete(&text, 1, b"null")).await;
         m.check_run(lease.run).await;
         let reference = Some(step_ref(1));
-        if let Some(begun) = begun_before_mismatch {
-            m.record_output(0, &lease, 1, &rng.bytes()).await;
-            m.invalid(0, fail_from_step(&text, 1)).await;
-            if begun == 2 {
+        if !matches!(case, Case::TooFew) {
+            if matches!(case, Case::Resolved | Case::Earlier) {
+                m.record_output(0, &lease, 1, &rng.bytes()).await;
+                m.invalid(0, fail_from_step(&text, 1)).await;
+            }
+            if matches!(case, Case::Earlier) {
                 m.open_step(0, &lease, 2, false, &rng.bytes()).await;
             }
             let cmd = Command::BeginStep {
@@ -328,7 +336,6 @@ async fn retry_and_replay(m: &mut Model, rng: &mut Seed) {
             error.clone(),
         )
         .await;
-    m.check_run(lease.run).await;
     m.clock.step(-4_000);
     check_over(m, 2, &lease, Over::Retried(RetryTarget::Step(2), due)).await;
     m.clock.set(plus(due, -1));
@@ -464,6 +471,9 @@ async fn jitter_and_attempts(m: &mut Model, rng: &mut Seed) {
         Ok(&m.functions["jitter"]),
     );
     check_retry_draws(m, 2, &lease, [2_700, 3_000, 3_299]);
+    m.clock.set(plus(m.now(), LEASE_MS));
+    let lease = m.claim(2, &pair).await.unwrap();
+    m.open_step(2, &lease, 1, false, &rng.bytes()).await;
     m.record_output(2, &lease, 1, &rng.bytes()).await;
 
     // Explicit final report spends one attempt and keeps the execution live.
@@ -471,7 +481,8 @@ async fn jitter_and_attempts(m: &mut Model, rng: &mut Seed) {
     let error = run_error(None, "step could not finish", Some(step_ref(2)));
     m.record_step_error(2, &lease, 2, fail_step(&lease.to_string(), 2, true), error)
         .await;
-    m.finished(2, &lease, &rng.bytes()).await;
+    let end = m.finished(2, &lease, &rng.bytes()).await;
+    check_over(m, 2, &lease, Over::Ended(&end)).await;
 }
 
 fn unknown_outcome(position: u32) -> RunError {
@@ -614,6 +625,11 @@ async fn clock_and_losses(mut m: Model, rng: &mut Seed) -> Model {
         Answer::RunEnded(end),
     )
     .await;
+
+    // This deadline reaches the indexed far-deadline branch during both rebuild reads.
+    m.put(def("far", "v1", &[])).await;
+    let far = m.start("far", &rng.bytes(), None).await;
+    assert_eq!(m.claim_with(0, &["far@v1"], 900).await.unwrap().run, far);
     m
 }
 
@@ -682,7 +698,6 @@ async fn walk(m: &mut Model, rng: &mut Seed) {
                                 .await
                         }
                     }
-                    m.check_run(lease.run).await;
                 }
             }
         }

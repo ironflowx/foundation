@@ -150,12 +150,14 @@ impl Model {
                 ..Default::default()
             };
             self.pages(&filter, 1).await;
-            let filter = crate::RunFilter {
-                function: Some("charge".into()),
-                status: Some(Status::Completed),
-                ..filter
-            };
-            self.pages(&filter, 1).await;
+            for status in [Status::Completed, Status::Failed] {
+                let combined = crate::RunFilter {
+                    function: Some("charge".into()),
+                    status: Some(status),
+                    ..filter.clone()
+                };
+                self.pages(&combined, 1).await;
+            }
         }
     }
 

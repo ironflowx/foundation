@@ -182,7 +182,6 @@ const CALLS: [&str; 7] = [
 async fn execution_model_fences_admitted_keys() {
     let f = fixture().await;
     let id = f.start().await;
-    f.run(&id).await;
     let keys = [&f.executor, &f.other];
     let mut history = Vec::<String>::new();
     for (turn, owner) in (1..).zip([0, 1, 1, 0]) {
