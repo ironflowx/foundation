@@ -2585,8 +2585,12 @@ async fn execution_that(w: &mut Runs, did: String) {
             LeaseAnswer::RunFailed(FailRunResponse::Ended(end)),
             "failed the run with a final failure",
         ) => assert_eq!(
-            (end.status, &end.error),
-            (RunStatus::Failed, &Some(report_error(None)))
+            *end,
+            RunEnd {
+                run_id: w.run_id.as_ref().unwrap().parse().unwrap(),
+                status: RunStatus::Failed,
+                error: Some(report_error(None)),
+            }
         ),
         (LeaseAnswer::Released(at), "released the run") => assert_eq!(*at, w.clock.now()),
         _ => panic!("{did}: {first:?}"),

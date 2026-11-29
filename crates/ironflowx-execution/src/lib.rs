@@ -151,7 +151,7 @@ pub struct Run {
     /// Who the current execution's claim was attributed to: the fence compares it.
     pub claimed_by: Option<Emitter>,
     /// Leases lost in a row without progress: a claim of the run while it was running counts
-    /// one, and a step's outcome sets it back to 0.
+    /// one. A recorded step outcome or an executor's failure report sets it back to 0.
     pub lost_leases: u32,
     /// Failures reported outside steps.
     pub body_failures: u32,

@@ -1254,3 +1254,76 @@ async fn ending_with_a_recorded_step_failure_resets_lost_leases() {
     );
     f.engine.close().await;
 }
+
+#[tokio::test]
+async fn a_step_failure_requires_the_current_begin_and_renews_once() {
+    use ironflowx_proto::{BeginStepResponse, FailStepResponse, RunError, StepRef};
+
+    let f = fixture().await;
+    let id = f.start().await;
+    f.run(&id).await;
+    let first = f.claim().await.to_string();
+    f.call("begin", &f.executor, &first).await.unwrap();
+    f.run(&id).await;
+    f.clock.step(60_000);
+
+    let taken = f.claim_as(&f.other).await.unwrap();
+    assert_eq!((taken.run.to_string(), taken.execution), (id.clone(), 2));
+    let lease = taken.to_string();
+    let before = f.run(&id).await;
+    let failed = FailStepRequest {
+        lease: lease.clone(),
+        position: 1,
+        message: "payment refused".into(),
+        final_failure: true,
+        ..FailStepRequest::default()
+    };
+    let err = f
+        .engine
+        .fail_step(&f.other, failed.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (err.kind, err.message.as_str()),
+        (ErrorKind::Invalid, "step 1 is not open in this execution"),
+    );
+    assert_eq!(f.run(&id).await, before);
+
+    let begin = BeginStepRequest {
+        lease,
+        position: 1,
+        name: "pay".into(),
+        ..BeginStepRequest::default()
+    };
+    assert_eq!(
+        f.engine.begin_step(&f.other, begin).await.unwrap(),
+        BeginStepResponse::Run { attempt: 1 },
+    );
+    let began = f.run(&id).await;
+    assert_eq!(began.lease_until, Some(Timestamp::from_millis(T + 120_000)));
+    f.clock.step(321);
+    let expected = FailStepResponse::Failed {
+        error: RunError {
+            code: None,
+            message: "payment refused".into(),
+            step: Some(StepRef {
+                position: 1,
+                name: "pay".into(),
+            }),
+        },
+    };
+    assert_eq!(
+        f.engine.fail_step(&f.other, failed.clone()).await.unwrap(),
+        expected
+    );
+    let after = f.run(&id).await;
+    assert_eq!(after.lease_until, Some(Timestamp::from_millis(T + 120_321)));
+
+    f.clock.step(321);
+    assert_eq!(
+        f.engine.fail_step(&f.other, failed).await.unwrap(),
+        expected
+    );
+    assert_eq!(f.run(&id).await, after);
+    f.engine.close().await;
+}
