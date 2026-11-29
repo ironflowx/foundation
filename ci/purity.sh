@@ -15,6 +15,7 @@ ci/check-deps.sh crates/ironflowx-core/Cargo.toml ci/purity/ironflowx-core.allow
 ci/check-deps.sh crates/ironflowx-events/Cargo.toml ci/purity/ironflowx-events.allow
 ci/check-deps.sh crates/ironflowx-authz/Cargo.toml ci/purity/ironflowx-authz.allow
 ci/check-deps.sh crates/ironflowx-execution/Cargo.toml ci/purity/ironflowx-execution.allow
+cargo test --locked --manifest-path ci/ban-check/Cargo.toml
 ci/no-event-clock-outside-ledger.sh crates
 ci/no-key-attribution.sh crates
 ci/clippy-bans.sh .

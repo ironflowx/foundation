@@ -1,0 +1,155 @@
+use std::env;
+use std::error::Error;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use walkdir::WalkDir;
+
+mod config;
+mod rust;
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Rule {
+    Clock,
+    Key,
+    Digest,
+    Engine,
+}
+
+impl Rule {
+    fn exempt(self, path: &Path) -> bool {
+        let crates = Path::new("crates");
+        match self {
+            Self::Clock => {
+                path.starts_with(crates.join("ironflowx-cell"))
+                    || path == crates.join("ironflowx-core/src/time.rs")
+            }
+            Self::Key => {
+                path.starts_with(crates.join("ironflowx-authz"))
+                    || path == crates.join("ironflowx-core/src/who.rs")
+            }
+            Self::Digest => {
+                path.starts_with(crates.join("ironflowx-store"))
+                    || path == crates.join("ironflowx-authz/src/digest.rs")
+            }
+            Self::Engine => [
+                "crates/ironflowx-events",
+                "crates/ironflowx-execution",
+                "docs",
+                "CHANGELOG.md",
+                "ci/README.md",
+            ]
+            .iter()
+            .any(|p| path.starts_with(p)),
+        }
+    }
+
+    fn scans(self, path: &Path) -> bool {
+        let ext = path.extension().and_then(|s| s.to_str());
+        ext == Some("rs") || (self == Self::Engine && ext == Some("md"))
+    }
+}
+
+fn read(path: &Path) -> Result<String> {
+    if !path.is_file() {
+        return Err(format!("{}: expected a readable regular file", path.display()).into());
+    }
+    fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()).into())
+}
+
+fn scan(rule: Rule, roots: &[PathBuf], output: &mut impl Write) -> Result<bool> {
+    let cwd = env::current_dir()?;
+    let mut failed = false;
+    for root in roots {
+        let entries = WalkDir::new(root)
+            .sort_by_file_name()
+            .into_iter()
+            .filter_entry(|e| {
+                let path = e.path().strip_prefix(&cwd).unwrap_or(e.path());
+                let path = path.strip_prefix(".").unwrap_or(path);
+                !(rule.exempt(path)
+                    || e.file_name() == ".git"
+                    || e.file_name() == "target"
+                    || (rule == Rule::Engine && e.depth() > 0 && path == Path::new("ci/fixtures")))
+            });
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            if !rule.scans(path) {
+                continue;
+            }
+            let source = read(path)?;
+            let lines = rust::matches(rule, path, &source)?;
+            let relative = path.strip_prefix(&cwd).unwrap_or(path);
+            let relative = relative.strip_prefix(".").unwrap_or(relative);
+            let capped = rule == Rule::Clock
+                && [
+                    "crates/ironflowx-events/tests/rules.rs",
+                    "crates/ironflowx-execution/tests/rules.rs",
+                ]
+                .iter()
+                .any(|p| relative == Path::new(p));
+            if capped {
+                if lines.len() > 1 {
+                    writeln!(
+                        output,
+                        "{}: {} uses, beyond its one helper",
+                        path.display(),
+                        lines.len()
+                    )?;
+                    failed = true;
+                }
+            } else if !lines.is_empty() {
+                failed = true;
+                // Keep the original source line in diagnostics, including for doctests.
+                let mut hits = lines.into_iter().peekable();
+                for (index, text) in source.lines().enumerate() {
+                    let line = index + 1;
+                    if hits.next_if_eq(&line).is_some() {
+                        writeln!(output, "{}:{line}: {text}", path.display())?;
+                        while hits.next_if_eq(&line).is_some() {}
+                    }
+                }
+            }
+        }
+    }
+    Ok(failed)
+}
+
+fn run() -> Result<bool> {
+    let mut args = env::args_os().skip(1);
+    let rule = args.next().ok_or("missing check name")?;
+    let roots: Vec<_> = args.map(PathBuf::from).collect();
+    if roots.is_empty() {
+        return Err("missing input path".into());
+    }
+    let mut output = io::BufWriter::new(io::stdout().lock());
+    let failed = if rule == "clippy" {
+        let [root] = roots.as_slice() else {
+            return Err("expected one repository root".into());
+        };
+        config::check(root, &mut output)?
+    } else {
+        let rule = match rule.to_str() {
+            Some("event-clock") => Rule::Clock,
+            Some("key-attribution") => Rule::Key,
+            Some("digest-codec") => Rule::Digest,
+            Some("engine-event") => Rule::Engine,
+            _ => return Err("unknown check".into()),
+        };
+        scan(rule, &roots, &mut output)?
+    };
+    output.flush()?;
+    Ok(failed)
+}
+
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(failed) => u8::from(failed).into(),
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "ban-check: {err}");
+            2.into()
+        }
+    }
+}

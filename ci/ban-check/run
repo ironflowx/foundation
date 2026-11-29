@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Keep the caller's working directory for repository-relative paths and fixture roots.
+exec cargo run --quiet --locked --manifest-path "$(dirname "$0")/Cargo.toml" -- "$@"

@@ -1,0 +1,265 @@
+use super::{Result, Rule};
+use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
+use ra_ap_rustc_lexer::{FrontmatterAllowed, TokenKind, tokenize};
+use std::path::Path;
+
+#[derive(Clone, Copy)]
+struct Token<'a> {
+    kind: TokenKind,
+    text: &'a str,
+    line: usize,
+    height: usize,
+}
+
+fn tokens(source: &str) -> impl Iterator<Item = Token<'_>> {
+    let mut offset = 0;
+    let mut line = 1;
+    tokenize(source, FrontmatterAllowed::No).map(move |token| {
+        let text = &source[offset..offset + token.len as usize];
+        let height = text.bytes().filter(|b| *b == b'\n').count();
+        let result = Token {
+            kind: token.kind,
+            text,
+            line,
+            height,
+        };
+        offset += text.len();
+        line += height;
+        result
+    })
+}
+
+fn identifiers(rule: Rule, source: &str, mut found: impl FnMut(usize)) {
+    let mut colons = 0;
+    for token in tokens(source) {
+        let name = token.text.strip_prefix("r#").unwrap_or(token.text);
+        match token.kind {
+            TokenKind::Colon => colons += 1,
+            TokenKind::Whitespace
+            | TokenKind::LineComment { .. }
+            | TokenKind::BlockComment { .. } => {}
+            TokenKind::Ident | TokenKind::RawIdent => {
+                let banned = match rule {
+                    Rule::Clock => name == "from_event_clock",
+                    Rule::Key => name == "key" && colons == 2,
+                    Rule::Digest => matches!(name, "from_stored" | "to_stored"),
+                    Rule::Engine => name == "engine_event",
+                };
+                if banned {
+                    found(token.line - 1);
+                }
+                colons = 0;
+            }
+            _ => colons = 0,
+        }
+    }
+}
+
+fn rust_block(kind: &CodeBlockKind<'_>) -> bool {
+    let CodeBlockKind::Fenced(info) = kind else {
+        return true;
+    };
+    // rustdoc permits parenthesized explanations and CSS classes in braces.
+    let mut flags = String::new();
+    let mut end = None;
+    for ch in info.chars() {
+        if let Some(close) = end {
+            if close == ch {
+                end = None;
+            }
+        } else if ch == '(' || ch == '{' {
+            end = Some(if ch == '(' { ')' } else { '}' });
+            flags.push(' ');
+        } else {
+            flags.push(ch);
+        }
+    }
+    let mut explicit = false;
+    let mut other_language = false;
+    for flag in flags.split([',', ' ', '\t']).filter(|s| !s.is_empty()) {
+        match flag {
+            "custom" => return false,
+            "rust" => explicit = true,
+            "ignore" | "no_run" | "should_panic" | "compile_fail" | "test_harness"
+            | "standalone_crate" | "edition2015" | "edition2018" | "edition2021"
+            | "edition2024" => {}
+            s if s.starts_with("ignore-") => {}
+            s if s.len() == 5
+                && s.starts_with('E')
+                && s[1..].bytes().all(|b| b.is_ascii_digit()) => {}
+            _ => other_language = true,
+        }
+    }
+    explicit || !other_language
+}
+
+// CommonMark supplies both the example text (without list/quote prefixes) and its source range.
+fn markdown(source: &str, mut found: impl FnMut(usize)) {
+    let newlines: Vec<_> = source.match_indices('\n').map(|(i, _)| i).collect();
+    let mut code = String::new();
+    let mut locations = Vec::new();
+    let mut active = false;
+    for (event, range) in Parser::new(source).into_offset_iter() {
+        match event {
+            Event::Start(Tag::CodeBlock(kind)) => active = rust_block(&kind),
+            Event::Text(text) if active => {
+                let first = newlines.partition_point(|i| *i < range.start);
+                locations.extend((first..).take(text.lines().count()));
+                code.push_str(&text);
+            }
+            Event::End(TagEnd::CodeBlock) if active => {
+                identifiers(Rule::Engine, &code, |n| found(locations[n]));
+                active = false;
+                code.clear();
+                locations.clear();
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Default)]
+struct Docs {
+    markdown: String,
+    source_lines: Vec<usize>,
+}
+
+impl Docs {
+    fn append(&mut self, text: &str, line: usize, source_height: usize) {
+        for (i, chunk) in text.split('\n').enumerate() {
+            self.markdown.push_str(chunk);
+            self.markdown.push('\n');
+            self.source_lines.push(line + i.min(source_height));
+        }
+    }
+
+    fn finish(&mut self, found: &mut Vec<usize>) {
+        markdown(&self.markdown, |n| found.push(self.source_lines[n]));
+        self.markdown.clear();
+        self.source_lines.clear();
+    }
+}
+
+// cfg_attr(predicate, attr, ...) can contribute doc attributes even in a disabled feature.
+fn attribute(docs: &mut Docs, attr: &[Token<'_>]) -> Result<()> {
+    if let [name, eq, value] = attr
+        && name.text == "doc"
+        && eq.kind == TokenKind::Eq
+        && matches!(value.kind, TokenKind::Literal { .. })
+    {
+        docs.append(
+            &syn::parse_str::<syn::LitStr>(value.text)?.value(),
+            value.line,
+            value.height,
+        );
+    }
+    if let [name, open, args @ .., close] = attr
+        && name.text == "cfg_attr"
+        && open.kind == TokenKind::OpenParen
+        && close.kind == TokenKind::CloseParen
+    {
+        let mut depth = 0;
+        let mut start = None;
+        for (i, token) in args.iter().enumerate() {
+            match token.kind {
+                TokenKind::OpenParen | TokenKind::OpenBrace | TokenKind::OpenBracket => depth += 1,
+                TokenKind::CloseParen | TokenKind::CloseBrace | TokenKind::CloseBracket => {
+                    depth -= 1
+                }
+                TokenKind::Comma if depth == 0 => {
+                    if let Some(start) = start {
+                        attribute(docs, &args[start..i])?;
+                    }
+                    start = Some(i + 1);
+                }
+                _ => {}
+            }
+        }
+        if let Some(start) = start {
+            attribute(docs, &args[start..])?;
+        }
+    }
+    Ok(())
+}
+
+fn doc_examples(source: &str, found: &mut Vec<usize>) -> Result<()> {
+    let mut docs = Docs::default();
+    let mut tokens = tokens(source)
+        .filter(|t| {
+            !matches!(
+                t.kind,
+                TokenKind::Whitespace
+                    | TokenKind::LineComment { doc_style: None }
+                    | TokenKind::BlockComment {
+                        doc_style: None,
+                        ..
+                    }
+            )
+        })
+        .peekable();
+    while let Some(Token {
+        kind,
+        text,
+        line: first,
+        height,
+    }) = tokens.next()
+    {
+        match kind {
+            TokenKind::LineComment { doc_style: Some(_) } => {
+                let content = &text[3..];
+                docs.append(content.strip_prefix(' ').unwrap_or(content), first, height);
+            }
+            TokenKind::BlockComment {
+                doc_style: Some(_),
+                terminated: true,
+            } => {
+                for (i, s) in text[3..text.len() - 2].split('\n').enumerate() {
+                    let s = s.trim_start().strip_prefix('*').unwrap_or(s);
+                    docs.append(s.strip_prefix(' ').unwrap_or(s), first + i, 0);
+                }
+            }
+            TokenKind::Pound => {
+                tokens.next_if(|t| t.kind == TokenKind::Bang);
+                if tokens
+                    .next_if(|t| t.kind == TokenKind::OpenBracket)
+                    .is_some()
+                {
+                    let mut attr = Vec::new();
+                    let mut depth = 1;
+                    for token in tokens.by_ref() {
+                        match token.kind {
+                            TokenKind::OpenBracket => depth += 1,
+                            TokenKind::CloseBracket => depth -= 1,
+                            _ => {}
+                        }
+                        if depth == 0 {
+                            break;
+                        }
+                        attr.push(token);
+                    }
+                    attribute(&mut docs, &attr)?;
+                } else {
+                    docs.finish(found);
+                }
+            }
+            _ if !docs.markdown.is_empty() => docs.finish(found),
+            _ => {}
+        }
+    }
+    docs.finish(found);
+    Ok(())
+}
+
+pub(super) fn matches(rule: Rule, path: &Path, source: &str) -> Result<Vec<usize>> {
+    let mut lines = Vec::new();
+    if path.extension().is_some_and(|s| s == "md") {
+        markdown(source, |line| lines.push(line + 1));
+    } else {
+        identifiers(rule, source, |line| lines.push(line + 1));
+        if rule == Rule::Engine {
+            doc_examples(source, &mut lines)?;
+            lines.sort_unstable();
+        }
+    }
+    Ok(lines)
+}
