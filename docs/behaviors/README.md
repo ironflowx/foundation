@@ -11,7 +11,7 @@ What a client observes. Invariants that no single example can show are in [`../i
 | [`functions.feature`](functions.feature) | 19 | Definitions FUN-001–008 · triggers FUN-010–014 · starting a run FUN-020–025 |
 | [`execution.feature`](execution.feature) | 50 | Claiming EXE-001–008 · steps and replay EXE-010–019 · failure and retries EXE-020–028 · leases and the fence EXE-030–039 · the end of a run EXE-040–047 · reading runs EXE-050–051 · restarts and clocks EXE-052–054 |
 
-IDs missing from these ranges are unassigned, except EVT-005, which is retired. `serve.feature` and `cli.feature`, the `HOST-nnn` and `CLI-nnn` scenarios of the binary and its CLI, are in [`ironflowx/ironflow`](https://github.com/ironflowx/ironflow) (D85), which also runs these two files against the binary. Foundation's `conformance` job runs that suite against each foundation PR that is not only `docs/` and Markdown, at the app branch `ci/app-ref` names (D122).
+IDs missing from these ranges are unassigned, except EVT-005, which is retired. `serve.feature` and `cli.feature`, the `HOST-nnn` and `CLI-nnn` scenarios of the binary and its CLI, are in [`ironflowx/ironflow`](https://github.com/ironflowx/ironflow) (D85). The app suite also runs the vendored `events.feature` and `tenancy.feature` against the binary. Foundation runs `functions.feature` and `execution.feature` on the engine in process and through its HTTP door, with the `@local` cases run on the engine only. Foundation's `conformance` job runs the app suite against each foundation PR that is not only `docs/` and Markdown, at the app branch `ci/app-ref` names (D122).
 
 Each scenario of 0.1, in `events.feature`, is mapped to the spec stories that own it in [Spec 4, "Behavior coverage"](https://github.com/ironflowx/foundation/blob/93f0bb261276d7522180d7307464256239a44030/docs/milestones/0.1-ledger/specs/04-ledger.md#behavior-coverage). The [coverage sweep](https://github.com/ironflowx/foundation/blob/a192bdb8f63e08ef85cf4549ffeac8c3f3dc7907/docs/behaviors/coverage.md), a dated planning record of the first release, lists the items deferred to later releases for when they are drafted.
 
@@ -26,9 +26,9 @@ The steps call `Operations`, never a URL or a status code:
 
 Through the door, "a fresh environment" and "a fresh engine directory" are an engine opened on a fresh directory with the machine's clock, as a host opens it (in `functions.feature` and `execution.feature`, with the scenario's `ManualClock`, so a step can move time under either adapter); "the bootstrap key" is the key that open minted; and "now", "in one hour" and "an hour ago" are the machine's clock, read once per scenario, so ACC-010's creation time is checked to lie between that and the answer. "A client" and "another client" call through the scenario's one `Client`. `Client` refuses EVT-016's two rows that are not UTF-8 itself.
 
-The runner is the `cucumber` crate, in an unpublished workspace crate (D20). It runs the files in this folder in place; they are not copied. It fails unless the `.feature` files here are exactly those its `SCENARIOS` table names, each with that many scenario declarations (before outline expansion), so a new scenario updates its count and a new file is added there (`crates/ironflowx-behaviors/tests/behaviors.rs`). Each file runs on its own World: an engine each, or an engine and its door. Every scenario runs on the engine. All scenarios without `@local` run again through the door. The runner checks the number of passing cases, counting each outline example separately. Run the scenarios with `cargo test -p ironflowx-behaviors --locked --test behaviors`.
+The runner is the `cucumber` crate, in an unpublished workspace crate (D20). It runs the files in this folder in place; they are not copied. It fails unless the `.feature` files here are exactly those its `SCENARIOS` table names, each with that many scenario declarations (before outline expansion), so a new scenario updates its count and a new file is added there (`crates/ironflowx-behaviors/tests/behaviors.rs`). Each file runs on its own World: an engine each, or an engine and its door. The engine adapter covers every scenario. All scenarios without `@local` run again through the door. The runner checks the number of passing cases, counting each outline example separately. Run the scenarios with `cargo test -p ironflowx-behaviors --locked --test behaviors`.
 
-**Pending.** A 0.4 scenario, or an `Examples` block of one, tagged `@pending` is not built yet. The runner runs the pending cases of a file apart, without failing them on a step it has no definition for or one that fails, prints how many there are, and checks that number; a pending case that passes fails the run, so its tag is dropped once it can be. Built so far: FUN-001 to FUN-008, FUN-010 to FUN-014, FUN-020 to FUN-025, EXE-001 to EXE-008, EXE-010 to EXE-028, EXE-030 to EXE-047 and EXE-050 to EXE-054: every 0.4 scenario, none pending. EXE-036 compares the committed log before and after the repeated call through either adapter. EXE-052 checks a retry one millisecond before and exactly at its due time after a reopen. EXE-053 and EXE-054 are `@local`: EXE-054 closes the engine, steps its clock 60 s and opens it again on the same root, and EXE-053's run is due at its start, stamped by the event clock an hour ahead of the clock that was set back. EXE-006 and EXE-007 wait in real time under either adapter: EXE-006 starts its run once the engine's clock has told of the claim's admission and read, through either adapter, so the claim has found nothing and waits. FUN-010 and EXE-050 list runs through `ListRuns`, two at a time, every page; FUN-022's "refund" has no run lists runs of "refund". A refusal as not found names what the call named, a run or a function, and a conflict of a start's key has its own hint. FUN-003's last step, "charge" has no run, is a claim of both labels that answers empty; now that events create runs, a defect that makes an emit create a run of a function its current definition does not trigger turns it red. "Has N runs" (FUN-011, FUN-012) counts claims of the function's label that do not wait, until one is empty; FUN-012 also reads each claim's event, the two stored events in order. EXE-038 checks the body failure count, and EXE-034 checks the first step attempt after a lost lease. No 0.4 scenario may stay pending at the release.
+**Pending.** The runner counts and reports `@pending` scenarios and outline examples separately in `functions.feature` and `execution.feature`. Skipped and failed cases count as pending, and a passing pending case fails the suite. The expected count is zero for both files under either adapter.
 
 The [execution model](../invariants.md#execution-model) complements the scenarios with generated
 histories at the ledger. It varies executors, repeated requests, lease takeovers and clock changes,
@@ -39,7 +39,7 @@ The behavior runner and its feature files are workspace test inputs.
 
 ## Conventions
 
-- Tags: a stable `@EVT-nnn` or `@ACC-nnn` ID and the release that added it, as `@release-0.1`. IDs are never reused.
+- Each scenario has a stable ID (`@EVT-nnn`, `@ACC-nnn`, `@FUN-nnn` or `@EXE-nnn`) and the release tag that added it. The function and execution scenarios use `@release-0.4`. IDs are never reused.
 - A quoted table cell is a JSON string literal after Gherkin unescaping. A data cell is the JSON sent, byte for byte.
 - A data or metadata cell that starts `built:` describes its input (`built: 128 nested arrays`, `built: a string holding the byte 0xFF`), and the step builds it: a feature file is UTF-8 and cannot hold an invalid byte itself. A description the step does not know fails the step; it is never sent as data.
 - Lengths count UTF-8 bytes. Sizes are the bytes of the JSON as sent. The size limits the scenarios name are the constants of `ironflowx_core::limits` (D120). `check_emit`, which answers as event rules answer an admitted emit, without a submit, is proven by a test in `ironflowx-operations` over each event rule's refusal (LED-3), not by a scenario.
@@ -50,15 +50,37 @@ The behavior runner and its feature files are workspace test inputs.
 - `@local`: the scenario needs a fixture only the engine adapter has (the clock, but in `functions.feature` and `execution.feature`; a second incarnation, the data directory, what `open` returns), so it does not run through the door.
 - In `tenancy.feature`, "opened", "closed" and "reopened" are `Engine::open` and `close` on the scenario's directory; "the bootstrap key" is the key the first open returned, or the seed it was given; a seed is a well-formed key the step builds; "a client with a `<scope>` key" holds a key the bootstrap key created with exactly those scopes.
 
+### Scenario details
+
+- EXE-036 compares the committed log before and after the repeated call through either adapter.
+- EXE-052, EXE-053 and EXE-054 are `@local`. EXE-052 checks a retry one millisecond before and exactly at its due time after reopening. In EXE-053 the run is due at its start, stamped by the event clock an hour ahead of the clock that was set back. EXE-054 closes the engine, steps its clock 60 s and opens it again on the same root.
+- EXE-006 and EXE-007 wait in real time under either adapter. EXE-006 starts its run once the engine clock has signaled that the claim has been admitted and has read for due runs, so the claim has found nothing and waits.
+- FUN-010 and EXE-050 use `ListRuns` and read every page, two runs at a time. FUN-022 uses the same operation to check that no run of "refund" exists.
+- A refusal as not found names what the call named, a run or a function. A conflict on a start's idempotency key has its own hint.
+- FUN-003's last step claims both code labels and gets an empty answer. It catches an emit that creates a run of a function whose current definition has no matching trigger.
+- FUN-011 and FUN-012 count claims of the function's label without waiting, until a claim is empty. FUN-012 also checks that the claims carry the two stored events in order.
+- EXE-038 checks the body failure count. EXE-034 checks the first step attempt after a lost lease.
+
 ## Not yet
 
 | Left out | Where |
 |---|---|
-| Emits from a run, the version a function receives, paging back, totals, filters, listing event names | 0.4 |
-| Approval requests | 0.7 |
+| Emits attributed to a run, paging back toward newer events, event totals, listing distinct event names | After 0.4 |
+| The journal, explain, fork; step listing; moving a run to another code label; event filters | 0.5 |
+| Sleep, step and run timeouts, engine-fired timers | 0.6 |
+| Cancelling a run, waiting for an event, invoking a function from a step | 0.7 |
+| WASM FaaS containers and pure WASM plugins | 0.8 |
+| Keys limited to some functions | 0.9 |
+| Concurrency limits, cron, debounce, priorities | 0.10 |
+| Wildcard and metadata-filtered triggers | 0.14 |
+| Deleting a run or its data | 0.15 |
+| A shared host helper: readiness, an access log, drain then close ([foundation#196](https://github.com/ironflowx/foundation/issues/196)) | After 0.4 |
+| Payloads over 512 KiB: data stored beside an event or run and referenced from it | After M0, a release of its own |
+| Parallel steps; deleting a function; triggers on the engine's own events | Not scheduled |
+| HTTP push executors; approval requests as an engine feature; language SDKs; code stored in the ledger | Not planned |
 | Users, roles, policies, audit, a key's last use, more than one environment | 0.9 |
 | A key in a live-stream handshake | 0.15 |
-| Restart durability as a scenario | A property: the crash test proves it (`../invariants.md`) |
+| Durability under abrupt process death | [The crash test](../invariants.md#crash-test) proves it |
 | Execution request limits, lost lease replies and retry wakes | Integration tests under RUN-12, RUN-13 and RUN-16 in [Invariants](../invariants.md) |
 | The embedder's call as a scenario | In process only, and no door carries it, so the proto client adapter cannot run it: a test per operation in `ironflowx-operations`' `tests/embedder.rs` proves it (TEN-1, TEN-6, D121) |
 | What a restart does with its read store: keeps one that matches its log, rebuilds one that diverged from it whatever its last record holds, and refuses one ahead of it or a log in another format | LED-8 and LED-12: the deterministic tests and the crash test (`../invariants.md`) |
