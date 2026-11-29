@@ -57,8 +57,11 @@ for manifest in "${manifests[@]}"; do
 	if published "$crate"; then
 		echo "$crate $version is already on crates.io"
 		excluded+=(--exclude "$crate")
-	elif [ "$crate" = ironflowx-proto ]; then
-		dry_features=(--features ironflowx-proto/wire)
+	else
+		case "$crate" in
+			ironflowx-proto) dry_features+=(--features ironflowx-proto/wire) ;;
+			ironflowx-doors) dry_features+=(--features ironflowx-doors/http) ;;
+		esac
 	fi
 done
 if [ "${#excluded[@]}" -eq $((crates * 2)) ]; then

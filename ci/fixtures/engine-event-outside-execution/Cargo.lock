@@ -47,7 +47,7 @@ dependencies = [
 
 [[package]]
 name = "ironflowx-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "uuid",
  "zeroize",
@@ -55,7 +55,7 @@ dependencies = [
 
 [[package]]
 name = "ironflowx-events"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ironflowx-core",
  "serde_core",

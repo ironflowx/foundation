@@ -19,10 +19,12 @@ from that version's `CHANGELOG.md` section, with no assets. A rerun of `make rel
 that are already published. Nothing here builds a binary: the `ironflowx` binary and its release
 archives are [`ironflowx/ironflow`](https://github.com/ironflowx/ironflow)'s (D85).
 
-Run `make check` before rehearsing the release. On a clean checkout,
-`make release-dry-run VERSION=X.Y.Z` verifies the unpublished packages via
-`cargo publish --dry-run`. The proto package is verified with `wire` enabled and with no
-`protoc` or `buf` on PATH.
+Run `make check` before rehearsing the release. In a fresh clone of the release candidate,
+`make release-dry-run VERSION=X.Y.Z` verifies the unpacked crates via
+`cargo publish --workspace --dry-run`. Cargo stages the packages locally in dependency order.
+The rehearsal enables `ironflowx-proto/wire` and `ironflowx-doors/http` for those packages
+when they are pending and runs with no `protoc` or `buf` on PATH. It prints the tag operations.
+Live registry uploads and index visibility, tagging and GitHub release creation are publish steps.
 
 | Job | Enforces | Run locally | When it fails |
 |---|---|---|---|

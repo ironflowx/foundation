@@ -2,7 +2,13 @@
 
 Each release lists what it adds and changes. All published crates share one version. Foundation crates are 0.x with no semver-stability promise.
 
-## Unreleased
+## 0.4.0 - Runs
+
+Functions trigger durable runs, and an executor in any language can claim a run and replay its
+steps through the engine ([#209](https://github.com/ironflowx/foundation/issues/209)).
+The ledger and control-plane formats change. Start 0.4 with a fresh data directory.
+
+- **Release prep** ([#231](https://github.com/ironflowx/foundation/issues/231)). Foundation crates and the `ironflowx` facade share 0.4.0. The release includes the first packages of `ironflowx-execution`, `ironflowx-doors` and `ironflowx-codegen`, with MIT licences and crate READMEs. Binary releases come from `ironflowx/ironflow`. The release rehearsal builds the packaged HTTP door and wire-enabled proto in dependency order, without `protoc` or `buf`.
 
 - **Runs close-out** ([#230](https://github.com/ironflowx/foundation/issues/230)). Tests cover execution request limits on the engine and through the door, repeats after lost lease replies, and waiting claims that take retries on the host clock or after a manual clock step. Wire tests cover all 23 operations on every protocol. The architecture and invariant tables describe the 0.4 implementation and its proofs.
 

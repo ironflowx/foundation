@@ -173,6 +173,10 @@ Built under [#6](https://github.com/ironflowx/foundation/issues/6), in the unpub
 
 A kill keeps the operating system's page cache, so this test proves crash durability, not power-loss durability. The simulator proves the second in a later release.
 
+For a release candidate, run the 10,000-kill soak on Linux and macOS before publishing
+(`gh workflow run ci --ref <candidate-branch> -f kills=10000`). The
+[package rehearsal](../ci/README.md#ci-checks) checks the unpacked library crates (D125).
+
 ### Server crash test
 
 The server crash test kills the real `ironflowx` binary under load and around key publication and recovery, then checks what survives. It is [`ironflowx/ironflow`](https://github.com/ironflowx/ironflow)'s, with the binary; foundation's `conformance` job runs it against each foundation PR that is not only `docs/` and Markdown, at the app branch `ci/app-ref` names (D85, D122).
