@@ -1,0 +1,7 @@
+[package]
+name = "license-file-other"
+version = "0.0.0"
+edition = "2024"
+license-file = "../other/LICENSE"
+description = "fixture"
+exclude = ["LICENSE"]

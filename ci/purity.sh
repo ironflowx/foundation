@@ -5,9 +5,9 @@
 # engine, engine_event outside event and execution rules (RUN-14), the key digest codec outside
 # the control plane (TEN-4), every crate-wide ban in every clippy.toml; the doors' engine crates
 # (SRV-1); what the generator refuses (SRV-2, SRV-12); the crash test's fault points in no
-# published build; ci/red.sh, which records test checks landing red; ci/app-ref.sh, which reads
-# the app branch conformance tests (D122); and each check rejecting its fixture. The clippy job
-# enforces the call bans on the real crates.
+# published build; the licence text in every published crate's package; ci/red.sh, which records
+# test checks landing red; ci/app-ref.sh, which reads the app branch conformance tests (D122); and
+# each check rejecting its fixture. The clippy job enforces the call bans on the real crates.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -34,6 +34,20 @@ grep -qF "checked: ci/fixtures/fault-points-forwarded/forwards/Cargo.toml" <<<"$
   echo "purity: ci/fixtures/fault-points-forwarded/forwards was not checked"
   exit 1
 }
+ci/crate-licenses.sh . LICENSE
+# A published crate with the licence copied, linked or named by `license-file` passes, and was
+# checked; an unpublished one without it passes.
+licensed=$(ci/crate-licenses.sh ci/fixtures/crate-licenses-ok ci/fixtures/crate-licenses-ok/LICENSE) || {
+  echo "$licensed"
+  exit 1
+}
+for crate in copied symlinked license-file; do
+  grep -qx "checked: $crate" <<<"$licensed" || {
+    echo "$licensed"
+    echo "purity: ci/fixtures/crate-licenses-ok/$crate was not checked"
+    exit 1
+  }
+done
 
 # The patterns quote clippy's messages, backticks included, so they stay in single quotes.
 # shellcheck disable=SC2016
@@ -66,6 +80,7 @@ grep -qF "checked: ci/fixtures/fault-points-forwarded/forwards/Cargo.toml" <<<"$
     'disallowed method `std::path::Path::exists`' \
     'disallowed type `std::net::TcpStream`' \
     'disallowed method `std::thread::spawn`' \
+    'disallowed method `std::thread::scope`' \
     'disallowed method `getrandom::u64`' \
     'disallowed type `std::collections::HashMap`' \
     'use of `println!`' \
@@ -75,7 +90,18 @@ grep -qF "checked: ci/fixtures/fault-points-forwarded/forwards/Cargo.toml" <<<"$
     'disallowed method `std::env::current_exe`' \
     'disallowed method `std::env::args`' \
     'disallowed method `std::env::args_os`' \
-    'disallowed method `std::process::id`' -- \
+    'disallowed method `std::process::id`' \
+    'disallowed method `std::os::unix::process::parent_id`' \
+    'disallowed method `std::thread::current`' \
+    'disallowed method `std::thread::Thread::id`' \
+    'disallowed type `std::thread::ThreadId`' \
+    'disallowed type `std::thread::Thread`' \
+    'disallowed type `std::thread::JoinHandle`' \
+    'disallowed type `std::thread::Scope`' \
+    'disallowed type `std::thread::ScopedJoinHandle`' \
+    'disallowed method `std::thread::JoinHandle::thread`' \
+    'disallowed method `std::thread::ScopedJoinHandle::thread`' \
+    'disallowed method `std::thread::available_parallelism`' -- \
     cargo clippy --locked --manifest-path ci/fixtures/forbidden-call/Cargo.toml -- -D warnings
   # The same calls under execution rules' copy of the bans (LED-15, extended).
   ci/must-reject.sh \
@@ -84,6 +110,7 @@ grep -qF "checked: ci/fixtures/fault-points-forwarded/forwards/Cargo.toml" <<<"$
     'disallowed method `std::path::Path::exists`' \
     'disallowed type `std::net::TcpStream`' \
     'disallowed method `std::thread::spawn`' \
+    'disallowed method `std::thread::scope`' \
     'disallowed method `getrandom::u64`' \
     'disallowed type `std::collections::HashMap`' \
     'use of `println!`' \
@@ -93,7 +120,18 @@ grep -qF "checked: ci/fixtures/fault-points-forwarded/forwards/Cargo.toml" <<<"$
     'disallowed method `std::env::current_exe`' \
     'disallowed method `std::env::args`' \
     'disallowed method `std::env::args_os`' \
-    'disallowed method `std::process::id`' -- \
+    'disallowed method `std::process::id`' \
+    'disallowed method `std::os::unix::process::parent_id`' \
+    'disallowed method `std::thread::current`' \
+    'disallowed method `std::thread::Thread::id`' \
+    'disallowed type `std::thread::ThreadId`' \
+    'disallowed type `std::thread::Thread`' \
+    'disallowed type `std::thread::JoinHandle`' \
+    'disallowed type `std::thread::Scope`' \
+    'disallowed type `std::thread::ScopedJoinHandle`' \
+    'disallowed method `std::thread::JoinHandle::thread`' \
+    'disallowed method `std::thread::ScopedJoinHandle::thread`' \
+    'disallowed method `std::thread::available_parallelism`' -- \
     cargo clippy --locked --manifest-path ci/fixtures/forbidden-call-execution/Cargo.toml -- -D warnings
   ci/must-reject.sh \
     "engine-dep/direct/Cargo.toml: engine crate: 'ironflowx-operations'" \
@@ -174,6 +212,25 @@ grep -qF "checked: ci/fixtures/fault-points-forwarded/forwards/Cargo.toml" <<<"$
     "weak-debug/Cargo.toml: published crate can enable __fault-points on ironflowx-cell" \
     "target-only/Cargo.toml: published crate can enable __fault-points on ironflowx-cell" -- \
     ci/no-fault-points.sh ci/fixtures/fault-points
+  licenses=ci/fixtures/crate-licenses
+  ci/must-reject.sh \
+    "crate 'missing': no LICENSE in its package" \
+    "crate 'excluded': no LICENSE in its package" \
+    "crate 'include-list': no LICENSE in its package" \
+    "crate 'nested': no LICENSE in its package" \
+    "crate 'path-member': no LICENSE in its package" \
+    "crate 'lowercase': no LICENSE in its package" \
+    "crate 'license-dir': no LICENSE in its package" \
+    "crate 'inherited': no LICENSE in its package" \
+    "crate 'other-text': its packaged LICENSE is not the text of $licenses/LICENSE" \
+    "crate 'license-file-other': its packaged LICENSE is not the text of $licenses/LICENSE" \
+    "crate 'readme-other': its packaged LICENSE is not the text of $licenses/LICENSE" -- \
+    ci/crate-licenses.sh "$licenses" "$licenses/LICENSE"
+  ci/must-reject.sh "$licenses/absent: no licence to compare with" -- \
+    ci/crate-licenses.sh "$licenses" "$licenses/absent"
+  # A workspace with nothing published has nothing to check: a wrong <dir>, not a pass.
+  ci/must-reject.sh "ci/fixtures/crate-licenses-none: no published crate" -- \
+    ci/crate-licenses.sh ci/fixtures/crate-licenses-none "$licenses/LICENSE"
 }
 
 # An exempt file with no use, or with its helper's one, passes.
