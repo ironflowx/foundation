@@ -275,3 +275,7 @@ _Avoid_: Kill point
 
 **App ref**:
 The `ironflowx/ironflow` branch that foundation's `conformance` job builds and runs against a change that is not only `docs/` and Markdown: the one line of `ci/app-ref`, `main` unless a change the app must follow names the app's matching branch (D122).
+
+**App pair**:
+A foundation PR and an `ironflowx/ironflow` branch that land together because the app must follow the change (D122).
+_Avoid_: Paired ticket
