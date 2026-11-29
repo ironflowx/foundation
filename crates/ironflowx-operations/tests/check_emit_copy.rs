@@ -4,17 +4,16 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ironflowx_core::limits::{MAX_DATA_BYTES, MAX_METADATA_BYTES};
 use ironflowx_operations::check_emit;
 use ironflowx_proto::EmitRequest;
 
 thread_local! {
-    // `const`: reading it allocates nothing, so the allocator may read it.
+    // `const`: reading them allocates nothing, so the allocator may read them.
     static ARMED: Cell<bool> = const { Cell::new(false) };
+    static BYTES: Cell<usize> = const { Cell::new(0) };
 }
-static BYTES: AtomicUsize = AtomicUsize::new(0);
 
 struct Counter;
 
@@ -22,7 +21,7 @@ struct Counter;
 unsafe impl GlobalAlloc for Counter {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if ARMED.with(Cell::get) {
-            BYTES.fetch_add(layout.size(), Ordering::SeqCst);
+            BYTES.with(|b| b.set(b.get() + layout.size()));
         }
         unsafe { System.alloc(layout) }
     }
@@ -37,11 +36,11 @@ static COUNTER: Counter = Counter;
 
 /// The bytes this thread allocates while `f` runs, and what it returns.
 fn allocated<T>(f: impl FnOnce() -> T) -> (usize, T) {
-    BYTES.store(0, Ordering::SeqCst);
+    BYTES.with(|b| b.set(0));
     ARMED.with(|a| a.set(true));
     let out = f();
     ARMED.with(|a| a.set(false));
-    (BYTES.load(Ordering::SeqCst), out)
+    (BYTES.with(Cell::get), out)
 }
 
 fn request(name: &str, data: Option<Vec<u8>>, metadata: Option<Vec<u8>>) -> EmitRequest {
@@ -61,10 +60,14 @@ fn padded(json: &str, size: usize) -> Vec<u8> {
 
 #[test]
 fn check_emit_never_clones_the_request() {
-    let req = request("a.b", Some(vec![b' '; MAX_DATA_BYTES + 1]), None);
-    // The counter works: a copy of the request counts its payload.
+    let req = request(
+        "a.b",
+        Some(vec![b' '; MAX_DATA_BYTES + 1]),
+        Some(padded("{}", MAX_METADATA_BYTES)),
+    );
+    // The counter works: a copy of the request counts its payloads.
     let (bytes, copy) = allocated(|| req.clone());
-    assert_eq!(bytes, "a.b".len() + MAX_DATA_BYTES + 1);
+    assert_eq!(bytes, "a.b".len() + MAX_DATA_BYTES + 1 + MAX_METADATA_BYTES);
     drop(copy);
 
     let accepted = request(
@@ -74,15 +77,24 @@ fn check_emit_never_clones_the_request() {
     );
     assert_eq!(allocated(|| check_emit(&accepted)), (0, Ok(())));
 
+    // Each refusal carries both payloads, so a copy of either counts.
     for (req, message) in [
         (req, "event data exceeds maximum size"),
         (
-            request("a.b", None, Some(vec![b' '; MAX_METADATA_BYTES + 1])),
+            request(
+                "a.b",
+                Some(padded("null", MAX_DATA_BYTES)),
+                Some(vec![b' '; MAX_METADATA_BYTES + 1]),
+            ),
             "event metadata exceeds maximum size",
         ),
-        // A payload at its limit, beside a field that is refused.
+        // Payloads at their limits, beside a field that is refused.
         (
-            request("", Some(padded("null", MAX_DATA_BYTES)), None),
+            request(
+                "",
+                Some(padded("null", MAX_DATA_BYTES)),
+                Some(padded("{}", MAX_METADATA_BYTES)),
+            ),
             "event name is required",
         ),
     ] {

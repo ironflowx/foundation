@@ -369,7 +369,7 @@ pub struct EmitRef<'a> {
     pub idempotency_key: Option<&'a str>,
 }
 
-/// [`check_emit`] of borrowed fields: the item rules, which both run, in the same order.
+/// [`check_emit`] on borrowed fields: runs the same item rules in the same order.
 ///
 /// # Errors
 ///
