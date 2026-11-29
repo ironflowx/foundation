@@ -1,0 +1,9 @@
+[package]
+name = "nested"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+description = "fixture"
+
+[dependencies]
+path-member = { path = "path-member", version = "0.0.0" }
