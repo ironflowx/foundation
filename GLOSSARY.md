@@ -260,6 +260,10 @@ An embedder that opens an engine on a data directory and serves it through a doo
 
 ### Testing
 
+**Execution model**:
+A test's reference state for a seeded history of execution commands. It predicts replies and
+recorded changes, then checks the run queries again after the read store is rebuilt (D123).
+
 **Fault point**:
 A named place in the commit, recovery, bootstrap, seed or key-change path, such as after fsync and before the acknowledgment, where the crash test stops the process, or another test fails the writer (`__fault-points`).
 _Avoid_: Kill point

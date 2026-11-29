@@ -1,0 +1,880 @@
+//! RUN-1–11 through the real writer, log, and read store.
+//!
+//! The scenarios supply the expected step and fence outcomes. The model keeps creation order,
+//! due times, lease ownership, recorded outcomes and counts. Only opaque IDs come from replies.
+//! It predicts claim order by sorting candidates and checks the writer's record boundaries after
+//! close. Each case compares queries against the model and again after deleting read.db.
+//!
+//! Coverage:
+//! - PutFunction: new, replaced, unchanged. StartRun: unkeyed, new key, duplicate, conflict,
+//!   invalid input, missing function, and a start key shared with an emit. Emit: new, duplicate,
+//!   rejected batch item, multiple triggers, trigger replacement, whole event in claim.
+//! - Claim: empty, wrong pair, due and lapsed, order ties, backwards clock, repeated opens,
+//!   tenth loss ending one run while the same claim takes another.
+//! - Fence: malformed/unknown lease, stale number, foreign owner, stale plus foreign,
+//!   request-only Invalid first, and a lapsed lease still current. Each lease command is used.
+//! - Steps: new, same execution, ordinary reopen, once unknown, byte-exact replay of output
+//!   or failure, wrong name, gap, zero, next while open and the 1,001st step.
+//! - CompleteStep and FailStep: absent, open in another execution, replay, current open.
+//!   FailStep retries or records a final failure (explicit, once, or exhausted).
+//! - Complete: too many/few, last open, success. FailRun: body retry, final, exhausted,
+//!   named recorded failure, no recorded failure, malformed report.
+//! - Execution over: every lease command after release, step retry, body retry and end,
+//!   including recorded outcomes and retry/release replies. Heartbeat checks mixed items.
+
+use std::collections::{BTreeMap, HashMap};
+
+use ironflowx_core::{Clock, Lease, RunId};
+use ironflowx_execution::{
+    Begun, Claim, Command, Definition, ExecutionView, Function, ListedError, Origin,
+    Outcome as Answer, RetryTarget, Run, RunEnd, RunError, RunSummary, Status, Step, StepRef,
+};
+
+use crate::{Committed, Refusal};
+
+use super::*;
+
+mod checks;
+mod scenarios;
+
+const OWNERS: [&str; 3] = ["model-a", "model-b", "model-c"];
+const LEASE_MS: i64 = 10_000;
+const UNKNOWN_LEASE: &str = "019a9f3e-7c2b-7d41-8a3e-5f6b7c8d9e0f.1";
+
+fn time(ms: i64) -> Timestamp {
+    Timestamp::from_millis(ms)
+}
+
+fn plus(at: Timestamp, ms: i64) -> Timestamp {
+    time(at.as_millis() + ms)
+}
+
+fn actor(who: usize) -> SubmitAs {
+    SubmitAs::embedder(OWNERS[who]).unwrap()
+}
+
+fn attributed(who: usize) -> Emitter {
+    actor(who).into()
+}
+
+struct Seed(u64);
+
+impl Seed {
+    fn pick(&mut self, n: u64) -> u64 {
+        // SplitMix64, as in the crash test.
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (z ^ (z >> 31)) % n
+    }
+
+    fn bytes(&mut self) -> Vec<u8> {
+        format!(
+            " {{ \"z\" : {}, \"a\" : \"\\u00e9\" }}\n",
+            self.pick(u64::MAX)
+        )
+        .into_bytes()
+    }
+}
+
+struct Replay(u64);
+
+impl Drop for Replay {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("replay with RUN_MODEL_SEED={} RUN_MODEL_CASES=1", self.0);
+        }
+    }
+}
+
+// A record resulting from one submission. The execution entry kinds are the on-disk contract
+// (D112); event IDs and fields are checked alongside them to prove atomicity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum Kind {
+    FunctionPut = 1,
+    RunCreated = 2,
+    Claimed = 3,
+    StepBegan = 4,
+    StepCompleted = 5,
+    RunCompleted = 6,
+    LeaseRenewed = 7,
+    LeaseLost = 8,
+    Released = 9,
+    RunFailed = 10,
+    RunTriggered = 11,
+    StepFailed = 12,
+    RunFailedAtStep = 13,
+    StepFailedWithoutCode = 14,
+    RunFailedWithoutCode = 15,
+    RetryScheduled = 16,
+    BodyFailureReported = 17,
+    StepFailureReported = 18,
+    StartKey = 19,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Recorded {
+    time: Timestamp,
+    by: Emitter,
+    kinds: Vec<u8>,
+    events: Vec<Event>,
+}
+
+struct Model {
+    env: EnvRef,
+    ledger: Ledger,
+    clock: ManualClock,
+    last: Timestamp,
+    opened: Timestamp,
+    functions: BTreeMap<String, Function>,
+    runs: Vec<Run>,
+    steps: HashMap<(RunId, u32), Step>,
+    keys: BTreeMap<String, RunId>,
+    events: Vec<Event>,
+    records: Vec<Recorded>,
+    dir: tempfile::TempDir,
+}
+
+impl Model {
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let env = new_env_ref();
+        let clock = clock();
+        let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+        Self {
+            dir,
+            env,
+            ledger,
+            clock,
+            last: time(T),
+            opened: time(T),
+            functions: BTreeMap::new(),
+            runs: Vec::new(),
+            steps: HashMap::new(),
+            keys: BTreeMap::new(),
+            events: Vec::new(),
+            records: Vec::new(),
+        }
+    }
+
+    fn now(&self) -> Timestamp {
+        self.clock.now().max(self.last)
+    }
+
+    fn committed(&mut self, who: usize, kinds: &[Kind], events: Vec<Event>) {
+        self.last = self.now();
+        self.events.extend(events.iter().cloned());
+        self.records.push(Recorded {
+            time: self.last,
+            by: attributed(who),
+            kinds: kinds.iter().map(|kind| *kind as u8).collect(),
+            events,
+        });
+    }
+
+    async fn send(&self, who: usize, cmd: Command) -> Result<Answer, Refusal> {
+        match self
+            .ledger
+            .submit(Submission::Execution(cmd.clone()), actor(who))
+            .await
+        {
+            Ok(Committed {
+                outcome: Outcome::Execution(answer),
+            }) => Ok(answer),
+            Err(SubmitError::Refused(refusal)) => Err(refusal),
+            other => panic!("model {cmd:?} by {who} answered {other:?}"),
+        }
+    }
+
+    async fn refused(&self, who: usize, cmd: Command, kind: ErrorKind, hint: Option<&str>) {
+        let result = self.send(who, cmd.clone()).await;
+        let observed = result.as_ref().err().map(|r| (r.kind(), r.hint()));
+        assert_eq!(observed, Some((kind, hint)), "RUN-1 {cmd:?}: {result:?}");
+    }
+
+    async fn invalid(&self, who: usize, cmd: Command) {
+        self.refused(who, cmd, ErrorKind::Invalid, None).await;
+    }
+
+    async fn over(&self, who: usize, cmd: Command) {
+        self.refused(who, cmd, ErrorKind::Conflict, OVER).await;
+    }
+
+    async fn answered(&self, who: usize, cmd: Command, expected: Answer) {
+        assert_eq!(self.send(who, cmd.clone()).await, Ok(expected), "{cmd:?}");
+    }
+
+    async fn put(&mut self, def: Definition) {
+        let (changed, function) = match self.functions.get(&def.name) {
+            Some(old) if old.definition == def => (false, old.clone()),
+            _ => (
+                true,
+                Function {
+                    definition: def.clone(),
+                    put_at: self.now(),
+                    put_by: attributed(0),
+                },
+            ),
+        };
+        self.answered(
+            0,
+            Command::PutFunction(def.clone()),
+            Answer::FunctionPut {
+                function: function.clone(),
+                changed,
+            },
+        )
+        .await;
+        if changed {
+            self.functions.insert(def.name, function);
+            self.committed(0, &[Kind::FunctionPut], vec![]);
+        }
+    }
+
+    fn created(&mut self, id: RunId, function: &str, origin: Origin, who: usize) {
+        assert!(
+            self.runs.iter().all(|r| r.id != id),
+            "RUN-6 duplicate run ID"
+        );
+        self.runs.push(Run {
+            id,
+            sequence: u64::try_from(self.runs.len()).unwrap() + 1,
+            function: function.to_owned(),
+            code: self.functions[function].definition.code.clone(),
+            status: Status::Queued,
+            origin,
+            created_at: self.now(),
+            created_by: attributed(who),
+            due_at: Some(self.now()),
+            execution: 0,
+            lease_until: None,
+            lease_seconds: 0,
+            claimed_by: None,
+            lost_leases: 0,
+            body_failures: 0,
+            retry: None,
+            steps: 0,
+            step: None,
+            output: None,
+            error: None,
+            ended_at: None,
+        });
+    }
+
+    async fn start(&mut self, function: &str, input: &[u8], key: Option<&str>) -> RunId {
+        let cmd = start_with(function, Some(input), key);
+        if let Some(&run) = key.and_then(|key| self.keys.get(key)) {
+            self.answered(
+                0,
+                cmd,
+                Answer::RunStarted {
+                    run,
+                    duplicate: true,
+                },
+            )
+            .await;
+            return run;
+        }
+        let result = self.send(0, cmd).await;
+        let Ok(Answer::RunStarted {
+            run,
+            duplicate: false,
+        }) = result
+        else {
+            panic!("new StartRun answered {result:?}");
+        };
+        self.created(run, function, Origin::Input(input.to_vec()), 0);
+        if let Some(key) = key {
+            self.keys.insert(key.into(), run);
+            self.committed(0, &[Kind::RunCreated, Kind::StartKey], vec![]);
+        } else {
+            self.committed(0, &[Kind::RunCreated], vec![]);
+        }
+        self.check_run(run).await;
+        run
+    }
+
+    async fn check_run(&self, id: RunId) {
+        assert_eq!(
+            self.ledger.get_run(&id.to_string()).await,
+            Ok(self.run(id).clone()),
+            "RUN-7/8/9/10/11 GetRun of sequence {}",
+            self.run(id).sequence,
+        );
+    }
+
+    fn run(&self, id: RunId) -> &Run {
+        self.runs.iter().find(|run| run.id == id).unwrap()
+    }
+
+    fn run_mut(&mut self, id: RunId) -> &mut Run {
+        self.runs.iter_mut().find(|run| run.id == id).unwrap()
+    }
+
+    fn renew(&mut self, lease: &Lease) {
+        let period = i64::from(self.run(lease.run).lease_seconds) * 1_000;
+        let deadline = plus(self.now(), period);
+        self.run_mut(lease.run).lease_until = Some(deadline);
+    }
+
+    fn due(run: &Run, opened: Timestamp) -> Option<Timestamp> {
+        match run.status {
+            Status::Queued => run.due_at,
+            Status::Running => Some(
+                run.lease_until
+                    .unwrap()
+                    .max(plus(opened, i64::from(run.lease_seconds) * 1_000)),
+            ),
+            Status::Completed | Status::Failed => None,
+        }
+    }
+
+    async fn claim(&mut self, who: usize, pairs: &[&str]) -> Option<Lease> {
+        self.claim_with(who, pairs, 10).await
+    }
+
+    async fn claim_with(&mut self, who: usize, pairs: &[&str], seconds: u32) -> Option<Lease> {
+        let mut ready: Vec<_> = self
+            .runs
+            .iter()
+            .filter_map(|run| {
+                let due = Self::due(run, self.opened)?;
+                (due <= self.now()
+                    && pairs.contains(&format!("{}@{}", run.function, run.code).as_str()))
+                .then_some((due, run.sequence, run.id))
+            })
+            .collect();
+        ready.sort_unstable_by_key(|&(due, sequence, _)| (due, sequence));
+        let mut kinds = Vec::new();
+        let mut ends = Vec::new();
+        let mut expected = None;
+        for (_, _, id) in ready {
+            if self.run(id).status == Status::Running {
+                let run = self.run_mut(id);
+                run.lost_leases += 1;
+                kinds.push(Kind::LeaseLost);
+                if run.lost_leases == 10 {
+                    let error = run_error(
+                        Some("ironflowx.executor_lost"),
+                        "the run lost 10 leases in a row without progress",
+                        None,
+                    );
+                    self.end(id, Status::Failed, Some(error));
+                    ends.push(id);
+                    kinds.push(Kind::RunFailed);
+                    continue;
+                }
+            }
+            let now = self.now();
+            let run = self.run_mut(id);
+            run.execution += 1;
+            run.status = Status::Running;
+            run.due_at = None;
+            run.retry = None;
+            run.lease_until = Some(plus(now, i64::from(seconds) * 1_000));
+            run.lease_seconds = seconds;
+            run.claimed_by = Some(attributed(who));
+            kinds.push(Kind::Claimed);
+            let run = self.run(id);
+            let origin = match &run.origin {
+                Origin::Input(bytes) => Origin::Input(bytes.clone()),
+                Origin::Event(id) => {
+                    Origin::Event(self.events.iter().find(|e| e.id == *id).unwrap().clone())
+                }
+            };
+            expected = Some(Claim {
+                lease: Lease {
+                    run: id,
+                    execution: run.execution,
+                },
+                function: run.function.clone(),
+                code: run.code.clone(),
+                origin,
+                lease_until: run.lease_until.unwrap(),
+                renew_after_seconds: seconds / 3,
+            });
+            break;
+        }
+        let result = self
+            .send(
+                who,
+                Command::Claim {
+                    functions: pairs.iter().map(|s| (*s).into()).collect(),
+                    lease_seconds: Some(seconds),
+                    wait_seconds: Some(0),
+                },
+            )
+            .await;
+        assert_eq!(
+            result,
+            Ok(Answer::Claimed(expected.clone())),
+            "RUN-7/8/9/10 Claim"
+        );
+        if !kinds.is_empty() {
+            self.commit_ends(who, &kinds, &ends).await;
+        }
+        for id in ends {
+            self.check_run(id).await;
+        }
+        if let Some(claim) = expected {
+            self.check_run(claim.lease.run).await;
+            Some(claim.lease)
+        } else {
+            None
+        }
+    }
+
+    fn end(&mut self, id: RunId, status: Status, error: Option<RunError>) -> RunEnd {
+        let now = self.now();
+        let run = self.run_mut(id);
+        run.status = status;
+        run.error = error.clone();
+        run.lease_until = None;
+        run.ended_at = Some(now);
+        RunEnd {
+            run: id,
+            status,
+            error,
+        }
+    }
+}
+
+fn run_error(code: Option<&str>, message: &str, step: Option<StepRef>) -> RunError {
+    RunError {
+        code: code.map(str::to_owned),
+        message: message.into(),
+        step,
+    }
+}
+
+fn step_ref(position: u32) -> StepRef {
+    StepRef {
+        position,
+        name: format!("step-{position}"),
+    }
+}
+
+fn begin(lease: &str, position: u32, once: bool, input: &[u8]) -> Command {
+    Command::BeginStep {
+        lease: lease.into(),
+        position,
+        name: step_ref(position).name,
+        once,
+        input: Some(input.to_vec()),
+    }
+}
+
+fn complete_step(lease: &str, position: u32, output: &[u8]) -> Command {
+    Command::CompleteStep {
+        lease: lease.into(),
+        position,
+        output: Some(output.to_vec()),
+    }
+}
+
+fn complete(lease: &str, steps: u32, output: &[u8]) -> Command {
+    Command::Complete {
+        lease: lease.into(),
+        steps,
+        output: Some(output.to_vec()),
+    }
+}
+
+fn release(lease: &str) -> Command {
+    Command::Release {
+        lease: lease.into(),
+    }
+}
+
+fn heartbeat(leases: &[&str]) -> Command {
+    Command::Heartbeat {
+        leases: leases.iter().map(|s| (*s).into()).collect(),
+    }
+}
+
+fn fail_step(lease: &str, position: u32, final_failure: bool) -> Command {
+    Command::FailStep {
+        lease: lease.into(),
+        position,
+        code: None,
+        message: "step could not finish".into(),
+        final_failure,
+        retry_after_seconds: Some(3),
+    }
+}
+
+fn fail_body(lease: &str, final_failure: bool) -> Command {
+    Command::FailRun {
+        lease: lease.into(),
+        failed_step: None,
+        code: Some("body".into()),
+        message: Some("body could not finish".into()),
+        final_failure: Some(final_failure),
+        retry_after_seconds: Some(3),
+    }
+}
+
+fn fail_from_step(lease: &str, position: u32) -> Command {
+    Command::FailRun {
+        lease: lease.into(),
+        failed_step: Some(position),
+        code: None,
+        message: None,
+        final_failure: None,
+        retry_after_seconds: None,
+    }
+}
+
+fn def(name: &str, code: &str, triggers: &[&str]) -> Definition {
+    Definition {
+        name: name.into(),
+        code: code.into(),
+        triggers: triggers.iter().map(|s| (*s).into()).collect(),
+        max_attempts: Some(2),
+        first_delay_seconds: Some(1),
+        max_delay_seconds: Some(1),
+    }
+}
+
+const OVER: Option<&str> = Some("this execution is over");
+const STALE: Option<&str> = Some("this execution was superseded: stop working on this run");
+const FOREIGN: Option<&str> = Some("another key holds this lease");
+
+impl Model {
+    async fn open_step(
+        &mut self,
+        who: usize,
+        lease: &Lease,
+        position: u32,
+        once: bool,
+        input: &[u8],
+    ) {
+        let cmd = begin(&lease.to_string(), position, once, input);
+        let step = self
+            .steps
+            .entry((lease.run, position))
+            .or_insert_with(|| Step {
+                position,
+                name: step_ref(position).name,
+                once,
+                input: Some(input.to_vec()),
+                execution: lease.execution,
+                failures: 0,
+                output: None,
+                error: None,
+            });
+        step.execution = lease.execution;
+        let attempt = step.failures + 1;
+        let name = step.name.clone();
+        self.answered(who, cmd, Answer::StepBegun(Begun::Run { attempt }))
+            .await;
+        let run = self.run_mut(lease.run);
+        run.steps = position;
+        run.step = Some(name);
+        self.renew(lease);
+        self.committed(who, &[Kind::StepBegan, Kind::LeaseRenewed], vec![]);
+        self.check_run(lease.run).await;
+    }
+
+    async fn record_output(&mut self, who: usize, lease: &Lease, position: u32, output: &[u8]) {
+        self.answered(
+            who,
+            complete_step(&lease.to_string(), position, output),
+            Answer::StepCompleted {
+                output: output.to_vec(),
+            },
+        )
+        .await;
+        self.steps.get_mut(&(lease.run, position)).unwrap().output = Some(output.to_vec());
+        let run = self.run_mut(lease.run);
+        run.step = None;
+        run.lost_leases = 0;
+        self.renew(lease);
+        self.committed(who, &[Kind::StepCompleted, Kind::LeaseRenewed], vec![]);
+        self.check_run(lease.run).await;
+    }
+
+    async fn record_step_error(
+        &mut self,
+        who: usize,
+        lease: &Lease,
+        position: u32,
+        cmd: Command,
+        error: RunError,
+    ) {
+        let (answer, reported) = if matches!(cmd, Command::BeginStep { .. }) {
+            (
+                Answer::StepBegun(Begun::Failed {
+                    error: error.clone(),
+                }),
+                false,
+            )
+        } else {
+            (
+                Answer::StepFailed {
+                    error: error.clone(),
+                },
+                true,
+            )
+        };
+        self.answered(who, cmd, answer).await;
+        let step = self.steps.get_mut(&(lease.run, position)).unwrap();
+        step.error = Some(error.clone());
+        step.failures += u32::from(reported);
+        let run = self.run_mut(lease.run);
+        run.step = None;
+        run.lost_leases = 0;
+        let kind = if error.code.is_some() {
+            Kind::StepFailed
+        } else {
+            Kind::StepFailedWithoutCode
+        };
+        run.error = Some(error);
+        self.renew(lease);
+        self.committed(who, &[kind, Kind::LeaseRenewed], vec![]);
+        self.check_run(lease.run).await;
+    }
+
+    async fn released(&mut self, who: usize, lease: &Lease) {
+        let due_at = self.now();
+        self.answered(
+            who,
+            release(&lease.to_string()),
+            Answer::Released { due_at },
+        )
+        .await;
+        let run = self.run_mut(lease.run);
+        run.status = Status::Queued;
+        run.due_at = Some(due_at);
+        run.lease_until = None;
+        self.committed(who, &[Kind::Released], vec![]);
+        self.check_run(lease.run).await;
+    }
+
+    async fn retried(
+        &mut self,
+        who: usize,
+        lease: &Lease,
+        target: RetryTarget,
+        cmd: Command,
+        error: RunError,
+    ) -> Timestamp {
+        // The report's lower bound, 3 s, dominates even the maximum jitter on the 1 s policy.
+        let due_at = plus(self.now(), 3_000);
+        self.answered(who, cmd, Answer::Retried { due_at }).await;
+        if let RetryTarget::Step(position) = target {
+            self.steps.get_mut(&(lease.run, position)).unwrap().failures += 1;
+        }
+        let run = self.run_mut(lease.run);
+        run.status = Status::Queued;
+        run.due_at = Some(due_at);
+        run.lease_until = None;
+        run.lost_leases = 0;
+        run.body_failures += u32::from(target == RetryTarget::Body);
+        run.retry = Some(target);
+        run.error = Some(error);
+        self.committed(who, &[Kind::RetryScheduled], vec![]);
+        self.check_run(lease.run).await;
+        due_at
+    }
+
+    async fn commit_ends(&mut self, who: usize, kinds: &[Kind], ids: &[RunId]) {
+        let mut events = Vec::new();
+        if !ids.is_empty() {
+            let page = self
+                .ledger
+                .list_events(200.try_into().ok(), None)
+                .await
+                .unwrap();
+            assert_eq!(page.next, None, "end events fit one page");
+            for (index, (id, observed)) in ids
+                .iter()
+                .zip(page.events.iter().rev().skip(self.events.len()))
+                .enumerate()
+            {
+                let run = self.run(*id);
+                let mut data = format!(
+                    r#"{{"run_id":"{}","function":"{}","code":"{}""#,
+                    id, run.function, run.code,
+                );
+                let name = match run.status {
+                    Status::Completed => "ironflowx.run.completed",
+                    Status::Failed => {
+                        let error = run.error.as_ref().unwrap();
+                        data.push_str(r#","error":{"#);
+                        if let Some(code) = &error.code {
+                            data.push_str(&format!(r#""code":"{code}","#));
+                        }
+                        // The scenarios' messages use only ASCII and need at most quote escaping.
+                        data.push_str(&format!(r#""message":{:?}}}"#, error.message));
+                        "ironflowx.run.failed"
+                    }
+                    other => panic!("an end event for {other:?}"),
+                };
+                data.push('}');
+                events.push(Event {
+                    sequence: u64::try_from(self.events.len() + index).unwrap() + 1,
+                    id: observed.id,
+                    name: name.into(),
+                    data: data.into_bytes(),
+                    metadata: None,
+                    version: 1,
+                    idempotency_key: None,
+                    time: self.now(),
+                    emitted_by: attributed(who),
+                });
+            }
+            assert_eq!(events.len(), ids.len(), "RUN-2 missing end event");
+            assert_eq!(
+                page.events.len(),
+                self.events.len() + ids.len(),
+                "RUN-2 extra end event"
+            );
+            assert_eq!(
+                page.events
+                    .iter()
+                    .take(events.len())
+                    .rev()
+                    .collect::<Vec<_>>(),
+                events.iter().collect::<Vec<_>>(),
+                "RUN-2 end event",
+            );
+        }
+        self.committed(who, kinds, events);
+    }
+
+    async fn finished(&mut self, who: usize, lease: &Lease, output: &[u8]) -> RunEnd {
+        let run = self.run(lease.run);
+        let cmd = complete(&lease.to_string(), run.steps, output);
+        let end = self.end(lease.run, Status::Completed, run.error.clone());
+        self.answered(who, cmd, Answer::RunEnded(end.clone())).await;
+        self.run_mut(lease.run).output = Some(output.to_vec());
+        self.commit_ends(who, &[Kind::RunCompleted], &[lease.run])
+            .await;
+        self.check_run(lease.run).await;
+        end
+    }
+
+    async fn failed(&mut self, who: usize, lease: &Lease, cmd: Command, error: RunError) -> RunEnd {
+        let mut kinds = Vec::new();
+        if let Command::FailRun { failed_step, .. } = &cmd {
+            let run = self.run_mut(lease.run);
+            run.lost_leases = 0;
+            if failed_step.is_some() {
+                kinds.push(Kind::StepFailureReported);
+            } else {
+                kinds.push(Kind::BodyFailureReported);
+                run.body_failures += 1;
+            }
+        }
+        kinds.push(match (&error.code, &error.step) {
+            (None, _) => Kind::RunFailedWithoutCode,
+            (Some(_), Some(_)) => Kind::RunFailedAtStep,
+            (Some(_), None) => Kind::RunFailed,
+        });
+        let end = self.end(lease.run, Status::Failed, Some(error));
+        let answer = if matches!(cmd, Command::BeginStep { .. }) {
+            Answer::StepBegun(Begun::Ended(end.clone()))
+        } else {
+            Answer::RunEnded(end.clone())
+        };
+        self.answered(who, cmd, answer).await;
+        self.commit_ends(who, &kinds, &[lease.run]).await;
+        self.check_run(lease.run).await;
+        end
+    }
+
+    async fn emit(&mut self, emit: Emit) {
+        self.emit_submission(Events::Emit(emit.clone()), &[emit])
+            .await;
+    }
+
+    async fn batch(&mut self, emits: Vec<Emit>) {
+        self.emit_submission(Events::Batch(emits.clone()), &emits)
+            .await;
+    }
+
+    async fn emit_submission(&mut self, submission: Events, sent: &[Emit]) {
+        let submitted = self
+            .ledger
+            .submit(Submission::Events(submission), actor(1))
+            .await
+            .unwrap();
+        let answers = items(submitted.outcome);
+        assert_eq!(answers.len(), sent.len(), "RUN-6 batch outcomes");
+        let mut new_events = Vec::<Event>::new();
+        let mut run_count = 0;
+        for (emit, answer) in sent.iter().zip(answers) {
+            if emit.name.is_empty() {
+                assert!(
+                    matches!(answer, ItemOutcome::Refused(refusal)
+                    if refusal.kind() == ErrorKind::Invalid),
+                    "RUN-6 invalid batch item"
+                );
+                continue;
+            }
+            let previous = emit.idempotency_key.as_ref().and_then(|key| {
+                self.events
+                    .iter()
+                    .chain(&new_events)
+                    .find(|event| event.idempotency_key.as_ref() == Some(key))
+            });
+            if let Some(previous) = previous {
+                assert_eq!(answer, ItemOutcome::Duplicate(previous.id), "RUN-6");
+                continue;
+            }
+            let ItemOutcome::New(id) = answer else {
+                panic!("RUN-6 emit answered {answer:?}");
+            };
+            assert!(
+                self.events
+                    .iter()
+                    .chain(&new_events)
+                    .all(|event| event.id != id),
+                "RUN-6 a new event has a fresh ID",
+            );
+            new_events.push(Event {
+                sequence: u64::try_from(self.events.len() + new_events.len()).unwrap() + 1,
+                id,
+                name: emit.name.clone(),
+                data: emit.data.clone().unwrap(),
+                metadata: emit.metadata.clone(),
+                version: emit.version.unwrap(),
+                idempotency_key: emit.idempotency_key.clone(),
+                time: self.now(),
+                emitted_by: attributed(1),
+            });
+            let triggered: Vec<_> = self
+                .functions
+                .values()
+                .filter(|f| f.definition.triggers.contains(&emit.name))
+                .map(|f| f.definition.name.clone())
+                .collect();
+            let filter = crate::RunFilter {
+                event_id: Some(id.to_string()),
+                ..Default::default()
+            };
+            let page = self
+                .ledger
+                .list_runs(filter, 200.try_into().ok(), None)
+                .await
+                .unwrap();
+            assert_eq!(
+                page.runs.len(),
+                triggered.len(),
+                "RUN-6 one run per trigger"
+            );
+            assert_eq!(page.next, None, "RUN-6 all triggered runs");
+            for (function, observed) in triggered.iter().zip(page.runs.iter().rev()) {
+                self.created(observed.id, function, Origin::Event(id), 1);
+                self.check_run(observed.id).await;
+            }
+            run_count += triggered.len();
+        }
+        if !new_events.is_empty() {
+            self.committed(1, &vec![Kind::RunTriggered; run_count], new_events);
+        }
+    }
+}
