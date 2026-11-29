@@ -1,4 +1,6 @@
-//! The deterministic tests of invariants.md, through `Ledger`.
+//! The tests of invariants.md, through `Ledger`.
+
+mod execution_model;
 
 use std::collections::BTreeSet;
 use std::path::Path;

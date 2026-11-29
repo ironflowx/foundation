@@ -43,6 +43,9 @@ restore a build cache (`Swatinem/rust-cache`). Only a push to `main` saves one, 
 evict each other from the repository's cache quota. A stale cache only slows a build: Cargo
 rebuilds what changed.
 
+The existing test job runs 8 seeded execution histories per platform, and `soak` runs 128.
+See [Execution model](../docs/invariants.md#execution-model) for the replay command.
+
 The `test` job also builds and tests the facade in three separate Cargo invocations, with its
 default features, with `client`, and with `client-tls`. Each asserts exactly which facade features
 are on. Both client builds compile the `whoami` example and check the schemes the client accepts.

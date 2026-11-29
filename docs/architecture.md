@@ -532,6 +532,12 @@ The log keeps every failure's code if present and its message. The record suppli
 
 **Entries.** Each command that changes something appends one record of execution entries (D112), which carry every value `decide` computed; `fold` writes them and reads no policy, so a rebuilt `read.db` answers the same (RUN-11). No run entry but `RunCreated` carries a code label (RUN-7); `FunctionPut` carries the function's. A claim's record holds, for each run it takes while running or fails, `LeaseLost` before its `Claimed` or `RunFailed`; a step left open and begun again is a second `StepBegan` with its first begin's name, `once` and input and the new execution, which `fold` applies to the execution alone, refusing it for a step with an outcome or under another name; a `once` step's unknown outcome is `StepFailed`; a renewal is a `LeaseRenewed` beside the begin or output that renews, or one per accepted lease of a heartbeat; a release is `Released`. `RunFailed`'s fields are private, as `RunCompleted`'s: only `decide` makes one, with its end event (RUN-2). A record's entries read back as `Stored`, which `fold` applies and from which no `Entry` comes out, so a decoded `RunCompleted` or `RunFailed` joins no decision. A run's attribution is its record's: its creator, its claimant, and its end event's emitter come from the verified grant (TEN-6).
 
+**Execution model** (D123). The cell test submits generated commands and histories that reach
+each Steps and fence row to the real ledger. The model remembers claims, deadlines, attempts and
+outcomes, and predicts which run is due next. It checks committed record boundaries, including
+the events and their runs, and compares `GetRun` and paged `ListRuns` results before and after
+rebuilding `read.db`. An operations test exercises the fence with admitted execution keys.
+
 ## Keys
 
 | Part | Rule |

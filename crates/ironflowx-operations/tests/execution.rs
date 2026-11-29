@@ -176,6 +176,67 @@ const CALLS: [&str; 7] = [
     "release",
 ];
 
+/// RUN-1/8 with admitted execute keys. Model each turn's owner and keep the old leases to
+/// check that every new claim revokes the earlier turns, even when a key takes the run again.
+#[tokio::test]
+async fn execution_model_fences_admitted_keys() {
+    let seed = std::env::var("RUN_MODEL_SEED").map_or(256, |seed| {
+        seed.parse::<u64>().expect("RUN_MODEL_SEED must be a u64")
+    });
+    let f = fixture().await;
+    let id = f.start().await;
+    f.run(&id).await;
+    let keys = [&f.executor, &f.other];
+    let mut history = Vec::<String>::new();
+    for turn in 0..4 {
+        let owner = usize::from((seed.rotate_right(turn) & 1) != 0);
+        let lease = f.claim_as(keys[owner], &id).await.unwrap();
+        assert_eq!(
+            (lease.run.to_string(), lease.execution),
+            (id.clone(), turn + 1)
+        );
+        let before = f.run(&id).await;
+        for (index, name) in CALLS
+            .iter()
+            .cycle()
+            .skip(owner)
+            .take(CALLS.len())
+            .enumerate()
+        {
+            let err = f
+                .call(name, keys[1 - owner], &lease.to_string())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                (err.kind, err.hint.as_deref()),
+                (ErrorKind::Conflict, Some("another key holds this lease")),
+                "RUN-1 seed {seed}, turn {turn}, call {name}",
+            );
+            for prior in &history {
+                let err = f.call(name, keys[index % 2], prior).await.unwrap_err();
+                assert_eq!(
+                    (err.kind, err.hint.as_deref()),
+                    (
+                        ErrorKind::Conflict,
+                        Some("this execution was superseded: stop working on this run")
+                    ),
+                    "RUN-1 seed {seed}, turn {turn}, call {name}",
+                );
+            }
+            assert_eq!(
+                f.run(&id).await,
+                before,
+                "RUN-1 seed {seed}, turn {turn}, call {name}"
+            );
+        }
+        let text = lease.to_string();
+        f.call("release", keys[owner], &text).await.unwrap();
+        assert_eq!(f.run(&id).await.status, RunStatus::Queued);
+        history.push(text);
+    }
+    f.engine.close().await;
+}
+
 /// RUN-1: every call that names a lease meets the fence, in its order, and a refused one changes
 /// nothing a client can read.
 #[tokio::test]

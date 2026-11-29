@@ -78,6 +78,7 @@ jobs:
     # The crash test's seeded kills, pinned so the budget docs/invariants.md states is the one CI runs; the named fault points always run.
     env:
       CRASH_KILLS: 100
+      RUN_MODEL_CASES: 8
     steps:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
@@ -279,3 +280,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: cargo test -p ironflowx-crash-test --locked --test crash seeded_random_kills
+      - run: cargo test -p ironflowx-cell --locked seeded_execution_model
+        env:
+          RUN_MODEL_CASES: 128
