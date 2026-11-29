@@ -749,25 +749,54 @@ impl cucumber::Parser<&'static str> for Unescaped {
     type Output = futures::stream::Iter<std::vec::IntoIter<cucumber::parser::Result<Feature>>>;
 
     fn parse(self, path: &'static str, _: Self::Cli) -> Self::Output {
-        let text = std::fs::read_to_string(path).unwrap();
-        let text: String = text.lines().map(|l| cells(l) + "\n").collect();
-        let mut feature =
-            Feature::parse(text, GherkinEnv::default()).unwrap_or_else(|e| panic!("{path}: {e}"));
-        feature.path = Some(path.into());
-        // Each file's scenario declarations, before outline expansion, so a scenario cannot be
-        // added or dropped unnoticed.
-        let expected = SCENARIOS
-            .iter()
-            .find(|(name, _)| path.ends_with(name))
-            .map(|(_, count)| *count);
-        assert_eq!(
-            Some(feature.scenarios.len()),
-            expected,
-            "{path}: scenario count"
-        );
-        let feature = feature.expand_examples().expect("examples expand");
+        let feature = feature_file(path)
+            .expand_examples()
+            .expect("examples expand");
         futures::stream::iter(vec![Ok(feature)])
     }
+}
+
+/// A feature file, its cells unescaped, before outline expansion.
+fn feature_file(path: &'static str) -> Feature {
+    let text = std::fs::read_to_string(path).unwrap();
+    let text: String = text.lines().map(|l| cells(l) + "\n").collect();
+    let mut feature =
+        Feature::parse(text, GherkinEnv::default()).unwrap_or_else(|e| panic!("{path}: {e}"));
+    feature.path = Some(path.into());
+    // Each file's scenario declarations, before outline expansion, so a scenario cannot be
+    // added or dropped unnoticed.
+    let expected = SCENARIOS
+        .iter()
+        .find(|(name, _)| path.ends_with(name))
+        .map(|(_, count)| *count);
+    assert_eq!(
+        Some(feature.scenarios.len()),
+        expected,
+        "{path}: scenario count"
+    );
+    feature
+}
+
+/// How many cases carry `tag` and not `@pending`, an outline once per example, on the engine and
+/// through the door (not `@local`). Read from the files, not from what ran, so a filter that
+/// takes more or fewer cases, or leaves out an adapter, does not match it.
+fn tagged_cases(tag: &str) -> (usize, usize) {
+    let mut cases = (0, 0);
+    for (file, _) in SCENARIOS {
+        for scenario in feature_file(path(file)).scenarios {
+            let has = |name: &str| scenario.tags.iter().any(|t| t == name);
+            if !has(tag) || has("pending") {
+                continue;
+            }
+            let rows = scenario.examples.iter().filter_map(|e| e.table.as_ref());
+            let n = rows.map(|t| t.rows.len() - 1).sum::<usize>().max(1);
+            cases.0 += n;
+            if !has("local") {
+                cases.1 += n;
+            }
+        }
+    }
+    cases
 }
 
 fn cells(line: &str) -> String {
@@ -896,11 +925,22 @@ async fn main() {
     for (file, (failed, _), _) in &runs {
         assert!(!failed, "{file} failed");
     }
-    // A tagged run checks only what it ran; ci/stable.sh reads the line it prints.
+    // A tagged run checks the cases with its tag; ci/stable.sh reads the line it prints.
     if let Some(tag) = tag {
-        let passed: usize = runs.iter().map(|(_, (_, passed), _)| passed).sum();
-        assert!(passed > 0, "no scenario is tagged @{tag}");
-        println!("behaviors: {passed} tagged scenarios passed");
+        let on = |door: bool| -> usize {
+            let runs = runs
+                .iter()
+                .filter(|(file, ..)| file.ends_with("the door") == door);
+            runs.map(|(_, (_, passed), _)| passed).sum()
+        };
+        let cases = tagged_cases(&tag);
+        assert!(cases.0 > 0, "no scenario is tagged @{tag}");
+        assert_eq!(
+            (on(false), on(true)),
+            cases,
+            "@{tag}: cases passed, engine and door"
+        );
+        println!("behaviors: {} tagged scenarios passed", cases.0 + cases.1);
         return;
     }
     for (file, (_, passed), expected) in runs {

@@ -232,42 +232,56 @@ grep -qx ok "$red/value.txt" || {
   exit 1
 }
 
-# ci/stable.sh prints its row for a test that passes every run, fails at the first failure (the
-# fixture fails its seventh run, however many run at once) and refuses what it cannot check.
-row=$(cd ci/fixtures/stable && RUNS=20 P=4 ../../stable.sh stable-fixture runs --exact always_passes)
+# ci/stable.sh, run in its fixture, exits <code> with <pattern> in its output.
+stable_exits() {
+  local code=$1 pattern=$2 output got=0
+  shift 2
+  output=$(cd ci/fixtures/stable && "$@" 2>&1) || got=$?
+  if [ "$got" != "$code" ] || ! grep -qF -- "$pattern" <<<"$output"; then
+    echo "$output"
+    echo "purity: '$*' in ci/fixtures/stable exits $got, not $code with '$pattern'"
+    exit 1
+  fi
+}
+stable=../../stable.sh
+# The row for a test that passes every run, the same runs exactly.
+runs=$(mktemp -d)
 # shellcheck disable=SC2016 # the backticks are the row's
-[ "$row" = '| `ci/stable.sh stable-fixture runs --exact always_passes` | 20 at P=4 | stable |' ] || {
-  echo "$row"
-  echo "purity: ci/stable.sh does not print its row for ci/fixtures/stable's always_passes"
+stable_exits 0 '| `ci/stable.sh stable-fixture runs --exact overlaps` | 9 at P=4 | stable |' \
+  env STABLE_FIXTURE_DIR="$runs" RUNS=9 P=4 $stable stable-fixture runs --exact overlaps
+done=$(find "$runs" -name 'done.*' | wc -l)
+[ "$done" -eq 9 ] && [ -e "$runs/overlapped" ] || {
+  echo "purity: ci/stable.sh ran overlaps $((done)) times of 9, or none at once"
   exit 1
 }
-# The failing run's output is printed, and few of the 200 runs start after it.
+rm -rf "$runs"
+# At the seventh run's failure it prints that run's output and starts no more runs: each worker
+# can have started one later run, which sleeps 30 s unless the helper kills it.
 runs=$(mktemp -d)
-(cd ci/fixtures/stable && STABLE_FIXTURE_DIR=$runs RUNS=200 P=4 ../../must-reject.sh \
-  "the seventh run fails" "failed at run" -- \
-  ../../stable.sh stable-fixture runs --exact fails_on_the_seventh)
+start=$(date +%s)
+stable_exits 1 "the seventh run fails" env STABLE_FIXTURE_DIR="$runs" RUNS=200 P=4 \
+  $stable stable-fixture runs --exact fails_on_the_seventh
+took=$(($(date +%s) - start))
 started=$(find "$runs" -type f | wc -l)
 rm -rf "$runs"
-[ "$started" -le 20 ] || {
-  echo "purity: ci/stable.sh started $started of 200 runs, not stopping at the seventh's failure"
+[ "$started" -le 10 ] && [ "$took" -lt 20 ] || {
+  echo "purity: ci/stable.sh started $((started)) runs, not at most 10, or took ${took}s to stop"
   exit 1
 }
-(cd ci/fixtures/stable && ../../must-reject.sh "usage:" -- ../../stable.sh stable-fixture)
-(cd ci/fixtures/stable && ../../must-reject.sh "cannot build stable-fixture's test target nope" -- \
-  ../../stable.sh stable-fixture nope)
-(cd ci/fixtures/stable && ../../must-reject.sh "the first run failed" -- \
-  env -u STABLE_FIXTURE_DIR ../../stable.sh stable-fixture runs --exact fails_on_the_seventh)
-# A name of no test, and no name, which runs both.
-(cd ci/fixtures/stable && ../../must-reject.sh "ran no test or more than one" -- \
-  ../../stable.sh stable-fixture runs --exact always_passe)
+stable_exits 2 "usage:" $stable stable-fixture
+stable_exits 2 "cannot build stable-fixture's test target nope" $stable stable-fixture nope
+stable_exits 2 "the first run failed" \
+  env -u STABLE_FIXTURE_DIR $stable stable-fixture runs --exact fails_on_the_seventh
+# A name of no test, and no name, which runs all three.
+stable_exits 2 "ran no test or more than one" $stable stable-fixture runs --exact always_passe
 runs=$(mktemp -d)
-(cd ci/fixtures/stable && STABLE_FIXTURE_DIR=$runs ../../must-reject.sh \
-  "ran no test or more than one" -- ../../stable.sh stable-fixture runs)
+stable_exits 2 "ran no test or more than one" \
+  env STABLE_FIXTURE_DIR="$runs" $stable stable-fixture runs
 rm -rf "$runs"
-(cd ci/fixtures/stable && RUNS=0 ../../must-reject.sh "RUNS must be" -- \
-  ../../stable.sh stable-fixture runs --exact always_passes)
-(cd ci/fixtures/stable && P=x ../../must-reject.sh "P must be" -- \
-  ../../stable.sh stable-fixture runs --exact always_passes)
+for value in 0 01 x 1000000000; do
+  stable_exits 2 "RUNS must be" env RUNS=$value $stable stable-fixture runs --exact always_passes
+  stable_exits 2 "P must be" env P=$value $stable stable-fixture runs --exact always_passes
+done
 
 # ci/app-ref.sh: one fixture per refusal, and a branch read as its full ref (D122).
 app=ci/fixtures/app-ref

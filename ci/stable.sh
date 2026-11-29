@@ -17,51 +17,67 @@ package=$1 target=$2
 shift 2
 runs=${RUNS:-1000}
 p=${P:-$((2 * $(getconf _NPROCESSORS_ONLN)))}
-case $runs in '' | *[!0-9]* | 0*) echo "stable: RUNS must be a whole number above 0"; exit 2 ;; esac
-case $p in '' | *[!0-9]* | 0*) echo "stable: P must be a whole number above 0"; exit 2 ;; esac
+# At most 9 digits, so the arithmetic below cannot overflow.
+case $runs in '' | *[!0-9]* | 0* | ??????????*)
+  echo "stable: RUNS must be a whole number from 1 to 999999999"; exit 2 ;; esac
+case $p in '' | *[!0-9]* | 0* | ??????????*)
+  echo "stable: P must be a whole number from 1 to 999999999"; exit 2 ;; esac
 
 # Parallel cargo calls would wait on its build lock: the binary runs alone.
 bin=$(cargo test --locked -p "$package" --test "$target" --no-run --message-format=json |
-  jq -r --arg t "$target" \
-    'select(.reason == "compiler-artifact" and .target.name == $t) | .executable // empty') || {
+  jq -r --arg t "$target" 'select(.reason == "compiler-artifact" and .target.name == $t
+    and .target.kind == ["test"]) | .executable // empty') || {
   echo "stable: cannot build $package's test target $target"
   exit 2
 }
-[ -n "$bin" ] || { echo "stable: cannot build $package's test target $target"; exit 2; }
+if [ "$(grep -c . <<<"$bin")" -ne 1 ]; then
+  echo "stable: cannot build $package's test target $target"
+  exit 2
+fi
 
 command="ci/stable.sh $package $target${*:+ $*}"
 [ -n "${BEHAVIORS_TAG:-}" ] && command="BEHAVIORS_TAG=$BEHAVIORS_TAG $command"
-dir=$(mktemp -d)
+dir=$(mktemp -d) || exit 2
 # The workers too, so an interrupt stops them. shortcut: a PID file can name a run that just
 # ended, whose PID the system may reuse; upgrade if a stray kill is ever seen.
 # shellcheck disable=SC2046 # one PID a word
 trap 'kill $(jobs -p) $(cat "$dir"/*.pid 2>/dev/null) 2>/dev/null; rm -rf "$dir"' EXIT
+trap 'exit 2' INT TERM
 
-if ! output=$("$bin" "$@" 2>&1); then
-  echo "$output"
+# Run as a job and waited for, so a signal is not held until it ends.
+"$bin" "$@" >"$dir/1.out" 2>&1 &
+echo $! >"$dir/0.pid"
+wait $!
+code=$?
+rm -f "$dir/0.pid"
+if [ "$code" -ne 0 ]; then
+  cat "$dir/1.out"
   echo "stable: the first run failed, so '$command' cannot be checked"
   exit 2
 fi
 if ! grep -qE '^test result: ok\. 1 passed;|^behaviors: [1-9][0-9]* tagged scenarios passed$' \
-  <<<"$output"; then
-  echo "$output"
+  "$dir/1.out"; then
+  cat "$dir/1.out"
   echo "stable: '$command' ran no test or more than one"
   exit 2
 fi
 
-# Each worker claims the next run number with mkdir, which only one caller can win.
+# Each worker claims the next run number with mkdir, which only one caller can win, and marks
+# each run that passed, so a claim that failed for another reason is counted, not skipped.
 worker() {
   local w=$1 next=2
   shift
-  while [ ! -d "$dir/failed" ]; do
+  while :; do
     while [ "$next" -le "$runs" ] && ! mkdir "$dir/run.$next" 2>/dev/null; do
       next=$((next + 1))
     done
-    [ "$next" -le "$runs" ] || return 0
+    # After the claim, so a failure that came while this worker claimed starts no run.
+    [ "$next" -le "$runs" ] && [ ! -d "$dir/failed" ] || return 0
     "$bin" "$@" >"$dir/$next.out" 2>&1 &
     echo $! >"$dir/$w.pid"
     if wait $!; then
       rm -f "$dir/$next.out" "$dir/$w.pid"
+      : >"$dir/ok.$next"
     else
       rm -f "$dir/$w.pid"
       mkdir "$dir/failed" 2>/dev/null && echo "$next" >"$dir/failed/run"
@@ -86,5 +102,10 @@ if [ -d "$dir/failed" ]; then
   cat "$dir/$k.out"
   echo "stable: failed at run $k of $runs (P=$p)"
   exit 1
+fi
+passed=$(find "$dir" -name 'ok.*' | wc -l)
+if [ "$passed" -ne $((runs - 1)) ]; then
+  echo "stable: $((passed)) of the $((runs - 1)) runs after the first passed, so it cannot check"
+  exit 2
 fi
 echo "| \`$command\` | $runs at P=$p | stable |"
