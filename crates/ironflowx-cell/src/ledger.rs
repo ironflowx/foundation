@@ -1180,7 +1180,7 @@ fn log_read_error(e: segment_log_core::ReadError) -> OpenError {
 #[cfg(any(test, feature = "__fault-points"))]
 mod faults {
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Condvar, Mutex};
+    use std::sync::{Condvar, Mutex, MutexGuard};
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum AppendFault {
@@ -1215,8 +1215,8 @@ mod faults {
         }
 
         /// A release's change to the hold, under its lock, which the caller holds.
-        fn release(&self, held: &mut bool) {
-            *held = false;
+        fn release(&self, held: &mut MutexGuard<'_, bool>) {
+            **held = false;
             // Under the lock, so a release that has returned leaves no wait recorded.
             self.waiting.store(false, Ordering::SeqCst);
         }
@@ -1257,6 +1257,7 @@ mod faults {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use std::sync::mpsc::TryRecvError;
         use std::sync::{Arc, mpsc};
         use std::thread;
         use std::time::{Duration, Instant};
@@ -1293,8 +1294,9 @@ mod faults {
                     );
                     thread::yield_now();
                 }
-                assert!(
-                    done.try_recv().is_err(),
+                assert_eq!(
+                    done.try_recv(),
+                    Err(TryRecvError::Empty),
                     "{step}: the writer waits, not folds"
                 );
             };
@@ -1311,6 +1313,7 @@ mod faults {
             folds_once("no hold");
 
             faults.hold_fold();
+            assert!(!faults.waiting(), "a hold alone records no wait");
             fold.send(()).unwrap();
             in_the_hold("hold");
             faults.release_fold();
@@ -1336,6 +1339,14 @@ mod faults {
 
             drop(fold);
             writer.join().unwrap();
+
+            // A release clears a recorded wait itself, with no writer to clear it.
+            let other = Faults::default();
+            other.hold_fold();
+            other.waiting.store(true, Ordering::SeqCst);
+            other.release_fold();
+            assert!(!other.waiting(), "a release clears the wait");
+            assert!(!*other.held.lock().unwrap(), "a release clears the hold");
         }
     }
 }
