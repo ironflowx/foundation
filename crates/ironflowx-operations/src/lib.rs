@@ -186,10 +186,11 @@ impl Engine {
     /// as it stops (its Stop, step 1). A new claim admitted after it answers `Unavailable` with no
     /// read. A waiting claim samples the drain before each read and considers any claimable run
     /// first. If it finds none, it answers `Unavailable` after a read whose sample saw the drain.
-    /// A drain that starts after the sample can cause another read. A claim at the writer gets
-    /// the writer's answer. If it loses the run to another claim, it waits again and samples the
-    /// drain before its next read. A busy blocking pool or a fold holding the read store can
-    /// stretch a read.
+    /// A drain that starts after the sample can cause another read. A claim returns any run the
+    /// writer gives it. If the writer gives it no run, it continues the wait checks with the
+    /// same pre-read sample. At the drain check, a drain already sampled ends the claim as
+    /// `Unavailable`. A drain first seen after the sample causes another read. A busy blocking
+    /// pool or a fold holding the read store can stretch a read.
     /// Not an operation: it takes no key (TEN-1). Every other operation is served as before.
     pub fn begin_drain(&self) {
         self.drain.send_replace(true);
@@ -620,7 +621,7 @@ impl Operations for Engine {
         loop {
             // A claimable run is considered first. The pre-read samples decide whether an empty
             // read ends the wait or causes another read. The fault check is the read's own.
-            // A lost race at the writer is a waiting claim again (RUN-15, RUN-16).
+            // A submission that gets no run uses these same samples (RUN-15, RUN-16).
             let over = started.elapsed() >= wait;
             let drained = *drain.borrow();
             // Taken before the read, so a fold after its snapshot wakes the wait (RUN-16). The read
@@ -641,7 +642,7 @@ impl Operations for Engine {
                         return Ok(Some(claim));
                     }
                     // Another claim took it first, or the claim only failed runs that kept losing
-                    // their executor: wait for the next change.
+                    // their executor: continue the wait checks below.
                 }
                 Some(until) => nap = nap.min(until),
                 None => {}
