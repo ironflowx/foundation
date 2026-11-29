@@ -2,6 +2,10 @@
 
 Each release lists what it adds and changes. All published crates share one version. Foundation crates are 0.x with no semver-stability promise.
 
+## Unreleased
+
+- **`check_emit` no longer clones the request** ([#261](https://github.com/ironflowx/foundation/issues/261)): `ironflowx_operations::check_emit` checks the request's fields borrowed, so a payload over a limit is refused without a second copy of it. Event rules gain `EmitRef` and `check_emit_ref`, the item rules of borrowed fields, which `check_emit` and `decide` run too. The order of the rules and every refusal are unchanged.
+
 ## 0.4.0 - Runs
 
 Functions trigger durable runs, and an executor in any language can claim a run and replay its

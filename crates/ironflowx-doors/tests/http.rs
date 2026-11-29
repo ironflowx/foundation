@@ -1,8 +1,8 @@
 //! The HTTP door in front of a recording `Operations`.
 
 mod common;
-#[path = "http/run_replies.rs"]
-mod run_replies;
+#[path = "http/replies.rs"]
+mod replies;
 
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
@@ -155,6 +155,18 @@ async fn an_operation_is_served_at_its_rpc() {
     assert_eq!(operations.take_requests(), [""; 0]);
 }
 
+/// A reply as received, compared with its expected protobuf, then as a domain value.
+#[track_caller]
+fn received<W, A>(answer: W, expected: W, protocol: &str, method: &str) -> A
+where
+    W: PartialEq + std::fmt::Debug,
+    A: TryFrom<W>,
+    A::Error: std::fmt::Debug,
+{
+    assert_eq!(answer, expected, "{protocol} {method} wire reply");
+    A::try_from(answer).unwrap_or_else(|e| panic!("{protocol} {method}: {e:?}"))
+}
+
 /// SRV-1: one call in, unchanged, and its answer out, for each operation.
 async fn call_and_answer(protocol: &str) {
     let (addr, operations) = serving(Ok(whoami())).await;
@@ -163,7 +175,7 @@ async fn call_and_answer(protocol: &str) {
         .whoami_with_options(WhoamiRequest::default(), bearer())
         .await
         .unwrap();
-    let answer = Whoami::try_from(answer.into_owned()).unwrap();
+    let answer: Whoami = received(answer.into_owned(), replies::whoami(), protocol, "whoami");
     assert_eq!(answer, whoami(), "{protocol}");
 
     let (http, config) = transport(protocol, addr);
@@ -172,7 +184,12 @@ async fn call_and_answer(protocol: &str) {
         .list_environments_with_options(wire::ListEnvironmentsRequest::default(), bearer())
         .await
         .unwrap();
-    let answer = Vec::<Environment>::try_from(answer.into_owned()).unwrap();
+    let answer: Vec<Environment> = received(
+        answer.into_owned(),
+        replies::environments(),
+        protocol,
+        "list_environments",
+    );
     assert_eq!(answer, environments(), "{protocol}");
 
     let keys = keys_of(protocol, addr);
@@ -187,7 +204,12 @@ async fn call_and_answer(protocol: &str) {
         .create_key_with_options(request, bearer())
         .await
         .unwrap();
-    let answer = CreatedKey::try_from(answer.into_owned()).unwrap();
+    let answer: CreatedKey = received(
+        answer.into_owned(),
+        replies::created(),
+        protocol,
+        "create_key",
+    );
     assert_eq!(answer.key.expose(), CREATED, "{protocol}");
     assert_eq!(answer.info, created().info, "{protocol}");
 
@@ -200,16 +222,24 @@ async fn call_and_answer(protocol: &str) {
         .list_keys_with_options(request, bearer())
         .await
         .unwrap();
-    let answer = KeyPage::try_from(answer.into_owned()).unwrap();
+    let answer: KeyPage = received(answer.into_owned(), replies::keys(), protocol, "list_keys");
     assert_eq!(answer, key_page(), "{protocol}");
 
     let request = wire::RevokeKeyRequest {
         key_id: "no ID".into(),
         ..Default::default()
     };
-    keys.revoke_key_with_options(request, bearer())
+    let answer = keys
+        .revoke_key_with_options(request, bearer())
         .await
         .unwrap();
+    // No fields, but an unknown one crosses the binary protocols; JSON drops it.
+    let (): () = received(
+        answer.into_owned(),
+        wire::RevokeKeyResponse::default(),
+        protocol,
+        "revoke_key",
+    );
 
     let events = events_of(protocol, addr);
     let item = wire::EmitRequest {
@@ -232,7 +262,12 @@ async fn call_and_answer(protocol: &str) {
         .emit_with_options(item.clone(), bearer())
         .await
         .unwrap();
-    let answer = EmitResponse::try_from(answer.into_owned()).unwrap();
+    let answer: EmitResponse = received(
+        answer.into_owned(),
+        replies::emitted(false),
+        protocol,
+        "emit",
+    );
     assert_eq!(answer, emitted(), "{protocol}");
 
     let request = wire::EmitBatchRequest {
@@ -244,7 +279,12 @@ async fn call_and_answer(protocol: &str) {
         .await
         .unwrap();
     // SRV-3: each kind of error, as an item.
-    let answer = EmitBatchResponse::try_from(answer.into_owned()).unwrap();
+    let answer: EmitBatchResponse = received(
+        answer.into_owned(),
+        replies::batch(),
+        protocol,
+        "emit_batch",
+    );
     assert_eq!(answer, batch(), "{protocol}");
 
     let request = wire::GetEventRequest {
@@ -255,7 +295,7 @@ async fn call_and_answer(protocol: &str) {
         .get_event_with_options(request, bearer())
         .await
         .unwrap();
-    let answer = Event::try_from(answer.into_owned()).unwrap();
+    let answer: Event = received(answer.into_owned(), replies::event(), protocol, "get_event");
     assert_eq!(answer, event(), "{protocol}");
 
     let request = wire::ListEventsRequest {
@@ -267,7 +307,12 @@ async fn call_and_answer(protocol: &str) {
         .list_events_with_options(request, bearer())
         .await
         .unwrap();
-    let answer = EventPage::try_from(answer.into_owned()).unwrap();
+    let answer: EventPage = received(
+        answer.into_owned(),
+        replies::events(),
+        protocol,
+        "list_events",
+    );
     assert_eq!(answer, event_page(), "{protocol}");
 
     let item = EmitRequest {
@@ -434,7 +479,7 @@ async fn record_run_operations(protocol: &str, addr: SocketAddr, recording: &Rec
                     max_delay_seconds: Some(90),
                     ..Default::default()
                 },
-                run_replies::put(),
+                replies::put(),
                 common::put()
             ),
             Operation::GetFunction => crossed!(
@@ -447,7 +492,7 @@ async fn record_run_operations(protocol: &str, addr: SocketAddr, recording: &Rec
                     name: "charge".into(),
                     ..Default::default()
                 },
-                run_replies::function(),
+                replies::function(),
                 common::function()
             ),
             Operation::ListFunctions => crossed!(
@@ -462,7 +507,7 @@ async fn record_run_operations(protocol: &str, addr: SocketAddr, recording: &Rec
                     cursor: Some("f.next".into()),
                     ..Default::default()
                 },
-                run_replies::functions(),
+                replies::functions(),
                 common::function_page()
             ),
             Operation::StartRun => crossed!(
@@ -479,7 +524,7 @@ async fn record_run_operations(protocol: &str, addr: SocketAddr, recording: &Rec
                     idempotency_key: Some("start:clé".into()),
                     ..Default::default()
                 },
-                run_replies::started(),
+                replies::started(),
                 common::started()
             ),
             Operation::GetRun => {
@@ -493,7 +538,7 @@ async fn record_run_operations(protocol: &str, addr: SocketAddr, recording: &Rec
                         run_id: common::run().run_id.to_string(),
                         ..Default::default()
                     },
-                    run_replies::run(false),
+                    replies::run(false),
                     common::run()
                 );
                 crossed!(
@@ -506,7 +551,7 @@ async fn record_run_operations(protocol: &str, addr: SocketAddr, recording: &Rec
                         run_id: common::TRIGGERED.into(),
                         ..Default::default()
                     },
-                    run_replies::run(true),
+                    replies::run(true),
                     common::triggered_run()
                 );
             }
@@ -528,7 +573,7 @@ async fn record_run_operations(protocol: &str, addr: SocketAddr, recording: &Rec
                     cursor: Some("0123456789abcdef0123456789abcdef.12".into()),
                     ..Default::default()
                 },
-                run_replies::runs(),
+                replies::runs(),
                 common::run_page()
             ),
             Operation::ClaimRun => {
@@ -550,7 +595,7 @@ async fn record_run_operations(protocol: &str, addr: SocketAddr, recording: &Rec
                             wait_seconds: Some(8),
                             ..Default::default()
                         },
-                        run_replies::claim(pair == common::TRIGGERED),
+                        replies::claim(pair == common::TRIGGERED),
                         answer
                     );
                 }
@@ -573,7 +618,7 @@ async fn record_run_operations(protocol: &str, addr: SocketAddr, recording: &Rec
                     input: Some(DATA.into()),
                     ..Default::default()
                 },
-                run_replies::begun(),
+                replies::begun(),
                 common::begun()
             ),
             Operation::CompleteStep => crossed!(
@@ -590,7 +635,7 @@ async fn record_run_operations(protocol: &str, addr: SocketAddr, recording: &Rec
                     output: Some(METADATA.into()),
                     ..Default::default()
                 },
-                run_replies::step_output(),
+                replies::step_output(),
                 common::step_output()
             ),
             Operation::FailStep => crossed!(
@@ -613,7 +658,7 @@ async fn record_run_operations(protocol: &str, addr: SocketAddr, recording: &Rec
                     retry_after_seconds: Some(17),
                     ..Default::default()
                 },
-                run_replies::step_failure(),
+                replies::step_failure(),
                 api::FailStepResponse::Failed {
                     error: common::error()
                 }
@@ -632,7 +677,7 @@ async fn record_run_operations(protocol: &str, addr: SocketAddr, recording: &Rec
                     output: Some(DATA.into()),
                     ..Default::default()
                 },
-                run_replies::run_end(),
+                replies::run_end(),
                 common::run_end()
             ),
             Operation::FailRun => {
@@ -656,7 +701,7 @@ async fn record_run_operations(protocol: &str, addr: SocketAddr, recording: &Rec
                         retry_after_seconds: Some(17),
                         ..Default::default()
                     },
-                    run_replies::run_failure(),
+                    replies::run_failure(),
                     api::FailRunResponse::Retry {
                         due_at: common::released()
                     }
@@ -674,7 +719,7 @@ async fn record_run_operations(protocol: &str, addr: SocketAddr, recording: &Rec
                         failed_step: Some(2),
                         ..Default::default()
                     },
-                    run_replies::run_failure(),
+                    replies::run_failure(),
                     api::FailRunResponse::Retry {
                         due_at: common::released()
                     }
@@ -690,7 +735,7 @@ async fn record_run_operations(protocol: &str, addr: SocketAddr, recording: &Rec
                     leases: vec!["first.7".into(), "second.8".into()],
                     ..Default::default()
                 },
-                run_replies::renewed(),
+                replies::renewed(),
                 common::renewed()
             ),
             Operation::ReleaseRun => crossed!(
@@ -703,7 +748,7 @@ async fn record_run_operations(protocol: &str, addr: SocketAddr, recording: &Rec
                     lease: "lease.7".into(),
                     ..Default::default()
                 },
-                run_replies::released(),
+                replies::released(),
                 common::released()
             ),
         }
@@ -961,17 +1006,7 @@ async fn the_json_names_are_the_protos() {
         r#"{"ok":{"event_id":"0190b5f0-0000-7000-8000-000000000005"}}"#.to_owned(),
         r#"{"ok":{"event_id":"0190b5f0-0000-7000-8000-000000000005","duplicate":true}}"#.to_owned(),
     ];
-    for kind in [
-        "invalid",
-        "unauthenticated",
-        "permission_denied",
-        "not_found",
-        "unknown",
-        "resource_exhausted",
-        "unavailable",
-        "internal",
-        "conflict",
-    ] {
+    for kind in replies::KINDS {
         for hint in ["", r#","hint":"""#, r#","hint":"do\nthis""#] {
             items.push(format!(
                 r#"{{"error":{{"kind":"{kind}","message":"réfusé % \"x\""{hint}}}}}"#
@@ -986,7 +1021,7 @@ async fn the_json_names_are_the_protos() {
     for (method, answer) in [
         (
             "EnvironmentService/ListEnvironments",
-            r#"{"environments":[{"env":"0190b5f0-0000-7000-8000-000000000003.00112233445566778899aabbccddeeff","name":"main","address":"default/main","project_id":"0190b5f0-0000-7000-8000-000000000004","created_at":"2023-11-14T22:13:20Z"}]}"#.to_owned(),
+            r#"{"environments":[{"env":"0190b5f0-0000-7000-8000-000000000003.00112233445566778899aabbccddeeff","name":"main","address":"default/main","project_id":"0190b5f0-0000-7000-8000-000000000004","created_at":"2023-11-14T22:13:20.009Z"}]}"#.to_owned(),
         ),
         (
             "KeyService/CreateKey",
@@ -1029,8 +1064,8 @@ const EVENT: &str = concat!(
     r#""emitted_by":"key:0190b5f0-0000-7000-8000-000000000001"}"#,
 );
 
-/// A started run at every field's edge, a run an event created whose error is a codeless body
-/// failure, `{}`, and one with no error, which has no `error`.
+/// A started run with each field at or near its edge and no two alike, a run an event created
+/// whose error is a codeless body failure, `{}`, and one with no error, which has no `error`.
 const RUNS: &str = concat!(
     r#"{"runs":[{"run_id":"0190b5f0-0000-7000-8000-000000000006","function":"charge","#,
     r#""code":"v1","status":"failed","created_at":"2023-11-14T22:13:20.003Z","#,
@@ -1038,7 +1073,7 @@ const RUNS: &str = concat!(
     r#""due_at":"2023-11-14T22:13:20.004Z","execution":4294967295,"#,
     r#""lease_until":"2023-11-14T22:13:20.005Z","steps":1000,"step":"réserve\u0001","#,
     r#""lost_leases":4294967294,"error":{"code":"ironflowx.step_order","#,
-    r#""step":{"position":4294967295,"name":"réserve\u0001"}},"#,
+    r#""step":{"position":4294967292,"name":"débite\u0002"}},"#,
     r#""ended_at":"2023-11-14T22:13:20.006Z","body_failures":4294967293},"#,
     r#"{"run_id":"0190b5f0-0000-7000-8000-000000000006","function":"charge","code":"v1","#,
     r#""status":"queued","event_id":"0190b5f0-0000-7000-8000-000000000005","#,

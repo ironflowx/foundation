@@ -1,21 +1,130 @@
-//! Independent protobuf expectations for the recording adapter's run replies.
+//! Independent protobuf expectations for the recording adapter's replies.
 
-use crate::common::{DATA, KEY, METADATA};
+use crate::common::{CREATED, DATA, KEY, METADATA};
 use ironflowx_proto::wire;
 
 const RUN: &str = "0190b5f0-0000-7000-8000-000000000006";
 const EVENT: &str = "0190b5f0-0000-7000-8000-000000000005";
 
+/// Sets each field to `$ms` past the second `$seconds`, 1,700,000,000 unless named.
 macro_rules! times {
-    ($message:expr; $($field:ident = $ms:literal),+ $(,)?) => {{
+    ($message:expr; $($field:ident = $ms:literal),+ $(,)?) => {
+        times!($message; 1_700_000_000 s; $($field = $ms),+)
+    };
+    ($message:expr; $seconds:literal s; $($field:ident = $ms:literal),+ $(,)?) => {{
         let mut message = $message;
         $(
             let timestamp = message.$field.get_or_insert_default();
-            timestamp.seconds = 1_700_000_000;
+            timestamp.seconds = $seconds;
             timestamp.nanos = $ms * 1_000_000;
         )+
         message
     }};
+}
+
+pub fn whoami() -> wire::WhoamiResponse {
+    times!(wire::WhoamiResponse {
+        key_id: Some(KEY[4..40].into()),
+        scopes: vec!["read".into(), "admin".into()],
+        environment: "default/main".into(),
+        ..Default::default()
+    }; 1_800_000_000 s; expires_at = 123)
+}
+
+pub fn environments() -> wire::ListEnvironmentsResponse {
+    let main = times!(wire::Environment {
+        env: "0190b5f0-0000-7000-8000-000000000003.00112233445566778899aabbccddeeff".into(),
+        name: "main".into(),
+        address: "default/main".into(),
+        project_id: "0190b5f0-0000-7000-8000-000000000004".into(),
+        ..Default::default()
+    }; created_at = 9);
+    wire::ListEnvironmentsResponse {
+        environments: vec![main],
+        ..Default::default()
+    }
+}
+
+fn created_info() -> wire::KeyInfo {
+    let info = times!(wire::KeyInfo {
+        key_id: CREATED[4..40].into(),
+        label: Some("agent é".into()),
+        scopes: vec!["read".into(), "write".into()],
+        origin: "created".into(),
+        created_by: Some(KEY[4..40].into()),
+        status: "active".into(),
+        ..Default::default()
+    }; created_at = 1);
+    times!(info; 1_800_000_000 s; expires_at = 120)
+}
+
+pub fn created() -> wire::CreateKeyResponse {
+    wire::CreateKeyResponse {
+        key: CREATED.into(),
+        info: Some(created_info()).into(),
+        ..Default::default()
+    }
+}
+
+pub fn keys() -> wire::ListKeysResponse {
+    let bootstrap = times!(wire::KeyInfo {
+        key_id: KEY[4..40].into(),
+        scopes: vec!["admin".into()],
+        origin: "minted".into(),
+        status: "revoked".into(),
+        ..Default::default()
+    }; 0 s; created_at = 0);
+    wire::ListKeysResponse {
+        keys: vec![created_info(), bootstrap],
+        next: Some("0123.7".into()),
+        ..Default::default()
+    }
+}
+
+pub fn emitted(duplicate: bool) -> wire::EmitResponse {
+    wire::EmitResponse {
+        event_id: EVENT.into(),
+        duplicate,
+        ..Default::default()
+    }
+}
+
+/// Each error kind's name, as `common::KINDS` lists them.
+pub const KINDS: [&str; 9] = [
+    "invalid",
+    "unauthenticated",
+    "permission_denied",
+    "not_found",
+    "unknown",
+    "resource_exhausted",
+    "unavailable",
+    "internal",
+    "conflict",
+];
+
+/// A new event, a duplicate, then each kind of error without a hint, with an empty one and with
+/// one.
+pub fn batch() -> wire::EmitBatchResponse {
+    let item = |result| wire::EmitBatchItem {
+        result: Some(result),
+        ..Default::default()
+    };
+    let mut items = vec![item(emitted(false).into()), item(emitted(true).into())];
+    for kind in KINDS {
+        for hint in [None, Some(""), Some("do\nthis")] {
+            let error = wire::ErrorInfo {
+                kind: kind.into(),
+                message: "réfusé % \"x\"".into(),
+                hint: hint.map(Into::into),
+                ..Default::default()
+            };
+            items.push(item(error.into()));
+        }
+    }
+    wire::EmitBatchResponse {
+        items,
+        ..Default::default()
+    }
 }
 
 pub fn function() -> wire::Function {
@@ -65,8 +174,8 @@ pub fn started() -> wire::StartRunResponse {
 
 fn step() -> wire::StepRef {
     wire::StepRef {
-        position: u32::MAX,
-        name: "réserve\u{1}".into(),
+        position: u32::MAX - 3,
+        name: "débite\u{2}".into(),
         ..Default::default()
     }
 }
@@ -153,6 +262,22 @@ pub fn event() -> wire::Event {
         emitted_by: format!("key:{}", &KEY[4..40]),
         ..Default::default()
     }; time = 120)
+}
+
+pub fn events() -> wire::ListEventsResponse {
+    let plain = wire::Event {
+        data: Some("null".into()),
+        metadata: None,
+        version: 1,
+        idempotency_key: None,
+        emitted_by: "embedder:a b".into(),
+        ..event()
+    };
+    wire::ListEventsResponse {
+        events: vec![event(), plain],
+        next: Some("0123.7".into()),
+        ..Default::default()
+    }
 }
 
 pub fn claim(triggered: bool) -> wire::ClaimRunResponse {

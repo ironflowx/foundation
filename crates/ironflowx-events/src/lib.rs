@@ -349,11 +349,37 @@ const _: () = assert!(MAX_BATCH_BYTES.is_multiple_of(1 << 20));
 ///
 /// The [`Refusal`] [`decide`] would give the emit.
 pub fn check_emit(emit: &Emit) -> Result<(), Refusal> {
-    check_name(&emit.name)?;
-    if let Some(data) = &emit.data {
+    check_emit_ref(EmitRef {
+        name: &emit.name,
+        data: emit.data.as_deref(),
+        metadata: emit.metadata.as_deref(),
+        version: emit.version,
+        idempotency_key: emit.idempotency_key.as_deref(),
+    })
+}
+
+/// An emit's fields, borrowed, as [`Emit`] holds them: what [`check_emit_ref`] checks, so a
+/// caller holding another type checks it without cloning it.
+#[derive(Debug, Clone, Copy)]
+pub struct EmitRef<'a> {
+    pub name: &'a str,
+    pub data: Option<&'a [u8]>,
+    pub metadata: Option<&'a [u8]>,
+    pub version: Option<i64>,
+    pub idempotency_key: Option<&'a str>,
+}
+
+/// [`check_emit`] on borrowed fields: runs the same item rules in the same order.
+///
+/// # Errors
+///
+/// The [`Refusal`] [`decide`] would give the emit.
+pub fn check_emit_ref(emit: EmitRef<'_>) -> Result<(), Refusal> {
+    check_name(emit.name)?;
+    if let Some(data) = emit.data {
         check_data(data)?;
     }
-    if let Some(metadata) = &emit.metadata {
+    if let Some(metadata) = emit.metadata {
         if metadata.len() > MAX_METADATA_BYTES {
             return Err(Refusal::invalid("event metadata exceeds maximum size"));
         }
@@ -370,7 +396,7 @@ pub fn check_emit(emit: &Emit) -> Result<(), Refusal> {
     {
         return Err(Refusal::invalid("event version is outside 1 to 2147483647"));
     }
-    if let Some(key) = &emit.idempotency_key {
+    if let Some(key) = emit.idempotency_key {
         check_key("idempotency key", key)?;
     }
     Ok(())
