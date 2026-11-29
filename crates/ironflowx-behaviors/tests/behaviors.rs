@@ -5,6 +5,8 @@
 
 #[path = "behaviors/adapter.rs"]
 mod adapter;
+#[path = "../../ironflowx-operations/tests/support/claim.rs"]
+mod claim;
 #[path = "behaviors/runs.rs"]
 mod runs;
 #[path = "behaviors/tenancy.rs"]
