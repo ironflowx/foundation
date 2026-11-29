@@ -1,6 +1,6 @@
 //! Purity fixture: a pure crate that reads the clock, the filesystem, the network and OS
-//! randomness, the environment, the parent process and the thread, spawns a thread, prints and
-//! keeps a HashMap.
+//! randomness, the environment, the parent process and the thread, spawns a thread (scoped too),
+//! prints and keeps a HashMap.
 //! `ci/must-reject.sh` requires clippy to refuse it. Its header matches the pure crates' lib.rs.
 
 // Purity (LED-15): forbid, so an inner #[allow] cannot switch these off.
@@ -49,7 +49,9 @@ pub fn reads_the_temporary_directory() -> std::path::PathBuf {
 pub fn reads_the_process() -> usize {
     let home = std::env::home_dir().is_some();
     let exe = std::env::current_exe().is_ok();
-    std::env::args().count() + std::env::args_os().count() + std::process::id() as usize
+    std::env::args().count()
+        + std::env::args_os().count()
+        + std::process::id() as usize
         + usize::from(home)
         + usize::from(exe)
 }
@@ -73,3 +75,14 @@ pub fn prints_a_thread(thread: &std::thread::Thread) -> String {
 }
 
 pub fn holds_a_join_handle(_handle: std::thread::JoinHandle<()>) {}
+
+pub fn prints_a_scope(scope: &std::thread::Scope<'_, '_>) -> String {
+    format!("{scope:?}")
+}
+
+pub fn holds_a_scoped_join_handle(_handle: std::thread::ScopedJoinHandle<'_, ()>) {}
+
+// The handle's type is inferred, so only the method ban catches it.
+pub fn reads_a_scoped_thread() -> bool {
+    std::thread::scope(|scope| scope.spawn(|| ()).thread().name().is_some())
+}

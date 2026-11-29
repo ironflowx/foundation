@@ -82,6 +82,9 @@ grep -qF "checked: ci/fixtures/fault-points-forwarded/forwards/Cargo.toml" <<<"$
     'disallowed type `std::thread::ThreadId`' \
     'disallowed type `std::thread::Thread`' \
     'disallowed type `std::thread::JoinHandle`' \
+    'disallowed type `std::thread::Scope`' \
+    'disallowed type `std::thread::ScopedJoinHandle`' \
+    'disallowed method `std::thread::ScopedJoinHandle::thread`' \
     'disallowed method `std::thread::available_parallelism`' -- \
     cargo clippy --locked --manifest-path ci/fixtures/forbidden-call/Cargo.toml -- -D warnings
   # The same calls under execution rules' copy of the bans (LED-15, extended).
@@ -107,6 +110,9 @@ grep -qF "checked: ci/fixtures/fault-points-forwarded/forwards/Cargo.toml" <<<"$
     'disallowed type `std::thread::ThreadId`' \
     'disallowed type `std::thread::Thread`' \
     'disallowed type `std::thread::JoinHandle`' \
+    'disallowed type `std::thread::Scope`' \
+    'disallowed type `std::thread::ScopedJoinHandle`' \
+    'disallowed method `std::thread::ScopedJoinHandle::thread`' \
     'disallowed method `std::thread::available_parallelism`' -- \
     cargo clippy --locked --manifest-path ci/fixtures/forbidden-call-execution/Cargo.toml -- -D warnings
   ci/must-reject.sh \
