@@ -1,0 +1,6 @@
+[package]
+name = "license-dir"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+description = "fixture"
