@@ -12,7 +12,7 @@ fn always_passes() {}
 /// Runs 1 to 6 pass and the seventh fails. Each later run leaves `sleeper.<n>` and sleeps 30 s,
 /// so only a helper that kills the runs still going ends soon, and each worker starts at most one
 /// such run before the failure is known. The seventh waits up to 5 s for a sleeper before it
-/// fails, so there is always one to kill.
+/// fails, so there is always one to kill, and leaves `saw_sleeper` when it sees one.
 #[test]
 fn fails_on_the_seventh() {
     let run = claim("run.");
@@ -30,6 +30,7 @@ fn fails_on_the_seventh() {
                     .to_string_lossy()
                     .starts_with("sleeper.")
             }) {
+                fs::write(format!("{dir}/saw_sleeper"), "").unwrap();
                 break;
             }
             sleep(Duration::from_millis(10));
@@ -56,6 +57,29 @@ fn overlaps() {
     }
     claim("done.");
     fs::remove_file(format!("{dir}/{live}")).unwrap();
+}
+
+/// Unless `STABLE_BLOCK_TMP` is set, does nothing. When it is, makes `2.out` in the helper's
+/// `stable.*` directory under it a directory, so the second run cannot open its output file.
+#[test]
+fn blocks_second_output() {
+    let Ok(tmp) = std::env::var("STABLE_BLOCK_TMP") else {
+        return;
+    };
+    let stable = fs::read_dir(&tmp)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("stable.")
+        })
+        .expect("the helper's stable.* directory");
+    match fs::create_dir(stable.join("2.out")) {
+        Err(e) if e.kind() != ErrorKind::AlreadyExists => panic!("2.out: {e}"),
+        _ => {}
+    }
 }
 
 fn dir() -> String {

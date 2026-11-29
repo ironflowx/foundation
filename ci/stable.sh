@@ -119,6 +119,7 @@ while [ -n "$(jobs -rp)" ]; do
   sleep 0.2
 done
 wait
+# Before failed: the stop after a setup failure kills runs, and each killed run writes failed.
 if [ -e "$dir/setup-failed" ]; then
   echo "stable: a run could not open its output file, so '$command' cannot be checked"
   exit 2
@@ -129,13 +130,19 @@ if [ -e "$dir/failed" ]; then
   echo "stable: failed at run $k of $runs (P=$p)"
   exit 1
 fi
-# Counted only if find and wc both succeed and give a number, so a broken count is not stable.
-passed=$(find "$dir" -name 'ok.*' | wc -l) || passed=x
-passed=${passed//[[:space:]]/}
-case $passed in '' | *[!0-9]*)
+# Counted only if find and wc both succeed and give one number, compared as text so a count too
+# long for test's -ne cannot overflow into a match: a broken count is never stable.
+passed=$(find "$dir" -name 'ok.*' | wc -l) || {
+  echo "stable: cannot count the runs that passed, so it cannot check"; exit 2; }
+case $passed in *$'\n'*)
   echo "stable: cannot count the runs that passed, so it cannot check"; exit 2 ;; esac
-if [ "$passed" -ne $((runs - 1)) ]; then
-  echo "stable: $((passed)) of the $((runs - 1)) runs after the first passed, so it cannot check"
+if [[ $passed =~ ^[[:blank:]]*(0|[1-9][0-9]*)[[:blank:]]*$ ]]; then
+  passed=${BASH_REMATCH[1]}
+else
+  echo "stable: cannot count the runs that passed, so it cannot check"; exit 2
+fi
+if [ "$passed" != "$((runs - 1))" ]; then
+  echo "stable: $passed of the $((runs - 1)) runs after the first passed, so it cannot check"
   exit 2
 fi
 echo "| \`$command\` | $runs at P=$p | stable |"

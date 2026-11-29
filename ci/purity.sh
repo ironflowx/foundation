@@ -310,10 +310,9 @@ tmp=$(mktemp -d)
 stable_exits 0 '| `ci/stable.sh stable-fixture runs --exact overlaps` | 9 at P=4 | stable |' \
   env STABLE_FIXTURE_DIR="$runs" TMPDIR="$tmp" RUNS=9 P=4 $stable stable-fixture runs --exact overlaps
 done=$(find "$runs" -name 'done.*' | wc -l)
-[ "$done" -eq 9 ] && [ -e "$runs/overlapped" ] && [ -z "$(ls -A "$tmp")" ] || {
-  echo "purity: ci/stable.sh ran overlaps $((done)) times of 9, none at once, or left $tmp full"
-  exit 1
-}
+[ "$done" -eq 9 ] || { echo "purity: ci/stable.sh ran overlaps $((done)) times, not 9"; exit 1; }
+[ -e "$runs/overlapped" ] || { echo "purity: ci/stable.sh ran overlaps none at once"; exit 1; }
+[ -z "$(ls -A "$tmp")" ] || { echo "purity: ci/stable.sh left $tmp full"; exit 1; }
 rm -rf "$runs" "$tmp"
 # 1000 runs, twice the CPUs at once, by default; a tagged behaviors run's line, with its tag.
 # shellcheck disable=SC2016 # the backticks are the row's
@@ -324,30 +323,61 @@ stable_exits 0 '| `BEHAVIORS_TAG=@X ci/stable.sh stable-fixture tagged` | 3 at P
   env BEHAVIORS_TAG=@X RUNS=3 P=2 $stable stable-fixture tagged
 # At the seventh run's failure it prints that run's output and starts no more runs: each worker
 # can have started one later run, which sleeps 30 s unless the helper kills it. The seventh fails
-# only once a sleeper has started, so the kill is always needed.
+# only once it has seen a sleeper (saw_sleeper), so the kill is always needed.
 runs=$(mktemp -d)
 start=$(date +%s)
 stable_exits 1 "the seventh run fails" env STABLE_FIXTURE_DIR="$runs" RUNS=200 P=4 \
   $stable stable-fixture runs --exact fails_on_the_seventh
 took=$(($(date +%s) - start))
 started=$(find "$runs" -name 'run.*' | wc -l)
-sleepers=$(find "$runs" -name 'sleeper.*')
+saw=no
+[ -e "$runs/saw_sleeper" ] && saw=yes
 rm -rf "$runs"
-[ "$started" -le 10 ] && [ -n "$sleepers" ] && [ "$took" -lt 20 ] || {
-  echo "purity: ci/stable.sh started $((started)) runs, not at most 10, started no sleeper, or" \
-    "took ${took}s to stop"
+[ "$started" -le 10 ] || {
+  echo "purity: ci/stable.sh started $((started)) runs, not at most 10"
   exit 1
 }
+[ "$saw" = yes ] || {
+  echo "purity: ci/stable.sh's seventh run failed before any sleeper started"
+  exit 1
+}
+[ "$took" -lt 20 ] || { echo "purity: ci/stable.sh took ${took}s to stop"; exit 1; }
 stable_exits 2 "usage:" $stable stable-fixture
 stable_exits 2 "cannot build stable-fixture's test target nope" $stable stable-fixture nope
 stable_exits 2 "the first run failed" \
   env -u STABLE_FIXTURE_DIR $stable stable-fixture runs --exact fails_on_the_seventh
-# A name of no test, and no name, which runs all three.
+# A name of no test, and no name, which runs all four.
 stable_exits 2 "ran no test or more than one" $stable stable-fixture runs --exact always_passe
 runs=$(mktemp -d)
 stable_exits 2 "ran no test or more than one" \
   env STABLE_FIXTURE_DIR="$runs" $stable stable-fixture runs
 rm -rf "$runs"
+# A run that cannot open its output file (the first run makes 2.out a directory) cannot check,
+# and leaves no temporary directory.
+tmp=$(mktemp -d)
+stable_exits 2 "could not open its output file" env STABLE_BLOCK_TMP="$tmp" TMPDIR="$tmp" RUNS=3 \
+  P=1 $stable stable-fixture runs --exact blocks_second_output
+[ -z "$(ls -A "$tmp")" ] || { echo "purity: ci/stable.sh left $tmp full"; exit 1; }
+rm -rf "$tmp"
+# A wc that fails, or prints other than one count that fits, cannot check; it is never stable.
+wc_dir=$(mktemp -d)
+cat >"$wc_dir/wc" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$STABLE_WC_OUT"
+exit "${STABLE_WC_CODE:-0}"
+EOF
+chmod +x "$wc_dir/wc"
+wc_exits() {
+  stable_exits 2 "$1" env PATH="$wc_dir:$PATH" STABLE_WC_OUT="$2" STABLE_WC_CODE="${3:-0}" RUNS=2 \
+    P=1 $stable stable-fixture runs --exact always_passes
+}
+wc_exits "cannot count the runs that passed" 1 1
+wc_exits "cannot count the runs that passed" abc
+wc_exits "cannot count the runs that passed" "0 1"
+wc_exits "cannot count the runs that passed" $'1\n1'
+wc_exits "cannot count the runs that passed" 01
+wc_exits "100000000000000000000000 of the 1 runs after the first passed" 100000000000000000000000
+rm -rf "$wc_dir"
 for value in 0 01 x 1000000000; do
   stable_exits 2 "RUNS must be" env RUNS=$value $stable stable-fixture runs --exact always_passes
   stable_exits 2 "P must be" env P=$value $stable stable-fixture runs --exact always_passes
