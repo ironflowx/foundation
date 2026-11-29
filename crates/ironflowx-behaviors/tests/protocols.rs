@@ -3,6 +3,8 @@
 
 #[path = "../../ironflowx-operations/tests/json_docs/mod.rs"]
 mod json_docs;
+#[path = "support/log.rs"]
+mod ledger_log;
 
 use std::sync::Arc;
 
@@ -168,8 +170,9 @@ async fn a_recorded_output_is_answered_byte_for_byte_on_every_protocol() {
 /// same request, receiving the original answer from the recorded state (RUN-13). A heartbeat
 /// can write again and its second renewal uses the time of that second call.
 async fn repeat_lost_reply(operation: Operation) {
-    use std::path::Path;
     use std::sync::Mutex;
+
+    use ledger_log::log;
 
     use axum::body::{Body, to_bytes};
     use axum::extract::Request;
@@ -182,23 +185,6 @@ async fn repeat_lost_reply(operation: Operation) {
         FailRunRequest, FailRunResponse, FailStepRequest, FailStepResponse, HeartbeatRequest,
         HeartbeatResponse, OpError, ReleaseRunRequest, RunEnd, RunStatus,
     };
-
-    fn log(root: &Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
-        let ledger = std::fs::read_dir(root.join("ledgers"))
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .find(|path| path.join("log").is_dir())
-            .expect("the ledger");
-        let mut files: Vec<_> = std::fs::read_dir(ledger.join("log"))
-            .unwrap()
-            .map(Result::unwrap)
-            .filter(|entry| entry.file_type().unwrap().is_file())
-            .map(|entry| (entry.file_name(), std::fs::read(entry.path()).unwrap()))
-            .collect();
-        files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        assert!(!files.is_empty());
-        files
-    }
 
     const AT: i64 = 1_800_000_000_000;
     let dir = tempfile::tempdir().unwrap();
@@ -283,6 +269,13 @@ async fn repeat_lost_reply(operation: Operation) {
         );
         assert_eq!(replies.lock().unwrap().len(), 1, "{operation:?}");
     };
+    let before_heartbeat = if operation == Operation::Heartbeat {
+        engine.get_run(&admin, get.clone()).await.unwrap();
+        clock.step(1_000);
+        Some(log(dir.path()))
+    } else {
+        None
+    };
     let before;
     macro_rules! replay {
         ($method:ident, $request:expr, $expected:expr) => {{
@@ -361,22 +354,44 @@ async fn repeat_lost_reply(operation: Operation) {
                 leases: vec![lease]
             },
             HeartbeatResponse {
-                results: vec![Ok(Timestamp::from_millis(AT + 61_000))]
+                results: vec![Ok(Timestamp::from_millis(AT + 62_000))]
             }
         ),
         _ => unreachable!(),
     }
     let after = engine.get_run(&admin, get).await.unwrap();
     let (before, bytes) = before;
+    if matches!(operation, Operation::FailStep | Operation::FailRun) {
+        assert_eq!(
+            (
+                before.status,
+                before.execution,
+                before.due_at,
+                before.body_failures
+            ),
+            (
+                RunStatus::Queued,
+                1,
+                Some(due_at),
+                u32::from(operation == Operation::FailRun)
+            ),
+            "{operation:?} state after the lost reply"
+        );
+    }
     {
         let replies = replies.lock().unwrap();
         assert_eq!(replies.len(), 2, "{operation:?}");
-        if operation == Operation::Heartbeat {
+        if let Some(initial) = before_heartbeat {
             assert_eq!(
                 before.lease_until,
-                Some(Timestamp::from_millis(AT + 60_000))
+                Some(Timestamp::from_millis(AT + 61_000))
             );
-            assert_eq!(after.lease_until, Some(Timestamp::from_millis(AT + 61_000)));
+            assert_eq!(after.lease_until, Some(Timestamp::from_millis(AT + 62_000)));
+            assert!(initial != bytes, "first heartbeat appended no record");
+            assert!(
+                bytes != log(dir.path()),
+                "repeated heartbeat appended no record"
+            );
         } else {
             assert_eq!(replies[0], replies[1], "{operation:?} reply changed");
             assert_eq!(before, after, "{operation:?} run changed");

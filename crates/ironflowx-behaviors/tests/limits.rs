@@ -94,7 +94,7 @@ fn json(bytes: usize) -> Vec<u8> {
 async fn put_limits<O: Operations>(cases: &mut Cases<'_, O>) {
     let base = PutFunctionRequest {
         name: "charge".into(),
-        code: "v1".into(),
+        code: "v".repeat(128),
         ..Default::default()
     };
     macro_rules! edge {
@@ -196,10 +196,27 @@ async fn start_limits<O: Operations>(cases: &mut Cases<'_, O>) {
 
 async fn claim_limits<O: Operations>(cases: &mut Cases<'_, O>) -> Claim {
     let base = ClaimRunRequest {
-        functions: vec![format!("{}@v1", "f".repeat(128))],
+        functions: vec![format!("{}@{}", "f".repeat(128), "v".repeat(128))],
         wait_seconds: Some(0),
         ..Default::default()
     };
+    for (field, pair) in [
+        (
+            "ClaimRun.pair_name",
+            format!("{}@{}", "f".repeat(129), "v".repeat(128)),
+        ),
+        (
+            "ClaimRun.pair_code",
+            format!("{}@{}", "f".repeat(128), "v".repeat(129)),
+        ),
+    ] {
+        let request = ClaimRunRequest {
+            functions: vec![pair],
+            ..base.clone()
+        };
+        let answer = cases.ops.claim_run(cases.admin, request).await;
+        cases.refused(answer, field, ErrorKind::Invalid).await;
+    }
     let mut pairs: Vec<_> = (0..99).map(|n| format!("none{n}@v1")).collect();
     pairs.push(base.functions[0].clone());
     let mut excess = pairs.clone();
@@ -236,6 +253,7 @@ async fn claim_limits<O: Operations>(cases: &mut Cases<'_, O>) -> Claim {
         })
         .await;
     assert_eq!(claimed.function, "f".repeat(128));
+    assert_eq!(claimed.code, "v".repeat(128));
     assert_eq!(claimed.lease_until, Timestamp::from_millis(AT + 900_000));
     assert_eq!(claimed.renew_after_seconds, 300);
     claimed
@@ -321,7 +339,7 @@ async fn step_limits<O: Operations>(cases: &mut Cases<'_, O>, claim: &Claim) {
 
 async fn report_limits<O: Operations>(cases: &mut Cases<'_, O>) {
     let request = ClaimRunRequest {
-        functions: vec![format!("{}@v1", "f".repeat(128))],
+        functions: vec![format!("{}@{}", "f".repeat(128), "v".repeat(128))],
         wait_seconds: Some(0),
         ..Default::default()
     };
@@ -400,7 +418,7 @@ async fn report_limits<O: Operations>(cases: &mut Cases<'_, O>) {
     let started = cases.ops.start_run(cases.admin, start).await.unwrap();
     cases.get(&started).await;
     let request = ClaimRunRequest {
-        functions: vec![format!("{}@v1", "f".repeat(128))],
+        functions: vec![format!("{}@{}", "f".repeat(128), "v".repeat(128))],
         wait_seconds: Some(0),
         ..Default::default()
     };

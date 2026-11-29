@@ -265,12 +265,22 @@ async fn schedule_retry(f: &Fixture) -> (String, Timestamp) {
 /// The retry wakes a claim on its due time without a further commit (RUN-16).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_waiting_claim_takes_a_retry_when_it_comes_due() {
-    let f = fixture(HostClock).await;
+    let clock = Probe::with_clock(HostClock);
+    let f = fixture(clock.clone()).await;
     let (run, due_at) = schedule_retry(&f).await;
-    let (claimed, _) = f.spawn_claim(None).await.unwrap();
+    let readings = clock.tell_others();
+    let waiting = f.spawn_claim(None);
+    receive(&readings, 1); // Admission.
+    let first_read = readings.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(
+        first_read.as_millis() < due_at.as_millis(),
+        "first read missed the wait"
+    );
+    let (claimed, _) = waiting.await.unwrap();
     let claimed = claimed.unwrap().expect("the retry");
     let due = due_at.as_millis();
-    let taken = claimed.lease_until.as_millis() - 60_000;
+    const DEFAULT_LEASE_MILLIS: i64 = 60_000;
+    let taken = claimed.lease_until.as_millis() - DEFAULT_LEASE_MILLIS;
     assert_eq!(
         (claimed.lease.run.to_string(), claimed.lease.execution),
         (run, 2)
@@ -301,21 +311,49 @@ async fn a_clock_set_past_a_retry_due_time_wakes_the_waiting_claim() {
         "retry read before the wait ended"
     );
 
-    clock.set(T);
+    claim_after_clock_step(&f, &clock, &run, due, Duration::from_millis(5_500)).await;
+    f.close().await;
+}
+
+/// With the clock at the retry record, the first read chooses the due timer, which is shorter
+/// than the periodic recheck. The clock step still makes the retry available without a commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retry_due_timer_takes_the_run_within_five_seconds_of_a_clock_step() {
+    let clock = Probe::at(T);
+    let f = fixture(clock.clone()).await;
+    let (run, due) = schedule_retry(&f).await;
+    claim_after_clock_step(&f, &clock, &run, due, Duration::from_secs(5)).await;
+    f.close().await;
+}
+
+async fn claim_after_clock_step(
+    f: &Fixture,
+    clock: &Probe,
+    run: &str,
+    due: Timestamp,
+    bound: Duration,
+) {
     let readings = clock.tell_others();
     let claim = f.spawn_claim(None);
-    // The claim has read the snapshot and sampled the clock, still before the retry is due.
-    receive(&readings, 2);
+    receive(&readings, 1); // Admission.
+    let first_read = readings.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(first_read.as_millis() < due.as_millis());
     let stepped = Instant::now();
     clock.set(due.as_millis() + 1);
-    let (claimed, at) = claim.await.unwrap();
+    let (claimed, answered) = claim.await.unwrap();
     let claimed = claimed.unwrap().expect("the retry");
     assert_eq!(
-        (claimed.lease.run.to_string(), claimed.lease.execution),
+        (
+            claimed.lease.run.to_string().as_str(),
+            claimed.lease.execution
+        ),
         (run, 2)
     );
-    assert!(at - stepped < Duration::from_secs(5), "{:?}", at - stepped);
-    f.close().await;
+    assert!(
+        answered - stepped < bound,
+        "retry clock-step wake took {:?}",
+        answered - stepped
+    );
 }
 
 /// RUN-16 on a set clock: the clock is set past a due time a minute away, with no commit; the

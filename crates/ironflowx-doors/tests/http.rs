@@ -345,7 +345,7 @@ async fn call_and_answer(protocol: &str) {
         ),
     ];
     assert_eq!(operations.take_requests(), asked, "{protocol}");
-    execution_operations(protocol, addr, &operations).await;
+    record_run_operations(protocol, addr, &operations).await;
 }
 
 macro_rules! protocol_recording_test {
@@ -364,7 +364,7 @@ protocol_recording_test!(a_call_and_its_answer_cross_grpc_web, "gRPC-Web");
 
 /// The 0.4 rows, driven by the operation list. Requests get checked against the domain values
 /// before their wire conversion, and replies against what the test adapter returned.
-async fn execution_operations(protocol: &str, addr: SocketAddr, recording: &Recording) {
+async fn record_run_operations(protocol: &str, addr: SocketAddr, recording: &Recording) {
     use ironflowx_proto as api;
 
     let functions = functions_of(protocol, addr);
@@ -383,11 +383,14 @@ async fn execution_operations(protocol: &str, addr: SocketAddr, recording: &Reco
     }
 
     macro_rules! crossed {
-        ($service:ident, $method:ident, $request:expr, $answer:expr) => {{
+        ($service:ident, $method:ident, $request:expr, $wire:expr, $answer:expr) => {{
             let request = $request;
             let sent = format!("{request:?}");
-            let wire = request.try_into().unwrap();
-            let answer = $service.$method(wire, bearer()).await.unwrap().into_owned();
+            let answer = $service
+                .$method($wire, bearer())
+                .await
+                .unwrap()
+                .into_owned();
             check_answer(answer, $answer, protocol, stringify!($method));
             assert_eq!(
                 recording.take(),
@@ -414,7 +417,7 @@ async fn execution_operations(protocol: &str, addr: SocketAddr, recording: &Reco
             | Operation::Emit
             | Operation::EmitBatch
             | Operation::GetEvent
-            | Operation::ListEvents => assert!(ORIGINAL_OPERATIONS.contains(op)),
+            | Operation::ListEvents => {}
             Operation::PutFunction => crossed!(
                 functions,
                 put_function_with_options,
@@ -426,6 +429,15 @@ async fn execution_operations(protocol: &str, addr: SocketAddr, recording: &Reco
                     first_delay_seconds: Some(2),
                     max_delay_seconds: Some(90),
                 },
+                wire::PutFunctionRequest {
+                    name: "charge".into(),
+                    code: "v3".into(),
+                    triggers: vec!["order.placed".into()],
+                    max_attempts: Some(6),
+                    first_delay_seconds: Some(2),
+                    max_delay_seconds: Some(90),
+                    ..Default::default()
+                },
                 common::put()
             ),
             Operation::GetFunction => crossed!(
@@ -433,6 +445,10 @@ async fn execution_operations(protocol: &str, addr: SocketAddr, recording: &Reco
                 get_function_with_options,
                 api::GetFunctionRequest {
                     name: "charge".into()
+                },
+                wire::GetFunctionRequest {
+                    name: "charge".into(),
+                    ..Default::default()
                 },
                 common::function()
             ),
@@ -442,6 +458,11 @@ async fn execution_operations(protocol: &str, addr: SocketAddr, recording: &Reco
                 api::ListFunctionsRequest {
                     limit: NonZeroU32::new(3),
                     cursor: Some("f.next".into())
+                },
+                wire::ListFunctionsRequest {
+                    limit: Some(3),
+                    cursor: Some("f.next".into()),
+                    ..Default::default()
                 },
                 common::function_page()
             ),
@@ -453,6 +474,12 @@ async fn execution_operations(protocol: &str, addr: SocketAddr, recording: &Reco
                     input: Some(DATA.into()),
                     idempotency_key: Some("start:clé".into()),
                 },
+                wire::StartRunRequest {
+                    function: "charge".into(),
+                    input: Some(DATA.into()),
+                    idempotency_key: Some("start:clé".into()),
+                    ..Default::default()
+                },
                 common::started()
             ),
             Operation::GetRun => {
@@ -462,6 +489,10 @@ async fn execution_operations(protocol: &str, addr: SocketAddr, recording: &Reco
                     api::GetRunRequest {
                         run_id: common::run().run_id.to_string()
                     },
+                    wire::GetRunRequest {
+                        run_id: common::run().run_id.to_string(),
+                        ..Default::default()
+                    },
                     common::run()
                 );
                 crossed!(
@@ -469,6 +500,10 @@ async fn execution_operations(protocol: &str, addr: SocketAddr, recording: &Reco
                     get_run_with_options,
                     api::GetRunRequest {
                         run_id: common::TRIGGERED.into()
+                    },
+                    wire::GetRunRequest {
+                        run_id: common::TRIGGERED.into(),
+                        ..Default::default()
                     },
                     common::triggered_run()
                 );
@@ -482,6 +517,14 @@ async fn execution_operations(protocol: &str, addr: SocketAddr, recording: &Reco
                     event_id: Some(common::event().event_id.to_string()),
                     limit: NonZeroU32::new(7),
                     cursor: Some("0123456789abcdef0123456789abcdef.12".into()),
+                },
+                wire::ListRunsRequest {
+                    function: Some("charge".into()),
+                    status: Some("failed".into()),
+                    event_id: Some(common::event().event_id.to_string()),
+                    limit: Some(7),
+                    cursor: Some("0123456789abcdef0123456789abcdef.12".into()),
+                    ..Default::default()
                 },
                 common::run_page()
             ),
@@ -498,6 +541,12 @@ async fn execution_operations(protocol: &str, addr: SocketAddr, recording: &Reco
                             lease_seconds: Some(70),
                             wait_seconds: Some(8),
                         },
+                        wire::ClaimRunRequest {
+                            functions: vec![pair.into()],
+                            lease_seconds: Some(70),
+                            wait_seconds: Some(8),
+                            ..Default::default()
+                        },
                         answer
                     );
                 }
@@ -512,6 +561,14 @@ async fn execution_operations(protocol: &str, addr: SocketAddr, recording: &Reco
                     once: true,
                     input: Some(DATA.into()),
                 },
+                wire::BeginStepRequest {
+                    lease: "lease.7".into(),
+                    position: 2,
+                    name: "réserver".into(),
+                    once: true,
+                    input: Some(DATA.into()),
+                    ..Default::default()
+                },
                 common::begun()
             ),
             Operation::CompleteStep => crossed!(
@@ -521,6 +578,12 @@ async fn execution_operations(protocol: &str, addr: SocketAddr, recording: &Reco
                     lease: "lease.7".into(),
                     position: 3,
                     output: Some(METADATA.into()),
+                },
+                wire::CompleteStepRequest {
+                    lease: "lease.7".into(),
+                    position: 3,
+                    output: Some(METADATA.into()),
+                    ..Default::default()
                 },
                 common::step_output()
             ),
@@ -535,6 +598,15 @@ async fn execution_operations(protocol: &str, addr: SocketAddr, recording: &Reco
                     final_failure: true,
                     retry_after_seconds: Some(17),
                 },
+                wire::FailStepRequest {
+                    lease: "lease.7".into(),
+                    position: 2,
+                    code: Some("no.credit".into()),
+                    message: "payment refused".into(),
+                    r#final: true,
+                    retry_after_seconds: Some(17),
+                    ..Default::default()
+                },
                 api::FailStepResponse::Failed {
                     error: common::error()
                 }
@@ -546,6 +618,12 @@ async fn execution_operations(protocol: &str, addr: SocketAddr, recording: &Reco
                     lease: "lease.7".into(),
                     steps: 3,
                     output: Some(DATA.into()),
+                },
+                wire::CompleteRunRequest {
+                    lease: "lease.7".into(),
+                    steps: 3,
+                    output: Some(DATA.into()),
+                    ..Default::default()
                 },
                 common::run_end()
             ),
@@ -561,6 +639,15 @@ async fn execution_operations(protocol: &str, addr: SocketAddr, recording: &Reco
                         final_failure: Some(true),
                         retry_after_seconds: Some(17),
                     },
+                    wire::FailRunRequest {
+                        lease: "lease.7".into(),
+                        failed_step: None,
+                        code: Some("no.credit".into()),
+                        message: Some("payment refused".into()),
+                        r#final: Some(true),
+                        retry_after_seconds: Some(17),
+                        ..Default::default()
+                    },
                     api::FailRunResponse::Retry {
                         due_at: common::released()
                     }
@@ -569,6 +656,11 @@ async fn execution_operations(protocol: &str, addr: SocketAddr, recording: &Reco
                     execution,
                     fail_run_with_options,
                     api::FailRunRequest {
+                        lease: "lease.7".into(),
+                        failed_step: Some(2),
+                        ..Default::default()
+                    },
+                    wire::FailRunRequest {
                         lease: "lease.7".into(),
                         failed_step: Some(2),
                         ..Default::default()
@@ -584,6 +676,10 @@ async fn execution_operations(protocol: &str, addr: SocketAddr, recording: &Reco
                 api::HeartbeatRequest {
                     leases: vec!["first.7".into(), "second.8".into()]
                 },
+                wire::HeartbeatRequest {
+                    leases: vec!["first.7".into(), "second.8".into()],
+                    ..Default::default()
+                },
                 common::renewed()
             ),
             Operation::ReleaseRun => crossed!(
@@ -591,6 +687,10 @@ async fn execution_operations(protocol: &str, addr: SocketAddr, recording: &Reco
                 release_run_with_options,
                 api::ReleaseRunRequest {
                     lease: "lease.7".into()
+                },
+                wire::ReleaseRunRequest {
+                    lease: "lease.7".into(),
+                    ..Default::default()
                 },
                 common::released()
             ),
