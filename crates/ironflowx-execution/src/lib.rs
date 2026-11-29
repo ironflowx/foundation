@@ -1770,8 +1770,8 @@ pub fn fold<T: ExecutionTables>(
             // `decide` set the deadline to the record's time plus the length, in whole seconds,
             // so a log written before the length was kept reads the same. A deadline that
             // saturated at the last timestamp reads short: rounded up, and never below 10
-            // seconds, a renewal from the record's time still reaches it. A deadline at or before
-            // the record's time, which only a damaged or hand-made log holds, reads as 10 (D127).
+            // seconds, a renewal from the record's time still reaches it. A deadline before the
+            // record's time, which only a damaged or hand-made log holds, reads as 10 too (D127).
             let millis = lease_until
                 .as_millis()
                 .saturating_sub(time.as_millis())
