@@ -260,6 +260,10 @@ An embedder that opens an engine on a data directory and serves it through a doo
 
 ### Testing
 
+**Lost reply**:
+An answer the caller does not receive after the engine has answered. In RUN-13's door tests a
+proxy receives the original answer and drops it, so a replay can be compared with that answer.
+
 **Execution model**:
 A test's reference state for a seeded history of execution commands. It predicts replies and
 recorded changes, then checks the run queries again after the read store is rebuilt (D123).

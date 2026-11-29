@@ -77,8 +77,8 @@ pub struct NewEvent {
     pub idempotency_key: Option<String>,
 }
 
-/// Everything one submission commits: its event-clock time and its new events, in input order.
-/// The ledger adds the envelope (format version, incarnation token) and the encoding.
+/// The event part of a committed record: its event-clock time and its new events in input order.
+/// The ledger adds the record ID, format version, incarnation token, attribution and encoding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Record {
     pub time: Timestamp,

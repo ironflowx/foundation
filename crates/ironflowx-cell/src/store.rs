@@ -644,14 +644,13 @@ fn may_take(opened: &str) -> String {
 }
 
 /// The claim's query of `pairs` pairs: ?1 is the time, ?2 how many to skip, ?3 one more, ?4 the
-/// open's time, ?5 that time plus the longest lease, and the pairs take ?6 on. Three branches per
-/// pair, each through an index, so none reads an ended run. A queued run is due at its due time;
-/// a running one at the later of its deadline and the open's time plus its lease's length
-/// (Opening). A deadline at or past ?5 is that later time already, so that branch, as the queued
-/// one, is read in its index's order and no further than the claim can go; only deadlines before
-/// ?5, leases set near or before the open, are read up to the earlier of the time and ?5, and
-/// sorted. `due` follows the
-/// columns `row_run` reads.
+/// open's time, ?5 the cutoff (the open's time plus the longest lease), and the pairs take ?6 on.
+/// Three branches per pair, each through an index, so none reads an ended run. A queued run is due
+/// at its due time; a running one at the later of its deadline and the open's time plus its lease's
+/// length (Opening). A deadline at or past the cutoff is that later time already. The queued and
+/// at-or-past-cutoff branches read in index order no further than the claim can go. The branch
+/// before the cutoff reads deadlines up to the earlier of the time and the millisecond before the
+/// cutoff, then sorts. `due` follows the columns `row_run` reads.
 pub(crate) fn claim_sql(pairs: usize) -> String {
     let branch = |name: usize, status: &str, reached: &str, due: &str| {
         let code = name + 1;

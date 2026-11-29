@@ -603,6 +603,7 @@ fn a_creator_is_a_key_or_an_embedder_and_whoami_names_its_key() {
     for (text, ok) in [
         (key.to_owned(), true),
         ("embedder:app é".to_owned(), true),
+        (format!("embedder:{}", "a".repeat(128)), true),
         (format!("key:{key}"), false),
         ("embedder:".to_owned(), false),
         ("app".to_owned(), false),

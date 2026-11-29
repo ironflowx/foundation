@@ -212,7 +212,7 @@ ci/must-reject.sh "passed, but it must reject" -- ci/must-reject.sh BadType -- e
 red=ci/fixtures/red
 before=$(mktemp)
 sleep 1
-ci/red.sh "$red/value.txt" 's/ok/no/' "'value_is_ok' panicked" -- "$red/check.sh" >/dev/null
+ci/red.sh "$red/value.txt" 's/ok/no/' "thread 'value_is_ok'" -- "$red/check.sh" >/dev/null
 [ "$red/value.txt" -nt "$before" ] || {
   echo "purity: ci/red.sh restored $red/value.txt with its old mtime"
   exit 1

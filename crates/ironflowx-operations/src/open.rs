@@ -232,7 +232,7 @@ impl Engine {
     /// # Panics
     ///
     /// Outside a tokio runtime or on one that has shut down, if the OS random source fails, or if
-    /// `clock` panics, which every open that reaches its ledger reads, for the ledger's open time.
+    /// `clock` panics. The ledger reads it for its open time after recovery succeeds.
     pub async fn open(
         root: &Path,
         clock: impl Clock + Clone + Send + Sync + 'static,

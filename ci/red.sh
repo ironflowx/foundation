@@ -2,10 +2,10 @@
 # Usage: ci/red.sh <file> <sed-expr> <pattern> -- <command...>
 # Records a test check landing red (CODING_STANDARDS.md, "Test checks land red"): runs <command>,
 # which must pass without printing <pattern>; applies the one-line defect <sed-expr> to <file>,
-# runs it again, and passes only if it fails with <pattern> in its output (`'a_test' panicked`,
-# say: a passing run prints a bare test name too), so a compile error or an unrelated failure
-# does not count. The file is always restored from a copy, never through git,
-# so uncommitted edits survive. Prints a row for the PR's red-record table.
+# runs it again, and passes only if it fails with <pattern> in its output. Use assertion text or
+# `thread 'a_test'` for a Rust test. A passing run prints the bare test name, and rustc may print
+# a thread ID between the name and `panicked`. A compile error or unrelated failure does not
+# count. The file is restored from a copy, so uncommitted edits survive. Prints a red-record row.
 set -uo pipefail
 if [ $# -lt 5 ] || [ "$4" != "--" ]; then
   echo "usage: ci/red.sh <file> <sed-expr> <pattern> -- <command...>"
