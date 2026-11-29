@@ -18,8 +18,8 @@ pub fn reads_a_file() -> std::io::Result<Vec<u8>> {
 
 pub fn holds_a_socket(_socket: std::net::TcpStream) {}
 
-pub fn spawns_a_thread() {
-    std::thread::spawn(|| ());
+pub fn spawns_a_thread() -> bool {
+    std::thread::spawn(|| ()).thread().name().is_some()
 }
 
 pub fn reads_os_randomness() -> Result<u64, getrandom::Error> {

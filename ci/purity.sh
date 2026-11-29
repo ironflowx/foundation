@@ -66,6 +66,7 @@ grep -qF "checked: ci/fixtures/fault-points-forwarded/forwards/Cargo.toml" <<<"$
     'disallowed method `std::path::Path::exists`' \
     'disallowed type `std::net::TcpStream`' \
     'disallowed method `std::thread::spawn`' \
+    'disallowed method `std::thread::scope`' \
     'disallowed method `getrandom::u64`' \
     'disallowed type `std::collections::HashMap`' \
     'use of `println!`' \
@@ -84,6 +85,7 @@ grep -qF "checked: ci/fixtures/fault-points-forwarded/forwards/Cargo.toml" <<<"$
     'disallowed type `std::thread::JoinHandle`' \
     'disallowed type `std::thread::Scope`' \
     'disallowed type `std::thread::ScopedJoinHandle`' \
+    'disallowed method `std::thread::JoinHandle::thread`' \
     'disallowed method `std::thread::ScopedJoinHandle::thread`' \
     'disallowed method `std::thread::available_parallelism`' -- \
     cargo clippy --locked --manifest-path ci/fixtures/forbidden-call/Cargo.toml -- -D warnings
@@ -94,6 +96,7 @@ grep -qF "checked: ci/fixtures/fault-points-forwarded/forwards/Cargo.toml" <<<"$
     'disallowed method `std::path::Path::exists`' \
     'disallowed type `std::net::TcpStream`' \
     'disallowed method `std::thread::spawn`' \
+    'disallowed method `std::thread::scope`' \
     'disallowed method `getrandom::u64`' \
     'disallowed type `std::collections::HashMap`' \
     'use of `println!`' \
@@ -112,6 +115,7 @@ grep -qF "checked: ci/fixtures/fault-points-forwarded/forwards/Cargo.toml" <<<"$
     'disallowed type `std::thread::JoinHandle`' \
     'disallowed type `std::thread::Scope`' \
     'disallowed type `std::thread::ScopedJoinHandle`' \
+    'disallowed method `std::thread::JoinHandle::thread`' \
     'disallowed method `std::thread::ScopedJoinHandle::thread`' \
     'disallowed method `std::thread::available_parallelism`' -- \
     cargo clippy --locked --manifest-path ci/fixtures/forbidden-call-execution/Cargo.toml -- -D warnings

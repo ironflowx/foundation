@@ -82,11 +82,12 @@ disallowed-methods = [
   # The current thread, its ID and the available parallelism. std::thread::current_id is
   # unstable, so no crate here can call it: ban it when it stabilises. Naming the ThreadId it
   # returns, or a Thread, JoinHandle, Scope or ScopedJoinHandle that would print or give one, is
-  # banned below; a scoped handle's thread() is banned here, since its type can be inferred.
+  # banned below; both handles' thread() are banned here, since their types can be inferred.
   # shortcut: a thread_local!'s address still tells threads apart, and no pure crate takes
   # one's address (authz's CT_EQ_CALLS, a test counter, reads only its value). Upgrade if one must.
   { path = "std::thread::current", reason = "pure crates read no ambient state" },
   { path = "std::thread::Thread::id", reason = "pure crates read no ambient state" },
+  { path = "std::thread::JoinHandle::thread", reason = "pure crates read no ambient state" },
   { path = "std::thread::ScopedJoinHandle::thread", reason = "pure crates read no ambient state" },
   { path = "std::thread::available_parallelism", reason = "pure crates read no ambient state" },
 
