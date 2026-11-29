@@ -1,0 +1,8 @@
+# Licence fixture: what passes. Published crates with the licence, copied or linked; unpublished
+# crates without it, set or inherited.
+[workspace]
+resolver = "3"
+members = ["copied", "symlinked", "unpublished", "inherited"]
+
+[workspace.package]
+publish = false

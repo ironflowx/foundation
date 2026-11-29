@@ -5,8 +5,9 @@
 # engine, engine_event outside event and execution rules (RUN-14), the key digest codec outside
 # the control plane (TEN-4), every crate-wide ban in every clippy.toml; the doors' engine crates
 # (SRV-1); what the generator refuses (SRV-2, SRV-12); the crash test's fault points in no
-# published build; ci/red.sh, which records test checks landing red; ci/app-ref.sh, which reads
-# the app branch conformance tests (D122); and each check rejecting its fixture. The clippy job
+# published build; the licence text in every published crate's package; ci/red.sh, which records
+# test checks landing red; ci/app-ref.sh, which reads the app branch conformance tests (D122); and
+# each check rejecting its fixture. The clippy job
 # enforces the call bans on the real crates.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -34,6 +35,17 @@ grep -qF "checked: ci/fixtures/fault-points-forwarded/forwards/Cargo.toml" <<<"$
   echo "purity: ci/fixtures/fault-points-forwarded/forwards was not checked"
   exit 1
 }
+ci/crate-licenses.sh crates LICENSE
+# A published crate with the licence copied or linked passes, and was checked; an unpublished one
+# without it passes.
+licensed=$(ci/crate-licenses.sh ci/fixtures/crate-licenses-ok ci/fixtures/crate-licenses-ok/LICENSE)
+for crate in copied symlinked; do
+  grep -qF "checked: ci/fixtures/crate-licenses-ok/$crate/Cargo.toml" <<<"$licensed" || {
+    echo "$licensed"
+    echo "purity: ci/fixtures/crate-licenses-ok/$crate was not checked"
+    exit 1
+  }
+done
 
 # The patterns quote clippy's messages, backticks included, so they stay in single quotes.
 # shellcheck disable=SC2016
@@ -174,6 +186,17 @@ grep -qF "checked: ci/fixtures/fault-points-forwarded/forwards/Cargo.toml" <<<"$
     "weak-debug/Cargo.toml: published crate can enable __fault-points on ironflowx-cell" \
     "target-only/Cargo.toml: published crate can enable __fault-points on ironflowx-cell" -- \
     ci/no-fault-points.sh ci/fixtures/fault-points
+  licenses=ci/fixtures/crate-licenses
+  ci/must-reject.sh \
+    "$licenses/missing/Cargo.toml: no LICENSE in its package" \
+    "$licenses/excluded/Cargo.toml: no LICENSE in its package" \
+    "$licenses/include-list/Cargo.toml: no LICENSE in its package" \
+    "$licenses/nested/Cargo.toml: no LICENSE in its package" \
+    "$licenses/lowercase/Cargo.toml: no LICENSE in its package" \
+    "$licenses/inherited/Cargo.toml: no LICENSE in its package" \
+    "$licenses/registry/Cargo.toml: no LICENSE in its package" \
+    "$licenses/other-text/Cargo.toml: its LICENSE is not the text of $licenses/LICENSE" -- \
+    ci/crate-licenses.sh "$licenses" "$licenses/LICENSE"
 }
 
 # An exempt file with no use, or with its helper's one, passes.

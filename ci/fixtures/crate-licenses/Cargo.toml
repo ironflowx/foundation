@@ -1,0 +1,7 @@
+# Licence fixture: published crates whose packages lack the workspace's LICENSE, each in its own way.
+[workspace]
+resolver = "3"
+members = ["missing", "excluded", "include-list", "nested", "lowercase", "other-text", "inherited", "registry"]
+
+[workspace.package]
+publish = true
