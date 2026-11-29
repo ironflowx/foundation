@@ -12,6 +12,9 @@ repository.workspace = true
 homepage.workspace = true
 authors.workspace = true
 
+[package.metadata.docs.rs]
+features = ["http"]
+
 [features]
 # The HTTP door.
 http = ["dep:axum", "dep:connectrpc", "dep:http", "dep:tracing", "ironflowx-proto/server"]

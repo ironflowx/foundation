@@ -74,6 +74,9 @@ there: #224's `RunError.step` and `RunEnd.error`). Such a change lands as a pair
 4. The next foundation PR sets `ci/app-ref` back to `main`. The app's branch is kept until it has:
    until then, `main` and every PR that runs the suite test the app at that branch.
 
+A foundation version bump also needs a pair when the app lockfile keeps the old git package
+versions and Cargo reports the local patches unused.
+
 A foundation PR that breaks nothing in the app leaves the file alone. The file holds one line, a
 branch name, and nothing else: a missing file, an empty one, more than one line, a byte other than
 an ASCII letter, a digit, `.`, `_`, `-` or `/` (a trailing space, a CR, a BOM), or a name git

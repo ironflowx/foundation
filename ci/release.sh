@@ -52,7 +52,8 @@ excluded=()
 dry_features=()
 for manifest in "${manifests[@]}"; do
 	grep -q '^publish = false' "$manifest" && continue
-	crate="$(sed -n 's/^name = "\(.*\)"/\1/p' "$manifest")"
+	# The package name comes before any named example or test target.
+	crate="$(sed -n 's/^name = "\(.*\)"/\1/p' "$manifest" | head -n 1)"
 	crates=$((crates + 1))
 	if published "$crate"; then
 		echo "$crate $version is already on crates.io"
