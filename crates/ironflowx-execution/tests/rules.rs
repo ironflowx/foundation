@@ -691,11 +691,11 @@ fn a_step_answers_by_its_position() {
     assert_eq!(next, Outcome::StepBegun(Begun::Run { attempt: 1 }));
 }
 
-/// LED-3 to LED-5, extended: outputs meet event data's rules, with messages of their own that
-/// name the limit.
+/// LED-4 and LED-5: both inputs and both outputs use the event data JSON rules.
 #[test]
 fn every_execution_json_field_uses_the_event_data_rules() {
     let (mut s, lease) = claimed();
+    let claimed_run = lease.run;
     let lease = lease.to_string();
     // The checks run before the fence, so every field can use the same live lease and payloads.
     for invalid_json in [
@@ -726,12 +726,12 @@ fn every_execution_json_field_uses_the_event_data_rules() {
                 panic!("{field} JSON diagnostic: accepted invalid JSON");
             };
             assert_eq!(refused.kind(), ErrorKind::Invalid);
-            assert!(
-                refused
-                    .message()
-                    .starts_with(&format!("{field} is invalid: ")),
-                "{field} JSON diagnostic: {}",
-                refused.message()
+            let event_refusal = ironflowx_events::check_value(field, invalid_json, MAX_DATA_BYTES)
+                .expect_err("the event data rules refuse this document");
+            assert_eq!(
+                refused.message(),
+                event_refusal.message(),
+                "{field} JSON diagnostic"
             );
         }
     }
@@ -763,15 +763,23 @@ fn every_execution_json_field_uses_the_event_data_rules() {
         output: Some(valid.to_vec()),
     };
     let ended = s.outcome(complete, &key(1)).unwrap();
-    assert!(matches!(
+    assert_eq!(
         ended,
         Outcome::RunEnded(RunEnd {
+            run: claimed_run,
             status: Status::Completed,
-            ..
+            error: None,
         })
-    ));
+    );
+    let run = s.run(claimed_run).unwrap().unwrap();
+    assert_eq!(
+        run.output.as_deref(),
+        Some(valid.as_slice()),
+        "run output bytes"
+    );
 }
 
+/// Outputs meet the event data byte limit, with a diagnostic that names the field and its limit.
 #[test]
 fn an_output_follows_the_event_data_rules() {
     let (mut s, lease) = claimed();

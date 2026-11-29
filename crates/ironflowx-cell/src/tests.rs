@@ -3828,7 +3828,10 @@ async fn a_run_failed_by_lost_leases_creates_no_run() {
 /// one record, with consecutive event sequences (RUN-14).
 #[tokio::test]
 async fn a_claim_that_fails_two_runs_sequences_both_events() {
-    use ironflowx_execution::{Command, Outcome as Answer};
+    use ironflowx_execution::{Command, Entry, Outcome as Answer};
+
+    const CODE: &str = "ironflowx.executor_lost";
+    const MESSAGE: &str = "the run lost 10 leases in a row without progress";
 
     let dir = tempfile::tempdir().unwrap();
     let clock = clock();
@@ -3881,6 +3884,33 @@ async fn a_claim_that_fails_two_runs_sequences_both_events() {
         "failure event sequences"
     );
     assert_eq!(entries.execution.len(), 4, "two losses and two failures");
+    for ((pair, event), run) in entries
+        .execution
+        .chunks_exact(2)
+        .zip(&entries.record.events)
+        .zip(runs)
+    {
+        assert_eq!(
+            pair[0],
+            Entry::LeaseLost {
+                run,
+                lost_leases: 10
+            }
+        );
+        let mut written = Vec::new();
+        ironflowx_execution::encode(&pair[1], &mut written);
+        // Kind 10 carries the run ID, error code and message as length-prefixed strings.
+        let mut expected = vec![10];
+        for field in [run.to_string().as_str(), CODE, MESSAGE] {
+            expected.extend_from_slice(&u32::try_from(field.len()).unwrap().to_le_bytes());
+            expected.extend_from_slice(field.as_bytes());
+        }
+        assert_eq!(written, expected, "failure entry for {run}");
+        let data = format!(
+            r#"{{"run_id":"{run}","function":"charge","code":"v1","error":{{"code":"{CODE}","message":"{MESSAGE}"}}}}"#
+        );
+        assert_eq!(event.data, data.as_bytes(), "failure event for {run}");
+    }
 }
 
 fn run_filter(

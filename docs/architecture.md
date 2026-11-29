@@ -203,7 +203,9 @@ impl Engine {
         -> Result<Opened, EngineError>;
     async fn health(&self) -> Health;   // reads the control plane once (no key record), then the ledger's state; no key, not an operation
     fn faulted(&self) -> impl Future<Output = Fault> + Send + 'static;   // Ledger::faulted; no key, not an operation
-    fn begin_drain(&self);   // for good: a new claim admitted after it answers Unavailable with no read; a waiting one reads once more, takes a run if claimable, else Unavailable; one at the writer is not ended (given a run, it answers with it; a lost race waits again); no key, not an operation
+    fn begin_drain(&self);   // new claims answer Unavailable with no read; waiting claims
+                             // sample the drain before reading; submitted claims get the
+                             // writer's answer. See Waiting (D113).
     async fn close(self);
     async fn close_with_state(self) -> LedgerState;   // ledger state at the start of close
 }

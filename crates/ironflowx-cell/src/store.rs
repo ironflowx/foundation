@@ -661,7 +661,7 @@ pub(crate) fn claim_sql(pairs: usize) -> String {
         )
     };
     let protected = may_take("?4");
-    // One upper bound, the earlier of the time and the split, so the index read stops at it.
+    // The index read stops at the earlier of now and the millisecond before the cutoff.
     let near = format!("lease_until <= MIN(?1, ?5 - 1) AND {protected} <= ?1");
     let branches: Vec<_> = (0..pairs)
         .flat_map(|i| {
