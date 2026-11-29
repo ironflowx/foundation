@@ -1191,8 +1191,9 @@ mod faults {
         released: Condvar,
         append: Mutex<Option<AppendFault>>,
         fold: AtomicBool,
-        /// The writer waits on a held fold: set under the hold's lock, which only the wait gives
-        /// up, so a release seen after it reaches the waiting writer.
+        /// The writer waits on a held fold: set at each check of the hold, under its lock, which
+        /// only the wait gives up, so a release seen after it reaches the waiting writer; a
+        /// release clears it.
         waiting: AtomicBool,
     }
 
@@ -1212,9 +1213,13 @@ mod faults {
 
         pub fn wait_while_held(&self) {
             let held = self.held.lock().unwrap();
-            self.waiting.store(*held, Ordering::SeqCst);
-            drop(self.released.wait_while(held, |h| *h).unwrap());
-            self.waiting.store(false, Ordering::SeqCst);
+            // Each check of the hold, under its lock, records whether the writer waits: a hold set
+            // again before the writer wakes is recorded too.
+            let held = self.released.wait_while(held, |h| {
+                self.waiting.store(*h, Ordering::SeqCst);
+                *h
+            });
+            drop(held.unwrap());
         }
 
         #[cfg(test)]
