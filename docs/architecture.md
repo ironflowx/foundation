@@ -57,7 +57,7 @@ The rows behind it: [Open](#open); an engine's are in [Engine open](#engine-open
 
 ## Modules
 
-![Foundation's layers: the engine admits calls using credentials and the control plane, or the app's own embedder grant. The ledger durably commits events and executions. The engine and ledger use the pure execution rules, which depend on event rules and shared core types. An embedder can also call the ledger directly.](img/layers.svg)
+![Foundation's layers: the engine admits calls using credentials and the control plane, or the app's own embedder grant. The ledger durably commits events and run state. The engine and ledger use the pure execution rules, which depend on event rules and shared core types. An embedder can also call the ledger directly.](img/layers.svg)
 
 | Module | Does | Interface | Crate |
 |---|---|---|---|

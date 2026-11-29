@@ -11,7 +11,7 @@ What a client observes. Invariants that no single example can show are in [`../i
 | [`functions.feature`](functions.feature) | 19 | Definitions FUN-001–008 · triggers FUN-010–014 · starting a run FUN-020–025 |
 | [`execution.feature`](execution.feature) | 50 | Claiming EXE-001–008 · steps and replay EXE-010–019 · failure and retries EXE-020–028 · leases and the fence EXE-030–039 · the end of a run EXE-040–047 · reading runs EXE-050–051 · restarts and clocks EXE-052–054 |
 
-IDs missing from these ranges are unassigned, except EVT-005, which is retired. `serve.feature` and `cli.feature`, the `HOST-nnn` and `CLI-nnn` scenarios of the binary and its CLI, are in [`ironflowx/ironflow`](https://github.com/ironflowx/ironflow) (D85). The app suite also runs the vendored `events.feature` and `tenancy.feature` against the binary. Foundation runs `functions.feature` and `execution.feature` on the engine in process and through its HTTP door, with the `@local` cases run on the engine only. Foundation's `conformance` job runs that suite against each foundation PR that is not only `docs/` and Markdown, at the app branch `ci/app-ref` names (D122).
+IDs missing from these ranges are unassigned, except EVT-005, which is retired. `serve.feature` and `cli.feature`, the `HOST-nnn` and `CLI-nnn` scenarios of the binary and its CLI, are in [`ironflowx/ironflow`](https://github.com/ironflowx/ironflow) (D85). The app suite also runs the vendored `events.feature` and `tenancy.feature` against the binary. Foundation runs `functions.feature` and `execution.feature` on the engine in process and through its HTTP door, with the `@local` cases run on the engine only. Foundation's `conformance` job runs the app suite against each foundation PR that is not only `docs/` and Markdown, at the app branch `ci/app-ref` names (D122).
 
 Each scenario of 0.1, in `events.feature`, is mapped to the spec stories that own it in [Spec 4, "Behavior coverage"](https://github.com/ironflowx/foundation/blob/93f0bb261276d7522180d7307464256239a44030/docs/milestones/0.1-ledger/specs/04-ledger.md#behavior-coverage). The [coverage sweep](https://github.com/ironflowx/foundation/blob/a192bdb8f63e08ef85cf4549ffeac8c3f3dc7907/docs/behaviors/coverage.md), a dated planning record of the first release, lists the items deferred to later releases for when they are drafted.
 
@@ -80,7 +80,7 @@ The behavior runner and its feature files are workspace test inputs.
 | HTTP push executors; approval requests as an engine feature; language SDKs; code stored in the ledger | Not planned |
 | Users, roles, policies, audit, a key's last use, more than one environment | 0.9 |
 | A key in a live-stream handshake | 0.15 |
-| Restart durability as a scenario | A property: the crash test proves it (`../invariants.md`) |
+| Durability under abrupt process death | [The crash test](../invariants.md) proves it |
 | Execution request limits, lost lease replies and retry wakes | Integration tests under RUN-12, RUN-13 and RUN-16 in [Invariants](../invariants.md) |
 | The embedder's call as a scenario | In process only, and no door carries it, so the proto client adapter cannot run it: a test per operation in `ironflowx-operations`' `tests/embedder.rs` proves it (TEN-1, TEN-6, D121) |
 | What a restart does with its read store: keeps one that matches its log, rebuilds one that diverged from it whatever its last record holds, and refuses one ahead of it or a log in another format | LED-8 and LED-12: the deterministic tests and the crash test (`../invariants.md`) |

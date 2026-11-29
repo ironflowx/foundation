@@ -14,11 +14,11 @@ Foundation crates are 0.x with no semver-stability promise.
 
 Every part of the engine writes through one commit path. Foundation is that path, proven on its own: the crates any Ironflow X product links to commit one environment's events durably, in order, and read them back.
 
-![Foundation's layers: the engine admits calls using credentials and the control plane, or the app's own embedder grant. The ledger durably commits events and executions. The engine and ledger use the pure execution rules, which depend on event rules and shared core types. An embedder can also call the ledger directly.](https://raw.githubusercontent.com/ironflowx/foundation/main/docs/img/layers.svg)
+![Foundation's layers: the engine admits calls using credentials and the control plane, or the app's own embedder grant. The ledger durably commits events and run state. The engine and ledger use the pure execution rules, which depend on event rules and shared core types. An embedder can also call the ledger directly.](https://raw.githubusercontent.com/ironflowx/foundation/main/docs/img/layers.svg)
 
 ## What it is
 
-Library crates: an engine that opens on a data directory and admits calls with a key or the embedding app’s own grant, the HTTP door that serves it, and the proto client that calls it. The `ironflowx` binary, which serves an engine over Connect, gRPC and gRPC-Web, and its CLI are built in [`ironflowx/ironflow`](https://github.com/ironflowx/ironflow) from these crates (D85).
+Library crates: an engine that opens on a data directory and admits calls with a key or the embedding app's own grant, the HTTP door that serves it, and the proto client that calls it. The `ironflowx` binary, which serves an engine over Connect, gRPC and gRPC-Web, and its CLI are built in [`ironflowx/ironflow`](https://github.com/ironflowx/ironflow) from these crates (D85).
 
 - The first open bootstraps the engine: it mints the admin key, or takes the key you supply.
 - Create keys scoped `read`, `write`, `admin` or `execute`, read-only unless asked otherwise, with an optional expiry; list them, and revoke one.
