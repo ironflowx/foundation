@@ -7,4 +7,5 @@ the HTTP server.
 The [`ironflowx` application](https://github.com/ironflowx/ironflow) uses this crate to serve the
 engine and ships the command-line binary.
 
-Run the HTTP integration tests from the unpacked crate with `cargo test --features http`.
+Run the HTTP integration tests from the unpacked crate with `cargo test --features http`. Without
+the feature, Cargo skips them silently, so the guard in `src/lib.rs` fails.
