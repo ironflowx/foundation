@@ -1384,6 +1384,30 @@ fn a_claim_written_before_leases_reads_back_with_its_length() {
     assert_eq!((run.execution, run.lease_seconds), (2, 15));
 }
 
+/// A claim whose deadline is at or before its record's time, which `decide` never writes, folds
+/// to the shortest lease however far before it is (D127).
+#[test]
+fn a_claim_with_its_deadline_before_its_record_folds_to_10_seconds() {
+    for (time, lease_until) in [
+        (T, T),
+        (T, T - 1_500),
+        (T, T - 2_000),
+        (T, T - 10_000),
+        (i64::MAX, i64::MIN),
+    ] {
+        let (mut s, _) = claimed();
+        let entry = Entry::Claimed {
+            run: the_run(&s).id,
+            execution: 2,
+            lease_until: Timestamp::from_millis(lease_until),
+        };
+        fold(&mut s, &entry.into(), Timestamp::from_millis(time), &key(2)).unwrap();
+        let run = the_run(&s);
+        let got = (run.execution, run.lease_seconds);
+        assert_eq!(got, (2, 10), "deadline {lease_until} at {time}");
+    }
+}
+
 /// A claim whose deadline saturates at the last timestamp keeps a lease of at least 10 seconds,
 /// so a heartbeat keeps that deadline and another claim takes nothing.
 #[test]
