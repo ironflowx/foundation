@@ -259,6 +259,7 @@ async fn the_fence_holds_every_call_that_names_a_lease() {
 }
 
 async fn assert_request_refusals<Request, Answer: std::fmt::Debug>(
+    operation: &str,
     requests: impl Fn(&str) -> Vec<(&'static str, Request)>,
     execute: impl AsyncFn(&Engine, &Call, Request) -> Result<Answer, OpError>,
 ) {
@@ -279,7 +280,7 @@ async fn assert_request_refusals<Request, Answer: std::fmt::Debug>(
         for (case, request) in requests(&lease) {
             let before = f.run(&id).await;
             let answer = execute(&f.engine, cx, request).await;
-            let context = format!("{case} with {lease}");
+            let context = format!("{operation}: {case} with {lease}");
             assert_eq!(f.run(&id).await, before, "{context}");
             let err = answer.expect_err(&context);
             assert_eq!(err.kind, ErrorKind::Invalid, "{context}");
@@ -316,6 +317,7 @@ fn invalid_json_values(max: usize) -> Vec<(&'static str, Vec<u8>)> {
 #[tokio::test]
 async fn malformed_begin_step_is_invalid_before_the_fence() {
     assert_request_refusals(
+        "begin_step",
         |lease| {
             let valid = BeginStepRequest {
                 lease: lease.into(),
@@ -370,6 +372,7 @@ async fn malformed_begin_step_is_invalid_before_the_fence() {
 #[tokio::test]
 async fn malformed_complete_step_is_invalid_before_the_fence() {
     assert_request_refusals(
+        "complete_step",
         |lease| {
             let mut requests = vec![(
                 "zero position",
@@ -401,6 +404,7 @@ async fn malformed_complete_step_is_invalid_before_the_fence() {
 #[tokio::test]
 async fn malformed_complete_run_is_invalid_before_the_fence() {
     assert_request_refusals(
+        "complete_run",
         |lease| {
             invalid_json_values(MAX_DATA_BYTES)
                 .into_iter()
@@ -466,6 +470,7 @@ fn malformed_failure_reports(lease: &str) -> impl Iterator<Item = (&'static str,
 #[tokio::test]
 async fn malformed_fail_step_is_invalid_before_the_fence() {
     assert_request_refusals(
+        "fail_step",
         |lease| {
             let zero = FailStepRequest {
                 lease: lease.into(),
@@ -485,6 +490,7 @@ async fn malformed_fail_step_is_invalid_before_the_fence() {
 #[tokio::test]
 async fn malformed_fail_run_is_invalid_before_the_fence() {
     assert_request_refusals(
+        "fail_run",
         |lease| {
             let missing = FailRunRequest {
                 lease: lease.into(),
@@ -516,6 +522,7 @@ async fn malformed_fail_run_is_invalid_before_the_fence() {
 async fn malformed_heartbeat_batch_is_invalid_before_the_fence() {
     // These are whole-request refusals. An item and ReleaseRun have only a lease.
     assert_request_refusals(
+        "heartbeat_batch",
         |lease| {
             [
                 ("empty batch", vec![]),
