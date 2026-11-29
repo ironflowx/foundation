@@ -15,6 +15,10 @@ name = "inherited"
 version = "0.0.0"
 
 [[package]]
+name = "license-file-other"
+version = "0.0.0"
+
+[[package]]
 name = "lowercase"
 version = "0.0.0"
 
@@ -25,11 +29,18 @@ version = "0.0.0"
 [[package]]
 name = "nested"
 version = "0.0.0"
+dependencies = [
+ "path-member",
+]
 
 [[package]]
 name = "other-text"
 version = "0.0.0"
 
 [[package]]
-name = "registry"
+name = "path-member"
+version = "0.0.0"
+
+[[package]]
+name = "readme-other"
 version = "0.0.0"

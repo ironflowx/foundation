@@ -1,0 +1,7 @@
+[package]
+name = "license-file"
+version = "0.0.0"
+edition = "2024"
+license-file = "../LICENSE"
+description = "fixture"
+publish = true

@@ -1,7 +1,6 @@
 [package]
-name = "registry"
+name = "path-member"
 version = "0.0.0"
 edition = "2024"
 license = "MIT"
 description = "fixture"
-publish = ["crates-io"]

@@ -35,12 +35,12 @@ grep -qF "checked: ci/fixtures/fault-points-forwarded/forwards/Cargo.toml" <<<"$
   echo "purity: ci/fixtures/fault-points-forwarded/forwards was not checked"
   exit 1
 }
-ci/crate-licenses.sh crates LICENSE
-# A published crate with the licence copied or linked passes, and was checked; an unpublished one
-# without it passes.
+ci/crate-licenses.sh . LICENSE
+# A published crate with the licence copied, linked or named by `license-file` passes, and was
+# checked; an unpublished one without it passes.
 licensed=$(ci/crate-licenses.sh ci/fixtures/crate-licenses-ok ci/fixtures/crate-licenses-ok/LICENSE)
-for crate in copied symlinked; do
-  grep -qF "checked: ci/fixtures/crate-licenses-ok/$crate/Cargo.toml" <<<"$licensed" || {
+for crate in copied symlinked license-file; do
+  grep -qx "checked: $crate" <<<"$licensed" || {
     echo "$licensed"
     echo "purity: ci/fixtures/crate-licenses-ok/$crate was not checked"
     exit 1
@@ -188,14 +188,16 @@ done
     ci/no-fault-points.sh ci/fixtures/fault-points
   licenses=ci/fixtures/crate-licenses
   ci/must-reject.sh \
-    "$licenses/missing/Cargo.toml: no LICENSE in its package" \
-    "$licenses/excluded/Cargo.toml: no LICENSE in its package" \
-    "$licenses/include-list/Cargo.toml: no LICENSE in its package" \
-    "$licenses/nested/Cargo.toml: no LICENSE in its package" \
-    "$licenses/lowercase/Cargo.toml: no LICENSE in its package" \
-    "$licenses/inherited/Cargo.toml: no LICENSE in its package" \
-    "$licenses/registry/Cargo.toml: no LICENSE in its package" \
-    "$licenses/other-text/Cargo.toml: its LICENSE is not the text of $licenses/LICENSE" -- \
+    "crate 'missing': no LICENSE in its package" \
+    "crate 'excluded': no LICENSE in its package" \
+    "crate 'include-list': no LICENSE in its package" \
+    "crate 'nested': no LICENSE in its package" \
+    "crate 'path-member': no LICENSE in its package" \
+    "crate 'lowercase': no LICENSE in its package" \
+    "crate 'inherited': no LICENSE in its package" \
+    "crate 'other-text': its packaged LICENSE is not the text of $licenses/LICENSE" \
+    "crate 'license-file-other': its packaged LICENSE is not the text of $licenses/LICENSE" \
+    "crate 'readme-other': its packaged LICENSE is not the text of $licenses/LICENSE" -- \
     ci/crate-licenses.sh "$licenses" "$licenses/LICENSE"
 }
 

@@ -1,36 +1,45 @@
 #!/usr/bin/env bash
 # Usage: ci/crate-licenses.sh <dir> <LICENSE>
-# Fails if a published crate in <dir>/*/ (Cargo's `publish` is not `false`, set or inherited)
-# packages no `LICENSE` at its root, as `cargo package --list` shows it, or one whose text is not
-# <LICENSE>'s: a crates.io archive carries no file from outside its crate, so each crate keeps a
-# copy of the root licence, or a symlink to it.
-# Refused, and not in this repo: the licence under another name (`LICENSE-MIT`, `COPYING`), or
-# brought in by `license-file` from outside the crate directory.
+# Fails if the archive `cargo package` makes of a published member of the workspace at <dir>
+# (Cargo's `publish` is not `false`, set or inherited) holds no `LICENSE` at its root, or one
+# whose text is not <LICENSE>'s. It reads the archive's own entry, whatever put it there: a copy,
+# a symlink, `license-file` or a `readme` of that name. A crates.io archive carries no file from
+# outside its package, so each crate keeps a copy of the root licence.
+# Refused, and not in this repo: the licence under another name (`LICENSE-MIT`, `COPYING`).
 set -euo pipefail
 dir=$1
 license=$2
 
+# Cargo's members, path dependencies it adds included, not a glob of directories. `[]` is
+# unpublished. One line per crate: its name and version.
+crates=$(cargo metadata --locked --no-deps --format-version 1 --manifest-path "$dir/Cargo.toml" |
+  jq -r '.packages[] | select(.publish != []) | "\(.name) \(.version)"')
+[ -n "$crates" ] || { echo "$dir: no published crate"; exit 2; }
+packages=()
+while read -r name _; do packages+=(-p "$name"); done <<<"$crates"
+
+# A fresh target directory, so no archive left by an earlier run stands in.
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+# One call for every crate: Cargo resolves each against the others, unpublished versions included.
+# crates.io, where ci/release.sh publishes: a crate whose `publish` names only other registries
+# stops the check, as it would the release.
+CARGO_TARGET_DIR=$out cargo package --locked --no-verify --allow-dirty -q --registry crates-io \
+  --manifest-path "$dir/Cargo.toml" "${packages[@]}"
+
 status=0
-for manifest in "$dir"/*/Cargo.toml; do
-  crate=$(dirname "$manifest")
-  # Cargo reports the manifest's path with every symlink resolved.
-  real="$(cd "$crate" && pwd -P)/Cargo.toml"
-  # `[]` is unpublished, workspace inheritance included. `-e` fails when jq finds no such crate,
-  # so a failed lookup stops the check instead of skipping the crate.
-  unpublished=$(cargo metadata --locked --no-deps --format-version 1 --manifest-path "$manifest" |
-    jq -er --arg path "$real" 'first(.packages[] | select(.manifest_path == $path))
-      | .publish == [] | tostring')
-  [ "$unpublished" = true ] && continue
+while read -r name version; do
   # So a fixture that must pass can show it was checked, not skipped as unpublished.
-  echo "checked: $manifest"
-  # Assigned first, so cargo's exit status counts.
-  files=$(cargo package --list --locked --allow-dirty --manifest-path "$manifest")
-  if ! grep -qx LICENSE <<<"$files"; then
-    echo "$manifest: no LICENSE in its package"
+  echo "checked: $name"
+  archive=$out/package/$name-$version.crate
+  # Assigned first, so tar's exit status counts.
+  entries=$(tar -tzf "$archive")
+  if ! grep -qx "$name-$version/LICENSE" <<<"$entries"; then
+    echo "crate '$name': no LICENSE in its package"
     status=1
-  elif ! cmp -s "$crate/LICENSE" "$license"; then
-    echo "$manifest: its LICENSE is not the text of $license"
+  elif ! tar -xOzf "$archive" "$name-$version/LICENSE" | cmp -s - "$license"; then
+    echo "crate '$name': its packaged LICENSE is not the text of $license"
     status=1
   fi
-done
+done <<<"$crates"
 exit $status

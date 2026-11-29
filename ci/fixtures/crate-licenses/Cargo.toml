@@ -1,7 +1,8 @@
 # Licence fixture: published crates whose packages lack the workspace's LICENSE, each in its own way.
 [workspace]
 resolver = "3"
-members = ["missing", "excluded", "include-list", "nested", "lowercase", "other-text", "inherited", "registry"]
+members = ["missing", "excluded", "include-list", "nested", "lowercase", "other-text", "inherited", "license-file-other", "readme-other"]
 
+# A named registry, which `inherited` takes: the crate still publishes.
 [workspace.package]
-publish = true
+publish = ["crates-io"]
