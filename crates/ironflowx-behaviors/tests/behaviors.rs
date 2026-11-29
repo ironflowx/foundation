@@ -934,7 +934,7 @@ async fn main() {
             runs.map(|(_, (_, passed), _)| passed).sum()
         };
         let cases = tagged_cases(&tag);
-        assert!(cases.0 > 0, "no scenario is tagged @{tag}");
+        assert!(cases.0 > 0, "no case is tagged @{tag} and not @pending");
         assert_eq!(
             (on(false), on(true)),
             cases,

@@ -244,17 +244,26 @@ stable_exits() {
   fi
 }
 stable=../../stable.sh
-# The row for a test that passes every run, the same runs exactly.
+# The row for a test that passes every run, the same runs exactly, some at once, leaving no
+# temporary directory.
 runs=$(mktemp -d)
+tmp=$(mktemp -d)
 # shellcheck disable=SC2016 # the backticks are the row's
 stable_exits 0 '| `ci/stable.sh stable-fixture runs --exact overlaps` | 9 at P=4 | stable |' \
-  env STABLE_FIXTURE_DIR="$runs" RUNS=9 P=4 $stable stable-fixture runs --exact overlaps
+  env STABLE_FIXTURE_DIR="$runs" TMPDIR="$tmp" RUNS=9 P=4 $stable stable-fixture runs --exact overlaps
 done=$(find "$runs" -name 'done.*' | wc -l)
-[ "$done" -eq 9 ] && [ -e "$runs/overlapped" ] || {
-  echo "purity: ci/stable.sh ran overlaps $((done)) times of 9, or none at once"
+[ "$done" -eq 9 ] && [ -e "$runs/overlapped" ] && [ -z "$(ls -A "$tmp")" ] || {
+  echo "purity: ci/stable.sh ran overlaps $((done)) times of 9, none at once, or left $tmp full"
   exit 1
 }
-rm -rf "$runs"
+rm -rf "$runs" "$tmp"
+# 1000 runs, twice the CPUs at once, by default; a tagged behaviors run's line, with its tag.
+# shellcheck disable=SC2016 # the backticks are the row's
+stable_exits 0 "| \`ci/stable.sh stable-fixture runs --exact always_passes\` | 1000 at P=$((2 * \
+  $(getconf _NPROCESSORS_ONLN))) | stable |" $stable stable-fixture runs --exact always_passes
+# shellcheck disable=SC2016 # the backticks are the row's
+stable_exits 0 '| `BEHAVIORS_TAG=@X ci/stable.sh stable-fixture tagged` | 3 at P=2 | stable |' \
+  env BEHAVIORS_TAG=@X RUNS=3 P=2 $stable stable-fixture tagged
 # At the seventh run's failure it prints that run's output and starts no more runs: each worker
 # can have started one later run, which sleeps 30 s unless the helper kills it.
 runs=$(mktemp -d)

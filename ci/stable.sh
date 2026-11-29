@@ -23,21 +23,27 @@ case $runs in '' | *[!0-9]* | 0* | ??????????*)
 case $p in '' | *[!0-9]* | 0* | ??????????*)
   echo "stable: P must be a whole number from 1 to 999999999"; exit 2 ;; esac
 
-# Parallel cargo calls would wait on its build lock: the binary runs alone.
-bin=$(cargo test --locked -p "$package" --test "$target" --no-run --message-format=json |
-  jq -r --arg t "$target" 'select(.reason == "compiler-artifact" and .target.name == $t
-    and .target.kind == ["test"]) | .executable // empty') || {
+command -v jq >/dev/null || { echo "stable: needs jq"; exit 2; }
+# Parallel cargo calls would wait on its build lock: the binary runs alone, as cargo runs it, in
+# its package's directory with CARGO_MANIFEST_DIR set. Diagnostics go to stderr, not into jq.
+artifact=$(cargo test --locked -p "$package" --test "$target" --no-run \
+  --message-format=json-render-diagnostics | jq -r --arg t "$target" 'select(.reason ==
+    "compiler-artifact" and .target.name == $t and .target.kind == ["test"])
+    | .manifest_path, .executable') && [ -n "$artifact" ] || {
   echo "stable: cannot build $package's test target $target"
   exit 2
 }
-if [ "$(grep -c . <<<"$bin")" -ne 1 ]; then
-  echo "stable: cannot build $package's test target $target"
-  exit 2
-fi
+bin=${artifact#*$'\n'}
+CARGO_MANIFEST_DIR=$(dirname "${artifact%%$'\n'*}")
+export CARGO_MANIFEST_DIR
+cd "$CARGO_MANIFEST_DIR" || exit 2
+# shortcut: runs after the first are jobs, which ignore SIGINT, so a test that needs a child to
+# die of SIGINT fails from run 2; no test here does. Upgrade if one does.
 
 command="ci/stable.sh $package $target${*:+ $*}"
 [ -n "${BEHAVIORS_TAG:-}" ] && command="BEHAVIORS_TAG=$BEHAVIORS_TAG $command"
-dir=$(mktemp -d) || exit 2
+# A template, since macOS ignores TMPDIR without one.
+dir=$(mktemp -d "${TMPDIR:-/tmp}/stable.XXXXXX") || exit 2
 # The workers too, so an interrupt stops them. shortcut: a PID file can name a run that just
 # ended, whose PID the system may reuse; upgrade if a stray kill is ever seen.
 # shellcheck disable=SC2046 # one PID a word
