@@ -8,4 +8,4 @@ The [`ironflowx` application](https://github.com/ironflowx/ironflow) uses this c
 engine and ships the command-line binary.
 
 Run the HTTP integration tests from the unpacked crate with `cargo test --features http`. Without
-the feature, Cargo skips them silently, so `tests/feature.rs` fails.
+the feature, Cargo skips them silently, so the guard in `src/lib.rs` fails.
