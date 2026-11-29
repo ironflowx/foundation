@@ -15,6 +15,10 @@ name = "inherited"
 version = "0.0.0"
 
 [[package]]
+name = "license-dir"
+version = "0.0.0"
+
+[[package]]
 name = "license-file-other"
 version = "0.0.0"
 

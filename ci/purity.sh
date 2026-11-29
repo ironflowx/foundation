@@ -37,7 +37,10 @@ grep -qF "checked: ci/fixtures/fault-points-forwarded/forwards/Cargo.toml" <<<"$
 ci/crate-licenses.sh . LICENSE
 # A published crate with the licence copied, linked or named by `license-file` passes, and was
 # checked; an unpublished one without it passes.
-licensed=$(ci/crate-licenses.sh ci/fixtures/crate-licenses-ok ci/fixtures/crate-licenses-ok/LICENSE)
+licensed=$(ci/crate-licenses.sh ci/fixtures/crate-licenses-ok ci/fixtures/crate-licenses-ok/LICENSE) || {
+  echo "$licensed"
+  exit 1
+}
 for crate in copied symlinked license-file; do
   grep -qx "checked: $crate" <<<"$licensed" || {
     echo "$licensed"
@@ -193,6 +196,7 @@ done
     "crate 'nested': no LICENSE in its package" \
     "crate 'path-member': no LICENSE in its package" \
     "crate 'lowercase': no LICENSE in its package" \
+    "crate 'license-dir': no LICENSE in its package" \
     "crate 'inherited': no LICENSE in its package" \
     "crate 'other-text': its packaged LICENSE is not the text of $licenses/LICENSE" \
     "crate 'license-file-other': its packaged LICENSE is not the text of $licenses/LICENSE" \

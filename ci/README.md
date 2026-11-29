@@ -157,6 +157,6 @@ starts another, write enough of the line to tell them apart.
 
 `ci/tools.env` pins every tool version; CI reads it, and `ci/install-tools.sh` installs the nightly,
 cargo-public-api and cargo-deny locally at those pins. `jq`, which `ci/no-fault-points.sh` and
-`ci/crate-licenses.sh` need, is not pinned: it comes with the GitHub runners and macOS. So do `ruby`, which
-`ci/no-secret-in-errors.sh` and `ci/required-checks.sh` need, and, on the runners, `gh`, which the
-latter needs.
+`ci/crate-licenses.sh` need, is not pinned: it comes with the GitHub runners and macOS. So do
+`ruby`, which `ci/no-secret-in-errors.sh` and `ci/required-checks.sh` need, and, on the runners,
+`gh`, which the latter needs.
