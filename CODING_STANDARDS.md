@@ -48,3 +48,11 @@ Judgement rules for review. Anything a tool can check belongs in CI instead (`ci
 - **Tables are tested by row.** For each table in `architecture.md` that maps an input or a state
   to an outcome (the Open table, the Errors table), every row has a test that produces that state
   and checks the outcome.
+- **Refusals say what is true.** Test each refusal's hint, and each message that tells the caller
+  what to change, for what it says, not only its kind. Every scope, operation, field or next step
+  it names must exist in the code.
+- **A value or list has one source.** A cap, a set of names or a count is defined once. Text that
+  states it (a message, a doc comment, a `.proto` option) is built from that source, or a test
+  fails when the two differ; a test that only repeats the text's literal does not. A PR that
+  changes the value or list greps `docs/`, `GLOSSARY.md`, the READMEs, the comments, the messages
+  and the `.proto` files for text that states it, and updates each.
