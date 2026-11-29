@@ -3228,7 +3228,6 @@ async fn reopened_without_time_passing(w: &mut Runs) {
 
 #[then("once 5 seconds have passed the second run is claimed")]
 async fn second_run_is_due(w: &mut Runs) {
-    w.run().await;
     assert_eq!(w.claim(&w.executor(), &["charge@v1"]).await.unwrap(), None);
     w.clock.step(4_999);
     assert_eq!(w.claim(&w.executor(), &["charge@v1"]).await.unwrap(), None);

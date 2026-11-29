@@ -5,6 +5,7 @@ use ironflowx_proto::{
 };
 
 /// A zero-wait claim reads the store as it stands. Read first to wait for every acknowledged fold.
+/// The reader and executor must address the same ledger. The run ID selects a row to read.
 pub async fn claim_after_fold(
     ops: &impl Operations,
     reader: &Call,
