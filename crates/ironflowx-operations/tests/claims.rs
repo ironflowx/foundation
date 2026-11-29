@@ -89,6 +89,7 @@ async fn a_key_revoked_after_the_last_admission_may_take_the_run() {
     let clock = Probe::at(T);
     let f = fixture(clock.clone()).await;
     let run = f.start().await;
+    f.status(&run).await;
     let (at_writer, go) = clock.stop_writer(0);
     let claim = f.spawn_claim(Some(0));
     receive(&at_writer, 1);
@@ -247,6 +248,7 @@ async fn a_clock_set_past_a_lease_deadline_is_seen_within_5_s() {
     let clock = Probe::at(T);
     let f = fixture(clock.clone()).await;
     let run = f.start().await;
+    f.status(&run).await;
     // Claimed at T for the default 60 s: its deadline is T + 60,000.
     let first = f.engine.claim_run(&f.executor(), claim(Some(0))).await;
     assert_eq!(first.unwrap().expect("the run").lease.execution, 1);
@@ -539,6 +541,7 @@ async fn a_claim_at_the_writer_when_the_drain_begins_gets_the_writers_answer() {
     let clock = Probe::at(T);
     let f = fixture(clock.clone()).await;
     let run = f.start().await;
+    f.status(&run).await;
     let (at_writer, go) = clock.stop_writer(0);
     let claim = f.spawn_claim(Some(0));
     receive(&at_writer, 1);

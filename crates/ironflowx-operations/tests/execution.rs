@@ -4,8 +4,11 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+#[path = "support/claim.rs"]
+mod claim;
 mod json_docs;
 
+use claim::claim_after_fold;
 use ironflowx_cell::ManualClock;
 use ironflowx_core::{Clock, ErrorKind, Lease, Scope, Timestamp};
 use ironflowx_operations::Engine;
@@ -72,17 +75,16 @@ impl Fixture {
         started.run_id.to_string()
     }
 
-    async fn claim(&self) -> Lease {
-        self.claim_as(&self.executor).await.expect("a due run")
+    async fn claim(&self, run_id: &str) -> Lease {
+        self.claim_as(&self.executor, run_id)
+            .await
+            .expect("a due run")
     }
 
-    async fn claim_as(&self, cx: &Call) -> Option<Lease> {
-        let req = ClaimRunRequest {
-            functions: vec!["charge@v1".into()],
-            wait_seconds: Some(0),
-            ..ClaimRunRequest::default()
-        };
-        let claim = self.engine.claim_run(cx, req).await.unwrap();
+    async fn claim_as(&self, cx: &Call, run_id: &str) -> Option<Lease> {
+        let claim = claim_after_fold(&self.engine, &self.admin, Some(run_id), cx, claim_req())
+            .await
+            .unwrap();
         claim.map(|c| c.lease)
     }
 
@@ -176,8 +178,7 @@ const CALLS: [&str; 7] = [
 async fn the_fence_holds_every_call_that_names_a_lease() {
     let f = fixture().await;
     let run_id = f.start().await;
-    f.run(&run_id).await;
-    let lease = f.claim().await;
+    let lease = f.claim(&run_id).await;
     // Step 1 open, so each call below would act if the fence let it.
     f.call("begin", &f.executor, &lease.to_string())
         .await
@@ -230,7 +231,10 @@ async fn the_fence_holds_every_call_that_names_a_lease() {
     );
     // Superseded for real: the lease lapsed and another key claimed the run.
     f.clock.step(60_000);
-    let second = f.claim_as(&f.other).await.expect("a lapsed lease is taken");
+    let second = f
+        .claim_as(&f.other, &run_id)
+        .await
+        .expect("a lapsed lease is taken");
     assert_eq!(second.execution, 2);
     for call in CALLS {
         let before = f.run(&run_id).await;
@@ -257,7 +261,7 @@ async fn the_fence_holds_every_call_that_names_a_lease() {
 async fn a_released_execution_is_over_until_the_next_claim() {
     let f = fixture().await;
     let run_id = f.start().await;
-    let lease = f.claim().await.to_string();
+    let lease = f.claim(&run_id).await.to_string();
     f.call("begin", &f.executor, &lease).await.unwrap();
     let req = || ReleaseRunRequest {
         lease: lease.clone(),
@@ -285,7 +289,7 @@ async fn a_released_execution_is_over_until_the_next_claim() {
     let before = f.run(&run_id).await;
     assert_eq!(f.engine.release_run(&f.executor, req()).await, Ok(due_at));
     assert_eq!(f.run(&run_id).await, before, "a release sent again");
-    let next = f.claim_as(&f.other).await.expect("due at once");
+    let next = f.claim_as(&f.other, &run_id).await.expect("due at once");
     let run = f.run(&run_id).await;
     assert_eq!((next.execution, run.lost_leases), (2, 0));
     f.engine.close().await;
@@ -304,18 +308,18 @@ async fn of_50_claims_racing_for_one_run_one_takes_it() {
         ..
     } = f;
     let engine = Arc::new(engine);
+    let req = GetRunRequest {
+        run_id: run_id.clone(),
+    };
     for execution in [1, 2] {
+        // Fold the start or the previous lease before the claims race each other.
+        engine.get_run(&admin, req.clone()).await.unwrap();
         let mut racing = tokio::task::JoinSet::new();
         for i in 0..50 {
             let engine = engine.clone();
             racing.spawn(async move {
                 let cx = engine.embedder_call(&format!("racer-{i}")).unwrap();
-                let req = ClaimRunRequest {
-                    functions: vec!["charge@v1".into()],
-                    wait_seconds: Some(0),
-                    ..ClaimRunRequest::default()
-                };
-                engine.claim_run(&cx, req).await.unwrap()
+                engine.claim_run(&cx, claim_req()).await.unwrap()
             });
         }
         let claims: Vec<_> = racing.join_all().await.into_iter().flatten().collect();
@@ -326,7 +330,6 @@ async fn of_50_claims_racing_for_one_run_one_takes_it() {
         assert_eq!(claim.lease.run.to_string(), run_id);
         clock.step(60_000);
     }
-    let req = GetRunRequest { run_id };
     let run = engine.get_run(&admin, req).await.unwrap();
     assert_eq!((run.execution, run.lost_leases), (2, 1));
     let engine = Arc::try_unwrap(engine).ok().expect("the racers are done");
@@ -339,14 +342,16 @@ async fn of_50_claims_racing_for_one_run_one_takes_it() {
 async fn the_tenth_lost_lease_fails_the_run_with_its_event() {
     let f = fixture().await;
     let run_id = f.start().await;
-    f.claim().await;
+    f.claim(&run_id).await;
     for lost in 1..=9 {
         f.clock.step(60_000);
-        f.claim_as(&f.other).await.expect("a lapsed lease is taken");
+        f.claim_as(&f.other, &run_id)
+            .await
+            .expect("a lapsed lease is taken");
         assert_eq!(f.run(&run_id).await.lost_leases, lost);
     }
     f.clock.step(60_000);
-    assert_eq!(f.claim_as(&f.executor).await, None);
+    assert_eq!(f.claim_as(&f.executor, &run_id).await, None);
     let run = f.run(&run_id).await;
     let error = run.error.clone().expect("an error");
     assert_eq!(
@@ -397,7 +402,7 @@ async fn the_tenth_lost_lease_fails_the_run_with_its_event() {
 async fn a_completed_run_is_an_event_of_its_executor() {
     let f = fixture().await;
     let run_id = f.start().await;
-    let lease = f.claim().await;
+    let lease = f.claim(&run_id).await;
     let req = CompleteRunRequest {
         lease: lease.to_string(),
         steps: 0,
@@ -621,9 +626,7 @@ async fn every_later_answer_returns_a_recorded_output_byte_for_byte() {
     for _ in 0..100 {
         let doc = docs.document().into_bytes();
         let run = f.start().await;
-        // A claim reads the store as it is; a read of the run waits for every acknowledged fold.
-        f.run(&run).await;
-        let lease = f.claim().await;
+        let lease = f.claim(&run).await;
         let begun = f.engine.begin_step(&f.executor, begin(&lease)).await;
         assert_eq!(begun, Ok(BeginStepResponse::Run { attempt: 1 }));
         let output = CompleteStepResponse::Completed {
@@ -648,8 +651,7 @@ async fn every_later_answer_returns_a_recorded_output_byte_for_byte() {
             lease: lease.to_string(),
         };
         f.engine.release_run(&f.executor, release).await.unwrap();
-        f.run(&run).await;
-        let lease = f.claim().await;
+        let lease = f.claim(&run).await;
         let replayed = f.engine.begin_step(&f.executor, begin(&lease)).await;
         let completed = BeginStepResponse::Completed {
             output: doc.clone(),
@@ -683,9 +685,7 @@ async fn a_step_begun_again_is_the_new_executions_in_the_read_store() {
     use ironflowx_proto::{BeginStepResponse, CompleteStepResponse};
     let f = fixture().await;
     let run = f.start().await;
-    // A claim reads the store as it is; a read of the run waits for every acknowledged fold.
-    f.run(&run).await;
-    let first = f.claim().await;
+    let first = f.claim(&run).await;
     let begin = |lease: &Lease| BeginStepRequest {
         lease: lease.to_string(),
         position: 1,
@@ -700,8 +700,7 @@ async fn a_step_begun_again_is_the_new_executions_in_the_read_store() {
         lease: first.to_string(),
     };
     f.engine.release_run(&f.executor, release).await.unwrap();
-    f.run(&run).await;
-    let second = f.claim().await;
+    let second = f.claim(&run).await;
     for _ in 0..2 {
         let begun = f.engine.begin_step(&f.executor, begin(&second)).await;
         assert_eq!(begun, Ok(BeginStepResponse::Run { attempt: 1 }));
@@ -729,12 +728,16 @@ async fn a_step_begun_again_is_the_new_executions_in_the_read_store() {
 async fn a_run_an_event_creates_names_it_and_is_created_by_the_emits_key() {
     let f = fixture().await;
     let started = f.start().await;
-    let started_claim = f
-        .engine
-        .claim_run(&f.executor, claim_req())
-        .await
-        .unwrap()
-        .expect("the started run");
+    let started_claim = claim_after_fold(
+        &f.engine,
+        &f.admin,
+        Some(&started),
+        &f.executor,
+        claim_req(),
+    )
+    .await
+    .unwrap()
+    .expect("the started run");
     assert_eq!(started_claim.lease.run.to_string(), started);
     assert_eq!(
         (started_claim.input.as_deref(), started_claim.event),
@@ -1316,8 +1319,7 @@ async fn a_codeless_final_step_failure_stands_through_replay_and_rebuild() {
 async fn fail_run_refuses_each_incompatible_field_even_when_set_to_its_default() {
     let f = fixture().await;
     let id = f.start().await;
-    f.run(&id).await;
-    let lease = f.claim().await.to_string();
+    let lease = f.claim(&id).await.to_string();
     let before = f.run(&id).await;
     let step = FailRunRequest {
         lease: lease.clone(),
@@ -1383,8 +1385,7 @@ async fn a_retried_execution_only_repeats_its_retry_or_a_recorded_step_outcome()
     for step_retry in [false, true] {
         let f = fixture().await;
         let id = f.start().await;
-        f.run(&id).await;
-        let lease = f.claim().await.to_string();
+        let lease = f.claim(&id).await.to_string();
         f.call("begin", &f.executor, &lease).await.unwrap();
         f.call("complete-step", &f.executor, &lease).await.unwrap();
         let begin = BeginStepRequest {
@@ -1494,7 +1495,7 @@ async fn a_retried_execution_only_repeats_its_retry_or_a_recorded_step_outcome()
         }
         assert_eq!(f.run(&id).await, before);
         f.clock.step(5_000);
-        let next = f.claim().await;
+        let next = f.claim(&id).await;
         assert_eq!((next.run.to_string(), next.execution), (id.clone(), 2));
         let superseded = f.call("fail", &f.executor, &lease).await.unwrap_err();
         assert_eq!(
@@ -1531,8 +1532,7 @@ async fn ending_with_a_recorded_step_failure_resets_lost_leases() {
 
     let f = fixture().await;
     let id = f.start().await;
-    f.run(&id).await;
-    let lease = f.claim().await.to_string();
+    let lease = f.claim(&id).await.to_string();
     f.call("begin", &f.executor, &lease).await.unwrap();
     let req = FailStepRequest {
         lease,
@@ -1545,9 +1545,8 @@ async fn ending_with_a_recorded_step_failure_resets_lost_leases() {
     else {
         panic!("a recorded failure");
     };
-    f.run(&id).await;
     f.clock.step(61_000);
-    let lease = f.claim_as(&f.other).await.unwrap();
+    let lease = f.claim_as(&f.other, &id).await.unwrap();
     let before = f.run(&id).await;
     assert_eq!((before.execution, before.lost_leases), (2, 1));
 
@@ -1584,13 +1583,11 @@ async fn a_step_failure_requires_the_current_begin_and_renews_once() {
 
     let f = fixture().await;
     let id = f.start().await;
-    f.run(&id).await;
-    let first = f.claim().await.to_string();
+    let first = f.claim(&id).await.to_string();
     f.call("begin", &f.executor, &first).await.unwrap();
-    f.run(&id).await;
     f.clock.step(60_000);
 
-    let taken = f.claim_as(&f.other).await.unwrap();
+    let taken = f.claim_as(&f.other, &id).await.unwrap();
     assert_eq!((taken.run.to_string(), taken.execution), (id.clone(), 2));
     let lease = taken.to_string();
     let before = f.run(&id).await;
