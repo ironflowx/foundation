@@ -20,12 +20,13 @@ A host that serves the engine through the HTTP door, as `ironflowx serve` does, 
 
 Event rules, execution rules, credentials and core are pure. Only the ledger, the control plane, the engine and the host touch disk, the clock and randomness.
 
-Around the engine, not in the diagram, each depending on what its line names:
+`ironflowx-execution`: execution rules, pure, on `ironflowx-core` and `ironflowx-events`; the ledger and the engine depend on it. Published from 0.4.
+
+Around the engine, beyond the interfaces shown in the diagram:
 
 - `ironflowx-proto`, with a wire feature on: the proto, its generated messages and their mapping, and the proto client. It links `connectrpc` and `buffa`, and at build time `connectrpc-build` and `protox`. With none on, it links only `ironflowx-core`.
 - `ironflowx-doors`: the HTTP door, on `ironflowx-proto` and `ironflowx-core`, and no engine crate (SRV-1). Published from 0.4 (D85).
 - `ironflowx-codegen`: the generator, which a CLI's `build.rs` calls; on no crate of ours. Published from 0.4 (D85).
-- `ironflowx-execution`: execution rules, pure, on `ironflowx-core` and `ironflowx-events`; the ledger and the engine depend on it. The diagram predates it. Published from 0.4.
 
 The `ironflowx` facade lets an embedder opt in to the proto client. The facade's `client` feature enables `ironflowx-proto/client`. Its `client-tls` feature enables `client` and `ironflowx-proto/client-tls`. Both are off by default, so a standalone in-process embedder builds no HTTP stack.
 
@@ -56,7 +57,7 @@ The rows behind it: [Open](#open); an engine's are in [Engine open](#engine-open
 
 ## Modules
 
-![Foundation's layers: a host calls the engine with a key; the engine checks the key against the control plane, then runs event calls on the ledger, which commits events durably and reads them back; an embedder without keys calls the ledger directly; beneath them are the pure credentials, event rules and core types](img/layers.svg)
+![Foundation's layers: the engine admits calls using credentials and the control plane, or the app's own embedder grant. The ledger durably commits events and executions. The engine and ledger use the pure execution rules, which depend on event rules and shared core types. An embedder can also call the ledger directly.](img/layers.svg)
 
 | Module | Does | Interface | Crate |
 |---|---|---|---|
@@ -453,6 +454,8 @@ A function is a definition in the ledger; a run is one durable invocation of it;
 An omitted executor code is absent in recorded and returned `RunError` values. A failed run's event has an error object with `message` and, when present, `code`. Its top-level `code` is the function's code label. The read store uses the message to identify a recorded error. A code without a message is a store failure.
 
 **Creating runs** (RUN-6, D100, D101, D104). An emit, or a batch, creates its runs in its own decision: after event rules decide it, the writer runs `trigger` over the events it stores, and the runs go in the same record as the events. Each new event, in input order, creates one run of each function its name triggers at that moment, in function-name order: `queued`, due at once, with the function's code label then, the next run sequence, the event's ID (D101) and no input, created at the record's time and by its attribution, an emit's key or embedder (TEN-6). A function put after the event gets none of its runs. An idempotent repeat stores no event and creates no run; of a batch, a refused item or a duplicate creates none. `trigger` sees only an emit's new events: the engine's own (`ironflowx.run.completed`, and `ironflowx.run.failed`) are sequenced in an execution decision, which never runs it, so none creates a run even if a trigger on its name were stored, which no put allows (D104). The caps of [Functions](#functions) hold at every put, so, on a store within the caps, an emit meets at most 20 functions per name and is never refused for its triggers (RUN-12), unless run sequences are used up, which refuses it as it refuses a start: execution rules count them in a `u64`, but the read store holds one as SQLite's signed 64-bit integer, so the run after sequence 2^63 − 1 commits and its fold fails the ledger, out of reach in practice; a full batch of 100 events at 20 functions each is one record of 2,000 runs, under the append cap. An emit's answer is unchanged. A committed run wakes a waiting claim as any commit does. A claim of a run an event created carries the event whole, read from the read store: an event a run names that the store lacks is the store's failure, which fails the ledger.
+
+<a id="starting-a-run"></a>
 
 **Starting a run** (D102). A start checks every rule, then that the function exists, then the key. The rules: the input, absent `null`, is one JSON value of at most 524,288 bytes under event data's rules (`check_value`, `Invalid`, `run input exceeds 524288 bytes` or `run input is invalid: ...`); the key, when sent, is 1–256 bytes with no NUL, as an event's (`Invalid`, `a start's idempotency key must be 1 to 256 bytes with no NUL`, through event rules' `check_key`, which an event's key meets too). Then an unknown function, or a name that is no function's, is `NotFound`, `function not found`. Then the key: start keys are a space of their own, beside the events' keys, so an event's key never names a run, and they last as long as the run, which is for ever until runs can be deleted (0.15). A key that started a run of the same function answers that run, `duplicate: true`, whatever the input, and appends nothing; one that started a run of another function is `Conflict`, `the idempotency key started a run of another function`, hint `a start key names one function: start this one with another key`, and appends nothing. A new run stores its input, byte for byte, and writes no event; with a key, the record holds the run, then the key (`Entry::StartKey`, kind 19). A start with a key is safe to send again after a lost answer: the engine's hint says so (`reopen the engine, then start again with the same idempotency key: it answers the run that landed, if one did`), and the client's (`retry with the same idempotency key: it answers the run that landed, if one did`); without one, a retry starts a second run, and the hint says to check first. A key whose run the read store lacks is the store's failure, which fails the ledger, never a second run.
 

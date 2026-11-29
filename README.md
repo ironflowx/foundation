@@ -14,15 +14,15 @@ Foundation crates are 0.x with no semver-stability promise.
 
 Every part of the engine writes through one commit path. Foundation is that path, proven on its own: the crates any Ironflow X product links to commit one environment's events durably, in order, and read them back.
 
-![Foundation's layers: a host calls the engine with a key; the engine checks the key against the control plane, then runs event calls on the ledger, which commits events durably and reads them back; an embedder without keys calls the ledger directly; beneath them are the pure credentials, event rules and core types](https://raw.githubusercontent.com/ironflowx/foundation/main/docs/img/layers.svg)
+![Foundation's layers: the engine admits calls using credentials and the control plane, or the app's own embedder grant. The ledger durably commits events and executions. The engine and ledger use the pure execution rules, which depend on event rules and shared core types. An embedder can also call the ledger directly.](https://raw.githubusercontent.com/ironflowx/foundation/main/docs/img/layers.svg)
 
 ## What it is
 
-Library crates: an engine that opens on a data directory and admits every call with a key, the HTTP door that serves it, and the proto client that calls it. The `ironflowx` binary, which serves an engine over Connect, gRPC and gRPC-Web, and its CLI are built in [`ironflowx/ironflow`](https://github.com/ironflowx/ironflow) from these crates (D85).
+Library crates: an engine that opens on a data directory and admits calls with a key or the embedding app’s own grant, the HTTP door that serves it, and the proto client that calls it. The `ironflowx` binary, which serves an engine over Connect, gRPC and gRPC-Web, and its CLI are built in [`ironflowx/ironflow`](https://github.com/ironflowx/ironflow) from these crates (D85).
 
 - The first open bootstraps the engine: it mints the admin key, or takes the key you supply.
 - Create keys scoped `read`, `write`, `admin` or `execute`, read-only unless asked otherwise, with an optional expiry; list them, and revoke one.
-- Emit an event, or a batch of up to 100, with data, metadata, a version and an idempotency key; each records the key that emitted it.
+- Emit an event, or a batch of up to 100, with data, metadata, a version and an idempotency key; each records the key or embedder that emitted it.
 - Repeat an emit with its idempotency key and get the original event's ID back, with nothing new stored.
 - Read an event by ID, or list events newest first, as soon as any emit returns.
 - Define functions that start runs from events or direct requests. Executors claim leased runs,
@@ -73,7 +73,7 @@ tokio = { version = "1", default-features = false, features = ["rt"] }
 
 The 0.4 facade re-exports `core`, `proto`, `cell` and `operations`. The engine's own crates, `ironflowx-store`, `ironflowx-authz`, `ironflowx-events` and `ironflowx-execution`, are published to satisfy the engine's dependencies.
 
-[`examples/embed`](https://github.com/ironflowx/foundation/tree/main/examples/embed) bootstraps an engine with a seed it wrote to disk first, emits an event, reads it back with a read-only key and sees that key's emit refused, then restarts the engine and reads the event with the seed from disk ([Engine open](https://github.com/ironflowx/foundation/blob/main/docs/architecture.md#engine-open)). Use a fresh data directory with 0.4. Older ledger and control-plane formats are refused ([changelog](https://github.com/ironflowx/foundation/blob/main/CHANGELOG.md)).
+[`examples/embed`](https://github.com/ironflowx/foundation/tree/main/examples/embed) bootstraps an engine with a seed it wrote to disk first, emits an event, reads it back with a read-only key and sees that key's emit refused, then restarts the engine and reads the event with the seed from disk and emits as the app itself using `Engine::embedder_call` ([Engine open](https://github.com/ironflowx/foundation/blob/main/docs/architecture.md#engine-open)). Use a fresh data directory with 0.4. Older ledger and control-plane formats are refused ([changelog](https://github.com/ironflowx/foundation/blob/main/CHANGELOG.md)).
 
 ### Call a served engine
 

@@ -1,9 +1,9 @@
-<svg width="860" height="500" viewBox="0 0 860 500" role="img" aria-label="C2: crates inside the host's or embedder's process. The host calls Operations, the trait and messages in ironflowx-proto, on the engine in ironflowx-operations. The engine uses ironflowx-authz, the pure credentials, ironflowx-events, the pure event rules, ironflowx-store, the control plane, and ironflowx-cell, the ledger. An embedder that needs no keys calls the ledger directly. The control plane uses the credentials. The ledger uses ironflowx-events too. ironflowx-core is used by every ironflowx crate, and the ironflowx facade re-exports core, proto, cell and operations. The ledger writes through segment-log-core and rusqlite, and the control plane through rusqlite, to disk." xmlns="http://www.w3.org/2000/svg" font-family="sans-serif" fill="currentColor">
+<svg width="860" height="594" viewBox="0 0 860 594" role="img" aria-label="C2: crates inside the host's or embedder's process. The host calls Operations, the trait and messages in ironflowx-proto, on the engine in ironflowx-operations. The engine and ledger use ironflowx-execution, the pure execution rules, which depend on ironflowx-events and ironflowx-core. The engine uses ironflowx-authz, the pure credentials, ironflowx-events, the pure event rules, ironflowx-store, the control plane, and ironflowx-cell, the ledger. An embedder that needs no keys calls the ledger directly. The control plane uses the credentials. The ledger uses ironflowx-events too. ironflowx-core is shared types, and the ironflowx facade re-exports core, proto, cell and operations. The ledger writes through segment-log-core and rusqlite, and the control plane through rusqlite, to disk." xmlns="http://www.w3.org/2000/svg" font-family="sans-serif" fill="currentColor">
   <style>svg{color:#1b1b1b}.bg{fill:#ffffff}.band{fill:#f3f5f8}.pure{fill:#e8f1fb}.lib{fill:#f6efe6}.sub{opacity:.75}@media (prefers-color-scheme:dark){svg{color:#e6e6e6}.bg{fill:#16181d}.band{fill:#1f232b}.pure{fill:#18283a}.lib{fill:#2b241b}}</style>
-  <rect class="bg" width="860" height="500" rx="8"/>
+  <rect class="bg" width="860" height="594" rx="8"/>
   <defs><marker id="a-c2-crates" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="currentColor"/></marker></defs>
   <text x="20" y="28" font-size="14" font-weight="600" text-anchor="start">C2 · Crates in the host's or embedder's process</text>
-  <rect class="band" x="20" y="44" width="820" height="414" rx="8"/>
+  <rect class="band" x="20" y="44" width="820" height="508" rx="8"/>
   <text x="34" y="64" font-size="11" font-weight="600" text-anchor="start">one process</text>
   <rect x="60" y="76" width="200" height="48" rx="5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-dasharray="4 3"/>
   <text x="160.0" y="96.0" text-anchor="middle" font-size="13" font-weight="600">Host / embedder</text>
@@ -35,18 +35,22 @@
   <rect x="600" y="272" width="210" height="54" rx="5" fill="none" stroke="currentColor" stroke-width="1.5"/>
   <text x="705.0" y="287.0" text-anchor="middle" font-size="13" font-weight="600">ironflowx-core</text>
   <text x="705.0" y="302.0" text-anchor="middle" font-size="11">IDs, EnvRef, times, Clock, errors</text>
-  <text x="705.0" y="317.0" text-anchor="middle" font-size="11">used by every ironflowx crate</text>
-  <rect class="lib" x="60" y="384" width="200" height="50" rx="5"/>
-  <rect x="60" y="384" width="200" height="50" rx="5" fill="none" stroke="currentColor" stroke-width="1.5"/>
-  <text x="160.0" y="405.0" text-anchor="middle" font-size="13" font-weight="600">segment-log-core</text>
-  <text x="160.0" y="420.0" text-anchor="middle" font-size="11">commit log (library)</text>
-  <rect class="lib" x="320" y="384" width="220" height="50" rx="5"/>
-  <rect x="320" y="384" width="220" height="50" rx="5" fill="none" stroke="currentColor" stroke-width="1.5"/>
-  <text x="430.0" y="405.0" text-anchor="middle" font-size="13" font-weight="600">rusqlite</text>
-  <text x="430.0" y="420.0" text-anchor="middle" font-size="11">SQLite, bundled (library)</text>
-  <rect x="600" y="384" width="210" height="50" rx="5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-dasharray="4 3"/>
-  <text x="705.0" y="405.0" text-anchor="middle" font-size="13" font-weight="600">disk</text>
-  <text x="705.0" y="420.0" text-anchor="middle" font-size="11">log, read.db, control.db</text>
+  <text x="705.0" y="317.0" text-anchor="middle" font-size="11">shared types</text>
+  <rect class="pure" x="320" y="372" width="220" height="54" rx="5"/>
+  <rect x="320" y="372" width="220" height="54" rx="5" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <text x="430" y="395" text-anchor="middle" font-size="13" font-weight="600">ironflowx-execution</text>
+  <text x="430" y="410" text-anchor="middle" font-size="11">execution rules: functions, runs, steps</text>
+  <rect class="lib" x="60" y="478" width="200" height="50" rx="5"/>
+  <rect x="60" y="478" width="200" height="50" rx="5" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <text x="160.0" y="499.0" text-anchor="middle" font-size="13" font-weight="600">segment-log-core</text>
+  <text x="160.0" y="514.0" text-anchor="middle" font-size="11">commit log (library)</text>
+  <rect class="lib" x="320" y="478" width="220" height="50" rx="5"/>
+  <rect x="320" y="478" width="220" height="50" rx="5" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <text x="430.0" y="499.0" text-anchor="middle" font-size="13" font-weight="600">rusqlite</text>
+  <text x="430.0" y="514.0" text-anchor="middle" font-size="11">SQLite, bundled (library)</text>
+  <rect x="600" y="478" width="210" height="50" rx="5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-dasharray="4 3"/>
+  <text x="705.0" y="499.0" text-anchor="middle" font-size="13" font-weight="600">disk</text>
+  <text x="705.0" y="514.0" text-anchor="middle" font-size="11">log, read.db, control.db</text>
   <path d="M260 100 H318" stroke="currentColor" stroke-width="1.3" fill="none" marker-end="url(#a-c2-crates)"/>
   <path d="M160 124 V168" stroke="currentColor" stroke-width="1.3" fill="none" marker-end="url(#a-c2-crates)"/>
   <text x="166" y="150" font-size="11" text-anchor="start">opens, calls</text>
@@ -60,10 +64,14 @@
   <text x="50" y="262" font-size="11" text-anchor="start">without keys</text>
   <path d="M260 299 H318" stroke="currentColor" stroke-width="1.3" fill="none" marker-end="url(#a-c2-crates)"/>
   <path d="M540 299 H598" stroke="currentColor" stroke-width="1.3" fill="none" marker-end="url(#a-c2-crates)"/>
-  <path d="M160 326 V382" stroke="currentColor" stroke-width="1.3" fill="none" marker-end="url(#a-c2-crates)"/>
-  <path d="M240 326 L370 382" stroke="currentColor" stroke-width="1.3" fill="none" marker-end="url(#a-c2-crates)"/>
-  <path d="M810 197 H826 V358 H470 V382" stroke="currentColor" stroke-width="1.3" fill="none" marker-end="url(#a-c2-crates)"/>
-  <path d="M540 409 H598" stroke="currentColor" stroke-width="1.3" fill="none" marker-end="url(#a-c2-crates)"/>
-  <path d="M160 434 V448 H705 V436" stroke="currentColor" stroke-width="1.3" fill="none" marker-end="url(#a-c2-crates)"/>
-  <text x="20" y="482" font-size="11" text-anchor="start">Arrows point to what a crate depends on. Blue: the Operations seam. Shaded blue: pure crates, no I/O and no clock (layering check). Beige: libraries.</text>
+  <path d="M160 326 V476" stroke="currentColor" stroke-width="1.3" fill="none" marker-end="url(#a-c2-crates)"/>
+  <path d="M230 326 V444 H370 V476" stroke="currentColor" stroke-width="1.3" fill="none" marker-end="url(#a-c2-crates)"/>
+  <path d="M810 197 H826 V452 H470 V476" stroke="currentColor" stroke-width="1.3" fill="none" marker-end="url(#a-c2-crates)"/>
+  <path d="M540 503 H598" stroke="currentColor" stroke-width="1.3" fill="none" marker-end="url(#a-c2-crates)"/>
+  <path d="M160 528 V542 H705 V530" stroke="currentColor" stroke-width="1.3" fill="none" marker-end="url(#a-c2-crates)"/>
+  <path d="M202 224 V253 H285 V294 M285 304 V382 H318" stroke="currentColor" stroke-width="1.3" fill="none" marker-end="url(#a-c2-crates)"/>
+  <path d="M260 314 H273 V411 H318" stroke="currentColor" stroke-width="1.3" fill="none" marker-end="url(#a-c2-crates)"/>
+  <path d="M430 372 V328" stroke="currentColor" stroke-width="1.3" fill="none" marker-end="url(#a-c2-crates)"/>
+  <path d="M540 399 H680 V328" stroke="currentColor" stroke-width="1.3" fill="none" marker-end="url(#a-c2-crates)"/>
+  <text x="20" y="576" font-size="11" text-anchor="start">Arrows point to what a crate depends on. Blue: the Operations seam. Shaded blue: pure crates, no I/O and no clock (layering check). Beige: libraries.</text>
 </svg>
