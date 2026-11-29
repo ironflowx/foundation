@@ -25,13 +25,15 @@ Library crates: an engine that opens on a data directory and admits every call w
 - Emit an event, or a batch of up to 100, with data, metadata, a version and an idempotency key; each records the key that emitted it.
 - Repeat an emit with its idempotency key and get the original event's ID back, with nothing new stored.
 - Read an event by ID, or list events newest first, as soon as any emit returns.
+- Define functions that start runs from events or direct requests. Executors claim leased runs,
+  record step outcomes and replay them after a crash.
 - Reopen after a crash with nothing acknowledged lost, and recover an admin key from the data directory when the last one is lost.
 
 An app that needs no keys opens a ledger directly.
 
 ## Architecture
 
-The engine is a library: a host opens it on a data directory, and every call to it carries a key, but the embedding process's own call (`Engine::embedder_call`), which no door carries. An embedder that needs no engine opens a ledger in a directory instead. The `ironflowx` binary in [`ironflowx/ironflow`](https://github.com/ironflowx/ironflow) is the first host. Event rules, credentials and core are pure; only the ledger, the control plane, the engine and a host touch disk, the clock and randomness.
+The engine is a library: a host opens it on a data directory, and every call to it carries a key, but the embedding process's own call (`Engine::embedder_call`), which no door carries. An embedder that needs no engine opens a ledger in a directory instead. The `ironflowx` binary in [`ironflowx/ironflow`](https://github.com/ironflowx/ironflow) is the first host. Event rules, execution rules, credentials and core are pure; only the ledger, the control plane, the engine and a host touch disk, the clock and randomness.
 
 A write is acknowledged once its record is fsynced, and a read sees every write acknowledged before it arrived, whoever made it:
 
@@ -65,13 +67,13 @@ Depend on the facade, with `tokio` for the runtime the engine and the ledger run
 
 ```toml
 [dependencies]
-ironflowx = "0.3"
+ironflowx = "0.4"
 tokio = { version = "1", default-features = false, features = ["rt"] }
 ```
 
-From 0.4 (unreleased; 0.3 re-exports every crate), the facade re-exports `core`, `proto`, `cell` and `operations`. The engine's own crates, `ironflowx-store`, `ironflowx-authz`, `ironflowx-events` and `ironflowx-execution`, are published for it, not for apps.
+The 0.4 facade re-exports `core`, `proto`, `cell` and `operations`. The engine's own crates, `ironflowx-store`, `ironflowx-authz`, `ironflowx-events` and `ironflowx-execution`, are published to satisfy the engine's dependencies.
 
-[`examples/embed`](https://github.com/ironflowx/foundation/tree/main/examples/embed) bootstraps an engine with a seed it wrote to disk first, emits an event, reads it back with a read-only key and sees that key's emit refused, then restarts the engine and reads the event with the seed from disk ([Engine open](https://github.com/ironflowx/foundation/blob/main/docs/architecture.md#engine-open)). The engine refuses 0.1 ledger directories (D39, [changelog](https://github.com/ironflowx/foundation/blob/main/CHANGELOG.md)).
+[`examples/embed`](https://github.com/ironflowx/foundation/tree/main/examples/embed) bootstraps an engine with a seed it wrote to disk first, emits an event, reads it back with a read-only key and sees that key's emit refused, then restarts the engine and reads the event with the seed from disk ([Engine open](https://github.com/ironflowx/foundation/blob/main/docs/architecture.md#engine-open)). Use a fresh data directory with 0.4. Older ledger and control-plane formats are refused ([changelog](https://github.com/ironflowx/foundation/blob/main/CHANGELOG.md)).
 
 ### Call a served engine
 

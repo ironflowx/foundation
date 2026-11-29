@@ -34,6 +34,9 @@ The [execution model](../invariants.md#execution-model) complements the scenario
 histories at the ledger. It varies executors, repeated requests, lease takeovers and clock changes,
 and checks the same run reads after a rebuild.
 
+Run these scenarios from the repository before rehearsing a release (D125).
+The behavior runner and its feature files are workspace test inputs.
+
 ## Conventions
 
 - Tags: a stable `@EVT-nnn` or `@ACC-nnn` ID and the release that added it, as `@release-0.1`. IDs are never reused.

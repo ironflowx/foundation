@@ -231,7 +231,8 @@ Running a function's code again from the top, where each step with a recorded ou
 ### Packaging
 
 **Foundation**:
-The crates any Ironflow X product links.
+The reusable library crates any Ironflow X product links. The crates and facade share a release
+version (D125).
 
 **Facade**:
 The `ironflowx` crate: an app's one dependency on foundation, holding what an app uses and none of the engine's own parts.

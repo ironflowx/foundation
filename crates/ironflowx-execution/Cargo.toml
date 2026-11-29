@@ -2,7 +2,7 @@
 name = "ironflowx-execution"
 description = "Ironflow X execution rules: functions, runs, claims and steps."
 keywords = ["ironflowx", "workflow", "event-driven"]
-readme = "../../README.md"
+readme = "README.md"
 documentation = "https://docs.rs/ironflowx-execution"
 version.workspace = true
 edition.workspace = true
