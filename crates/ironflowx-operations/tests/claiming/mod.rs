@@ -3,11 +3,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use ironflowx_cell::ManualClock;
 use ironflowx_core::{Clock, ErrorKind, Scope, Secret, Timestamp};
 use ironflowx_operations::Engine;
 use ironflowx_proto::{
@@ -35,12 +36,11 @@ impl Stop {
 }
 
 /// A clock a test sets, which counts the writer's readings and stops one reading when armed.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Probe(Arc<Probed>);
 
-#[derive(Default)]
-pub struct Probed {
-    ms: AtomicI64,
+struct Probed {
+    clock: ManualClock,
     writer_readings: AtomicUsize,
     /// The writer's readings: how many more pass before one stops, and the stop.
     writer_stop: Mutex<Option<(usize, Stop)>>,
@@ -53,13 +53,18 @@ pub struct Probed {
 
 impl Probe {
     pub fn at(ms: i64) -> Self {
-        let probe = Self::default();
-        probe.set(ms);
-        probe
+        Self(Arc::new(Probed {
+            clock: ManualClock::new(Timestamp::from_millis(ms)),
+            writer_readings: AtomicUsize::default(),
+            writer_stop: Mutex::default(),
+            other_stop: Mutex::default(),
+            others: Mutex::default(),
+            panics: AtomicBool::default(),
+        }))
     }
 
     pub fn set(&self, ms: i64) {
-        self.0.ms.store(ms, Ordering::SeqCst);
+        self.0.clock.set(Timestamp::from_millis(ms));
     }
 
     pub fn writer_readings(&self) -> usize {
@@ -90,7 +95,7 @@ impl Probe {
 
 impl Clock for Probe {
     fn now(&self) -> Timestamp {
-        let at = Timestamp::from_millis(self.0.ms.load(Ordering::SeqCst));
+        let at = self.0.clock.now();
         if std::thread::current().name() == Some(WRITER) {
             self.0.writer_readings.fetch_add(1, Ordering::SeqCst);
             assert!(

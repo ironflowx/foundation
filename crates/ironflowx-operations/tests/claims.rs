@@ -8,16 +8,18 @@
 //! own thread; off it, admission reads it once (`lookup_key`), and so does a claim's read, after
 //! its snapshot. A test arms the clock after its setup, so it counts only the readings it means.
 
+#[path = "support/claim.rs"]
+mod claim_support;
 mod claiming;
 
 use std::time::{Duration, Instant};
 
 use claiming::{Claimed, Fixture, Probe, T, claim, fixture, log, receive, unavailable};
 use ironflowx_cell::HostClock;
-use ironflowx_core::{Clock, ErrorKind};
+use ironflowx_core::{Clock, ErrorKind, Timestamp};
 use ironflowx_proto::{
-    EmitRequest, GetFunctionRequest, Operations, PutFunctionRequest, RevokeKeyRequest, RunStatus,
-    StartRunRequest,
+    EmitRequest, FailRunRequest, FailRunResponse, GetFunctionRequest, GetRunRequest, Operations,
+    PutFunctionRequest, RevokeKeyRequest, RunStatus, StartRunRequest,
 };
 
 /// RUN-15: 50 claims wait their whole 20 s for a run of a function nobody started. The log is
@@ -215,6 +217,104 @@ async fn a_waiting_claim_takes_a_run_when_it_comes_due() {
     );
     assert!(taken_at >= due, "{} ms early", due - taken_at);
     assert!(taken_at - due < 1_000, "{} ms late", taken_at - due);
+    f.close().await;
+}
+
+/// Reports a retriable body failure and waits for the queued retry to be folded.
+async fn schedule_retry(f: &Fixture) -> (String, Timestamp) {
+    let put = PutFunctionRequest {
+        name: "charge".into(),
+        code: "v1".into(),
+        max_attempts: Some(2),
+        ..PutFunctionRequest::default()
+    };
+    f.engine.put_function(&f.admin, put).await.unwrap();
+    let run = f.start().await;
+    let executor = f.executor();
+    let first = claim_support::claim_after_fold(
+        &*f.engine,
+        &f.admin,
+        Some(&run),
+        &executor,
+        claim(Some(0)),
+    )
+    .await
+    .unwrap()
+    .expect("the first execution");
+    let request = FailRunRequest {
+        lease: first.lease.to_string(),
+        message: Some("temporary failure".into()),
+        retry_after_seconds: Some(2),
+        ..FailRunRequest::default()
+    };
+    let FailRunResponse::Retry { due_at } = f.engine.fail_run(&executor, request).await.unwrap()
+    else {
+        panic!("the failure should schedule a retry");
+    };
+    let get = GetRunRequest {
+        run_id: run.clone(),
+    };
+    let queued = f.engine.get_run(&f.admin, get).await.unwrap();
+    assert_eq!(
+        (queued.status, queued.due_at),
+        (RunStatus::Queued, Some(due_at))
+    );
+    (run, due_at)
+}
+
+/// The retry wakes a claim on its due time without a further commit (RUN-16).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_waiting_claim_takes_a_retry_when_it_comes_due() {
+    let f = fixture(HostClock).await;
+    let (run, due_at) = schedule_retry(&f).await;
+    let (claimed, _) = f.spawn_claim(None).await.unwrap();
+    let claimed = claimed.unwrap().expect("the retry");
+    let due = due_at.as_millis();
+    let taken = claimed.lease_until.as_millis() - 60_000;
+    assert_eq!(
+        (claimed.lease.run.to_string(), claimed.lease.execution),
+        (run, 2)
+    );
+    assert!(taken >= due, "retry claimed {} ms early", due - taken);
+    assert!(taken - due < 1_000, "retry claimed {} ms late", taken - due);
+    f.close().await;
+}
+
+/// A retry's timer uses clock distance behind the last record, and a clock step alone makes it
+/// claimable while a claim is waiting (RUN-16).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_clock_set_past_a_retry_due_time_wakes_the_waiting_claim() {
+    let clock = Probe::at(T);
+    let f = fixture(clock.clone()).await;
+    let (run, due) = schedule_retry(&f).await;
+    assert_eq!(due, Timestamp::from_millis(T + 2_000));
+
+    clock.set(T - 60_000);
+    let readings = clock.tell_others();
+    let (claimed, _) = f.spawn_claim(Some(3)).await.unwrap();
+    assert_eq!(claimed, Ok(None));
+    // The wait is shorter than the distance to the retry or the recheck. A timer based on the
+    // last record instead of the clock would read again after two seconds.
+    assert_eq!(
+        readings.try_iter().count(),
+        3,
+        "retry read before the wait ended"
+    );
+
+    clock.set(T);
+    let readings = clock.tell_others();
+    let claim = f.spawn_claim(None);
+    // The claim has read the snapshot and sampled the clock, still before the retry is due.
+    receive(&readings, 2);
+    let stepped = Instant::now();
+    clock.set(due.as_millis() + 1);
+    let (claimed, at) = claim.await.unwrap();
+    let claimed = claimed.unwrap().expect("the retry");
+    assert_eq!(
+        (claimed.lease.run.to_string(), claimed.lease.execution),
+        (run, 2)
+    );
+    assert!(at - stepped < Duration::from_secs(5), "{:?}", at - stepped);
     f.close().await;
 }
 

@@ -170,7 +170,7 @@ pub fn function() -> Function {
         code: "v1.2_b-3".into(),
         triggers: vec!["commande.passée".into(), "order.paid".into()],
         max_attempts: Some(u32::MAX),
-        first_delay_seconds: None,
+        first_delay_seconds: Some(3),
         max_delay_seconds: Some(0),
         put_at: Timestamp::from_millis(1_700_000_000_002),
         put_by: "embedder:a b".parse().unwrap(),
@@ -183,6 +183,7 @@ pub fn function_page() -> FunctionPage {
         name: "refund".into(),
         triggers: Vec::new(),
         max_attempts: None,
+        first_delay_seconds: None,
         max_delay_seconds: None,
         ..function()
     };
@@ -202,7 +203,7 @@ pub fn put() -> PutFunctionResponse {
 pub fn started() -> StartRunResponse {
     StartRunResponse {
         run_id: run_id(),
-        duplicate: false,
+        duplicate: true,
     }
 }
 
@@ -326,6 +327,10 @@ pub fn triggered_run() -> Run {
     Run {
         input: None,
         event_id: Some(EVENT_ID.parse().unwrap()),
+        error: Some(RunError {
+            code: None,
+            ..error()
+        }),
         ..run()
     }
 }

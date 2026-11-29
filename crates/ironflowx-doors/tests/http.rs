@@ -20,8 +20,9 @@ use connectrpc::{ErrorCode, Protocol};
 use ironflowx_core::{ErrorKind, Scope, Timestamp};
 use ironflowx_doors::{Slot, WaitingOn};
 use ironflowx_proto::wire::{
-    self, EnvironmentServiceClient, EventServiceClient, FunctionServiceClient,
-    IdentityServiceClient, KeyServiceClient, RunServiceClient, WhoamiRequest, WhoamiResponse,
+    self, EnvironmentServiceClient, EventServiceClient, ExecutionServiceClient,
+    FunctionServiceClient, IdentityServiceClient, KeyServiceClient, RunServiceClient,
+    WhoamiRequest, WhoamiResponse,
 };
 use ironflowx_proto::{
     CreatedKey, EmitBatchResponse, EmitRequest, EmitResponse, Environment, Event, EventPage,
@@ -152,188 +153,448 @@ async fn an_operation_is_served_at_its_rpc() {
     assert_eq!(operations.take_requests(), [""; 0]);
 }
 
-/// SRV-1: one call in, unchanged, and its answer out, on every protocol.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_call_and_its_answer_cross_every_protocol() {
+const ORIGINAL_OPERATIONS: [Operation; 9] = [
+    Operation::Whoami,
+    Operation::ListEnvironments,
+    Operation::CreateKey,
+    Operation::ListKeys,
+    Operation::RevokeKey,
+    Operation::Emit,
+    Operation::EmitBatch,
+    Operation::GetEvent,
+    Operation::ListEvents,
+];
+
+/// SRV-1: one call in, unchanged, and its answer out, for each operation.
+async fn call_and_answer(protocol: &str) {
     let (addr, operations) = serving(Ok(whoami())).await;
-    for protocol in PROTOCOLS {
-        let client = client_of(protocol, addr);
-        let answer = client
-            .whoami_with_options(WhoamiRequest::default(), bearer())
-            .await
-            .unwrap();
-        let answer = Whoami::try_from(answer.into_owned()).unwrap();
-        assert_eq!(answer, whoami(), "{protocol}");
+    let client = client_of(protocol, addr);
+    let answer = client
+        .whoami_with_options(WhoamiRequest::default(), bearer())
+        .await
+        .unwrap();
+    let answer = Whoami::try_from(answer.into_owned()).unwrap();
+    assert_eq!(answer, whoami(), "{protocol}");
 
-        let (http, config) = transport(protocol, addr);
-        let client = EnvironmentServiceClient::new(http, config);
-        let answer = client
-            .list_environments_with_options(wire::ListEnvironmentsRequest::default(), bearer())
-            .await
-            .unwrap();
-        let answer = Vec::<Environment>::try_from(answer.into_owned()).unwrap();
-        assert_eq!(answer, environments(), "{protocol}");
+    let (http, config) = transport(protocol, addr);
+    let client = EnvironmentServiceClient::new(http, config);
+    let answer = client
+        .list_environments_with_options(wire::ListEnvironmentsRequest::default(), bearer())
+        .await
+        .unwrap();
+    let answer = Vec::<Environment>::try_from(answer.into_owned()).unwrap();
+    assert_eq!(answer, environments(), "{protocol}");
 
-        let keys = keys_of(protocol, addr);
-        let mut request = wire::CreateKeyRequest {
-            scopes: vec!["admin".into(), "read".into(), "read".into()],
-            label: Some("clé".into()),
-            ..Default::default()
-        };
-        let time = request.expires_at.get_or_insert_default();
-        (time.seconds, time.nanos) = (1_800_000_000, 1_000_000);
-        let answer = keys
-            .create_key_with_options(request, bearer())
-            .await
-            .unwrap();
-        let answer = CreatedKey::try_from(answer.into_owned()).unwrap();
-        assert_eq!(answer.key.expose(), CREATED, "{protocol}");
-        assert_eq!(answer.info, created().info, "{protocol}");
+    let keys = keys_of(protocol, addr);
+    let mut request = wire::CreateKeyRequest {
+        scopes: vec!["admin".into(), "read".into(), "read".into()],
+        label: Some("clé".into()),
+        ..Default::default()
+    };
+    let time = request.expires_at.get_or_insert_default();
+    (time.seconds, time.nanos) = (1_800_000_000, 1_000_000);
+    let answer = keys
+        .create_key_with_options(request, bearer())
+        .await
+        .unwrap();
+    let answer = CreatedKey::try_from(answer.into_owned()).unwrap();
+    assert_eq!(answer.key.expose(), CREATED, "{protocol}");
+    assert_eq!(answer.info, created().info, "{protocol}");
 
-        let request = wire::ListKeysRequest {
-            limit: Some(u32::MAX),
-            cursor: Some(String::new()),
-            ..Default::default()
-        };
-        let answer = keys
-            .list_keys_with_options(request, bearer())
-            .await
-            .unwrap();
-        let answer = KeyPage::try_from(answer.into_owned()).unwrap();
-        assert_eq!(answer, key_page(), "{protocol}");
+    let request = wire::ListKeysRequest {
+        limit: Some(u32::MAX),
+        cursor: Some(String::new()),
+        ..Default::default()
+    };
+    let answer = keys
+        .list_keys_with_options(request, bearer())
+        .await
+        .unwrap();
+    let answer = KeyPage::try_from(answer.into_owned()).unwrap();
+    assert_eq!(answer, key_page(), "{protocol}");
 
-        let request = wire::RevokeKeyRequest {
-            key_id: "no ID".into(),
-            ..Default::default()
-        };
-        keys.revoke_key_with_options(request, bearer())
-            .await
-            .unwrap();
+    let request = wire::RevokeKeyRequest {
+        key_id: "no ID".into(),
+        ..Default::default()
+    };
+    keys.revoke_key_with_options(request, bearer())
+        .await
+        .unwrap();
 
-        let events = events_of(protocol, addr);
-        let item = wire::EmitRequest {
-            name: "commande.passée".into(),
-            data: Some(DATA.into()),
-            metadata: Some(METADATA.into()),
-            version: Some(i64::MIN),
-            idempotency_key: Some("clé\0".into()),
-            ..Default::default()
-        };
-        // Present and empty, which is not absent.
-        let empty = wire::EmitRequest {
-            data: Some(String::new()),
-            metadata: Some(String::new()),
-            version: Some(0),
-            idempotency_key: Some(String::new()),
-            ..Default::default()
-        };
-        let answer = events
-            .emit_with_options(item.clone(), bearer())
-            .await
-            .unwrap();
-        let answer = EmitResponse::try_from(answer.into_owned()).unwrap();
-        assert_eq!(answer, emitted(), "{protocol}");
+    let events = events_of(protocol, addr);
+    let item = wire::EmitRequest {
+        name: "commande.passée".into(),
+        data: Some(DATA.into()),
+        metadata: Some(METADATA.into()),
+        version: Some(i64::MIN),
+        idempotency_key: Some("clé\0".into()),
+        ..Default::default()
+    };
+    // Present and empty, which is not absent.
+    let empty = wire::EmitRequest {
+        data: Some(String::new()),
+        metadata: Some(String::new()),
+        version: Some(0),
+        idempotency_key: Some(String::new()),
+        ..Default::default()
+    };
+    let answer = events
+        .emit_with_options(item.clone(), bearer())
+        .await
+        .unwrap();
+    let answer = EmitResponse::try_from(answer.into_owned()).unwrap();
+    assert_eq!(answer, emitted(), "{protocol}");
 
-        let request = wire::EmitBatchRequest {
-            items: vec![item, empty, wire::EmitRequest::default()],
-            ..Default::default()
-        };
-        let answer = events
-            .emit_batch_with_options(request, bearer())
-            .await
-            .unwrap();
-        // SRV-3: each kind of error, as an item.
-        let answer = EmitBatchResponse::try_from(answer.into_owned()).unwrap();
-        assert_eq!(answer, batch(), "{protocol}");
+    let request = wire::EmitBatchRequest {
+        items: vec![item, empty, wire::EmitRequest::default()],
+        ..Default::default()
+    };
+    let answer = events
+        .emit_batch_with_options(request, bearer())
+        .await
+        .unwrap();
+    // SRV-3: each kind of error, as an item.
+    let answer = EmitBatchResponse::try_from(answer.into_owned()).unwrap();
+    assert_eq!(answer, batch(), "{protocol}");
 
-        let request = wire::GetEventRequest {
-            event_id: "no ID".into(),
-            ..Default::default()
-        };
-        let answer = events
-            .get_event_with_options(request, bearer())
-            .await
-            .unwrap();
-        let answer = Event::try_from(answer.into_owned()).unwrap();
-        assert_eq!(answer, event(), "{protocol}");
+    let request = wire::GetEventRequest {
+        event_id: "no ID".into(),
+        ..Default::default()
+    };
+    let answer = events
+        .get_event_with_options(request, bearer())
+        .await
+        .unwrap();
+    let answer = Event::try_from(answer.into_owned()).unwrap();
+    assert_eq!(answer, event(), "{protocol}");
 
-        let request = wire::ListEventsRequest {
-            limit: Some(u32::MAX),
-            cursor: Some(String::new()),
-            ..Default::default()
-        };
-        let answer = events
-            .list_events_with_options(request, bearer())
-            .await
-            .unwrap();
-        let answer = EventPage::try_from(answer.into_owned()).unwrap();
-        assert_eq!(answer, event_page(), "{protocol}");
+    let request = wire::ListEventsRequest {
+        limit: Some(u32::MAX),
+        cursor: Some(String::new()),
+        ..Default::default()
+    };
+    let answer = events
+        .list_events_with_options(request, bearer())
+        .await
+        .unwrap();
+    let answer = EventPage::try_from(answer.into_owned()).unwrap();
+    assert_eq!(answer, event_page(), "{protocol}");
 
-        assert_eq!(
-            operations.take(),
-            vec![Some(KEY.to_owned()); 9],
-            "{protocol}"
-        );
-        let item = EmitRequest {
-            name: "commande.passée".into(),
-            data: Some(DATA.into()),
-            metadata: Some(METADATA.into()),
-            version: Some(i64::MIN),
-            idempotency_key: Some("clé\0".into()),
-        };
-        let empty = EmitRequest {
-            name: String::new(),
-            data: Some(vec![]),
-            metadata: Some(vec![]),
-            version: Some(0),
-            idempotency_key: Some(String::new()),
-        };
-        let asked = [
-            "WhoamiRequest".to_owned(),
-            "ListEnvironmentsRequest".to_owned(),
-            format!(
-                "{:?}",
-                ironflowx_proto::CreateKeyRequest {
-                    scopes: [Scope::Read, Scope::Admin].into(),
-                    expires_at: Some(Timestamp::from_millis(1_800_000_000_001)),
-                    label: Some("clé".into()),
+    assert_eq!(
+        operations.take(),
+        vec![Some(KEY.to_owned()); ORIGINAL_OPERATIONS.len()],
+        "{protocol}"
+    );
+    let item = EmitRequest {
+        name: "commande.passée".into(),
+        data: Some(DATA.into()),
+        metadata: Some(METADATA.into()),
+        version: Some(i64::MIN),
+        idempotency_key: Some("clé\0".into()),
+    };
+    let empty = EmitRequest {
+        name: String::new(),
+        data: Some(vec![]),
+        metadata: Some(vec![]),
+        version: Some(0),
+        idempotency_key: Some(String::new()),
+    };
+    let asked = [
+        "WhoamiRequest".to_owned(),
+        "ListEnvironmentsRequest".to_owned(),
+        format!(
+            "{:?}",
+            ironflowx_proto::CreateKeyRequest {
+                scopes: [Scope::Read, Scope::Admin].into(),
+                expires_at: Some(Timestamp::from_millis(1_800_000_000_001)),
+                label: Some("clé".into()),
+            }
+        ),
+        format!(
+            "{:?}",
+            ironflowx_proto::ListKeysRequest {
+                limit: NonZeroU32::new(u32::MAX),
+                cursor: Some(String::new()),
+            }
+        ),
+        format!(
+            "{:?}",
+            ironflowx_proto::RevokeKeyRequest {
+                key_id: "no ID".into()
+            }
+        ),
+        format!("{item:?}"),
+        format!(
+            "{:?}",
+            ironflowx_proto::EmitBatchRequest {
+                items: vec![item, empty, NOTHING],
+            }
+        ),
+        format!(
+            "{:?}",
+            ironflowx_proto::GetEventRequest {
+                event_id: "no ID".into()
+            }
+        ),
+        format!(
+            "{:?}",
+            ironflowx_proto::ListEventsRequest {
+                limit: NonZeroU32::new(u32::MAX),
+                cursor: Some(String::new()),
+            }
+        ),
+    ];
+    assert_eq!(operations.take_requests(), asked, "{protocol}");
+    execution_operations(protocol, addr, &operations).await;
+}
+
+macro_rules! protocol_recording_test {
+    ($name:ident, $protocol:expr) => {
+        #[tokio::test(flavor = "multi_thread")]
+        async fn $name() {
+            call_and_answer($protocol).await;
+        }
+    };
+}
+
+protocol_recording_test!(a_call_and_its_answer_cross_connect_json, "Connect JSON");
+protocol_recording_test!(a_call_and_its_answer_cross_connect_binary, "Connect binary");
+protocol_recording_test!(a_call_and_its_answer_cross_grpc, "gRPC");
+protocol_recording_test!(a_call_and_its_answer_cross_grpc_web, "gRPC-Web");
+
+/// The 0.4 rows, driven by the operation list. Requests get checked against the domain values
+/// before their wire conversion, and replies against what the test adapter returned.
+async fn execution_operations(protocol: &str, addr: SocketAddr, recording: &Recording) {
+    use ironflowx_proto as api;
+
+    let functions = functions_of(protocol, addr);
+    let runs = runs_of(protocol, addr);
+    let (http, config) = transport(protocol, addr);
+    let execution = ExecutionServiceClient::new(http, config);
+
+    fn check_answer<W, A>(wire: W, expected: A, protocol: &str, method: &str)
+    where
+        A: TryFrom<W> + PartialEq + std::fmt::Debug,
+        A::Error: std::fmt::Debug,
+    {
+        let actual =
+            A::try_from(wire).unwrap_or_else(|error| panic!("{protocol} {method}: {error:?}"));
+        assert_eq!(actual, expected, "{protocol} {method} reply");
+    }
+
+    macro_rules! crossed {
+        ($service:ident, $method:ident, $request:expr, $answer:expr) => {{
+            let request = $request;
+            let sent = format!("{request:?}");
+            let wire = request.try_into().unwrap();
+            let answer = $service.$method(wire, bearer()).await.unwrap().into_owned();
+            check_answer(answer, $answer, protocol, stringify!($method));
+            assert_eq!(
+                recording.take(),
+                [Some(KEY.to_owned())],
+                "{protocol} {} key or call count",
+                stringify!($method)
+            );
+            assert_eq!(
+                recording.take_requests(),
+                [sent],
+                "{protocol} {} request",
+                stringify!($method)
+            );
+        }};
+    }
+
+    for op in Operation::ALL {
+        match op {
+            Operation::Whoami
+            | Operation::ListEnvironments
+            | Operation::CreateKey
+            | Operation::ListKeys
+            | Operation::RevokeKey
+            | Operation::Emit
+            | Operation::EmitBatch
+            | Operation::GetEvent
+            | Operation::ListEvents => assert!(ORIGINAL_OPERATIONS.contains(op)),
+            Operation::PutFunction => crossed!(
+                functions,
+                put_function_with_options,
+                api::PutFunctionRequest {
+                    name: "charge".into(),
+                    code: "v3".into(),
+                    triggers: vec!["order.placed".into()],
+                    max_attempts: Some(6),
+                    first_delay_seconds: Some(2),
+                    max_delay_seconds: Some(90),
+                },
+                common::put()
+            ),
+            Operation::GetFunction => crossed!(
+                functions,
+                get_function_with_options,
+                api::GetFunctionRequest {
+                    name: "charge".into()
+                },
+                common::function()
+            ),
+            Operation::ListFunctions => crossed!(
+                functions,
+                list_functions_with_options,
+                api::ListFunctionsRequest {
+                    limit: NonZeroU32::new(3),
+                    cursor: Some("f.next".into())
+                },
+                common::function_page()
+            ),
+            Operation::StartRun => crossed!(
+                runs,
+                start_run_with_options,
+                api::StartRunRequest {
+                    function: "charge".into(),
+                    input: Some(DATA.into()),
+                    idempotency_key: Some("start:clé".into()),
+                },
+                common::started()
+            ),
+            Operation::GetRun => {
+                crossed!(
+                    runs,
+                    get_run_with_options,
+                    api::GetRunRequest {
+                        run_id: common::run().run_id.to_string()
+                    },
+                    common::run()
+                );
+                crossed!(
+                    runs,
+                    get_run_with_options,
+                    api::GetRunRequest {
+                        run_id: common::TRIGGERED.into()
+                    },
+                    common::triggered_run()
+                );
+            }
+            Operation::ListRuns => crossed!(
+                runs,
+                list_runs_with_options,
+                api::ListRunsRequest {
+                    function: Some("charge".into()),
+                    status: Some(api::RunStatus::Failed),
+                    event_id: Some(common::event().event_id.to_string()),
+                    limit: NonZeroU32::new(7),
+                    cursor: Some("0123456789abcdef0123456789abcdef.12".into()),
+                },
+                common::run_page()
+            ),
+            Operation::ClaimRun => {
+                for (pair, answer) in [
+                    ("charge@v3", common::claim()),
+                    (common::TRIGGERED, common::triggered_claim()),
+                ] {
+                    crossed!(
+                        execution,
+                        claim_run_with_options,
+                        api::ClaimRunRequest {
+                            functions: vec![pair.into()],
+                            lease_seconds: Some(70),
+                            wait_seconds: Some(8),
+                        },
+                        answer
+                    );
+                }
+            }
+            Operation::BeginStep => crossed!(
+                execution,
+                begin_step_with_options,
+                api::BeginStepRequest {
+                    lease: "lease.7".into(),
+                    position: 2,
+                    name: "réserver".into(),
+                    once: true,
+                    input: Some(DATA.into()),
+                },
+                common::begun()
+            ),
+            Operation::CompleteStep => crossed!(
+                execution,
+                complete_step_with_options,
+                api::CompleteStepRequest {
+                    lease: "lease.7".into(),
+                    position: 3,
+                    output: Some(METADATA.into()),
+                },
+                common::step_output()
+            ),
+            Operation::FailStep => crossed!(
+                execution,
+                fail_step_with_options,
+                api::FailStepRequest {
+                    lease: "lease.7".into(),
+                    position: 2,
+                    code: Some("no.credit".into()),
+                    message: "payment refused".into(),
+                    final_failure: true,
+                    retry_after_seconds: Some(17),
+                },
+                api::FailStepResponse::Failed {
+                    error: common::error()
                 }
             ),
-            format!(
-                "{:?}",
-                ironflowx_proto::ListKeysRequest {
-                    limit: NonZeroU32::new(u32::MAX),
-                    cursor: Some(String::new()),
-                }
+            Operation::CompleteRun => crossed!(
+                execution,
+                complete_run_with_options,
+                api::CompleteRunRequest {
+                    lease: "lease.7".into(),
+                    steps: 3,
+                    output: Some(DATA.into()),
+                },
+                common::run_end()
             ),
-            format!(
-                "{:?}",
-                ironflowx_proto::RevokeKeyRequest {
-                    key_id: "no ID".into()
-                }
+            Operation::FailRun => {
+                crossed!(
+                    execution,
+                    fail_run_with_options,
+                    api::FailRunRequest {
+                        lease: "lease.7".into(),
+                        failed_step: None,
+                        code: Some("no.credit".into()),
+                        message: Some("payment refused".into()),
+                        final_failure: Some(true),
+                        retry_after_seconds: Some(17),
+                    },
+                    api::FailRunResponse::Retry {
+                        due_at: common::released()
+                    }
+                );
+                crossed!(
+                    execution,
+                    fail_run_with_options,
+                    api::FailRunRequest {
+                        lease: "lease.7".into(),
+                        failed_step: Some(2),
+                        ..Default::default()
+                    },
+                    api::FailRunResponse::Retry {
+                        due_at: common::released()
+                    }
+                );
+            }
+            Operation::Heartbeat => crossed!(
+                execution,
+                heartbeat_with_options,
+                api::HeartbeatRequest {
+                    leases: vec!["first.7".into(), "second.8".into()]
+                },
+                common::renewed()
             ),
-            format!("{item:?}"),
-            format!(
-                "{:?}",
-                ironflowx_proto::EmitBatchRequest {
-                    items: vec![item, empty, NOTHING],
-                }
+            Operation::ReleaseRun => crossed!(
+                execution,
+                release_run_with_options,
+                api::ReleaseRunRequest {
+                    lease: "lease.7".into()
+                },
+                common::released()
             ),
-            format!(
-                "{:?}",
-                ironflowx_proto::GetEventRequest {
-                    event_id: "no ID".into()
-                }
-            ),
-            format!(
-                "{:?}",
-                ironflowx_proto::ListEventsRequest {
-                    limit: NonZeroU32::new(u32::MAX),
-                    cursor: Some(String::new()),
-                }
-            ),
-        ];
-        assert_eq!(operations.take_requests(), asked, "{protocol}");
+        }
     }
 }
 

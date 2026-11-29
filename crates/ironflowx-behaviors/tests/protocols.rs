@@ -14,7 +14,7 @@ use ironflowx_doors::{Readiness, Slot, WaitingOn, router};
 use ironflowx_operations::Engine;
 use ironflowx_proto::wire::{self, ExecutionServiceClient};
 use ironflowx_proto::{
-    BeginStepResponse, Call, Claim, CompleteStepResponse, GetRunRequest, Operations,
+    BeginStepResponse, Call, Claim, CompleteStepResponse, GetRunRequest, Operation, Operations,
     PutFunctionRequest, StartRunRequest,
 };
 use tokio::net::TcpListener;
@@ -164,140 +164,244 @@ async fn a_recorded_output_is_answered_byte_for_byte_on_every_protocol() {
     engine.close().await;
 }
 
-#[tokio::test]
-async fn a_committed_failure_repeats_its_due_time_after_the_door_loses_the_reply() {
-    use std::sync::atomic::{AtomicBool, Ordering};
+/// The proxy loses the first successful reply to each lease call. The client can replay the
+/// same request, receiving the original answer from the recorded state (RUN-13). A heartbeat
+/// can write again and its second renewal uses the time of that second call.
+async fn repeat_lost_reply(operation: Operation) {
+    use std::path::Path;
+    use std::sync::Mutex;
 
+    use axum::body::{Body, to_bytes};
+    use axum::extract::Request;
     use axum::http::StatusCode;
     use axum::middleware::{Next, from_fn};
-    use axum::{extract::Request, response::IntoResponse};
-    use ironflowx_core::ErrorKind;
+    use axum::response::IntoResponse;
+    use ironflowx_core::{ErrorKind, limits::MAX_MESSAGE_BYTES};
     use ironflowx_proto::{
-        BeginStepRequest, ClaimRunRequest, Client, FailRunRequest, FailRunResponse,
-        FailStepRequest, FailStepResponse, RunStatus,
+        BeginStepRequest, ClaimRunRequest, Client, CompleteRunRequest, CompleteStepRequest,
+        FailRunRequest, FailRunResponse, FailStepRequest, FailStepResponse, HeartbeatRequest,
+        HeartbeatResponse, OpError, ReleaseRunRequest, RunEnd, RunStatus,
     };
 
+    fn log(root: &Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
+        let ledger = std::fs::read_dir(root.join("ledgers"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.join("log").is_dir())
+            .expect("the ledger");
+        let mut files: Vec<_> = std::fs::read_dir(ledger.join("log"))
+            .unwrap()
+            .map(Result::unwrap)
+            .filter(|entry| entry.file_type().unwrap().is_file())
+            .map(|entry| (entry.file_name(), std::fs::read(entry.path()).unwrap()))
+            .collect();
+        files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        assert!(!files.is_empty());
+        files
+    }
+
     const AT: i64 = 1_800_000_000_000;
-    for step in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let clock = ManualClock::new(Timestamp::from_millis(AT));
-        let opened = Engine::open(dir.path(), clock, None).await.unwrap();
-        let admin = Call::with_key(opened.minted.unwrap());
-        let engine = Arc::new(opened.engine);
-        let slot = Arc::new(Slot::starting());
-        slot.open(engine.clone(), Open);
-        let lose_reply = Arc::new(AtomicBool::new(true));
-        let armed = lose_reply.clone();
-        let app = router(slot.clone()).layer(from_fn(move |req: Request, next: Next| {
-            let armed = armed.clone();
-            async move {
-                let is_report = matches!(
-                    req.uri().path(),
-                    "/ironflowx.v1.ExecutionService/FailStep"
-                        | "/ironflowx.v1.ExecutionService/FailRun"
-                );
-                let response = next.run(req).await;
-                if is_report && armed.swap(false, Ordering::SeqCst) {
-                    assert_eq!(response.status(), StatusCode::OK);
-                    // A proxy loses the real reply after the door has received it from the engine.
-                    StatusCode::BAD_GATEWAY.into_response()
-                } else {
-                    response
-                }
+    let dir = tempfile::tempdir().unwrap();
+    let clock = ManualClock::new(Timestamp::from_millis(AT));
+    let opened = Engine::open(dir.path(), clock.clone(), None).await.unwrap();
+    let admin = Call::with_key(opened.minted.unwrap());
+    let engine = Arc::new(opened.engine);
+    let slot = Arc::new(Slot::starting());
+    slot.open(engine.clone(), Open);
+    let replies = Arc::new(Mutex::new(Vec::new()));
+    let captured = replies.clone();
+    let path = format!("/{}", operation.rpc());
+    let app = router(slot.clone()).layer(from_fn(move |req: Request, next: Next| {
+        let captured = captured.clone();
+        let tracked = req.uri().path() == path;
+        async move {
+            let response = next.run(req).await;
+            if !tracked || response.status() != StatusCode::OK {
+                return response;
             }
-        }));
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client = Client::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
-        let server = tokio::spawn(axum::serve(listener, app).into_future());
-        let put = PutFunctionRequest {
-            name: "charge".into(),
-            code: "v1".into(),
-            ..Default::default()
-        };
-        engine.put_function(&admin, put).await.unwrap();
-        let start = StartRunRequest {
-            function: "charge".into(),
-            ..StartRunRequest::default()
-        };
-        let run_id = engine.start_run(&admin, start).await.unwrap().run_id;
-        let get = GetRunRequest {
-            run_id: run_id.to_string(),
-        };
-        engine.get_run(&admin, get.clone()).await.unwrap();
-        let claim = ClaimRunRequest {
-            functions: vec!["charge@v1".into()],
-            wait_seconds: Some(0),
-            ..Default::default()
-        };
-        let lease = engine
-            .claim_run(&admin, claim)
-            .await
-            .unwrap()
-            .unwrap()
-            .lease
-            .to_string();
-        let due_at = Timestamp::from_millis(AT + 2_000);
-        let assert_lost = |err: ironflowx_proto::OpError| {
+            let (parts, body) = response.into_parts();
+            let body = to_bytes(body, MAX_MESSAGE_BYTES).await.unwrap();
+            let mut captured = captured.lock().unwrap();
+            captured.push(body.clone());
+            if captured.len() == 1 {
+                StatusCode::BAD_GATEWAY.into_response()
+            } else {
+                (parts, Body::from(body)).into_response()
+            }
+        }
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = Client::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    let server = tokio::spawn(axum::serve(listener, app).into_future());
+    let put = PutFunctionRequest {
+        name: "charge".into(),
+        code: "v1".into(),
+        ..Default::default()
+    };
+    engine.put_function(&admin, put).await.unwrap();
+    let start = StartRunRequest {
+        function: "charge".into(),
+        ..Default::default()
+    };
+    let run_id = engine.start_run(&admin, start).await.unwrap().run_id;
+    let get = GetRunRequest {
+        run_id: run_id.to_string(),
+    };
+    engine.get_run(&admin, get.clone()).await.unwrap();
+    let claim = ClaimRunRequest {
+        functions: vec!["charge@v1".into()],
+        wait_seconds: Some(0),
+        ..Default::default()
+    };
+    let lease = engine
+        .claim_run(&admin, claim)
+        .await
+        .unwrap()
+        .unwrap()
+        .lease
+        .to_string();
+    let begin = BeginStepRequest {
+        lease: lease.clone(),
+        position: 1,
+        name: "pay".into(),
+        ..Default::default()
+    };
+    if matches!(operation, Operation::CompleteStep | Operation::FailStep) {
+        assert_eq!(
+            engine.begin_step(&admin, begin.clone()).await.unwrap(),
+            BeginStepResponse::Run { attempt: 1 }
+        );
+    }
+    let assert_lost = |err: OpError| {
+        assert_eq!(
+            (err.kind, err.hint.as_deref()),
+            (
+                ErrorKind::Unknown,
+                Some("send the same call again, with the same lease: it repeats no work")
+            ),
+            "{operation:?}"
+        );
+        assert_eq!(replies.lock().unwrap().len(), 1, "{operation:?}");
+    };
+    let before;
+    macro_rules! replay {
+        ($method:ident, $request:expr, $expected:expr) => {{
+            let request = $request;
+            assert_lost(client.$method(&admin, request.clone()).await.unwrap_err());
+            let folded = engine.get_run(&admin, get.clone()).await.unwrap();
+            before = (folded, log(dir.path()));
+            if operation == Operation::Heartbeat {
+                clock.step(1_000);
+            }
             assert_eq!(
-                (err.kind, err.hint.as_deref()),
-                (
-                    ErrorKind::Unknown,
-                    Some("send the same call again, with the same lease: it repeats no work")
-                )
+                client.$method(&admin, request).await.unwrap(),
+                $expected,
+                "{operation:?} replay"
             );
-            assert!(!lose_reply.load(Ordering::SeqCst));
-        };
-        let check_retry = |run: &ironflowx_proto::Run| {
-            assert_eq!(
-                (run.status, run.execution, run.due_at, run.body_failures),
-                (RunStatus::Queued, 1, Some(due_at), u32::from(!step))
-            );
-        };
-        if step {
-            let begin = BeginStepRequest {
-                lease: lease.clone(),
+        }};
+    }
+    let due_at = Timestamp::from_millis(AT + 2_000);
+    match operation {
+        Operation::BeginStep => {
+            replay!(begin_step, begin, BeginStepResponse::Run { attempt: 1 })
+        }
+        Operation::CompleteStep => replay!(
+            complete_step,
+            CompleteStepRequest {
+                lease,
                 position: 1,
-                name: "pay".into(),
-                ..Default::default()
-            };
-            assert_eq!(
-                engine.begin_step(&admin, begin).await.unwrap(),
-                BeginStepResponse::Run { attempt: 1 }
-            );
-            let req = FailStepRequest {
+                output: Some(b"7".to_vec()),
+            },
+            CompleteStepResponse::Completed {
+                output: b"7".to_vec()
+            }
+        ),
+        Operation::CompleteRun => replay!(
+            complete_run,
+            CompleteRunRequest {
+                lease,
+                steps: 0,
+                output: Some(b"7".to_vec())
+            },
+            RunEnd {
+                run_id,
+                status: RunStatus::Completed,
+                error: None
+            }
+        ),
+        Operation::FailStep => replay!(
+            fail_step,
+            FailStepRequest {
                 lease,
                 position: 1,
                 message: "retry the payment".into(),
                 retry_after_seconds: Some(2),
                 ..Default::default()
-            };
-            assert_lost(client.fail_step(&admin, req.clone()).await.unwrap_err());
-            let before = engine.get_run(&admin, get.clone()).await.unwrap();
-            check_retry(&before);
-            assert_eq!(
-                client.fail_step(&admin, req).await.unwrap(),
-                FailStepResponse::Retry { due_at }
-            );
-            assert_eq!(engine.get_run(&admin, get).await.unwrap(), before);
-        } else {
-            let req = FailRunRequest {
+            },
+            FailStepResponse::Retry { due_at }
+        ),
+        Operation::FailRun => replay!(
+            fail_run,
+            FailRunRequest {
                 lease,
                 message: Some("retry the body".into()),
                 retry_after_seconds: Some(2),
                 ..Default::default()
-            };
-            assert_lost(client.fail_run(&admin, req.clone()).await.unwrap_err());
-            let before = engine.get_run(&admin, get.clone()).await.unwrap();
-            check_retry(&before);
-            assert_eq!(
-                client.fail_run(&admin, req).await.unwrap(),
-                FailRunResponse::Retry { due_at }
-            );
-            assert_eq!(engine.get_run(&admin, get).await.unwrap(), before);
-        }
-        server.abort();
-        assert!(server.await.unwrap_err().is_cancelled());
-        slot.close();
-        Arc::try_unwrap(engine).ok().unwrap().close().await;
+            },
+            FailRunResponse::Retry { due_at }
+        ),
+        Operation::ReleaseRun => replay!(
+            release_run,
+            ReleaseRunRequest { lease },
+            Timestamp::from_millis(AT)
+        ),
+        Operation::Heartbeat => replay!(
+            heartbeat,
+            HeartbeatRequest {
+                leases: vec![lease]
+            },
+            HeartbeatResponse {
+                results: vec![Ok(Timestamp::from_millis(AT + 61_000))]
+            }
+        ),
+        _ => unreachable!(),
     }
+    let after = engine.get_run(&admin, get).await.unwrap();
+    let (before, bytes) = before;
+    {
+        let replies = replies.lock().unwrap();
+        assert_eq!(replies.len(), 2, "{operation:?}");
+        if operation == Operation::Heartbeat {
+            assert_eq!(
+                before.lease_until,
+                Some(Timestamp::from_millis(AT + 60_000))
+            );
+            assert_eq!(after.lease_until, Some(Timestamp::from_millis(AT + 61_000)));
+        } else {
+            assert_eq!(replies[0], replies[1], "{operation:?} reply changed");
+            assert_eq!(before, after, "{operation:?} run changed");
+            assert!(bytes == log(dir.path()), "{operation:?} replay appended");
+        }
+    }
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+    slot.close();
+    Arc::try_unwrap(engine).ok().unwrap().close().await;
 }
+
+macro_rules! lost_reply_test {
+    ($name:ident, $operation:ident) => {
+        #[tokio::test]
+        async fn $name() {
+            repeat_lost_reply(Operation::$operation).await;
+        }
+    };
+}
+
+lost_reply_test!(a_lost_begin_step_reply, BeginStep);
+lost_reply_test!(a_lost_complete_step_reply, CompleteStep);
+lost_reply_test!(a_lost_complete_run_reply, CompleteRun);
+lost_reply_test!(a_lost_fail_step_reply, FailStep);
+lost_reply_test!(a_lost_fail_run_reply, FailRun);
+lost_reply_test!(a_lost_release_run_reply, ReleaseRun);
+lost_reply_test!(a_lost_heartbeat_reply, Heartbeat);
