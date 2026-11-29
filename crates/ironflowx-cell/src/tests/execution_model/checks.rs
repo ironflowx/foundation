@@ -30,7 +30,7 @@ fn summary(run: &Run) -> RunSummary {
 }
 
 impl Model {
-    async fn pages(&self, filter: &crate::RunFilter, limit: u32) -> Vec<crate::RunPage> {
+    async fn pages(&self, filter: &crate::RunFilter, limit: u32) {
         let matches: Vec<_> = self
             .runs
             .iter()
@@ -45,7 +45,6 @@ impl Model {
                         .is_none_or(|e| run.event.is_some_and(|id| id.to_string() == *e))
             })
             .collect();
-        let mut pages = Vec::new();
         let mut cursor = None;
         let limit_width = usize::try_from(limit).unwrap();
         let count = matches.len().div_ceil(limit_width).max(1);
@@ -67,14 +66,11 @@ impl Model {
                 page.next, next,
                 "RUN-11 page cursor {filter:?}, page {index}"
             );
-            cursor = page.next.clone();
-            pages.push(page);
+            cursor = page.next;
         }
-        pages
     }
 
-    async fn queries(&self) -> (Vec<Run>, Vec<Vec<crate::RunPage>>) {
-        let mut runs = Vec::new();
+    async fn queries(&self) {
         for expected in &self.runs {
             let found = self.ledger.get_run(&expected.id.to_string()).await.unwrap();
             assert_eq!(
@@ -82,7 +78,6 @@ impl Model {
                 "RUN-11 GetRun of sequence {}",
                 expected.sequence
             );
-            runs.push(found);
         }
         for (name, expected) in &self.functions {
             assert_eq!(self.ledger.get_function(name).await.as_ref(), Ok(expected));
@@ -122,7 +117,7 @@ impl Model {
                 );
             }
         }
-        let mut pages = vec![self.pages(&crate::RunFilter::default(), 4).await];
+        self.pages(&crate::RunFilter::default(), 4).await;
         for status in [
             Status::Running,
             Status::Queued,
@@ -133,13 +128,13 @@ impl Model {
                 status: Some(status),
                 ..Default::default()
             };
-            pages.push(self.pages(&filter, 2).await);
+            self.pages(&filter, 2).await;
             for name in self.functions.keys() {
                 let filter = crate::RunFilter {
                     function: Some(name.clone()),
                     ..filter.clone()
                 };
-                pages.push(self.pages(&filter, 2).await);
+                self.pages(&filter, 2).await;
             }
         }
         for name in self.functions.keys() {
@@ -147,22 +142,21 @@ impl Model {
                 function: Some(name.clone()),
                 ..Default::default()
             };
-            pages.push(self.pages(&filter, 2).await);
+            self.pages(&filter, 2).await;
         }
         for event in self.events.iter().filter(|e| e.name == "order.placed") {
             let filter = crate::RunFilter {
                 event_id: Some(event.id.to_string()),
                 ..Default::default()
             };
-            pages.push(self.pages(&filter, 1).await);
+            self.pages(&filter, 1).await;
             let filter = crate::RunFilter {
                 function: Some("charge".into()),
                 status: Some(Status::Completed),
                 ..filter
             };
-            pages.push(self.pages(&filter, 1).await);
+            self.pages(&filter, 1).await;
         }
-        (runs, pages)
     }
 
     pub(super) async fn reopen(mut self, rebuild: bool) -> Self {
@@ -235,11 +229,12 @@ impl Model {
     }
 
     pub(super) async fn verify(self) {
-        let before = self.queries().await;
+        // Both stores must match the same model, page by page and including cursors.
+        self.queries().await;
         let (opened, now) = (self.opened, self.now());
         self.claim_queries(opened, now);
         let rebuilt = self.reopen(true).await;
-        assert_eq!(rebuilt.queries().await, before, "RUN-11 rebuilt queries");
+        rebuilt.queries().await;
         rebuilt.claim_queries(opened, now);
         rebuilt.ledger.close().await;
         let (records, _) = log_records(rebuilt.dir.path());

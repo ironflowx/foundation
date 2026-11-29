@@ -356,6 +356,11 @@ async fn retry_and_replay(m: &mut Model, rng: &mut Seed) {
     )
     .await;
 
+    // The step failure reset earlier losses. Lose a lease again so the body retry must
+    // clear its own nonzero count.
+    m.clock.set(plus(m.now(), LEASE_MS));
+    let lease = m.claim(0, &pair).await.unwrap();
+    let text = lease.to_string();
     let body = run_error(Some("body"), "body could not finish", None);
     let due = m
         .retried(
