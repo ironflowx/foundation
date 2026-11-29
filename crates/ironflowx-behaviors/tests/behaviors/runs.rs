@@ -2,6 +2,9 @@
 //! through the door. A scenario tagged `@pending` is not built yet: it runs apart, is reported,
 //! and fails the run if it passes, so its tag is dropped when it can be.
 
+#[path = "../support/log.rs"]
+mod ledger_log;
+
 use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::mpsc::Sender;
@@ -445,20 +448,7 @@ impl Runs {
         } else {
             self.dir.path().to_path_buf()
         };
-        let ledger = std::fs::read_dir(root.join("ledgers"))
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .find(|path| path.join("log").is_dir())
-            .expect("the ledger");
-        let mut files: Vec<_> = std::fs::read_dir(ledger.join("log"))
-            .unwrap()
-            .map(Result::unwrap)
-            .filter(|entry| entry.file_type().unwrap().is_file())
-            .map(|entry| (entry.file_name(), std::fs::read(entry.path()).unwrap()))
-            .collect();
-        files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        assert!(!files.is_empty());
-        files
+        ledger_log::log(&root)
     }
 
     /// The builder emits `req`, which must be taken: its answer.

@@ -3,11 +3,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use ironflowx_cell::ManualClock;
 use ironflowx_core::{Clock, ErrorKind, Scope, Secret, Timestamp};
 use ironflowx_operations::Engine;
 use ironflowx_proto::{
@@ -35,31 +36,41 @@ impl Stop {
 }
 
 /// A clock a test sets, which counts the writer's readings and stops one reading when armed.
-#[derive(Clone, Default)]
-pub struct Probe(Arc<Probed>);
+#[derive(Clone)]
+pub struct Probe<C = ManualClock>(Arc<Probed<C>>);
 
-#[derive(Default)]
-pub struct Probed {
-    ms: AtomicI64,
+struct Probed<C> {
+    clock: C,
     writer_readings: AtomicUsize,
     /// The writer's readings: how many more pass before one stops, and the stop.
     writer_stop: Mutex<Option<(usize, Stop)>>,
     /// Readings off the writer's thread: how many more pass before one stops, and the stop.
     other_stop: Mutex<Option<(usize, Stop)>>,
     /// Each reading off the writer's thread is told here.
-    others: Mutex<Option<Sender<()>>>,
+    others: Mutex<Option<Sender<Timestamp>>>,
     panics: AtomicBool,
 }
 
 impl Probe {
     pub fn at(ms: i64) -> Self {
-        let probe = Self::default();
-        probe.set(ms);
-        probe
+        Self::with_clock(ManualClock::new(Timestamp::from_millis(ms)))
     }
 
     pub fn set(&self, ms: i64) {
-        self.0.ms.store(ms, Ordering::SeqCst);
+        self.0.clock.set(Timestamp::from_millis(ms));
+    }
+}
+
+impl<C> Probe<C> {
+    pub fn with_clock(clock: C) -> Self {
+        Self(Arc::new(Probed {
+            clock,
+            writer_readings: AtomicUsize::default(),
+            writer_stop: Mutex::default(),
+            other_stop: Mutex::default(),
+            others: Mutex::default(),
+            panics: AtomicBool::default(),
+        }))
     }
 
     pub fn writer_readings(&self) -> usize {
@@ -81,16 +92,16 @@ impl Probe {
     }
 
     /// Tells the receiver of each reading off the writer's thread from now on.
-    pub fn tell_others(&self) -> Receiver<()> {
+    pub fn tell_others(&self) -> Receiver<Timestamp> {
         let (tx, rx) = channel();
         *self.0.others.lock().unwrap() = Some(tx);
         rx
     }
 }
 
-impl Clock for Probe {
+impl<C: Clock> Clock for Probe<C> {
     fn now(&self) -> Timestamp {
-        let at = Timestamp::from_millis(self.0.ms.load(Ordering::SeqCst));
+        let at = self.0.clock.now();
         if std::thread::current().name() == Some(WRITER) {
             self.0.writer_readings.fetch_add(1, Ordering::SeqCst);
             assert!(
@@ -103,7 +114,7 @@ impl Clock for Probe {
             return at;
         }
         if let Some(tx) = &*self.0.others.lock().unwrap() {
-            let _ = tx.send(());
+            let _ = tx.send(at);
         }
         if let Some(stop) = countdown(&self.0.other_stop) {
             stop.reach();
@@ -281,7 +292,7 @@ pub fn log(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 }
 
 /// Waits for `n` messages, at most 10 s.
-pub fn receive(rx: &Receiver<()>, n: usize) {
+pub fn receive<T>(rx: &Receiver<T>, n: usize) {
     for _ in 0..n {
         rx.recv_timeout(Duration::from_secs(10)).unwrap();
     }
