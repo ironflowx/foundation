@@ -81,7 +81,7 @@
   <text x="765" y="409" font-size="11" text-anchor="middle"><tspan class="crate">ironflowx-execution</tspan> · pure</text>
   <text x="765" y="426" font-size="11" text-anchor="middle">decide · trigger · fold · queries</text>
   <path d="M880 60 H890 V405 H882" stroke="currentColor" stroke-width="1.3" fill="none" marker-end="url(#a-c3-modules)"/>
-  <path d="M642 146 V315 M642 325 V385 H648" stroke="currentColor" stroke-width="1.3" fill="none" marker-end="url(#a-c3-modules)"/>
+  <path d="M636 146 V315 M636 325 V385 H648" stroke="currentColor" stroke-width="1.3" fill="none" marker-end="url(#a-c3-modules)"/>
   <path d="M630 425 H648" stroke="currentColor" stroke-width="1.3" fill="none" marker-end="url(#a-c3-modules)"/>
   <path d="M765 370 V342" stroke="currentColor" stroke-width="1.3" fill="none" marker-end="url(#a-c3-modules)"/>
   <path d="M765 440 V480" stroke="currentColor" stroke-width="1.3" fill="none" marker-end="url(#a-c3-modules)"/>

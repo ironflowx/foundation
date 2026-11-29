@@ -80,7 +80,7 @@ The behavior runner and its feature files are workspace test inputs.
 | HTTP push executors; approval requests as an engine feature; language SDKs; code stored in the ledger | Not planned |
 | Users, roles, policies, audit, a key's last use, more than one environment | 0.9 |
 | A key in a live-stream handshake | 0.15 |
-| Durability under abrupt process death | [The crash test](../invariants.md) proves it |
+| Durability under abrupt process death | [The crash test](../invariants.md#crash-test) proves it |
 | Execution request limits, lost lease replies and retry wakes | Integration tests under RUN-12, RUN-13 and RUN-16 in [Invariants](../invariants.md) |
 | The embedder's call as a scenario | In process only, and no door carries it, so the proto client adapter cannot run it: a test per operation in `ironflowx-operations`' `tests/embedder.rs` proves it (TEN-1, TEN-6, D121) |
 | What a restart does with its read store: keeps one that matches its log, rebuilds one that diverged from it whatever its last record holds, and refuses one ahead of it or a log in another format | LED-8 and LED-12: the deterministic tests and the crash test (`../invariants.md`) |
