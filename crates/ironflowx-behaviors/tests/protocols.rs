@@ -163,3 +163,141 @@ async fn a_recorded_output_is_answered_byte_for_byte_on_every_protocol() {
         .expect("only the test holds it");
     engine.close().await;
 }
+
+#[tokio::test]
+async fn a_committed_failure_repeats_its_due_time_after_the_door_loses_the_reply() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use axum::http::StatusCode;
+    use axum::middleware::{Next, from_fn};
+    use axum::{extract::Request, response::IntoResponse};
+    use ironflowx_core::ErrorKind;
+    use ironflowx_proto::{
+        BeginStepRequest, ClaimRunRequest, Client, FailRunRequest, FailRunResponse,
+        FailStepRequest, FailStepResponse, RunStatus,
+    };
+
+    const AT: i64 = 1_800_000_000_000;
+    for step in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = ManualClock::new(Timestamp::from_millis(AT));
+        let opened = Engine::open(dir.path(), clock, None).await.unwrap();
+        let admin = Call::with_key(opened.minted.unwrap());
+        let engine = Arc::new(opened.engine);
+        let slot = Arc::new(Slot::starting());
+        slot.open(engine.clone(), Open);
+        let lose_reply = Arc::new(AtomicBool::new(true));
+        let armed = lose_reply.clone();
+        let app = router(slot.clone()).layer(from_fn(move |req: Request, next: Next| {
+            let armed = armed.clone();
+            async move {
+                let is_report = matches!(
+                    req.uri().path(),
+                    "/ironflowx.v1.ExecutionService/FailStep"
+                        | "/ironflowx.v1.ExecutionService/FailRun"
+                );
+                let response = next.run(req).await;
+                if is_report && armed.swap(false, Ordering::SeqCst) {
+                    assert_eq!(response.status(), StatusCode::OK);
+                    // A proxy loses the real reply after the door has received it from the engine.
+                    StatusCode::BAD_GATEWAY.into_response()
+                } else {
+                    response
+                }
+            }
+        }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = Client::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(axum::serve(listener, app).into_future());
+        let put = PutFunctionRequest {
+            name: "charge".into(),
+            code: "v1".into(),
+            ..Default::default()
+        };
+        engine.put_function(&admin, put).await.unwrap();
+        let start = StartRunRequest {
+            function: "charge".into(),
+            ..StartRunRequest::default()
+        };
+        let run_id = engine.start_run(&admin, start).await.unwrap().run_id;
+        let get = GetRunRequest {
+            run_id: run_id.to_string(),
+        };
+        engine.get_run(&admin, get.clone()).await.unwrap();
+        let claim = ClaimRunRequest {
+            functions: vec!["charge@v1".into()],
+            wait_seconds: Some(0),
+            ..Default::default()
+        };
+        let lease = engine
+            .claim_run(&admin, claim)
+            .await
+            .unwrap()
+            .unwrap()
+            .lease
+            .to_string();
+        let due_at = Timestamp::from_millis(AT + 2_000);
+        let assert_lost = |err: ironflowx_proto::OpError| {
+            assert_eq!(
+                (err.kind, err.hint.as_deref()),
+                (
+                    ErrorKind::Unknown,
+                    Some("send the same call again, with the same lease: it repeats no work")
+                )
+            );
+            assert!(!lose_reply.load(Ordering::SeqCst));
+        };
+        let check_retry = |run: &ironflowx_proto::Run| {
+            assert_eq!(
+                (run.status, run.execution, run.due_at, run.body_failures),
+                (RunStatus::Queued, 1, Some(due_at), u32::from(!step))
+            );
+        };
+        if step {
+            let begin = BeginStepRequest {
+                lease: lease.clone(),
+                position: 1,
+                name: "pay".into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                engine.begin_step(&admin, begin).await.unwrap(),
+                BeginStepResponse::Run { attempt: 1 }
+            );
+            let req = FailStepRequest {
+                lease,
+                position: 1,
+                message: "retry the payment".into(),
+                retry_after_seconds: Some(2),
+                ..Default::default()
+            };
+            assert_lost(client.fail_step(&admin, req.clone()).await.unwrap_err());
+            let before = engine.get_run(&admin, get.clone()).await.unwrap();
+            check_retry(&before);
+            assert_eq!(
+                client.fail_step(&admin, req).await.unwrap(),
+                FailStepResponse::Retry { due_at }
+            );
+            assert_eq!(engine.get_run(&admin, get).await.unwrap(), before);
+        } else {
+            let req = FailRunRequest {
+                lease,
+                message: Some("retry the body".into()),
+                retry_after_seconds: Some(2),
+                ..Default::default()
+            };
+            assert_lost(client.fail_run(&admin, req.clone()).await.unwrap_err());
+            let before = engine.get_run(&admin, get.clone()).await.unwrap();
+            check_retry(&before);
+            assert_eq!(
+                client.fail_run(&admin, req).await.unwrap(),
+                FailRunResponse::Retry { due_at }
+            );
+            assert_eq!(engine.get_run(&admin, get).await.unwrap(), before);
+        }
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+        slot.close();
+        Arc::try_unwrap(engine).ok().unwrap().close().await;
+    }
+}

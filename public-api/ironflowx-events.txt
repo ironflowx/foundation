@@ -6,7 +6,7 @@ pub ironflowx_events::EngineEvent::RunCompleted::function: alloc::string::String
 pub ironflowx_events::EngineEvent::RunCompleted::run_id: ironflowx_core::id::RunId
 pub ironflowx_events::EngineEvent::RunFailed
 pub ironflowx_events::EngineEvent::RunFailed::code: alloc::string::String
-pub ironflowx_events::EngineEvent::RunFailed::error_code: alloc::string::String
+pub ironflowx_events::EngineEvent::RunFailed::error_code: core::option::Option<alloc::string::String>
 pub ironflowx_events::EngineEvent::RunFailed::error_message: alloc::string::String
 pub ironflowx_events::EngineEvent::RunFailed::function: alloc::string::String
 pub ironflowx_events::EngineEvent::RunFailed::run_id: ironflowx_core::id::RunId

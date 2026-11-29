@@ -12,7 +12,8 @@ use ironflowx_operations::Engine;
 use ironflowx_proto::{
     BeginStepRequest, BeginStepResponse, Call, ClaimRunRequest, CompleteRunRequest,
     CompleteStepRequest, CompleteStepResponse, CreateKeyRequest, EmitBatchRequest, EmitRequest,
-    GetEventRequest, GetFunctionRequest, GetRunRequest, HeartbeatRequest, ListEnvironmentsRequest,
+    FailRunRequest, FailRunResponse, FailStepRequest, FailStepResponse, GetEventRequest,
+    GetFunctionRequest, GetRunRequest, HeartbeatRequest, ListEnvironmentsRequest,
     ListEventsRequest, ListFunctionsRequest, ListKeysRequest, ListRunsRequest, OpError, Operation,
     Operations, PutFunctionRequest, ReleaseRunRequest, RevokeKeyRequest, RunStatus,
     StartRunRequest, WhoamiRequest,
@@ -40,6 +41,7 @@ fn tested(op: Operation) -> fn() {
         Operation::ClaimRun => a_claim_is_held_by_the_embedder,
         Operation::BeginStep | Operation::CompleteStep => the_embedder_steps_its_own_claim,
         Operation::CompleteRun => a_run_the_embedder_completes_is_its_event,
+        Operation::FailStep | Operation::FailRun => a_run_the_embedder_fails_is_its_event,
         Operation::Heartbeat => the_embedder_renews_only_its_own_lease,
         Operation::ReleaseRun => the_embedder_releases_its_own_claim,
     }
@@ -317,6 +319,7 @@ async fn run_of(engine: &Engine, cx: &Call, run_id: String) -> ironflowx_proto::
 async fn claimed(engine: &Engine, by: &Call, claimant: &Call) -> (String, String) {
     engine.put_function(by, charge()).await.unwrap();
     let run_id = engine.start_run(by, start()).await.unwrap().run_id;
+    run_of(engine, by, run_id.to_string()).await;
     let claim = engine.claim_run(claimant, claim()).await.unwrap();
     let lease = claim.expect("a due run").lease;
     assert_eq!(lease.run, run_id);
@@ -535,4 +538,64 @@ async fn the_embedder_releases_its_own_claim() {
     let due_at = engine.release_run(&app_call, req).await.unwrap();
     let run = run_of(&engine, &admin, run_id).await;
     assert_eq!((run.status, run.due_at), (RunStatus::Queued, Some(due_at)));
+}
+
+#[tokio::test]
+async fn a_run_the_embedder_fails_is_its_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, admin, app_call) = open(dir.path()).await;
+    let (run_id, lease) = claimed(&engine, &admin, &app_call).await;
+    let begin = BeginStepRequest {
+        lease: lease.clone(),
+        position: 1,
+        name: "pay".into(),
+        ..BeginStepRequest::default()
+    };
+    assert_eq!(
+        engine.begin_step(&app_call, begin).await.unwrap(),
+        BeginStepResponse::Run { attempt: 1 }
+    );
+    let req = FailStepRequest {
+        lease: lease.clone(),
+        position: 1,
+        message: "payment refused".into(),
+        final_failure: true,
+        ..FailStepRequest::default()
+    };
+    let error = ironflowx_proto::RunError {
+        code: None,
+        message: "payment refused".into(),
+        step: Some(ironflowx_proto::StepRef {
+            position: 1,
+            name: "pay".into(),
+        }),
+    };
+    assert_eq!(
+        engine.fail_step(&app_call, req).await.unwrap(),
+        FailStepResponse::Failed {
+            error: error.clone()
+        }
+    );
+    let req = FailRunRequest {
+        lease,
+        failed_step: Some(1),
+        ..FailRunRequest::default()
+    };
+    let end = engine.fail_run(&app_call, req).await.unwrap();
+    assert_eq!(
+        end,
+        FailRunResponse::Ended(ironflowx_proto::RunEnd {
+            run_id: run_id.parse().unwrap(),
+            status: RunStatus::Failed,
+            error: Some(error),
+        })
+    );
+    let page = engine.list_events(&admin, first_page()).await.unwrap();
+    let [event] = page.events.as_slice() else {
+        panic!("one event: {:?}", page.events);
+    };
+    assert_eq!(
+        (event.name.as_str(), &event.emitted_by),
+        ("ironflowx.run.failed", &app())
+    );
 }

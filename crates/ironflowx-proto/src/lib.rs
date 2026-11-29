@@ -167,12 +167,26 @@ pub trait Operations: Send + Sync {
         req: CompleteStepRequest,
     ) -> impl Future<Output = Result<CompleteStepResponse, OpError>> + Send;
 
+    /// Reports a step's failure.
+    fn fail_step(
+        &self,
+        cx: &Call,
+        req: FailStepRequest,
+    ) -> impl Future<Output = Result<FailStepResponse, OpError>> + Send;
+
     /// Completes a claimed run with its output.
     fn complete_run(
         &self,
         cx: &Call,
         req: CompleteRunRequest,
     ) -> impl Future<Output = Result<RunEnd, OpError>> + Send;
+
+    /// Reports a run's failure or names a step's recorded failure.
+    fn fail_run(
+        &self,
+        cx: &Call,
+        req: FailRunRequest,
+    ) -> impl Future<Output = Result<FailRunResponse, OpError>> + Send;
 
     /// Renews the leases named; the answer holds one result per lease, in input order.
     fn heartbeat(
@@ -211,7 +225,9 @@ pub enum Operation {
     ClaimRun,
     BeginStep,
     CompleteStep,
+    FailStep,
     CompleteRun,
+    FailRun,
     Heartbeat,
     ReleaseRun,
 }
@@ -237,7 +253,9 @@ impl Operation {
         Self::ClaimRun,
         Self::BeginStep,
         Self::CompleteStep,
+        Self::FailStep,
         Self::CompleteRun,
+        Self::FailRun,
         Self::Heartbeat,
         Self::ReleaseRun,
     ];
@@ -263,6 +281,8 @@ impl Operation {
             Self::ClaimRun => "ironflowx.v1.ExecutionService/ClaimRun",
             Self::BeginStep => "ironflowx.v1.ExecutionService/BeginStep",
             Self::CompleteStep => "ironflowx.v1.ExecutionService/CompleteStep",
+            Self::FailStep => "ironflowx.v1.ExecutionService/FailStep",
+            Self::FailRun => "ironflowx.v1.ExecutionService/FailRun",
             Self::CompleteRun => "ironflowx.v1.ExecutionService/CompleteRun",
             Self::Heartbeat => "ironflowx.v1.ExecutionService/Heartbeat",
             Self::ReleaseRun => "ironflowx.v1.ExecutionService/ReleaseRun",
@@ -282,6 +302,8 @@ impl Operation {
             | Self::ClaimRun
             | Self::BeginStep
             | Self::CompleteStep
+            | Self::FailStep
+            | Self::FailRun
             | Self::CompleteRun
             | Self::Heartbeat
             | Self::ReleaseRun => true,
@@ -317,6 +339,8 @@ pub const fn required_scope(op: Operation) -> Option<Scope> {
         Operation::ClaimRun
         | Operation::BeginStep
         | Operation::CompleteStep
+        | Operation::FailStep
+        | Operation::FailRun
         | Operation::CompleteRun
         | Operation::Heartbeat
         | Operation::ReleaseRun => Some(Scope::Execute),
@@ -723,9 +747,11 @@ pub struct RunSummary {
     pub step: Option<String>,
     /// Leases lost in a row without progress; the tenth fails the run.
     pub lost_leases: u32,
-    /// The last error, once one is recorded: its code and the step it names.
+    /// The last error, once one is recorded: its code, if it has one, and the step it names.
     pub error: Option<ListedError>,
     pub ended_at: Option<Timestamp>,
+    /// Failures reported outside steps.
+    pub body_failures: u32,
 }
 
 /// A run's status. It changes only when a record commits.
@@ -761,6 +787,8 @@ pub struct Run {
     pub step: Option<String>,
     /// Leases lost in a row without progress; the tenth fails the run.
     pub lost_leases: u32,
+    /// Failures reported outside steps.
+    pub body_failures: u32,
     /// JSON text, once completed.
     pub output: Option<Vec<u8>>,
     /// The last error, once one is recorded.
@@ -773,7 +801,7 @@ pub struct Run {
 /// A run's error. A code that begins with `ironflowx.` is the engine's own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunError {
-    pub code: String,
+    pub code: Option<String>,
     pub message: String,
     /// The step it is about: of a step's failure, or of a step-order mismatch.
     pub step: Option<StepRef>,
@@ -782,7 +810,8 @@ pub struct RunError {
 /// A run's error as a list shows it: its code and the step it names, without its message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListedError {
-    pub code: String,
+    /// Absent when the failure was reported without one.
+    pub code: Option<String>,
     pub step: Option<StepRef>,
 }
 
@@ -873,6 +902,25 @@ pub enum CompleteStepResponse {
     Failed { error: RunError },
 }
 
+/// A step's failure. A final report or a report of a `once` step cannot be retried.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FailStepRequest {
+    pub lease: String,
+    pub position: u32,
+    pub code: Option<String>,
+    pub message: String,
+    pub final_failure: bool,
+    pub retry_after_seconds: Option<u32>,
+}
+
+/// What reporting a step's failure answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FailStepResponse {
+    Retry { due_at: Timestamp },
+    Failed { error: RunError },
+    Completed { output: Vec<u8> },
+}
+
 /// A run's completion.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CompleteRunRequest {
@@ -881,6 +929,25 @@ pub struct CompleteRunRequest {
     pub steps: u32,
     /// JSON text; `None` stores `null`.
     pub output: Option<Vec<u8>>,
+}
+
+/// A run's failure. Either `failed_step` alone, or a message and its optional report fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FailRunRequest {
+    pub lease: String,
+    pub failed_step: Option<u32>,
+    pub code: Option<String>,
+    pub message: Option<String>,
+    /// Presence matters: even `Some(false)` cannot be sent with `failed_step`.
+    pub final_failure: Option<bool>,
+    pub retry_after_seconds: Option<u32>,
+}
+
+/// What reporting a run's failure answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FailRunResponse {
+    Retry { due_at: Timestamp },
+    Ended(RunEnd),
 }
 
 /// Leases to renew.

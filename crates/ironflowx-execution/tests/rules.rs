@@ -6,9 +6,9 @@ use ironflowx_core::limits::{MAX_DATA_BYTES, MAX_IDEMPOTENCY_KEY_BYTES};
 use ironflowx_core::{Emitter, ErrorKind, EventId, Lease, RunId, SequencedTime, Timestamp};
 use ironflowx_execution::{
     Begun, Command, Decision, Definition, Draws, Entry, Error, Event, ExecutionTables,
-    ExecutionView, Function, ListedError, Origin, Outcome, Refusal, Run, RunEnd, RunError,
-    RunFilter, RunPage, RunSummary, Status, Step, StepRef, claim_pairs, decide, decode, encode,
-    fold, list_runs,
+    ExecutionView, Function, ListedError, Origin, Outcome, Refusal, RetryTarget, Run, RunEnd,
+    RunError, RunFilter, RunPage, RunSummary, Status, Step, StepRef, claim_pairs, decide, decode,
+    encode, fold, list_runs,
 };
 
 const T: i64 = 1_800_000_000_000;
@@ -51,6 +51,7 @@ fn summary(r: &Run) -> RunSummary {
             step: e.step.clone(),
         }),
         ended_at: r.ended_at,
+        body_failures: r.body_failures,
     }
 }
 
@@ -191,6 +192,7 @@ impl ExecutionTables for Store {
         r.lease_seconds = lease_seconds;
         r.claimed_by = Some(by.clone());
         r.due_at = None;
+        r.retry = None;
         Ok(())
     }
 
@@ -265,10 +267,49 @@ impl ExecutionTables for Store {
             return Err(format!("step {position} has an outcome"));
         }
         step.error = Some(error.clone());
+        if !error
+            .code
+            .as_deref()
+            .is_some_and(|code| code.starts_with("ironflowx."))
+        {
+            step.failures += 1;
+        }
         let r = self.runs.get_mut(&run.to_string()).unwrap();
         r.step = None;
         r.lost_leases = 0;
         r.error = Some(error.clone());
+        Ok(())
+    }
+
+    fn retry(&mut self, run: RunId, error: &RunError, due_at: Timestamp) -> Result<(), String> {
+        let id = run.to_string();
+        let r = self.runs.get_mut(&id).unwrap();
+        assert_eq!(r.status, Status::Running);
+        r.status = Status::Queued;
+        r.lease_until = None;
+        r.due_at = Some(due_at);
+        r.error = Some(error.clone());
+        r.lost_leases = 0;
+        r.retry = Some(match &error.step {
+            Some(step) => {
+                let step = self.steps.get_mut(&(id, step.position)).unwrap();
+                assert!(!step.resolved());
+                step.failures += 1;
+                RetryTarget::Step(step.position)
+            }
+            None => {
+                r.body_failures += 1;
+                RetryTarget::Body
+            }
+        });
+        Ok(())
+    }
+
+    fn terminal_failure_reported(&mut self, run: RunId, body: bool) -> Result<(), String> {
+        let r = self.runs.get_mut(&run.to_string()).unwrap();
+        assert_eq!(r.status, Status::Running);
+        r.body_failures += u32::from(body);
+        r.lost_leases = 0;
         Ok(())
     }
 
@@ -313,7 +354,10 @@ impl Store {
                     .unwrap(),
             )
         });
-        let draws = Draws { run_ids: &mut ids };
+        let draws = Draws {
+            run_ids: &mut ids,
+            retry_jitter: &mut std::iter::repeat(32_768),
+        };
         let decision = decide(&*self, &cmd, by, now(self.time), now(self.opened), draws);
         self.drawn = drawn.get();
         let decision = decision.map_err(|e| match e {
@@ -947,7 +991,7 @@ fn entries_round_trip() {
     // Any `Stored` encodes: a step's failure that names no step reads back as it was.
     let (run, position) = (the_run(&s).id, 1);
     let error = RunError {
-        code: "e".into(),
+        code: Some("e".into()),
         message: String::new(),
         step: None,
     };
@@ -1129,7 +1173,7 @@ fn every_kind_on_main_decodes_from_its_bytes() {
             Entry::LeaseLost { lost_leases, .. } => b.extend_from_slice(&u32s(*lost_leases)),
             Entry::Released { .. } => {}
             Entry::RunFailed(f) => {
-                field(&mut b, f.error().code.as_bytes());
+                field(&mut b, f.error().code.as_deref().unwrap().as_bytes());
                 field(&mut b, f.error().message.as_bytes());
             }
             other => panic!("not a kind of 3 to 10: {other:?}"),
@@ -1352,7 +1396,7 @@ fn fails_run(s: &mut Store, cmd: Command, error: &RunError) -> Outcome {
     let expected = format!(
         r#"{{"run_id":"{}","function":"charge","code":"v1","error":{{"code":{},"message":{}}}}}"#,
         run.id,
-        json(&error.code),
+        json(error.code.as_deref().unwrap()),
         json(&error.message)
     );
     assert_eq!((name.as_str(), data), ("ironflowx.run.failed", expected));
@@ -1400,7 +1444,7 @@ fn a_changed_step_order_fails_the_run_naming_both_steps() {
             s.outcome(complete_step(&lease, 1, b"1"), &key(1)).unwrap();
         }
         let error = RunError {
-            code: "ironflowx.step_order".into(),
+            code: Some("ironflowx.step_order".into()),
             message: r#"step 1 is "reserve", not "pay""#.into(),
             step: step_ref(1, "reserve"),
         };
@@ -1457,7 +1501,7 @@ fn complete_run_checks_its_steps_before_the_open_step() {
         }
         assert_eq!(s.runs, before, "{open}");
         let error = RunError {
-            code: "ironflowx.step_order".into(),
+            code: Some("ironflowx.step_order".into()),
             message: r#"the code completed after 1 steps, but step 2 "pay" was begun"#.into(),
             step: step_ref(2, "pay"),
         };
@@ -1477,7 +1521,7 @@ fn complete_run_names_the_first_step_it_skipped() {
         s.outcome(complete_step(&lease, p, b"1"), &key(1)).unwrap();
     }
     let error = RunError {
-        code: "ironflowx.step_order".into(),
+        code: Some("ironflowx.step_order".into()),
         message: r#"the code completed after 1 steps, but step 2 "b" was begun"#.into(),
         step: step_ref(2, "b"),
     };
@@ -1509,7 +1553,7 @@ fn a_run_has_at_most_1000_steps() {
     assert_eq!(refused.kind(), ErrorKind::Invalid);
     assert_eq!(s.runs, before);
     let error = RunError {
-        code: "ironflowx.too_many_steps".into(),
+        code: Some("ironflowx.too_many_steps".into()),
         message: "a run has at most 1000 steps".into(),
         step: None,
     };
@@ -1608,7 +1652,7 @@ fn a_once_step_left_open_fails_with_an_unknown_outcome() {
     );
     let lease = again(&mut s, &first);
     let error = RunError {
-        code: "ironflowx.unknown_outcome".into(),
+        code: Some("ironflowx.unknown_outcome".into()),
         message:
             r#"step 1 "email" is once, and an earlier execution began it with no outcome recorded"#
                 .into(),
@@ -2183,6 +2227,7 @@ fn a_failed_read_of_the_caps_or_a_page_is_the_stores_error() {
         let view = Failing { store: &s, read };
         let draws = Draws {
             run_ids: &mut std::iter::empty(),
+            retry_jitter: &mut std::iter::empty(),
         };
         let decided = decide(&view, &new, &key(1), now(T), now(T), draws);
         assert_eq!(decided, Err(Error::Store(format!("{read} failed"))));
@@ -2353,7 +2398,10 @@ impl Store {
                     .unwrap(),
             )
         });
-        let draws = Draws { run_ids: &mut ids };
+        let draws = Draws {
+            run_ids: &mut ids,
+            retry_jitter: &mut std::iter::repeat(32_768),
+        };
         let entries = ironflowx_execution::trigger(&*self, events, draws);
         self.drawn = drawn.get();
         let entries = entries.map_err(|e| match e {
@@ -2482,6 +2530,7 @@ fn a_failed_read_of_triggers_or_of_a_runs_event_is_the_stores_error() {
         let view = Failing { store: &s, read };
         let draws = Draws {
             run_ids: &mut std::iter::empty(),
+            retry_jitter: &mut std::iter::empty(),
         };
         let made = ironflowx_execution::trigger(&view, std::slice::from_ref(&new), draws);
         assert_eq!(made, Err(Error::Store(format!("{read} failed"))));
@@ -2493,6 +2542,7 @@ fn a_failed_read_of_triggers_or_of_a_runs_event_is_the_stores_error() {
     };
     let draws = Draws {
         run_ids: &mut std::iter::empty(),
+        retry_jitter: &mut std::iter::empty(),
     };
     let claimed = decide(
         &view,
@@ -2653,7 +2703,7 @@ fn the_tenth_lost_lease_fails_the_run_and_the_claim_goes_on() {
         (failing.id, failing.id, next)
     );
     let error = RunError {
-        code: "ironflowx.executor_lost".into(),
+        code: Some("ironflowx.executor_lost".into()),
         message: "the run lost 10 leases in a row without progress".into(),
         step: None,
     };
@@ -3128,6 +3178,7 @@ fn a_failed_read_of_a_start_key_is_the_stores_error() {
     };
     let draws = Draws {
         run_ids: &mut std::iter::empty(),
+        retry_jitter: &mut std::iter::empty(),
     };
     let cmd = start_with("charge", None, Some("k-1"));
     let decided = decide(&view, &cmd, &key(1), now(T), now(T), draws);
@@ -3136,14 +3187,15 @@ fn a_failed_read_of_a_start_key_is_the_stores_error() {
     s.runs.clear();
     let draws = Draws {
         run_ids: &mut std::iter::empty(),
+        retry_jitter: &mut std::iter::empty(),
     };
     let decided = decide(&s, &cmd, &key(1), now(T), now(T), draws);
     assert!(matches!(decided, Err(Error::Store(_))), "{decided:?}");
 }
 
-/// A start key reads back as it was written: kind 14, its key, then its run, whose ID must parse.
+/// A start key reads back as it was written: kind 19, its key, then its run, whose ID must parse.
 #[test]
-fn a_start_key_is_kind_14() {
+fn a_start_key_is_kind_19() {
     let run: RunId = "0190b5f0-0000-7000-8000-000000000123".parse().unwrap();
     let entry = Entry::StartKey {
         key: "k-1".into(),
@@ -3151,7 +3203,7 @@ fn a_start_key_is_kind_14() {
     };
     let mut bytes = Vec::new();
     encode(&entry.clone().into(), &mut bytes);
-    let mut expected = vec![14];
+    let mut expected = vec![19];
     for field in [&b"k-1"[..], run.to_string().as_bytes()] {
         expected.extend_from_slice(&u32::try_from(field.len()).unwrap().to_le_bytes());
         expected.extend_from_slice(field);
@@ -3374,4 +3426,252 @@ fn a_failed_read_of_a_run_page_is_the_stores_error() {
     };
     let page = list_runs(&view, token(1), &RunFilter::default(), None, None);
     assert_eq!(page, Err(Error::Store("runs_before failed".into())));
+}
+
+#[test]
+fn a_final_failure_without_a_code_is_a_recorded_step_outcome() {
+    let (mut s, lease) = claimed();
+    let lease = lease.to_string();
+    s.outcome(begin(&lease, 1, "pay"), &key(1)).unwrap();
+    let fail = Command::FailStep {
+        lease: lease.clone(),
+        position: 1,
+        code: None,
+        message: "payment refused".into(),
+        final_failure: true,
+        retry_after_seconds: None,
+    };
+    let error = RunError {
+        code: None,
+        message: "payment refused".into(),
+        step: step_ref(1, "pay"),
+    };
+    let expected = Outcome::StepFailed {
+        error: error.clone(),
+    };
+    assert_eq!(s.outcome(fail.clone(), &key(1)), Ok(expected.clone()));
+    assert_eq!(the_run(&s).error, Some(error.clone()));
+    for cmd in [fail, complete_step(&lease, 1, b"1")] {
+        let (outcome, entries, events) = s.run_cmd(cmd, &key(1)).unwrap().into_parts();
+        assert_eq!(outcome, expected);
+        assert!(entries.is_empty() && events.is_empty());
+    }
+    let (outcome, entries, events) = s
+        .run_cmd(begin(&lease, 1, "pay"), &key(1))
+        .unwrap()
+        .into_parts();
+    assert_eq!(outcome, Outcome::StepBegun(Begun::Failed { error }));
+    assert!(entries.is_empty() && events.is_empty());
+}
+
+#[test]
+fn the_retry_uses_one_supplied_draw_and_replays_without_another() {
+    for (first_delay_seconds, draw, delay) in [
+        (None, 0, 900),
+        (None, 32_768, 1_000),
+        (None, u16::MAX, 1_099),
+        (Some(301), 32_768, 301_000),
+    ] {
+        let (mut store, lease) = claimed();
+        store
+            .outcome(
+                Command::PutFunction(Definition {
+                    first_delay_seconds,
+                    ..definition()
+                }),
+                &key(1),
+            )
+            .unwrap();
+        let cmd = Command::FailRun {
+            lease: lease.to_string(),
+            failed_step: None,
+            code: None,
+            message: Some("later".into()),
+            final_failure: None,
+            retry_after_seconds: None,
+        };
+        let mut jitter = [draw].into_iter();
+        let mut run_ids = std::iter::empty();
+        let by = key(1);
+        let time = now(T);
+        let decide = |view: &Store,
+                      run_ids: &mut std::iter::Empty<RunId>,
+                      jitter: &mut std::array::IntoIter<u16, 1>| {
+            decide(
+                view,
+                &cmd,
+                &by,
+                time,
+                time,
+                Draws {
+                    run_ids,
+                    retry_jitter: jitter,
+                },
+            )
+            .unwrap()
+            .into_parts()
+        };
+        let due_at = Timestamp::from_millis(T + delay);
+        let (outcome, entries, events) = decide(&store, &mut run_ids, &mut jitter);
+        assert_eq!(jitter.len(), 0);
+        assert_eq!(outcome, Outcome::Retried { due_at });
+        assert_eq!(
+            entries,
+            [Entry::RetryScheduled {
+                run: lease.run,
+                error: RunError {
+                    code: None,
+                    message: "later".into(),
+                    step: None
+                },
+                due_at,
+            }]
+        );
+        assert!(events.is_empty());
+        fold(
+            &mut store,
+            &entries[0].clone().into(),
+            time.timestamp(),
+            &by,
+        )
+        .unwrap();
+        assert_eq!(
+            decide(&store, &mut run_ids, &mut jitter),
+            (outcome, vec![], vec![])
+        );
+    }
+}
+
+#[test]
+fn a_failure_report_checks_byte_limits_and_owned_codes_before_the_fence() {
+    for (code, message, retry_after, expected) in [
+        (Some("é".repeat(64)), "é".repeat(4_096), Some(86_400), None),
+        (
+            Some("é".repeat(64) + "a"),
+            "m".into(),
+            None,
+            Some("an error code is 1 to 128 bytes with no NUL"),
+        ),
+        (
+            Some(String::new()),
+            "m".into(),
+            None,
+            Some("an error code is 1 to 128 bytes with no NUL"),
+        ),
+        (
+            Some("e\0".into()),
+            "m".into(),
+            None,
+            Some("an error code is 1 to 128 bytes with no NUL"),
+        ),
+        (
+            Some("ironflowx.anything".into()),
+            "m".into(),
+            None,
+            Some("an executor's error code cannot start with ironflowx."),
+        ),
+        (
+            None,
+            "é".repeat(4_096) + "a",
+            None,
+            Some("an error message is 1 to 8192 bytes with no NUL"),
+        ),
+        (
+            None,
+            String::new(),
+            None,
+            Some("an error message is 1 to 8192 bytes with no NUL"),
+        ),
+        (
+            None,
+            "m\0".into(),
+            None,
+            Some("an error message is 1 to 8192 bytes with no NUL"),
+        ),
+        (
+            None,
+            "m".into(),
+            Some(86_401),
+            Some("retry_after_seconds is 0 to 86400 seconds"),
+        ),
+    ] {
+        let (mut s, lease) = claimed();
+        let valid_lease = lease.to_string();
+        s.outcome(begin(&valid_lease, 1, "pay"), &key(1)).unwrap();
+        // A malformed report is Invalid even when its lease names no run.
+        let lease = if expected.is_some() {
+            "not a lease".into()
+        } else {
+            valid_lease
+        };
+        let cmd = Command::FailStep {
+            lease: lease.clone(),
+            position: 1,
+            code: code.clone(),
+            message: message.clone(),
+            final_failure: true,
+            retry_after_seconds: retry_after,
+        };
+        let body = Command::FailRun {
+            lease,
+            failed_step: None,
+            code: code.clone(),
+            message: Some(message.clone()),
+            final_failure: Some(true),
+            retry_after_seconds: retry_after,
+        };
+        if let Some(expected) = expected {
+            for cmd in [cmd, body] {
+                let before = the_run(&s);
+                let refused = s.outcome(cmd, &key(1)).unwrap_err();
+                assert_eq!(
+                    (refused.kind(), refused.message()),
+                    (ErrorKind::Invalid, expected)
+                );
+                assert_eq!(the_run(&s), before);
+            }
+        } else {
+            let error = RunError {
+                code: code.clone(),
+                message: message.clone(),
+                step: step_ref(1, "pay"),
+            };
+            assert_eq!(s.outcome(cmd, &key(1)), Ok(Outcome::StepFailed { error }));
+            let error = RunError {
+                code,
+                message,
+                step: None,
+            };
+            assert_eq!(
+                s.outcome(body, &key(1)),
+                Ok(Outcome::RunEnded(failed_end(&s, &error)))
+            );
+        }
+    }
+}
+
+#[test]
+fn a_legacy_empty_failure_code_keeps_its_kind_and_bytes() {
+    for kind in [10, 12, 13] {
+        let mut bytes = vec![kind];
+        field(&mut bytes, b"0190b5f0-0000-7000-8000-000000000001");
+        if kind == 12 {
+            bytes.extend_from_slice(&1_u32.to_le_bytes());
+        }
+        field(&mut bytes, b"");
+        field(&mut bytes, b"m");
+        if kind == 12 {
+            bytes.push(1);
+        }
+        if kind != 10 {
+            bytes.extend_from_slice(&1_u32.to_le_bytes());
+            field(&mut bytes, b"s");
+        }
+        let mut input = bytes.as_slice();
+        let legacy = decode(&mut input).unwrap();
+        assert!(input.is_empty());
+        let mut encoded = Vec::new();
+        encode(&legacy, &mut encoded);
+        assert_eq!(encoded, bytes);
+    }
 }

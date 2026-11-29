@@ -23,8 +23,13 @@ const RUN_TRIGGERED: u8 = 11;
 const STEP_FAILED: u8 = 12;
 /// A run's failure whose error names a step.
 const RUN_FAILED_AT_STEP: u8 = 13;
+const STEP_FAILED_WITHOUT_CODE: u8 = 14;
+const RUN_FAILED_WITHOUT_CODE: u8 = 15;
+const RETRY_SCHEDULED: u8 = 16;
+const BODY_FAILED: u8 = 17;
+const STEP_FAILURE_REPORTED: u8 = 18;
 /// A start's idempotency key and the run it names.
-const START_KEY: u8 = 14;
+const START_KEY: u8 = 19;
 
 /// Appends `entry` to `out`, led by its kind byte.
 pub fn encode(Stored(entry): &Stored, out: &mut Vec<u8>) {
@@ -128,23 +133,45 @@ pub fn encode(Stored(entry): &Stored, out: &mut Vec<u8>) {
             position,
             error,
         } => {
-            e.byte(STEP_FAILED);
-            e.run(*run);
-            e.u32(*position);
-            e.error(error);
-            // Whether a step follows: the error's own, which `decide` always names.
-            e.byte(u8::from(error.step.is_some()));
-            e.step(error);
-        }
-        Entry::RunFailed(RunFailed { run, error }) => {
-            e.byte(if error.step.is_some() {
-                RUN_FAILED_AT_STEP
+            e.byte(if error.code.is_some() {
+                STEP_FAILED
             } else {
-                RUN_FAILED
+                STEP_FAILED_WITHOUT_CODE
             });
             e.run(*run);
-            e.error(error);
-            e.step(error);
+            e.u32(*position);
+            e.error_text(error);
+            e.optional_step(error);
+        }
+        Entry::RunFailed(RunFailed { run, error }) => {
+            e.byte(match (&error.code, &error.step) {
+                (None, _) => RUN_FAILED_WITHOUT_CODE,
+                (Some(_), Some(_)) => RUN_FAILED_AT_STEP,
+                (Some(_), None) => RUN_FAILED,
+            });
+            e.run(*run);
+            e.error_text(error);
+            if error.code.is_none() {
+                e.optional_step(error);
+            } else {
+                e.step(error);
+            }
+        }
+        Entry::RetryScheduled { run, error, due_at } => {
+            e.byte(RETRY_SCHEDULED);
+            e.run(*run);
+            e.byte(u8::from(error.code.is_some()));
+            e.error_text(error);
+            e.optional_step(error);
+            e.time(*due_at);
+        }
+        Entry::TerminalFailureReported { run, body } => {
+            e.byte(if *body {
+                BODY_FAILED
+            } else {
+                STEP_FAILURE_REPORTED
+            });
+            e.run(*run);
         }
         Entry::StartKey { key, run } => {
             e.byte(START_KEY);
@@ -194,9 +221,16 @@ impl Enc<'_> {
         self.0.extend_from_slice(&t.as_millis().to_le_bytes());
     }
 
-    fn error(&mut self, error: &RunError) {
-        self.bytes(error.code.as_bytes());
+    fn error_text(&mut self, error: &RunError) {
+        if let Some(code) = &error.code {
+            self.bytes(code.as_bytes());
+        }
         self.bytes(error.message.as_bytes());
+    }
+
+    fn optional_step(&mut self, error: &RunError) {
+        self.byte(u8::from(error.step.is_some()));
+        self.step(error);
     }
 
     /// The step's position and name, if the error names one: the kind, or a byte before, says
@@ -282,30 +316,40 @@ pub fn decode(bytes: &mut &[u8]) -> Option<Stored> {
             run: d.run()?,
             output: d.bytes()?.to_vec(),
         }),
-        RUN_FAILED => Entry::RunFailed(RunFailed {
-            run: d.run()?,
-            error: d.error(false)?,
-        }),
-        RUN_FAILED_AT_STEP => Entry::RunFailed(RunFailed {
-            run: d.run()?,
-            error: d.error(true)?,
-        }),
-        STEP_FAILED => Entry::StepFailed {
-            run: d.run()?,
-            position: d.u32()?,
-            error: {
-                let (code, message) = (d.text()?, d.text()?);
-                let at_step = match d.byte()? {
-                    0 => false,
-                    1 => true,
-                    _ => return None,
-                };
-                RunError {
+        kind @ (RUN_FAILED | RUN_FAILED_AT_STEP | RUN_FAILED_WITHOUT_CODE) => {
+            let run = d.run()?;
+            let (code, message) = d.error_text(kind != RUN_FAILED_WITHOUT_CODE)?;
+            let at_step = match kind {
+                RUN_FAILED_WITHOUT_CODE => d.present()?,
+                RUN_FAILED_AT_STEP => true,
+                _ => false,
+            };
+            Entry::RunFailed(RunFailed {
+                run,
+                error: RunError {
                     code,
                     message,
                     step: d.step(at_step)?,
-                }
-            },
+                },
+            })
+        }
+        kind @ (STEP_FAILED | STEP_FAILED_WITHOUT_CODE) => Entry::StepFailed {
+            run: d.run()?,
+            position: d.u32()?,
+            error: d.failure(kind == STEP_FAILED)?,
+        },
+        RETRY_SCHEDULED => {
+            let run = d.run()?;
+            let has_code = d.present()?;
+            Entry::RetryScheduled {
+                run,
+                error: d.failure(has_code)?,
+                due_at: d.time()?,
+            }
+        }
+        kind @ (BODY_FAILED | STEP_FAILURE_REPORTED) => Entry::TerminalFailureReported {
+            run: d.run()?,
+            body: kind == BODY_FAILED,
         },
         START_KEY => Entry::StartKey {
             key: d.text()?,
@@ -361,10 +405,25 @@ impl<'a> Dec<'a, '_> {
             .map(|b| Timestamp::from_millis(i64::from_le_bytes(b)))
     }
 
-    fn error(&mut self, at_step: bool) -> Option<RunError> {
+    fn present(&mut self) -> Option<bool> {
+        match self.byte()? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+
+    fn error_text(&mut self, has_code: bool) -> Option<(Option<String>, String)> {
+        let code = if has_code { Some(self.text()?) } else { None };
+        Some((code, self.text()?))
+    }
+
+    fn failure(&mut self, has_code: bool) -> Option<RunError> {
+        let (code, message) = self.error_text(has_code)?;
+        let at_step = self.present()?;
         Some(RunError {
-            code: self.text()?,
-            message: self.text()?,
+            code,
+            message,
             step: self.step(at_step)?,
         })
     }

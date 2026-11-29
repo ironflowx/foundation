@@ -133,7 +133,9 @@ async fn an_operation_is_served_at_its_rpc() {
         r#"BeginStepRequest { lease: "", position: 0, name: "", once: false, input: None }"#
             .to_owned(),
         r#"CompleteStepRequest { lease: "", position: 0, output: None }"#.to_owned(),
+        r#"FailStepRequest { lease: "", position: 0, code: None, message: "", final_failure: false, retry_after_seconds: None }"#.to_owned(),
         r#"CompleteRunRequest { lease: "", steps: 0, output: None }"#.to_owned(),
+        r#"FailRunRequest { lease: "", failed_step: None, code: None, message: None, final_failure: None, retry_after_seconds: None }"#.to_owned(),
         "HeartbeatRequest { leases: [] }".to_owned(),
         r#"ReleaseRunRequest { lease: "" }"#.to_owned(),
     ];
@@ -654,6 +656,8 @@ const EVENT: &str = concat!(
     r#""emitted_by":"key:0190b5f0-0000-7000-8000-000000000001"}"#,
 );
 
+/// A started run at every field's edge, a run an event created whose error is a codeless body
+/// failure, `{}`, and one with no error, which has no `error`.
 const RUNS: &str = concat!(
     r#"{"runs":[{"run_id":"0190b5f0-0000-7000-8000-000000000006","function":"charge","#,
     r#""code":"v1","status":"failed","created_at":"2023-11-14T22:13:20.003Z","#,
@@ -662,7 +666,11 @@ const RUNS: &str = concat!(
     r#""lease_until":"2023-11-14T22:13:20.005Z","steps":1000,"step":"réserve\u0001","#,
     r#""lost_leases":4294967295,"error":{"code":"ironflowx.step_order","#,
     r#""step":{"position":4294967295,"name":"réserve\u0001"}},"#,
-    r#""ended_at":"2023-11-14T22:13:20.006Z"},"#,
+    r#""ended_at":"2023-11-14T22:13:20.006Z","body_failures":4294967295},"#,
+    r#"{"run_id":"0190b5f0-0000-7000-8000-000000000006","function":"charge","code":"v1","#,
+    r#""status":"queued","event_id":"0190b5f0-0000-7000-8000-000000000005","#,
+    r#""created_at":"2023-11-14T22:13:20.003Z","created_by":"embedder:app","#,
+    r#""error":{},"body_failures":1},"#,
     r#"{"run_id":"0190b5f0-0000-7000-8000-000000000006","function":"charge","code":"v1","#,
     r#""status":"queued","event_id":"0190b5f0-0000-7000-8000-000000000005","#,
     r#""created_at":"2023-11-14T22:13:20.003Z","created_by":"embedder:app"}],"#,

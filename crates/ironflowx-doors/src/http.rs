@@ -20,14 +20,15 @@ use ironflowx_proto::wire::{
     CompleteRunRequest, CompleteRunResponse, CompleteStepRequest, CompleteStepResponse,
     CreateKeyRequest, CreateKeyResponse, EmitBatchRequest, EmitBatchResponse, EmitRequest,
     EmitResponse, EnvironmentService, EnvironmentServiceServer, Event, EventService,
-    EventServiceServer, ExecutionService, ExecutionServiceServer, Function, FunctionService,
-    FunctionServiceServer, GetEventRequest, GetFunctionRequest, GetRunRequest, HeartbeatRequest,
-    HeartbeatResponse, IdentityService, IdentityServiceServer, KeyService, KeyServiceServer,
-    ListEnvironmentsRequest, ListEnvironmentsResponse, ListEventsRequest, ListEventsResponse,
-    ListFunctionsRequest, ListFunctionsResponse, ListKeysRequest, ListKeysResponse,
-    ListRunsRequest, ListRunsResponse, PutFunctionRequest, PutFunctionResponse, ReleaseRunRequest,
-    ReleaseRunResponse, RevokeKeyRequest, RevokeKeyResponse, Run, RunService, RunServiceServer,
-    StartRunRequest, StartRunResponse, WhoamiRequest, WhoamiResponse,
+    EventServiceServer, ExecutionService, ExecutionServiceServer, FailRunRequest, FailRunResponse,
+    FailStepRequest, FailStepResponse, Function, FunctionService, FunctionServiceServer,
+    GetEventRequest, GetFunctionRequest, GetRunRequest, HeartbeatRequest, HeartbeatResponse,
+    IdentityService, IdentityServiceServer, KeyService, KeyServiceServer, ListEnvironmentsRequest,
+    ListEnvironmentsResponse, ListEventsRequest, ListEventsResponse, ListFunctionsRequest,
+    ListFunctionsResponse, ListKeysRequest, ListKeysResponse, ListRunsRequest, ListRunsResponse,
+    PutFunctionRequest, PutFunctionResponse, ReleaseRunRequest, ReleaseRunResponse,
+    RevokeKeyRequest, RevokeKeyResponse, Run, RunService, RunServiceServer, StartRunRequest,
+    StartRunResponse, WhoamiRequest, WhoamiResponse,
 };
 use ironflowx_proto::{Call, OpError, Operation, Operations};
 
@@ -330,6 +331,8 @@ handlers!(ExecutionService {
     begin_step(BeginStepRequest) -> BeginStepResponse;
     complete_step(CompleteStepRequest) -> CompleteStepResponse;
     complete_run(CompleteRunRequest) -> CompleteRunResponse;
+    fail_step(FailStepRequest) -> FailStepResponse;
+    fail_run(FailRunRequest) -> FailRunResponse;
     heartbeat(HeartbeatRequest) -> HeartbeatResponse;
     release_run(ReleaseRunRequest) -> ReleaseRunResponse;
 });

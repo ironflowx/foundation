@@ -12,13 +12,13 @@ use ironflowx_doors::{Readiness, Slot, WaitingOn, router};
 use ironflowx_proto::{
     BeginStepRequest, BeginStepResponse, Call, Claim, ClaimRunRequest, CompleteRunRequest,
     CompleteStepRequest, CompleteStepResponse, CreateKeyRequest, CreatedKey, EmitBatchRequest,
-    EmitBatchResponse, EmitRequest, EmitResponse, Environment, Event, EventPage, Function,
-    FunctionPage, GetEventRequest, GetFunctionRequest, GetRunRequest, HeartbeatRequest,
-    HeartbeatResponse, KeyInfo, KeyPage, KeyStatus, ListEnvironmentsRequest, ListEventsRequest,
-    ListFunctionsRequest, ListKeysRequest, ListRunsRequest, ListedError, OpError, Operations,
-    PutFunctionRequest, PutFunctionResponse, ReleaseRunRequest, RevokeKeyRequest, Run, RunEnd,
-    RunError, RunPage, RunStatus, RunSummary, StartRunRequest, StartRunResponse, StepRef, Whoami,
-    WhoamiRequest,
+    EmitBatchResponse, EmitRequest, EmitResponse, Environment, Event, EventPage, FailRunRequest,
+    FailRunResponse, FailStepRequest, FailStepResponse, Function, FunctionPage, GetEventRequest,
+    GetFunctionRequest, GetRunRequest, HeartbeatRequest, HeartbeatResponse, KeyInfo, KeyPage,
+    KeyStatus, ListEnvironmentsRequest, ListEventsRequest, ListFunctionsRequest, ListKeysRequest,
+    ListRunsRequest, ListedError, OpError, Operations, PutFunctionRequest, PutFunctionResponse,
+    ReleaseRunRequest, RevokeKeyRequest, Run, RunEnd, RunError, RunPage, RunStatus, RunSummary,
+    StartRunRequest, StartRunResponse, StepRef, Whoami, WhoamiRequest,
 };
 use tokio::net::TcpListener;
 
@@ -206,7 +206,8 @@ pub fn started() -> StartRunResponse {
     }
 }
 
-/// A started run's summary beside one an event created, at every field's edge.
+/// A started run's summary at every field's edge, one an event created whose error is a codeless
+/// body failure, `{}` on the wire, and one with no error.
 pub fn run_page() -> RunPage {
     let started = RunSummary {
         run_id: run_id(),
@@ -223,13 +224,14 @@ pub fn run_page() -> RunPage {
         step: Some("réserve\u{1}".into()),
         lost_leases: u32::MAX,
         error: Some(ListedError {
-            code: "ironflowx.step_order".into(),
+            code: Some("ironflowx.step_order".into()),
             step: Some(StepRef {
                 position: u32::MAX,
                 name: "réserve\u{1}".into(),
             }),
         }),
         ended_at: Some(Timestamp::from_millis(1_700_000_000_006)),
+        body_failures: u32::MAX,
     };
     let triggered = RunSummary {
         event_id: Some(EVENT_ID.parse().unwrap()),
@@ -238,15 +240,24 @@ pub fn run_page() -> RunPage {
         due_at: None,
         lease_until: None,
         step: None,
-        error: None,
+        error: Some(ListedError {
+            code: None,
+            step: None,
+        }),
         ended_at: None,
         execution: 0,
         steps: 0,
         lost_leases: 0,
+        body_failures: 1,
         ..started.clone()
     };
+    let clean = RunSummary {
+        error: None,
+        body_failures: 0,
+        ..triggered.clone()
+    };
     RunPage {
-        runs: vec![started, triggered],
+        runs: vec![started, triggered, clean],
         next: Some("0123456789abcdef0123456789abcdef.7".into()),
     }
 }
@@ -266,6 +277,7 @@ pub fn run() -> Run {
         steps: 1_000,
         step: Some("réserve\u{1}".into()),
         lost_leases: u32::MAX,
+        body_failures: 2,
         output: Some(METADATA.into()),
         error: Some(error()),
         ended_at: Some(Timestamp::from_millis(1_700_000_000_006)),
@@ -341,7 +353,7 @@ pub fn step_output() -> CompleteStepResponse {
 /// An error that names a step, every field set.
 pub fn error() -> RunError {
     RunError {
-        code: "ironflowx.step_order".into(),
+        code: Some("ironflowx.step_order".into()),
         message: "lost\u{1} ✗".into(),
         step: Some(StepRef {
             position: u32::MAX,
@@ -526,6 +538,22 @@ impl Operations for Recording {
 
     async fn complete_run(&self, cx: &Call, req: CompleteRunRequest) -> Result<RunEnd, OpError> {
         self.record(cx, req).await.map(|_| run_end())
+    }
+
+    async fn fail_step(
+        &self,
+        cx: &Call,
+        req: FailStepRequest,
+    ) -> Result<FailStepResponse, OpError> {
+        self.record(cx, req)
+            .await
+            .map(|_| FailStepResponse::Failed { error: error() })
+    }
+
+    async fn fail_run(&self, cx: &Call, req: FailRunRequest) -> Result<FailRunResponse, OpError> {
+        self.record(cx, req)
+            .await
+            .map(|_| FailRunResponse::Retry { due_at: released() })
     }
 
     async fn heartbeat(

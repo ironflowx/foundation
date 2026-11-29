@@ -1270,7 +1270,7 @@ fn failed(error_code: &str, error_message: &str) -> EngineEvent {
         run_id: RUN.parse().expect("a run ID"),
         function: "charge".into(),
         code: "v1".into(),
-        error_code: error_code.into(),
+        error_code: Some(error_code.into()),
         error_message: error_message.into(),
     }
 }

@@ -13,12 +13,13 @@ use ironflowx_core::{Address, ErrorKind, KeyOrigin, Lease, Scope, Secret, Timest
 use ironflowx_proto::{
     BeginStepRequest, BeginStepResponse, Call, Claim, ClaimRunRequest, CompleteRunRequest,
     CompleteStepRequest, CompleteStepResponse, CreateKeyRequest, CreatedKey, EmitBatchRequest,
-    EmitBatchResponse, EmitRequest, EmitResponse, Environment, Event, EventPage, Function,
-    FunctionPage, GetEventRequest, GetFunctionRequest, GetRunRequest, HeartbeatRequest,
-    HeartbeatResponse, KeyInfo, KeyPage, KeyStatus, ListEnvironmentsRequest, ListEventsRequest,
-    ListFunctionsRequest, ListKeysRequest, ListRunsRequest, OpError, Operation, Operations,
-    PutFunctionRequest, PutFunctionResponse, ReleaseRunRequest, RevokeKeyRequest, Run, RunEnd,
-    RunPage, RunStatus, StartRunRequest, StartRunResponse, Whoami, WhoamiRequest, required_scope,
+    EmitBatchResponse, EmitRequest, EmitResponse, Environment, Event, EventPage, FailRunRequest,
+    FailRunResponse, FailStepRequest, FailStepResponse, Function, FunctionPage, GetEventRequest,
+    GetFunctionRequest, GetRunRequest, HeartbeatRequest, HeartbeatResponse, KeyInfo, KeyPage,
+    KeyStatus, ListEnvironmentsRequest, ListEventsRequest, ListFunctionsRequest, ListKeysRequest,
+    ListRunsRequest, OpError, Operation, Operations, PutFunctionRequest, PutFunctionResponse,
+    ReleaseRunRequest, RevokeKeyRequest, Run, RunEnd, RunPage, RunStatus, StartRunRequest,
+    StartRunResponse, Whoami, WhoamiRequest, required_scope,
 };
 
 const KEY: &str =
@@ -155,6 +156,7 @@ impl Operations for Fixed {
             steps: 0,
             step: None,
             lost_leases: 0,
+            body_failures: 0,
             output: None,
             error: None,
             ended_at: None,
@@ -208,6 +210,22 @@ impl Operations for Fixed {
             run_id: lease.run,
             status: RunStatus::Completed,
             error: None,
+        })
+    }
+
+    async fn fail_step(
+        &self,
+        _cx: &Call,
+        _req: FailStepRequest,
+    ) -> Result<FailStepResponse, OpError> {
+        Ok(FailStepResponse::Retry {
+            due_at: Timestamp::from_millis(2_000),
+        })
+    }
+
+    async fn fail_run(&self, _cx: &Call, _req: FailRunRequest) -> Result<FailRunResponse, OpError> {
+        Ok(FailRunResponse::Retry {
+            due_at: Timestamp::from_millis(2_000),
         })
     }
 
@@ -390,6 +408,20 @@ impl Operations for Recording {
         Fixed.complete_run(cx, req).await
     }
 
+    async fn fail_step(
+        &self,
+        cx: &Call,
+        req: FailStepRequest,
+    ) -> Result<FailStepResponse, OpError> {
+        self.record(Operation::FailStep);
+        Fixed.fail_step(cx, req).await
+    }
+
+    async fn fail_run(&self, cx: &Call, req: FailRunRequest) -> Result<FailRunResponse, OpError> {
+        self.record(Operation::FailRun);
+        Fixed.fail_run(cx, req).await
+    }
+
     async fn heartbeat(
         &self,
         cx: &Call,
@@ -553,6 +585,17 @@ fn drive<O: Operations>(ops: &O) {
             output: b"1".to_vec()
         }
     );
+    let failed = FailStepRequest {
+        lease: lease.clone(),
+        ..FailStepRequest::default()
+    };
+    let failed = ready(assert_send(ops.fail_step(&cx, failed))).unwrap();
+    assert_eq!(
+        failed,
+        FailStepResponse::Retry {
+            due_at: Timestamp::from_millis(2_000)
+        }
+    );
     let end = CompleteRunRequest {
         lease: lease.clone(),
         steps: 1,
@@ -560,6 +603,17 @@ fn drive<O: Operations>(ops: &O) {
     };
     let end = ready(assert_send(ops.complete_run(&cx, end))).unwrap();
     assert_eq!(end.run_id, started.run_id);
+    let failed = FailRunRequest {
+        lease: lease.clone(),
+        ..FailRunRequest::default()
+    };
+    let failed = ready(assert_send(ops.fail_run(&cx, failed))).unwrap();
+    assert_eq!(
+        failed,
+        FailRunResponse::Retry {
+            due_at: Timestamp::from_millis(2_000)
+        }
+    );
     let beat = HeartbeatRequest {
         leases: vec![lease.clone()],
     };
@@ -591,7 +645,9 @@ fn each_operation_requires_its_scope() {
         (Operation::ClaimRun, Some(Scope::Execute)),
         (Operation::BeginStep, Some(Scope::Execute)),
         (Operation::CompleteStep, Some(Scope::Execute)),
+        (Operation::FailStep, Some(Scope::Execute)),
         (Operation::CompleteRun, Some(Scope::Execute)),
+        (Operation::FailRun, Some(Scope::Execute)),
         (Operation::Heartbeat, Some(Scope::Execute)),
         (Operation::ReleaseRun, Some(Scope::Execute)),
     ] {
@@ -657,9 +713,14 @@ fn each_operation_has_its_rpc() {
                 "ironflowx.v1.ExecutionService/CompleteStep"
             ),
             (
+                Operation::FailStep,
+                "ironflowx.v1.ExecutionService/FailStep"
+            ),
+            (
                 Operation::CompleteRun,
                 "ironflowx.v1.ExecutionService/CompleteRun"
             ),
+            (Operation::FailRun, "ironflowx.v1.ExecutionService/FailRun"),
             (
                 Operation::Heartbeat,
                 "ironflowx.v1.ExecutionService/Heartbeat"
@@ -691,7 +752,9 @@ fn every_operation_but_the_reads_changes_state() {
             Operation::ClaimRun,
             Operation::BeginStep,
             Operation::CompleteStep,
+            Operation::FailStep,
             Operation::CompleteRun,
+            Operation::FailRun,
             Operation::Heartbeat,
             Operation::ReleaseRun,
         ]

@@ -94,10 +94,6 @@ Feature: Functions and triggers
       | heartbeat       | execute |
       | release a run   | execute |
       | list runs       | read    |
-
-    @pending
-    Examples:
-      | operation       | scope   |
       | fail a step     | execute |
       | fail a run      | execute |
 
