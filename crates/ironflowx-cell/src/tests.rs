@@ -3824,6 +3824,97 @@ async fn a_run_failed_by_lost_leases_creates_no_run() {
     );
 }
 
+/// A claim that ends two runs at their tenth loss appends both failures and their events in
+/// one record, with consecutive event sequences (RUN-14).
+#[tokio::test]
+async fn a_claim_that_fails_two_runs_sequences_both_events() {
+    use ironflowx_execution::{Command, Entry, Outcome as Answer};
+
+    const CODE: &str = "ironflowx.executor_lost";
+    const MESSAGE: &str = "the run lost 10 leases in a row without progress";
+
+    let dir = tempfile::tempdir().unwrap();
+    let clock = clock();
+    let ledger = Ledger::open(dir.path(), new_env_ref(), clock.clone())
+        .await
+        .unwrap();
+    emit(&ledger, named("unrelated")).await.unwrap();
+    execute(&ledger, put("charge", "v1", &[])).await.unwrap();
+    let runs = [
+        started(&ledger, "charge").await,
+        started(&ledger, "charge").await,
+    ];
+    let claim = Command::Claim {
+        functions: vec!["charge@v1".into()],
+        lease_seconds: Some(10),
+        wait_seconds: Some(0),
+    };
+    for execution in 1..=10 {
+        for run in runs {
+            let Answer::Claimed(Some(taken)) = execute(&ledger, claim.clone()).await.unwrap()
+            else {
+                panic!("claim {execution} takes {run}");
+            };
+            assert_eq!((taken.lease.run, taken.lease.execution), (run, execution));
+        }
+        clock.step(10_000);
+    }
+    assert_eq!(
+        execute(&ledger, claim).await.unwrap(),
+        Answer::Claimed(None)
+    );
+    for run in runs {
+        let folded = ledger.get_run(&run.to_string()).await.unwrap();
+        assert_eq!(
+            (folded.status, folded.lost_leases),
+            (crate::Status::Failed, 10)
+        );
+    }
+    ledger.close().await;
+    let entries = last_entries(dir.path());
+    let actual: Vec<_> = entries
+        .record
+        .events
+        .iter()
+        .map(|event| (event.name.as_str(), event.sequence))
+        .collect();
+    assert_eq!(
+        actual,
+        [("ironflowx.run.failed", 2), ("ironflowx.run.failed", 3)],
+        "failure event sequences"
+    );
+    assert_eq!(entries.execution.len(), 4, "two losses and two failures");
+    for ((pair, event), run) in entries
+        .execution
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(&entries.record.events)
+        .zip(runs)
+    {
+        assert_eq!(
+            pair[0],
+            Entry::LeaseLost {
+                run,
+                lost_leases: 10
+            }
+        );
+        let mut written = Vec::new();
+        ironflowx_execution::encode(&pair[1], &mut written);
+        // Kind 10 carries the run ID, error code and message as length-prefixed strings.
+        let mut expected = vec![10];
+        for field in [run.to_string().as_str(), CODE, MESSAGE] {
+            expected.extend_from_slice(&u32::try_from(field.len()).unwrap().to_le_bytes());
+            expected.extend_from_slice(field.as_bytes());
+        }
+        assert_eq!(written, expected, "failure entry for {run}");
+        let data = format!(
+            r#"{{"run_id":"{run}","function":"charge","code":"v1","error":{{"code":"{CODE}","message":"{MESSAGE}"}}}}"#
+        );
+        assert_eq!(event.data, data.as_bytes(), "failure event for {run}");
+    }
+}
+
 fn run_filter(
     function: Option<&str>,
     status: Option<crate::Status>,
@@ -4461,9 +4552,9 @@ async fn after_an_open_a_lapsed_lease_is_due_when_it_may_be_taken() {
 /// `a_restart_after_a_record_of_each_entry_kind_keeps_or_rebuilds_its_read_store` whose record
 /// holds it. The table makes both `entry_kind`, an exhaustive match, and `KINDS`, which the test
 /// checks step by step, so a new `Entry` variant does not compile until it has a row, and a row
-/// fails until its step makes a record that holds it. A new kind of an existing variant (kind 13,
-/// a `RunFailed` that names a step, beside kind 10) needs its guarded row added by hand: the
-/// variant's other row already makes the match exhaustive.
+/// fails until its step makes a record that holds it. A new kind distinguished by a guard (kind 13,
+/// a `RunFailed` that names a step, beside kind 10) needs a guarded row by hand. The other row
+/// already makes the match exhaustive.
 macro_rules! entry_kinds {
     ($($pattern:pat $(if $guard:expr)? => $kind:literal at step $step:literal,)*) => {
         /// The kind byte each entry is stored with.

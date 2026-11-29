@@ -1,5 +1,6 @@
 //! Execution rules against an in-memory read store: `decide`, then `fold` of what it decided.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 
 use ironflowx_core::limits::{MAX_DATA_BYTES, MAX_IDEMPOTENCY_KEY_BYTES};
@@ -24,6 +25,8 @@ struct Store {
     /// The event time of the ledger's open, which delays a claim of a running run (RUN-18).
     opened: i64,
     drawn: usize,
+    run_reads: Cell<usize>,
+    step_reads: Cell<usize>,
 }
 
 /// A run as a list shows it.
@@ -82,6 +85,7 @@ impl ExecutionView for Store {
     }
 
     fn run(&self, id: RunId) -> Result<Option<Run>, String> {
+        self.run_reads.set(self.run_reads.get() + 1);
         Ok(self.runs.get(&id.to_string()).cloned())
     }
 
@@ -115,6 +119,7 @@ impl ExecutionView for Store {
     }
 
     fn step(&self, run: RunId, position: u32) -> Result<Step, String> {
+        self.step_reads.set(self.step_reads.get() + 1);
         let step = self.steps.get(&(run.to_string(), position)).cloned();
         step.ok_or_else(|| format!("step {position} of {run} is lost"))
     }
@@ -686,8 +691,95 @@ fn a_step_answers_by_its_position() {
     assert_eq!(next, Outcome::StepBegun(Begun::Run { attempt: 1 }));
 }
 
-/// LED-3 to LED-5, extended: outputs meet event data's rules, with messages of their own that
-/// name the limit.
+/// LED-4 and LED-5: both inputs and both outputs use the event data JSON rules.
+#[test]
+fn every_execution_json_field_uses_the_event_data_rules() {
+    let (mut s, lease) = claimed();
+    let claimed_run = lease.run;
+    let lease = lease.to_string();
+    // The checks run before the fence, so every field can use the same live lease and payloads.
+    for invalid_json in [
+        b"not json".as_slice(),
+        b"\"\xff\"",
+        br#"{"inner":{"x":1,"\u0078":2}}"#,
+        br#"{"inner":["\u0000"]}"#,
+        br#"{"inner":["\uD800"]}"#,
+        br#"{"\u0024redacted":true}"#,
+    ] {
+        for (field, cmd) in [
+            ("run input", start_with("charge", Some(invalid_json), None)),
+            (
+                "step input",
+                begin_with(&lease, 1, "pay", false, Some(invalid_json)),
+            ),
+            ("step output", complete_step(&lease, 1, invalid_json)),
+            (
+                "run output",
+                Command::Complete {
+                    lease: lease.clone(),
+                    steps: 0,
+                    output: Some(invalid_json.to_vec()),
+                },
+            ),
+        ] {
+            let Err(refused) = s.outcome(cmd, &key(1)) else {
+                panic!("{field} JSON diagnostic: accepted invalid JSON");
+            };
+            assert_eq!(refused.kind(), ErrorKind::Invalid);
+            let event_refusal = ironflowx_events::check_value(field, invalid_json, MAX_DATA_BYTES)
+                .expect_err("the event data rules refuse this document");
+            assert_eq!(
+                refused.message(),
+                event_refusal.message(),
+                "{field} JSON diagnostic"
+            );
+        }
+    }
+    // Escapes, paired surrogates and the marker below the top level are all legitimate.
+    let valid = br#"{"inner":{"$redacted":"\uD83D\uDE00"}}"#;
+    let answer = s
+        .outcome(start_with("charge", Some(valid), None), &key(1))
+        .unwrap();
+    let (id, duplicate) = started(answer);
+    assert!(!duplicate);
+    assert_eq!(
+        s.run(id).unwrap().unwrap().origin,
+        Origin::Input(valid.to_vec())
+    );
+    let begun = s
+        .outcome(begin_with(&lease, 1, "pay", false, Some(valid)), &key(1))
+        .unwrap();
+    assert_eq!(begun, Outcome::StepBegun(Begun::Run { attempt: 1 }));
+    let completed = s.outcome(complete_step(&lease, 1, valid), &key(1)).unwrap();
+    assert_eq!(
+        completed,
+        Outcome::StepCompleted {
+            output: valid.to_vec()
+        }
+    );
+    let complete = Command::Complete {
+        lease,
+        steps: 1,
+        output: Some(valid.to_vec()),
+    };
+    let ended = s.outcome(complete, &key(1)).unwrap();
+    assert_eq!(
+        ended,
+        Outcome::RunEnded(RunEnd {
+            run: claimed_run,
+            status: Status::Completed,
+            error: None,
+        })
+    );
+    let run = s.run(claimed_run).unwrap().unwrap();
+    assert_eq!(
+        run.output.as_deref(),
+        Some(valid.as_slice()),
+        "run output bytes"
+    );
+}
+
+/// Outputs meet the event data byte limit, with a diagnostic that names the field and its limit.
 #[test]
 fn an_output_follows_the_event_data_rules() {
     let (mut s, lease) = claimed();
@@ -2870,6 +2962,7 @@ fn a_heartbeat_renews_each_running_lease_and_refuses_the_rest() {
 #[test]
 fn a_heartbeat_checks_the_batch_before_reading_any_run() {
     let (s, lease) = claimed();
+    s.run_reads.set(0);
     let current = lease.to_string();
     let view = Failing {
         store: &s,
@@ -2886,6 +2979,7 @@ fn a_heartbeat_checks_the_batch_before_reading_any_run() {
         decide_heartbeat(heartbeat(&[&current])),
         Err(Error::Store("run failed".into())),
     );
+    assert_eq!(s.run_reads.replace(0), 1, "a valid heartbeat reads its run");
     let oversized = (1..=101).map(|n| format!("{}.{n}", lease.run)).collect();
     for (leases, message) in [
         (vec![], "a heartbeat names 1 to 100 leases"),
@@ -2894,6 +2988,7 @@ fn a_heartbeat_checks_the_batch_before_reading_any_run() {
     ] {
         let count = leases.len();
         let actual = decide_heartbeat(Command::Heartbeat { leases });
+        assert_eq!(s.run_reads.get(), 0, "a malformed heartbeat read a run");
         let Err(Error::Refused(r)) = actual else {
             panic!("heartbeat with {count} leases must be refused before any read: {actual:?}");
         };
@@ -3683,6 +3778,71 @@ fn a_failure_report_checks_byte_limits_and_owned_codes_before_the_fence() {
             assert_eq!(
                 s.outcome(body, &key(1)),
                 Ok(Outcome::RunEnded(failed_end(&s, &error)))
+            );
+        }
+    }
+}
+
+#[test]
+fn a_queued_fail_run_answers_without_reading_the_named_step() {
+    for queued_by in ["release", "step retry", "body retry"] {
+        let (mut s, lease) = claimed();
+        let lease = lease.to_string();
+        s.outcome(begin(&lease, 1, "pay"), &key(1)).unwrap();
+        let step_report = Command::FailStep {
+            lease: lease.clone(),
+            position: 1,
+            code: None,
+            message: "later".into(),
+            final_failure: false,
+            retry_after_seconds: Some(2),
+        };
+        let body_report = Command::FailRun {
+            lease: lease.clone(),
+            failed_step: None,
+            code: None,
+            message: Some("later".into()),
+            final_failure: None,
+            retry_after_seconds: Some(2),
+        };
+        let named = Command::FailRun {
+            lease: lease.clone(),
+            failed_step: Some(1),
+            code: None,
+            message: None,
+            final_failure: None,
+            retry_after_seconds: None,
+        };
+        s.step_reads.set(0);
+        let error = s.outcome(named.clone(), &key(1)).unwrap_err();
+        assert_eq!(error.message(), "step 1 has no recorded failure");
+        assert_eq!(s.step_reads.get(), 1, "running FailRun checks the step");
+        let queued = match queued_by {
+            "release" => release(&lease),
+            "step retry" => step_report,
+            "body retry" => body_report,
+            _ => unreachable!(),
+        };
+        s.outcome(queued, &key(1)).unwrap();
+        s.step_reads.set(0);
+        let result = s.outcome(named, &key(1));
+        assert_eq!(
+            s.step_reads.get(),
+            0,
+            "queued FailRun read a step ({queued_by})"
+        );
+        if queued_by == "body retry" {
+            assert_eq!(
+                result,
+                Ok(Outcome::Retried {
+                    due_at: Timestamp::from_millis(T + 2_000)
+                })
+            );
+        } else {
+            let refused = result.unwrap_err();
+            assert_eq!(
+                kind_and_hint(&refused),
+                (ErrorKind::Conflict, Some("this execution is over"))
             );
         }
     }

@@ -21,7 +21,7 @@ The steps call `Operations`, never a URL or a status code:
 
 | Adapter | Drives | When |
 |---|---|---|
-| The engine (`Engine`) | An engine in the test's process, on a temporary directory, with a `ManualClock` | Every PR: `events.feature`, `tenancy.feature`, whole |
+| The engine (`Engine`) | An engine in the test's process, on a temporary directory, with a `ManualClock` | Every PR: every file, including cases tagged `@local` |
 | Proto client (`Client`) | An `ironflowx-doors` router over an engine in the test's process, opened by each scenario on a fresh directory and served on `127.0.0.1:0` | Every PR: every file again, but for what is `@local` |
 
 Through the door, "a fresh environment" and "a fresh engine directory" are an engine opened on a fresh directory with the machine's clock, as a host opens it (in `functions.feature` and `execution.feature`, with the scenario's `ManualClock`, so a step can move time under either adapter); "the bootstrap key" is the key that open minted; and "now", "in one hour" and "an hour ago" are the machine's clock, read once per scenario, so ACC-010's creation time is checked to lie between that and the answer. "A client" and "another client" call through the scenario's one `Client`. `Client` refuses EVT-016's two rows that are not UTF-8 itself.
@@ -56,5 +56,6 @@ and checks the same run reads after a rebuild.
 | Users, roles, policies, audit, a key's last use, more than one environment | 0.9 |
 | A key in a live-stream handshake | 0.15 |
 | Restart durability as a scenario | A property: the crash test proves it (`../invariants.md`) |
+| Execution request limits, lost lease replies and retry wakes | Integration tests under RUN-12, RUN-13 and RUN-16 in [Invariants](../invariants.md) |
 | The embedder's call as a scenario | In process only, and no door carries it, so the proto client adapter cannot run it: a test per operation in `ironflowx-operations`' `tests/embedder.rs` proves it (TEN-1, TEN-6, D121) |
 | What a restart does with its read store: keeps one that matches its log, rebuilds one that diverged from it whatever its last record holds, and refuses one ahead of it or a log in another format | LED-8 and LED-12: the deterministic tests and the crash test (`../invariants.md`) |

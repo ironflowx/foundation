@@ -15,8 +15,8 @@
 # exempt crate re-exports under another name; and a doctest in the docs above, if a crate took
 # one as its docs. No one writes these by accident; every #[path] here names a .rs file, and no
 # crate includes a file but its own build output. Code it wrongly refuses: another crate's own
-# function, prose, a string, a block comment or a trailing comment naming engine_event; this repo
-# has none.
+# function, prose, a string, a block comment, a trailing comment or a `////` line naming
+# engine_event. No such match is present in the files the check reads.
 set -euo pipefail
 # The perl program is single-quoted on purpose: its $ARGV is perl's, not the shell's.
 # shellcheck disable=SC2016
