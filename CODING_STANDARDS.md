@@ -24,7 +24,11 @@ Judgement rules for review. Anything a tool can check belongs in CI instead (`ci
   and names the lock, the transaction or the test that closes it. A gap nothing closes is a defect.
   A test of an interleaving waits for an event at the contested step (`ironflowx-store`'s
   `tests/writes` shows a writer's `BEGIN IMMEDIATE`), never for a length of silence, and stays red
-  with the second party 350 ms late.
+  with the second party 350 ms late. A PR that adds or changes a test with a wait, a barrier, a
+  spawned task or a real-time bound records `ci/stable.sh`'s row for it, 1000 runs under load by
+  default. One that fails there is fixed to wait for an event or given a bound a loaded machine
+  meets, never a lower `P`; when the bound is a documented promise, the failure is a product
+  finding.
 - **Claims say how they are known.** A finding, or a line of a PR, that a test cannot pass or that
   something never happens is marked *run* or *read*. A probe that met no error says how many times
   it tried.

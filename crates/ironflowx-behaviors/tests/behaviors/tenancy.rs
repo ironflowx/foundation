@@ -19,7 +19,7 @@ use ironflowx_proto::{
 };
 use tempfile::TempDir;
 
-use super::adapter::{Adapter, SERVED, runs_remotely};
+use super::adapter::{Adapter, SERVED, selected};
 
 /// How many scenarios run on the engine, and through the door, an outline once per example, so no
 /// example goes unnoticed.
@@ -1489,7 +1489,7 @@ pub async fn run(parser: super::Unescaped, remote: bool) -> (bool, usize) {
                 env!("CARGO_MANIFEST_DIR"),
                 "/../../docs/behaviors/tenancy.feature"
             ),
-            move |_, _, scenario| !remote || runs_remotely(scenario),
+            move |_, _, scenario| selected(scenario, remote),
         )
         .await;
     let passed = writer.scenarios_stats().passed;
