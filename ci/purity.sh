@@ -6,9 +6,8 @@
 # the control plane (TEN-4), every crate-wide ban in every clippy.toml; the doors' engine crates
 # (SRV-1); what the generator refuses (SRV-2, SRV-12); the crash test's fault points in no
 # published build; ci/red.sh, which records test checks landing red; ci/stable.sh, which runs a
-# test many times under load; ci/app-ref.sh, which reads
-# the app branch conformance tests (D122); and each check rejecting its fixture. The clippy job
-# enforces the call bans on the real crates.
+# test many times under load; ci/app-ref.sh, which reads the app branch conformance tests (D122);
+# and each check rejecting its fixture. The clippy job enforces the call bans on the real crates.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -242,12 +241,29 @@ row=$(cd ci/fixtures/stable && RUNS=20 P=4 ../../stable.sh stable-fixture runs -
   echo "purity: ci/stable.sh does not print its row for ci/fixtures/stable's always_passes"
   exit 1
 }
+# The failing run's output is printed, and few of the 200 runs start after it.
 runs=$(mktemp -d)
-(cd ci/fixtures/stable && STABLE_FIXTURE_DIR=$runs RUNS=20 P=4 ../../must-reject.sh \
-  "failed at run" -- ../../stable.sh stable-fixture runs --exact fails_on_the_seventh)
+(cd ci/fixtures/stable && STABLE_FIXTURE_DIR=$runs RUNS=200 P=4 ../../must-reject.sh \
+  "the seventh run fails" "failed at run" -- \
+  ../../stable.sh stable-fixture runs --exact fails_on_the_seventh)
+started=$(find "$runs" -type f | wc -l)
 rm -rf "$runs"
+[ "$started" -le 20 ] || {
+  echo "purity: ci/stable.sh started $started of 200 runs, not stopping at the seventh's failure"
+  exit 1
+}
+(cd ci/fixtures/stable && ../../must-reject.sh "usage:" -- ../../stable.sh stable-fixture)
+(cd ci/fixtures/stable && ../../must-reject.sh "cannot build stable-fixture's test target nope" -- \
+  ../../stable.sh stable-fixture nope)
+(cd ci/fixtures/stable && ../../must-reject.sh "the first run failed" -- \
+  env -u STABLE_FIXTURE_DIR ../../stable.sh stable-fixture runs --exact fails_on_the_seventh)
+# A name of no test, and no name, which runs both.
 (cd ci/fixtures/stable && ../../must-reject.sh "ran no test or more than one" -- \
   ../../stable.sh stable-fixture runs --exact always_passe)
+runs=$(mktemp -d)
+(cd ci/fixtures/stable && STABLE_FIXTURE_DIR=$runs ../../must-reject.sh \
+  "ran no test or more than one" -- ../../stable.sh stable-fixture runs)
+rm -rf "$runs"
 (cd ci/fixtures/stable && RUNS=0 ../../must-reject.sh "RUNS must be" -- \
   ../../stable.sh stable-fixture runs --exact always_passes)
 (cd ci/fixtures/stable && P=x ../../must-reject.sh "P must be" -- \

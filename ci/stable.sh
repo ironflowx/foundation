@@ -4,8 +4,9 @@
 # the first failure (CODING_STANDARDS.md, "Interleavings are named"). The copies are the load. It
 # builds the target once and runs its binary with <args>: `--exact <path::name>` for a #[test];
 # for a behaviors scenario, none, with BEHAVIORS_TAG=@<ID> set. One run goes first, alone, and must
-# pass one test (libtest's `1 passed`) or the tagged behaviors scenarios. Exits 0 stable, printing
-# a row for the PR; 1 at a failure, printing that run's output; 2 when it cannot check.
+# pass one test (libtest's `1 passed`) or the tagged behaviors scenarios, or it cannot check.
+# Exits 0 stable, printing a row for the PR; 1 at a failure, printing that run's output; 2 when it
+# cannot check.
 # Zero failures in n runs puts the failure rate below about 3/n at 95% confidence.
 set -uo pipefail
 if [ $# -lt 2 ]; then
@@ -26,21 +27,20 @@ bin=$(cargo test --locked -p "$package" --test "$target" --no-run --message-form
   echo "stable: cannot build $package's test target $target"
   exit 2
 }
-if [ -z "$bin" ] || [ "$(wc -l <<<"$bin")" -ne 1 ]; then
-  echo "stable: no one test binary for $package's $target"
-  exit 2
-fi
+[ -n "$bin" ] || { echo "stable: cannot build $package's test target $target"; exit 2; }
 
 command="ci/stable.sh $package $target${*:+ $*}"
 [ -n "${BEHAVIORS_TAG:-}" ] && command="BEHAVIORS_TAG=$BEHAVIORS_TAG $command"
 dir=$(mktemp -d)
+# The workers too, so an interrupt stops them. shortcut: a PID file can name a run that just
+# ended, whose PID the system may reuse; upgrade if a stray kill is ever seen.
 # shellcheck disable=SC2046 # one PID a word
-trap 'kill $(cat "$dir"/*.pid 2>/dev/null) 2>/dev/null; rm -rf "$dir"' EXIT
+trap 'kill $(jobs -p) $(cat "$dir"/*.pid 2>/dev/null) 2>/dev/null; rm -rf "$dir"' EXIT
 
 if ! output=$("$bin" "$@" 2>&1); then
   echo "$output"
-  echo "stable: failed at run 1 of $runs (P=$p)"
-  exit 1
+  echo "stable: the first run failed, so '$command' cannot be checked"
+  exit 2
 fi
 if ! grep -qE '^test result: ok\. 1 passed;|^behaviors: [1-9][0-9]* tagged scenarios passed$' \
   <<<"$output"; then

@@ -15,7 +15,7 @@ mod tenancy;
 use std::collections::BTreeSet;
 use std::fmt;
 
-use adapter::{Adapter, SERVED, runs_remotely, tagged};
+use adapter::{Adapter, SERVED, selected};
 use cucumber::feature::Ext as _;
 use cucumber::gherkin::{Feature, GherkinEnv};
 use cucumber::writer::Stats as _;
@@ -852,7 +852,7 @@ async fn events(remote: bool) -> (bool, usize) {
                 env!("CARGO_MANIFEST_DIR"),
                 "/../../docs/behaviors/events.feature"
             ),
-            move |_, _, scenario| tagged(scenario) && (!remote || runs_remotely(scenario)),
+            move |_, _, scenario| selected(scenario, remote),
         )
         .await;
     let passed = writer.scenarios_stats().passed;
@@ -862,7 +862,7 @@ async fn events(remote: bool) -> (bool, usize) {
 #[tokio::main]
 async fn main() {
     discover();
-    let tag = std::env::var("BEHAVIORS_TAG").ok();
+    let tag = adapter::tag();
     let mut runs = Vec::new();
     for (remote, adapter) in [(false, "the engine"), (true, "the door")] {
         let count = |engine, door| if remote { door } else { engine };
@@ -899,7 +899,7 @@ async fn main() {
     // A tagged run checks only what it ran; ci/stable.sh reads the line it prints.
     if let Some(tag) = tag {
         let passed: usize = runs.iter().map(|(_, (_, passed), _)| passed).sum();
-        assert!(passed > 0, "no scenario is tagged {tag}");
+        assert!(passed > 0, "no scenario is tagged @{tag}");
         println!("behaviors: {passed} tagged scenarios passed");
         return;
     }
