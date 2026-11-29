@@ -207,8 +207,8 @@ pub fn started() -> StartRunResponse {
     }
 }
 
-/// A started run's summary at every field's edge, one an event created whose error is a codeless
-/// body failure, `{}` on the wire, and one with no error.
+/// A started run's summary with each field at or near its edge and no two alike, one an event
+/// created whose error is a codeless body failure, `{}` on the wire, and one with no error.
 pub fn run_page() -> RunPage {
     let started = RunSummary {
         run_id: run_id(),
@@ -227,8 +227,8 @@ pub fn run_page() -> RunPage {
         error: Some(ListedError {
             code: Some("ironflowx.step_order".into()),
             step: Some(StepRef {
-                position: u32::MAX,
-                name: "réserve\u{1}".into(),
+                position: u32::MAX - 3,
+                name: "débite\u{2}".into(),
             }),
         }),
         ended_at: Some(Timestamp::from_millis(1_700_000_000_006)),
@@ -263,6 +263,7 @@ pub fn run_page() -> RunPage {
     }
 }
 
+/// Each field at or near its edge, and no two alike.
 pub fn run() -> Run {
     Run {
         run_id: run_id(),
@@ -361,8 +362,8 @@ pub fn error() -> RunError {
         code: Some("ironflowx.step_order".into()),
         message: "lost\u{1} ✗".into(),
         step: Some(StepRef {
-            position: u32::MAX,
-            name: "réserve\u{1}".into(),
+            position: u32::MAX - 3,
+            name: "débite\u{2}".into(),
         }),
     }
 }
