@@ -1202,7 +1202,11 @@ mod faults {
         }
 
         pub fn release_fold(&self) {
-            *self.held.lock().unwrap() = false;
+            let mut held = self.held.lock().unwrap();
+            *held = false;
+            // Under the lock, so a release that has returned leaves no wait recorded.
+            self.waiting.store(false, Ordering::SeqCst);
+            drop(held);
             self.released.notify_all();
         }
 

@@ -4987,6 +4987,7 @@ async fn a_repeated_key_waits_for_the_first_starts_fold() {
         let state = (ledger.queued(), ledger.unfolded(), ledger.fold_waiting());
         assert_eq!(state, (1, true, true));
         ledger.release_fold();
+        assert!(!ledger.fold_waiting(), "a release leaves no wait recorded");
         let again = tokio::time::timeout(BOUND, again);
         assert_eq!(again.await.expect("the repeat answers").unwrap(), first);
     }
