@@ -3886,7 +3886,9 @@ async fn a_claim_that_fails_two_runs_sequences_both_events() {
     assert_eq!(entries.execution.len(), 4, "two losses and two failures");
     for ((pair, event), run) in entries
         .execution
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .zip(&entries.record.events)
         .zip(runs)
     {

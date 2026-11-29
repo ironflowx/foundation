@@ -353,7 +353,7 @@ protocol_recording_test!(a_call_and_its_answer_cross_grpc, "gRPC");
 protocol_recording_test!(a_call_and_its_answer_cross_grpc_web, "gRPC-Web");
 
 /// The 0.4 rows, driven by the operation list. Requests get checked against the domain values
-/// before their wire conversion. Check the received message before decoding the domain reply.
+/// before their wire conversion. Replies are compared as received, then as domain values.
 async fn record_run_operations(protocol: &str, addr: SocketAddr, recording: &Recording) {
     use ironflowx_proto as api;
 

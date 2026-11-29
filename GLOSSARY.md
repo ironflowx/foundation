@@ -202,7 +202,7 @@ The checks every call that names a lease meets, in the decision that writes: the
 A claim that found no due run and waits, up to `wait_seconds`, for a commit, a due time or 5 s, then reads again; it submits only once a run is due, so it appends nothing while it waits.
 
 **Drain** (of claims):
-`Engine::begin_drain`, which the host calls first as it stops. A new claim admitted after the drain began answers `Unavailable` with no read. A waiting claim reads once more after the drain began, takes a run if one is claimable, and else answers `Unavailable`. A claim at the writer is not ended by the drain: if the writer gives it a run it answers with that run, and if it lost the run to another claim it is a waiting claim again, with at most the one read begun after the drain.
+`Engine::begin_drain`, which the host calls first as it stops. A new claim admitted after the drain began answers `Unavailable` with no read. A waiting claim samples the drain before reading and considers any claimable run first. If none is claimable, a sample that saw the drain ends the wait with `Unavailable`. A drain that starts after the sample can cause another read. A claim at the writer gets the writer's answer. If it loses the run to another claim, it waits again and samples the drain before its next read.
 
 **Step**:
 A named unit of work inside a run whose outcome is recorded once. Its place in the run, from 1, with its name, is its identity; that place is not a record's position.

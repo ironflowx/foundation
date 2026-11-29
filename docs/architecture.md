@@ -302,7 +302,7 @@ impl Ledger {
     async fn list_runs(&self, filter: RunFilter, limit: Option<NonZeroU32>, cursor: Option<&str>) -> Result<RunPage, ReadError>;   // as list_events
     fn changes(&self) -> Changes;   // changed() resolves once each commit is folded and from a failure on, never after a close; taken before a read, it misses nothing after that read's snapshot
     // When a run `claim` may take is due, in the read store as it is (it waits for no fold): Some(ZERO) now, Some(d) in d, None when no run of its pairs is queued or running.
-    // execution's claim_pairs, the read store's earliest due time of those pairs (a running run's is its lease's deadline), then the caller's `clock` read after the snapshot:
+    // execution's claim_pairs, the read store's earliest due time of those pairs (for a running run, the later of its lease deadline and open time plus lease length, saturating), then the caller's `clock` read after the snapshot:
     // now is the later of it and the snapshot's last record (D7); a distance is the clock's, since event time stands still behind that record
     async fn claimable(&self, claim: &Command, clock: &(dyn Clock + Sync)) -> Result<Option<Duration>, ReadError>;   // Refused(Invalid) as a submission's
     fn env(&self) -> EnvRef;
