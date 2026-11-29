@@ -4,6 +4,7 @@ Each release lists what it adds and changes. All published crates share one vers
 
 ## Unreleased
 
+- **`check_emit` no longer clones the request** ([#261](https://github.com/ironflowx/foundation/issues/261)): `ironflowx_operations::check_emit` checks the request's fields borrowed, so a payload over a limit is refused without a second copy of it. Event rules gain `EmitRef` and `check_emit_ref`, the item rules of borrowed fields, which `check_emit` and `decide` run too. The order of the rules and every refusal are unchanged.
 - **CI: `ci/stable.sh`** ([#246](https://github.com/ironflowx/foundation/issues/246)): runs one test, or with `BEHAVIORS_TAG=@<ID>` one behaviors scenario, 1000 times with twice the CPUs at once, fails at the first failure and prints the PR's row. A PR that adds or changes a test with a wait, a barrier, a spawned task or a real-time bound records it (CODING_STANDARDS.md). `ci/purity.sh` proves it against `ci/fixtures/stable`. No crate changes.
 
 ## 0.4.0 - Runs

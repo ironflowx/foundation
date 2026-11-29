@@ -85,6 +85,18 @@ pub fn ironflowx_events::Emit::default() -> Self
 impl core::fmt::Debug for ironflowx_events::Emit
 pub fn ironflowx_events::Emit::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for ironflowx_events::Emit
+pub struct ironflowx_events::EmitRef<'a>
+pub ironflowx_events::EmitRef::data: core::option::Option<&'a [u8]>
+pub ironflowx_events::EmitRef::idempotency_key: core::option::Option<&'a str>
+pub ironflowx_events::EmitRef::metadata: core::option::Option<&'a [u8]>
+pub ironflowx_events::EmitRef::name: &'a str
+pub ironflowx_events::EmitRef::version: core::option::Option<i64>
+impl<'a> core::clone::Clone for ironflowx_events::EmitRef<'a>
+pub fn ironflowx_events::EmitRef<'a>::clone(&self) -> Self
+impl<'a> core::clone::TrivialClone for ironflowx_events::EmitRef<'a>
+impl<'a> core::fmt::Debug for ironflowx_events::EmitRef<'a>
+pub fn ironflowx_events::EmitRef<'a>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl<'a> core::marker::Copy for ironflowx_events::EmitRef<'a>
 pub struct ironflowx_events::EngineEmit
 impl core::clone::Clone for ironflowx_events::EngineEmit
 pub fn ironflowx_events::EngineEmit::clone(&self) -> Self
@@ -192,6 +204,7 @@ pub fn ironflowx_events::EventsView::event_by_key(&self, &str) -> core::result::
 pub fn ironflowx_events::EventsView::events_before(&self, core::option::Option<u64>, &mut ironflowx_events::PageBudget) -> core::result::Result<alloc::vec::Vec<ironflowx_events::Event>, Self::Error>
 pub fn ironflowx_events::EventsView::last_sequence(&self) -> core::result::Result<u64, Self::Error>
 pub fn ironflowx_events::check_emit(&ironflowx_events::Emit) -> core::result::Result<(), ironflowx_events::Refusal>
+pub fn ironflowx_events::check_emit_ref(ironflowx_events::EmitRef<'_>) -> core::result::Result<(), ironflowx_events::Refusal>
 pub fn ironflowx_events::check_key(&str, &str) -> core::result::Result<(), ironflowx_events::Refusal>
 pub fn ironflowx_events::check_name(&str) -> core::result::Result<(), ironflowx_events::Refusal>
 pub fn ironflowx_events::check_value(&str, &[u8], usize) -> core::result::Result<(), ironflowx_events::Refusal>
