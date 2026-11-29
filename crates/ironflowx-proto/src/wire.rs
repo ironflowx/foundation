@@ -965,6 +965,7 @@ impl TryFrom<Run> for crate::Run {
                 .event_id
                 .map(|id| id.parse().map_err(|_| Undecodable))
                 .transpose()?,
+            proof_only: false,
         })
     }
 }

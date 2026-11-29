@@ -284,6 +284,7 @@ pub fn run() -> Run {
         error: Some(error()),
         ended_at: Some(Timestamp::from_millis(1_700_000_000_006)),
         event_id: None,
+        proof_only: false,
     }
 }
 

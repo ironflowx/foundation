@@ -1086,6 +1086,7 @@ fn a_runs_event_that_does_not_decode_spoils_the_answer() {
         body_failures: 3,
         error: None,
         event_id: Some(event_id),
+        proof_only: false,
     };
     assert_eq!(Run::try_from(wire::Run::from(run.clone())), Ok(run.clone()));
     let good_run = wire::Run::from(run);

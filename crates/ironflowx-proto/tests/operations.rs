@@ -161,6 +161,7 @@ impl Operations for Fixed {
             error: None,
             ended_at: None,
             event_id: None,
+            proof_only: false,
         })
     }
 

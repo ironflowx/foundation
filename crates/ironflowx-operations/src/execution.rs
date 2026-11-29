@@ -333,5 +333,6 @@ pub(crate) fn run(r: execution::Run) -> Run {
         error: r.error.map(error),
         ended_at: r.ended_at,
         event_id,
+        proof_only: false,
     }
 }

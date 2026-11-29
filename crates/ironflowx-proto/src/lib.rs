@@ -796,6 +796,8 @@ pub struct Run {
     pub ended_at: Option<Timestamp>,
     /// The event that created the run; `None` for a started run, which has its input.
     pub event_id: Option<EventId>,
+    /// Throwaway proof for #252; not on the wire.
+    pub proof_only: bool,
 }
 
 /// A run's error. A code that begins with `ironflowx.` is the engine's own.
