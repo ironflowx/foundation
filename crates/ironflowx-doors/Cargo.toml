@@ -21,6 +21,7 @@ http = ["dep:axum", "dep:connectrpc", "dep:http", "dep:tracing", "ironflowx-prot
 
 # Cargo strips the path-only self dev-dependency from the published manifest.
 # A test from the package needs the same feature the workspace's self dev-dependency enables.
+# Cargo skips these targets silently without it; tests/feature.rs needs no feature and fails then.
 [[test]]
 name = "client"
 required-features = ["http"]
