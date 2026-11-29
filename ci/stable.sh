@@ -37,21 +37,26 @@ bin=${artifact#*$'\n'}
 CARGO_MANIFEST_DIR=$(dirname "${artifact%%$'\n'*}")
 export CARGO_MANIFEST_DIR
 cd "$CARGO_MANIFEST_DIR" || exit 2
-# shortcut: runs after the first are jobs, which ignore SIGINT, so a test that needs a child to
-# die of SIGINT fails from run 2; no test here does. Upgrade if one does.
+# shortcut: every run, the first too, is a job, which starts with SIGINT ignored, so a test that
+# needs a child to die of SIGINT fails at run 1 (exit 2); no test here does. Upgrade if one does.
 
 command="ci/stable.sh $package $target${*:+ $*}"
 [ -n "${BEHAVIORS_TAG:-}" ] && command="BEHAVIORS_TAG=$BEHAVIORS_TAG $command"
 # A template, since macOS ignores TMPDIR without one.
 dir=$(mktemp -d "${TMPDIR:-/tmp}/stable.XXXXXX") || exit 2
-# The workers too, so an interrupt stops them. shortcut: a PID file can name a run that just
-# ended, whose PID the system may reuse; upgrade if a stray kill is ever seen.
+# The workers too, so an interrupt stops them, and each worker kills its own run. shortcut: only
+# the workers and the test binaries they started are killed, not a binary's own children, and a
+# PID file or `$!` can name a run that just ended, whose PID the system may reuse; upgrade if a
+# stray process or kill is ever seen.
 # shellcheck disable=SC2046 # one PID a word
 trap 'kill $(jobs -p) $(cat "$dir"/*.pid 2>/dev/null) 2>/dev/null; rm -rf "$dir"' EXIT
 trap 'exit 2' INT TERM
 
-# Run as a job and waited for, so a signal is not held until it ends.
-"$bin" "$@" >"$dir/1.out" 2>&1 &
+# Run as a job and waited for, so a signal is not held until it ends. The output file is opened
+# first, so a run that cannot save its output is not read as a failing test.
+exec 3>"$dir/1.out" || exit 2
+"$bin" "$@" >&3 2>&1 3>&- &
+exec 3>&-
 echo $! >"$dir/0.pid"
 wait $!
 code=$?
@@ -68,48 +73,67 @@ if ! grep -qE '^test result: ok\. 1 passed;|^behaviors: [1-9][0-9]* tagged scena
   exit 2
 fi
 
-# Each worker claims the next run number with mkdir, which only one caller can win, and marks
-# each run that passed, so a claim that failed for another reason is counted, not skipped.
+# Each worker claims the next run number by creating its file with noclobber (`set -C`, an
+# O_EXCL open), which only one caller can win, unlike some mkdirs (uutils 0.10.0, Ubuntu 26.04),
+# and marks each run that passed, so a claim that failed for another reason is counted, not
+# skipped. The first failure is claimed the same way.
 worker() {
   local w=$1 next=2
   shift
+  trap 'kill $! 2>/dev/null; exit' TERM
   while :; do
-    while [ "$next" -le "$runs" ] && ! mkdir "$dir/run.$next" 2>/dev/null; do
+    while [ "$next" -le "$runs" ] && ! (set -C; : >"$dir/run.$next") 2>/dev/null; do
       next=$((next + 1))
     done
     # After the claim, so a failure that came while this worker claimed starts no run.
-    [ "$next" -le "$runs" ] && [ ! -d "$dir/failed" ] || return 0
-    "$bin" "$@" >"$dir/$next.out" 2>&1 &
+    [ "$next" -le "$runs" ] && [ ! -e "$dir/failed" ] && [ ! -e "$dir/setup-failed" ] || return 0
+    if ! exec 3>"$dir/$next.out"; then
+      (set -C; : >"$dir/setup-failed") 2>/dev/null
+      return 0
+    fi
+    "$bin" "$@" >&3 2>&1 3>&- &
+    exec 3>&-
     echo $! >"$dir/$w.pid"
     if wait $!; then
       rm -f "$dir/$next.out" "$dir/$w.pid"
       : >"$dir/ok.$next"
     else
       rm -f "$dir/$w.pid"
-      mkdir "$dir/failed" 2>/dev/null && echo "$next" >"$dir/failed/run"
+      (set -C; printf '%s\n' "$next" >"$dir/failed") 2>/dev/null
       return 0
     fi
   done
 }
-for ((w = 1; w <= p; w++)); do
+# At most one worker per run left, so a P above RUNS starts none to spare.
+workers=$p
+[ "$workers" -ge "$runs" ] && workers=$((runs - 1))
+for ((w = 1; w <= workers; w++)); do
   worker "$w" "$@" &
 done
 # Polled, not `wait -n`: macOS's bash 3.2 has none. A failure kills the runs still going.
 while [ -n "$(jobs -rp)" ]; do
-  if [ -d "$dir/failed" ]; then
+  if [ -e "$dir/failed" ] || [ -e "$dir/setup-failed" ]; then
     # shellcheck disable=SC2046 # one PID a word
     kill $(cat "$dir"/*.pid 2>/dev/null) 2>/dev/null
   fi
   sleep 0.2
 done
 wait
-if [ -d "$dir/failed" ]; then
-  k=$(cat "$dir/failed/run")
+if [ -e "$dir/setup-failed" ]; then
+  echo "stable: a run could not open its output file, so '$command' cannot be checked"
+  exit 2
+fi
+if [ -e "$dir/failed" ]; then
+  k=$(cat "$dir/failed")
   cat "$dir/$k.out"
   echo "stable: failed at run $k of $runs (P=$p)"
   exit 1
 fi
-passed=$(find "$dir" -name 'ok.*' | wc -l)
+# Counted only if find and wc both succeed and give a number, so a broken count is not stable.
+passed=$(find "$dir" -name 'ok.*' | wc -l) || passed=x
+passed=${passed//[[:space:]]/}
+case $passed in '' | *[!0-9]*)
+  echo "stable: cannot count the runs that passed, so it cannot check"; exit 2 ;; esac
 if [ "$passed" -ne $((runs - 1)) ]; then
   echo "stable: $((passed)) of the $((runs - 1)) runs after the first passed, so it cannot check"
   exit 2

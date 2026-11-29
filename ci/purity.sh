@@ -323,16 +323,19 @@ stable_exits 0 "| \`ci/stable.sh stable-fixture runs --exact always_passes\` | 1
 stable_exits 0 '| `BEHAVIORS_TAG=@X ci/stable.sh stable-fixture tagged` | 3 at P=2 | stable |' \
   env BEHAVIORS_TAG=@X RUNS=3 P=2 $stable stable-fixture tagged
 # At the seventh run's failure it prints that run's output and starts no more runs: each worker
-# can have started one later run, which sleeps 30 s unless the helper kills it.
+# can have started one later run, which sleeps 30 s unless the helper kills it. The seventh fails
+# only once a sleeper has started, so the kill is always needed.
 runs=$(mktemp -d)
 start=$(date +%s)
 stable_exits 1 "the seventh run fails" env STABLE_FIXTURE_DIR="$runs" RUNS=200 P=4 \
   $stable stable-fixture runs --exact fails_on_the_seventh
 took=$(($(date +%s) - start))
-started=$(find "$runs" -type f | wc -l)
+started=$(find "$runs" -name 'run.*' | wc -l)
+sleepers=$(find "$runs" -name 'sleeper.*')
 rm -rf "$runs"
-[ "$started" -le 10 ] && [ "$took" -lt 20 ] || {
-  echo "purity: ci/stable.sh started $((started)) runs, not at most 10, or took ${took}s to stop"
+[ "$started" -le 10 ] && [ -n "$sleepers" ] && [ "$took" -lt 20 ] || {
+  echo "purity: ci/stable.sh started $((started)) runs, not at most 10, started no sleeper, or" \
+    "took ${took}s to stop"
   exit 1
 }
 stable_exits 2 "usage:" $stable stable-fixture

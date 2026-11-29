@@ -9,14 +9,31 @@ use std::time::Duration;
 #[test]
 fn always_passes() {}
 
-/// Runs 1 to 6 pass and the seventh fails. Each later run sleeps 30 s, so only a helper that
-/// kills the runs still going ends soon, and each worker starts at most one such run before the
-/// failure is known.
+/// Runs 1 to 6 pass and the seventh fails. Each later run leaves `sleeper.<n>` and sleeps 30 s,
+/// so only a helper that kills the runs still going ends soon, and each worker starts at most one
+/// such run before the failure is known. The seventh waits up to 5 s for a sleeper before it
+/// fails, so there is always one to kill.
 #[test]
 fn fails_on_the_seventh() {
-    let run = claim("");
+    let run = claim("run.");
+    let dir = dir();
     if run > 7 {
+        fs::write(format!("{dir}/sleeper.{run}"), "").unwrap();
         sleep(Duration::from_secs(30));
+    }
+    if run == 7 {
+        for _ in 0..500 {
+            let mut names = fs::read_dir(&dir).unwrap();
+            if names.any(|e| {
+                e.unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("sleeper.")
+            }) {
+                break;
+            }
+            sleep(Duration::from_millis(10));
+        }
     }
     assert_ne!(run, 7, "the seventh run fails");
 }
