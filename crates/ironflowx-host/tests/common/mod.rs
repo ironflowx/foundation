@@ -4,9 +4,11 @@ use ironflowx_core::{Clock, Timestamp};
 use ironflowx_operations::HostClock;
 use tokio::sync::oneshot;
 
+type Reading = (usize, oneshot::Sender<()>);
+
 /// Signals the test when the admitted claim reaches the engine's clock.
 #[derive(Clone, Default)]
-pub struct ClockWatch(Arc<Mutex<Option<(usize, oneshot::Sender<()>)>>>);
+pub struct ClockWatch(Arc<Mutex<Option<Reading>>>);
 
 impl ClockWatch {
     pub fn after(&self, readings: usize) -> oneshot::Receiver<()> {

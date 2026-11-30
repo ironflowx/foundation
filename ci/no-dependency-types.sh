@@ -27,7 +27,10 @@ found=$(CRATES=${crates%|} perl -ne '
     next;
   }
   $line =~ s/-> axum::routing::Router$// if /^pub fn ironflowx_doors::(router|rpc_routes|probe_routes)</;
-  $line =~ s/, axum::routing::Router,/,/ if /^pub fn ironflowx_host::serve\(/;
+  $line =~ s{
+    ^(pub[ ]fn[ ]ironflowx_host::serve\(ironflowx_operations::Engine,[ ]std::net::tcp::TcpListener)
+    ,[ ]axum::routing::Router(?=,[ ])
+  }{$1}x;
   while ($line =~ /(?<![\w:])([a-z_]\w*)::/g) {
     next if $1 =~ /^(core|alloc|std|$ENV{CRATES})$/;
     print "$ARGV:$.: $_";

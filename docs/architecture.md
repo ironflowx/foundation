@@ -70,7 +70,7 @@ The rows behind it: [Open](#open); an engine's are in [Engine open](#engine-open
 | Wire mapping | Converts `Operations` requests and answers to and from wire messages, validating what arrives | `TryFrom` for requests, both ways; `From` for answers sent and `TryFrom` for answers received; `OpError` ↔ `ErrorInfo` ↔ the Connect error | `ironflowx-proto` (`wire`, `server`) |
 | Proto client | Calls `Operations` over Connect, sending each `Call`'s key | `Client::new(url)`, `with_timeout`, `Operations` | `ironflowx-proto` (`client`; `client-tls` for `https`) |
 | HTTP door | Serves `Operations` over Connect, gRPC and gRPC-Web, with `/health` and `/ready`. Holds no rule | `router(slot)`, `rpc_routes(slot)`, `probe_routes(slot)`, `Slot`, `Readiness` | `ironflowx-doors` (`http`) |
-| HTTP host helper | Mounts an open engine with readiness and access logs, and closes it after draining HTTP work | `EngineReadiness`, `Logged`, `serve`, `ServeHandle` | `ironflowx-host` |
+| HTTP host helper | Mounts an open engine with readiness and access logs, and closes it after draining HTTP work | `EngineReadiness`, `Logged`, `Mounts`, `serve`, `ServeHandle` | `ironflowx-host` |
 | Generator | Derives a CLI's commands from the proto at build time, and refuses a proto that does not say enough | `generate(descriptor_set, out_dir)`, from `build.rs` | `ironflowx-codegen` |
 | Engine | Reads whether the bootstrap is marked; opens a data directory, bootstrapping it on first open; admits every call (its key parsed, looked up and verified, and its scope checked, or its grant the engine's own embedder grant) before the handler reaches the ledger or the key records; gives the embedding process its own call; lets a claim wait for a due run without appending, and ends waiting claims when the host drains; reports its health and a ledger fault to the host; checks an emit without a submit | `is_bootstrapped`, `Engine::open`, `embedder_call`, `begin_drain`, `health`, `faulted`, `close`, `Operations`, `recover_admin_key`, `check_emit` | `ironflowx-operations` |
 | Credentials | The key format and its digest; whether a presented key is valid for an environment at a time, whether a grant holds a scope, and what a new key may hold, from a key or from the embedding process. Pure | `parse`, `mint`, `verify`, `recheck`, `verify_seed`, `admit`, `may_create`, `may_create_as_embedder` | `ironflowx-authz` |
@@ -322,7 +322,7 @@ impl Ledger {
     fn env(&self) -> EnvRef;
     fn state(&self) -> LedgerState;   // Open | Unavailable
     fn faulted(&self) -> impl Future<Output = Fault> + Send + 'static;   // resolves once, when the ledger fails; a close is no fault
-    async fn close(self);   // drains in-flight submits and the fold, then releases the directory lock
+    async fn close(self);   // drains ledger and control-plane work, then releases the directory lock
     async fn close_with_state(self) -> LedgerState;   // orders the start of close with fault publication
 }
 fn new_env_ref() -> EnvRef;   // a fresh UUIDv7 ID and a 128-bit token from the OS random source

@@ -50,12 +50,10 @@ impl EngineReadiness {
 impl Readiness for EngineReadiness {
     async fn ready(&self) -> Result<(), WaitingOn> {
         let health = self.0.health().await;
-        if health.control_plane == ControlPlaneState::Failed {
-            return Err(WaitingOn::ControlPlane);
-        }
-        match health.ledger {
-            LedgerState::Open => Ok(()),
-            LedgerState::Unavailable => Err(WaitingOn::Ledger),
+        match (health.control_plane, health.ledger) {
+            (ControlPlaneState::Failed, _) => Err(WaitingOn::ControlPlane),
+            (ControlPlaneState::Ok, LedgerState::Unavailable) => Err(WaitingOn::Ledger),
+            (ControlPlaneState::Ok, LedgerState::Open) => Ok(()),
         }
     }
 }
@@ -112,6 +110,19 @@ macro_rules! logged_operations {
                         answer
                     }
                 }
+            )+
+        }
+
+        // Rust checks the trait signatures, but two operations can have the same signature.
+        #[cfg(test)]
+        #[test]
+        fn rpc_names_match_their_logged_methods() {
+            use heck::ToUpperCamelCase;
+            $(
+                assert_eq!(
+                    Operation::$operation.rpc().rsplit_once('/').unwrap().1,
+                    stringify!($method).to_upper_camel_case(),
+                );
             )+
         }
     };

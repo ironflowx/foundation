@@ -24,4 +24,4 @@ pub use ironflowx_proto::probe_http
 pub use ironflowx_proto::<<connectrpc::client::*>>
 pub extern crate ironflowx_proto::zz_http
 pub fn ironflowx_host::router() -> axum::routing::Router
-pub fn ironflowx_host::serve(ironflowx_operations::Engine, axum::routing::Router, tokio::net::TcpListener)
+pub fn ironflowx_host::serve(ironflowx_operations::Engine, std::net::tcp::TcpListener, axum::routing::Router, tokio::net::TcpListener)
