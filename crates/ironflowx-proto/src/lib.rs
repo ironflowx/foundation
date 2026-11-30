@@ -205,149 +205,157 @@ pub trait Operations: Send + Sync {
     ) -> impl Future<Output = Result<Timestamp, OpError>> + Send;
 }
 
-/// Every operation, one per method of [`Operations`]. Each operation that lands joins it, and
-/// [`Operation::ALL`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Operation {
-    Emit,
-    EmitBatch,
-    GetEvent,
-    ListEvents,
-    Whoami,
-    ListEnvironments,
-    CreateKey,
-    ListKeys,
-    RevokeKey,
-    PutFunction,
-    GetFunction,
-    ListFunctions,
-    StartRun,
-    GetRun,
-    ListRuns,
-    ClaimRun,
-    BeginStep,
-    CompleteStep,
-    FailStep,
-    CompleteRun,
-    FailRun,
-    Heartbeat,
-    ReleaseRun,
+/// Calls a macro with the operation table, grouped by wire service in [`Operation::ALL`] order.
+///
+/// Each row has a Rust method name, an [`Operation`] variant, a domain request type and its
+/// wire request name, a domain answer type and its wire answer name, a scope and an effect.
+/// Write the wire request as `wire::RequestName` and the wire answer as a bare identifier.
+/// Both names come from `ironflowx_proto::wire`. Scopes are [`Scope`] variant names or
+/// `none` for any valid key. Effects are `changes` and `reads`.
+/// The RPC name is `ironflowx.v1.<Service>/<Variant>`.
+///
+/// The callback receives the domain types as written. Bring the types it uses into scope from
+/// `ironflowx_proto` and import [`ironflowx_core::Timestamp`] for the `release_run` answer.
+/// Adding a row is additive. Changing the row format is a breaking change.
+///
+/// ```
+/// use ironflowx_proto::for_each_operation;
+///
+/// macro_rules! collect_methods {
+///     ($($service:ident {
+///         $($method:ident $variant:ident: $request:ty | wire::$wire_request:ident
+///             => $answer:ty | $wire_answer:ident,
+///             scope $scope:ident, $effect:ident;)*
+///     })*) => {
+///         [$($(stringify!($method),)*)*]
+///     };
+/// }
+///
+/// let methods = for_each_operation!(collect_methods);
+/// assert_eq!(methods[0], "emit");
+/// ```
+#[macro_export]
+macro_rules! for_each_operation {
+    ($($callback:tt)+) => {
+        $($callback)+! {
+            EventService {
+                emit Emit: EmitRequest | wire::EmitRequest
+                    => EmitResponse | EmitResponse, scope Write, changes;
+                emit_batch EmitBatch: EmitBatchRequest | wire::EmitBatchRequest
+                    => EmitBatchResponse | EmitBatchResponse, scope Write, changes;
+                get_event GetEvent: GetEventRequest | wire::GetEventRequest
+                    => Event | Event, scope Read, reads;
+                list_events ListEvents: ListEventsRequest | wire::ListEventsRequest
+                    => EventPage | ListEventsResponse, scope Read, reads;
+            }
+            IdentityService {
+                whoami Whoami: WhoamiRequest | wire::WhoamiRequest
+                    => Whoami | WhoamiResponse, scope none, reads;
+            }
+            EnvironmentService {
+                list_environments ListEnvironments: ListEnvironmentsRequest
+                    | wire::ListEnvironmentsRequest
+                    => Vec<Environment> | ListEnvironmentsResponse, scope Read, reads;
+            }
+            KeyService {
+                create_key CreateKey: CreateKeyRequest | wire::CreateKeyRequest
+                    => CreatedKey | CreateKeyResponse, scope Admin, changes;
+                list_keys ListKeys: ListKeysRequest | wire::ListKeysRequest
+                    => KeyPage | ListKeysResponse, scope Admin, reads;
+                revoke_key RevokeKey: RevokeKeyRequest | wire::RevokeKeyRequest
+                    => () | RevokeKeyResponse, scope Admin, changes;
+            }
+            FunctionService {
+                put_function PutFunction: PutFunctionRequest | wire::PutFunctionRequest
+                    => PutFunctionResponse | PutFunctionResponse, scope Write, changes;
+                get_function GetFunction: GetFunctionRequest | wire::GetFunctionRequest
+                    => Function | Function, scope Read, reads;
+                list_functions ListFunctions: ListFunctionsRequest | wire::ListFunctionsRequest
+                    => FunctionPage | ListFunctionsResponse, scope Read, reads;
+            }
+            RunService {
+                start_run StartRun: StartRunRequest | wire::StartRunRequest
+                    => StartRunResponse | StartRunResponse, scope Write, changes;
+                get_run GetRun: GetRunRequest | wire::GetRunRequest
+                    => Run | Run, scope Read, reads;
+                list_runs ListRuns: ListRunsRequest | wire::ListRunsRequest
+                    => RunPage | ListRunsResponse, scope Read, reads;
+            }
+            ExecutionService {
+                claim_run ClaimRun: ClaimRunRequest | wire::ClaimRunRequest
+                    => Option<Claim> | ClaimRunResponse, scope Execute, changes;
+                begin_step BeginStep: BeginStepRequest | wire::BeginStepRequest
+                    => BeginStepResponse | BeginStepResponse, scope Execute, changes;
+                complete_step CompleteStep: CompleteStepRequest | wire::CompleteStepRequest
+                    => CompleteStepResponse | CompleteStepResponse, scope Execute, changes;
+                fail_step FailStep: FailStepRequest | wire::FailStepRequest
+                    => FailStepResponse | FailStepResponse, scope Execute, changes;
+                complete_run CompleteRun: CompleteRunRequest | wire::CompleteRunRequest
+                    => RunEnd | CompleteRunResponse, scope Execute, changes;
+                fail_run FailRun: FailRunRequest | wire::FailRunRequest
+                    => FailRunResponse | FailRunResponse, scope Execute, changes;
+                heartbeat Heartbeat: HeartbeatRequest | wire::HeartbeatRequest
+                    => HeartbeatResponse | HeartbeatResponse, scope Execute, changes;
+                release_run ReleaseRun: ReleaseRunRequest | wire::ReleaseRunRequest
+                    => Timestamp | ReleaseRunResponse, scope Execute, changes;
+            }
+        }
+    };
 }
 
-impl Operation {
-    /// Every operation, in the order of the trait's methods.
-    pub const ALL: &'static [Self] = &[
-        Self::Emit,
-        Self::EmitBatch,
-        Self::GetEvent,
-        Self::ListEvents,
-        Self::Whoami,
-        Self::ListEnvironments,
-        Self::CreateKey,
-        Self::ListKeys,
-        Self::RevokeKey,
-        Self::PutFunction,
-        Self::GetFunction,
-        Self::ListFunctions,
-        Self::StartRun,
-        Self::GetRun,
-        Self::ListRuns,
-        Self::ClaimRun,
-        Self::BeginStep,
-        Self::CompleteStep,
-        Self::FailStep,
-        Self::CompleteRun,
-        Self::FailRun,
-        Self::Heartbeat,
-        Self::ReleaseRun,
-    ];
-
-    /// The RPC that carries it on the wire, `<package>.<Service>/<Method>`.
-    pub const fn rpc(self) -> &'static str {
-        match self {
-            Self::Emit => "ironflowx.v1.EventService/Emit",
-            Self::EmitBatch => "ironflowx.v1.EventService/EmitBatch",
-            Self::GetEvent => "ironflowx.v1.EventService/GetEvent",
-            Self::ListEvents => "ironflowx.v1.EventService/ListEvents",
-            Self::Whoami => "ironflowx.v1.IdentityService/Whoami",
-            Self::ListEnvironments => "ironflowx.v1.EnvironmentService/ListEnvironments",
-            Self::CreateKey => "ironflowx.v1.KeyService/CreateKey",
-            Self::ListKeys => "ironflowx.v1.KeyService/ListKeys",
-            Self::RevokeKey => "ironflowx.v1.KeyService/RevokeKey",
-            Self::PutFunction => "ironflowx.v1.FunctionService/PutFunction",
-            Self::GetFunction => "ironflowx.v1.FunctionService/GetFunction",
-            Self::ListFunctions => "ironflowx.v1.FunctionService/ListFunctions",
-            Self::StartRun => "ironflowx.v1.RunService/StartRun",
-            Self::GetRun => "ironflowx.v1.RunService/GetRun",
-            Self::ListRuns => "ironflowx.v1.RunService/ListRuns",
-            Self::ClaimRun => "ironflowx.v1.ExecutionService/ClaimRun",
-            Self::BeginStep => "ironflowx.v1.ExecutionService/BeginStep",
-            Self::CompleteStep => "ironflowx.v1.ExecutionService/CompleteStep",
-            Self::FailStep => "ironflowx.v1.ExecutionService/FailStep",
-            Self::FailRun => "ironflowx.v1.ExecutionService/FailRun",
-            Self::CompleteRun => "ironflowx.v1.ExecutionService/CompleteRun",
-            Self::Heartbeat => "ironflowx.v1.ExecutionService/Heartbeat",
-            Self::ReleaseRun => "ironflowx.v1.ExecutionService/ReleaseRun",
+macro_rules! define_operations {
+    (@scope none) => { None };
+    (@scope $scope:ident) => { Some(Scope::$scope) };
+    (@effect changes) => { true };
+    (@effect reads) => { false };
+    ($(
+        $service:ident {
+            $($method:ident $variant:ident: $request:ty | wire::$wire_request:ident
+                => $answer:ty | $wire_answer:ident,
+                scope $scope:ident, $effect:ident;)*
         }
-    }
-
-    /// True when the operation may append to the ledger or change keys: every one but the reads.
-    /// Any call may still record its own key's expiry as it is refused (D42).
-    pub const fn changes_state(self) -> bool {
-        match self {
-            Self::Emit
-            | Self::EmitBatch
-            | Self::CreateKey
-            | Self::RevokeKey
-            | Self::PutFunction
-            | Self::StartRun
-            | Self::ClaimRun
-            | Self::BeginStep
-            | Self::CompleteStep
-            | Self::FailStep
-            | Self::FailRun
-            | Self::CompleteRun
-            | Self::Heartbeat
-            | Self::ReleaseRun => true,
-            Self::GetEvent
-            | Self::ListEvents
-            | Self::Whoami
-            | Self::ListEnvironments
-            | Self::ListKeys
-            | Self::GetFunction
-            | Self::ListFunctions
-            | Self::GetRun
-            | Self::ListRuns => false,
+    )*) => {
+        /// Every operation, one per method of [`Operations`].
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum Operation {
+            $($($variant,)*)*
         }
-    }
+
+        impl Operation {
+            /// Every operation, in the order of the trait's methods.
+            pub const ALL: &'static [Self] = &[$($(Self::$variant,)*)*];
+
+            /// The RPC that carries it on the wire, `<package>.<Service>/<Method>`.
+            pub const fn rpc(self) -> &'static str {
+                match self {
+                    $($(
+                        Self::$variant => concat!(
+                            "ironflowx.v1.", stringify!($service), "/", stringify!($variant)
+                        ),
+                    )*)*
+                }
+            }
+
+            /// True when the operation may append to the ledger or change keys.
+            /// Any call may still record its own key's expiry as it is refused (D42).
+            pub const fn changes_state(self) -> bool {
+                match self {
+                    $($(Self::$variant => define_operations!(@effect $effect),)*)*
+                }
+            }
+        }
+
+        /// The scope each operation requires. `None` means any valid key.
+        /// Each row declares its scope (D37).
+        pub const fn required_scope(op: Operation) -> Option<Scope> {
+            match op {
+                $($(Operation::$variant => define_operations!(@scope $scope),)*)*
+            }
+        }
+    };
 }
 
-/// The scope each operation requires; `None`: any valid key. An exhaustive match, so an
-/// operation without a scope does not compile (D37).
-pub const fn required_scope(op: Operation) -> Option<Scope> {
-    match op {
-        Operation::Emit | Operation::EmitBatch | Operation::PutFunction | Operation::StartRun => {
-            Some(Scope::Write)
-        }
-        Operation::GetEvent
-        | Operation::ListEvents
-        | Operation::ListEnvironments
-        | Operation::GetFunction
-        | Operation::ListFunctions
-        | Operation::GetRun
-        | Operation::ListRuns => Some(Scope::Read),
-        Operation::Whoami => None,
-        Operation::CreateKey | Operation::ListKeys | Operation::RevokeKey => Some(Scope::Admin),
-        Operation::ClaimRun
-        | Operation::BeginStep
-        | Operation::CompleteStep
-        | Operation::FailStep
-        | Operation::FailRun
-        | Operation::CompleteRun
-        | Operation::Heartbeat
-        | Operation::ReleaseRun => Some(Scope::Execute),
-    }
-}
+for_each_operation!(define_operations);
 
 /// Who is calling: the key as presented, a grant in its place, or neither (D2, D45, D121). Not
 /// `Clone`, since the key is a [`Secret`]:

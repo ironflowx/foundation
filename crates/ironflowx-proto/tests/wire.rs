@@ -121,17 +121,29 @@ fn an_answer_that_is_not_what_the_proto_says_does_not_decode() {
     assert_eq!(Whoami::try_from(edge), Ok(whoami(Some(LAST))));
 }
 
-/// SRV-2: the proto's methods are the operations.
+/// SRV-2: the descriptor names each operation and marks the reads.
 #[test]
 fn the_protos_methods_are_the_operations() {
+    use prost_reflect::prost_types::method_options::IdempotencyLevel;
+
     let pool = prost_reflect::DescriptorPool::decode(wire::FILE_DESCRIPTOR_SET).unwrap();
-    let methods = pool.services().flat_map(|s| {
-        let of = |m: prost_reflect::MethodDescriptor| format!("{}/{}", s.full_name(), m.name());
-        s.methods().map(of).collect::<Vec<_>>()
-    });
-    let mut methods: Vec<_> = methods.collect();
-    methods.sort();
-    let mut rpcs: Vec<_> = Operation::ALL.iter().map(|op| op.rpc()).collect();
+    let mut methods = Vec::new();
+    for service in pool.services() {
+        for method in service.methods() {
+            let name = format!("{}/{}", service.full_name(), method.name());
+            let reads = method
+                .method_descriptor_proto()
+                .options
+                .as_ref()
+                .is_some_and(|opts| opts.idempotency_level() == IdempotencyLevel::NoSideEffects);
+            methods.push((name, reads));
+        }
+    }
+    methods.sort_unstable();
+    let mut rpcs: Vec<_> = Operation::ALL
+        .iter()
+        .map(|op| (op.rpc().to_owned(), !op.changes_state()))
+        .collect();
     rpcs.sort_unstable();
     assert_eq!(methods, rpcs);
 }
