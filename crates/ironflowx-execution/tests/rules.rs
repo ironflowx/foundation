@@ -1,337 +1,36 @@
 //! Execution rules against an in-memory read store: `decide`, then `fold` of what it decided.
 
-use std::cell::Cell;
-use std::collections::BTreeMap;
-
 use ironflowx_core::limits::{MAX_DATA_BYTES, MAX_IDEMPOTENCY_KEY_BYTES};
 use ironflowx_core::{Emitter, ErrorKind, EventId, Lease, RunId, SequencedTime, Timestamp};
+use ironflowx_execution::contract::{MemoryTables, summary};
 use ironflowx_execution::{
-    Begun, Command, Decision, Definition, Draws, Entry, Error, Event, ExecutionTables,
-    ExecutionView, Function, ListedError, Origin, Outcome, Refusal, RetryTarget, Run, RunEnd,
-    RunError, RunFilter, RunPage, RunSummary, Status, Step, StepRef, claim_pairs, decide, decode,
-    encode, fold, list_runs,
+    Begun, Command, Decision, Definition, Draws, Entry, Error, Event, ExecutionView, Function,
+    Origin, Outcome, Refusal, Run, RunEnd, RunError, RunFilter, RunPage, RunSummary, Status, Step,
+    StepRef, claim_pairs, decide, decode, encode, fold, list_runs,
 };
 
 const T: i64 = 1_800_000_000_000;
 
 #[derive(Default)]
 struct Store {
-    events: BTreeMap<String, Event>,
-    functions: BTreeMap<String, Function>,
-    runs: BTreeMap<String, Run>,
-    steps: BTreeMap<(String, u32), Step>,
-    start_keys: BTreeMap<String, RunId>,
+    tables: MemoryTables,
     time: i64,
     /// The event time of the ledger's open, which delays a claim of a running run (RUN-18).
     opened: i64,
     drawn: usize,
-    run_reads: Cell<usize>,
-    step_reads: Cell<usize>,
 }
 
-/// A run as a list shows it.
-fn summary(r: &Run) -> RunSummary {
-    RunSummary {
-        id: r.id,
-        sequence: r.sequence,
-        function: r.function.clone(),
-        code: r.code.clone(),
-        status: r.status,
-        event: match r.origin {
-            Origin::Event(id) => Some(id),
-            Origin::Input(_) => None,
-        },
-        created_at: r.created_at,
-        created_by: r.created_by.clone(),
-        due_at: r.due_at,
-        execution: r.execution,
-        lease_until: r.lease_until,
-        lost_leases: r.lost_leases,
-        steps: r.steps,
-        step: r.step.clone(),
-        error: r.error.as_ref().map(|e| ListedError {
-            code: e.code.clone(),
-            step: e.step.clone(),
-        }),
-        ended_at: r.ended_at,
-        body_failures: r.body_failures,
+impl std::ops::Deref for Store {
+    type Target = MemoryTables;
+
+    fn deref(&self) -> &MemoryTables {
+        &self.tables
     }
 }
 
-impl ExecutionView for Store {
-    type Error = String;
-
-    fn function(&self, name: &str) -> Result<Option<Function>, String> {
-        Ok(self.functions.get(name).cloned())
-    }
-
-    fn triggered_by(&self, event: &str, other_than: &str) -> Result<u64, String> {
-        let triggered = self.functions.values().filter(|f| {
-            f.definition.name != other_than && f.definition.triggers.iter().any(|t| t == event)
-        });
-        Ok(triggered.count() as u64)
-    }
-
-    fn function_count(&self) -> Result<u64, String> {
-        Ok(self.functions.len() as u64)
-    }
-
-    fn functions_after(&self, after: Option<&str>, limit: u32) -> Result<Vec<Function>, String> {
-        let after = after.map_or(std::ops::Bound::Unbounded, |a| {
-            std::ops::Bound::Excluded(a.to_owned())
-        });
-        let page = self.functions.range((after, std::ops::Bound::Unbounded));
-        Ok(page.take(limit as usize).map(|(_, f)| f.clone()).collect())
-    }
-
-    fn run(&self, id: RunId) -> Result<Option<Run>, String> {
-        self.run_reads.set(self.run_reads.get() + 1);
-        Ok(self.runs.get(&id.to_string()).cloned())
-    }
-
-    fn started(&self, key: &str) -> Result<Option<(RunId, String)>, String> {
-        let Some(run) = self.start_keys.get(key) else {
-            return Ok(None);
-        };
-        let run = self.runs.get(&run.to_string());
-        let run = run.ok_or_else(|| format!("the run of start key {key:?} is lost"))?;
-        Ok(Some((run.id, run.function.clone())))
-    }
-
-    fn runs_before(
-        &self,
-        function: Option<&str>,
-        status: Option<Status>,
-        event: Option<EventId>,
-        before: Option<u64>,
-        limit: u32,
-    ) -> Result<Vec<RunSummary>, String> {
-        let mut runs: Vec<_> = self
-            .runs
-            .values()
-            .filter(|r| before.is_none_or(|b| r.sequence < b))
-            .filter(|r| function.is_none_or(|f| r.function == f))
-            .filter(|r| status.is_none_or(|s| r.status == s))
-            .filter(|r| event.is_none_or(|e| r.origin == Origin::Event(e)))
-            .collect();
-        runs.sort_by_key(|r| std::cmp::Reverse(r.sequence));
-        Ok(runs.into_iter().take(limit as usize).map(summary).collect())
-    }
-
-    fn step(&self, run: RunId, position: u32) -> Result<Step, String> {
-        self.step_reads.set(self.step_reads.get() + 1);
-        let step = self.steps.get(&(run.to_string(), position)).cloned();
-        step.ok_or_else(|| format!("step {position} of {run} is lost"))
-    }
-
-    fn triggered(&self, event: &str) -> Result<Vec<(String, String)>, String> {
-        let triggered = self
-            .functions
-            .values()
-            .filter(|f| f.definition.triggers.iter().any(|t| t == event));
-        let pair = |f: &Function| (f.definition.name.clone(), f.definition.code.clone());
-        Ok(triggered.map(pair).collect())
-    }
-
-    fn run_event(&self, id: EventId) -> Result<Event, String> {
-        let event = self.events.get(&id.to_string()).cloned();
-        event.ok_or_else(|| format!("event {id} is lost"))
-    }
-
-    fn last_run_sequence(&self) -> Result<u64, String> {
-        Ok(self.runs.values().map(|r| r.sequence).max().unwrap_or(0))
-    }
-
-    fn claimable(
-        &self,
-        pairs: &[(String, String)],
-        now: Timestamp,
-        opened: Timestamp,
-        skip: u32,
-    ) -> Result<Option<Run>, String> {
-        let protected = |r: &Run| {
-            let length = i64::from(r.lease_seconds) * 1_000;
-            Timestamp::from_millis(opened.as_millis().saturating_add(length))
-        };
-        let due_at = |r: &Run| match r.status {
-            Status::Queued => r.due_at,
-            Status::Running => r.lease_until.map(|d| d.max(protected(r))),
-            Status::Completed | Status::Failed => None,
-        };
-        let mut due: Vec<_> = self
-            .runs
-            .values()
-            .filter(|r| pairs.contains(&(r.function.clone(), r.code.clone())))
-            .filter(|r| due_at(r).is_some_and(|d| d <= now))
-            .collect();
-        due.sort_by_key(|r| (due_at(r), r.sequence));
-        Ok(due.into_iter().nth(skip as usize).cloned())
-    }
-}
-
-impl ExecutionTables for Store {
-    type Error = String;
-
-    fn put_function(&mut self, f: &Function) -> Result<(), String> {
-        self.functions.insert(f.definition.name.clone(), f.clone());
-        Ok(())
-    }
-
-    fn create_run(&mut self, run: &Run) -> Result<(), String> {
-        self.runs.insert(run.id.to_string(), run.clone());
-        Ok(())
-    }
-
-    fn claim(
-        &mut self,
-        run: RunId,
-        execution: u32,
-        lease_until: Timestamp,
-        lease_seconds: u32,
-        by: &Emitter,
-    ) -> Result<(), String> {
-        let r = self.runs.get_mut(&run.to_string()).unwrap();
-        r.status = Status::Running;
-        r.execution = execution;
-        r.lease_until = Some(lease_until);
-        r.lease_seconds = lease_seconds;
-        r.claimed_by = Some(by.clone());
-        r.due_at = None;
-        r.retry = None;
-        Ok(())
-    }
-
-    fn renew(&mut self, run: RunId, lease_until: Timestamp) -> Result<(), String> {
-        let r = self.runs.get_mut(&run.to_string()).unwrap();
-        assert_eq!(r.status, Status::Running, "a running run's lease");
-        r.lease_until = Some(lease_until);
-        Ok(())
-    }
-
-    fn lose_lease(&mut self, run: RunId, lost_leases: u32) -> Result<(), String> {
-        let r = self.runs.get_mut(&run.to_string()).unwrap();
-        assert_eq!(r.status, Status::Running, "a running run's lease");
-        r.lost_leases = lost_leases;
-        Ok(())
-    }
-
-    fn release(&mut self, run: RunId, at: Timestamp) -> Result<(), String> {
-        let r = self.runs.get_mut(&run.to_string()).unwrap();
-        assert_eq!(r.status, Status::Running, "a running run is released");
-        r.status = Status::Queued;
-        r.due_at = Some(at);
-        r.lease_until = None;
-        Ok(())
-    }
-
-    fn fail_run(&mut self, run: RunId, error: &RunError, at: Timestamp) -> Result<(), String> {
-        let r = self.runs.get_mut(&run.to_string()).unwrap();
-        assert_eq!(r.status, Status::Running, "a running run fails");
-        r.status = Status::Failed;
-        r.error = Some(error.clone());
-        r.ended_at = Some(at);
-        r.lease_until = None;
-        Ok(())
-    }
-
-    fn begin_step(&mut self, run: RunId, step: &Step) -> Result<(), String> {
-        let key = (run.to_string(), step.position);
-        if let Some(begun) = self.steps.get_mut(&key) {
-            // Begun again: open, and only its execution changes.
-            if begun.resolved() || begun.name != step.name {
-                return Err(format!(
-                    "step {} has an outcome or another name",
-                    step.position
-                ));
-            }
-            begun.execution = step.execution;
-        } else {
-            self.steps.insert(key, step.clone());
-        }
-        let r = self.runs.get_mut(&run.to_string()).unwrap();
-        r.steps = step.position;
-        r.step = Some(step.name.clone());
-        Ok(())
-    }
-
-    fn complete_step(&mut self, run: RunId, position: u32, output: &[u8]) -> Result<(), String> {
-        let step = self.steps.get_mut(&(run.to_string(), position)).unwrap();
-        if step.resolved() {
-            return Err(format!("step {position} has an outcome"));
-        }
-        step.output = Some(output.to_vec());
-        let r = self.runs.get_mut(&run.to_string()).unwrap();
-        r.step = None;
-        r.lost_leases = 0;
-        Ok(())
-    }
-
-    fn fail_step(&mut self, run: RunId, position: u32, error: &RunError) -> Result<(), String> {
-        let step = self.steps.get_mut(&(run.to_string(), position)).unwrap();
-        if step.resolved() {
-            return Err(format!("step {position} has an outcome"));
-        }
-        step.error = Some(error.clone());
-        if !error
-            .code
-            .as_deref()
-            .is_some_and(|code| code.starts_with("ironflowx."))
-        {
-            step.failures += 1;
-        }
-        let r = self.runs.get_mut(&run.to_string()).unwrap();
-        r.step = None;
-        r.lost_leases = 0;
-        r.error = Some(error.clone());
-        Ok(())
-    }
-
-    fn retry(&mut self, run: RunId, error: &RunError, due_at: Timestamp) -> Result<(), String> {
-        let id = run.to_string();
-        let r = self.runs.get_mut(&id).unwrap();
-        assert_eq!(r.status, Status::Running);
-        r.status = Status::Queued;
-        r.lease_until = None;
-        r.due_at = Some(due_at);
-        r.error = Some(error.clone());
-        r.lost_leases = 0;
-        r.retry = Some(match &error.step {
-            Some(step) => {
-                let step = self.steps.get_mut(&(id, step.position)).unwrap();
-                assert!(!step.resolved());
-                step.failures += 1;
-                RetryTarget::Step(step.position)
-            }
-            None => {
-                r.body_failures += 1;
-                RetryTarget::Body
-            }
-        });
-        Ok(())
-    }
-
-    fn terminal_failure_reported(&mut self, run: RunId, body: bool) -> Result<(), String> {
-        let r = self.runs.get_mut(&run.to_string()).unwrap();
-        assert_eq!(r.status, Status::Running);
-        r.body_failures += u32::from(body);
-        r.lost_leases = 0;
-        Ok(())
-    }
-
-    fn complete_run(&mut self, run: RunId, output: &[u8], at: Timestamp) -> Result<(), String> {
-        let r = self.runs.get_mut(&run.to_string()).unwrap();
-        r.status = Status::Completed;
-        r.output = Some(output.to_vec());
-        r.ended_at = Some(at);
-        r.lease_until = None;
-        Ok(())
-    }
-
-    fn start_key(&mut self, key: &str, run: RunId) -> Result<(), String> {
-        assert!(self.runs.contains_key(&run.to_string()), "its run first");
-        let taken = self.start_keys.insert(key.to_owned(), run);
-        assert!(taken.is_none(), "a start key is taken once");
-        Ok(())
+impl std::ops::DerefMut for Store {
+    fn deref_mut(&mut self) -> &mut MemoryTables {
+        &mut self.tables
     }
 }
 
@@ -363,7 +62,14 @@ impl Store {
             run_ids: &mut ids,
             retry_jitter: &mut std::iter::repeat(32_768),
         };
-        let decision = decide(&*self, &cmd, by, now(self.time), now(self.opened), draws);
+        let decision = decide(
+            &self.tables,
+            &cmd,
+            by,
+            now(self.time),
+            now(self.opened),
+            draws,
+        );
         self.drawn = drawn.get();
         let decision = decision.map_err(|e| match e {
             Error::Refused(r) => r,
@@ -373,7 +79,7 @@ impl Store {
         let _ = (outcome, events);
         for entry in &entries {
             fold(
-                self,
+                &mut self.tables,
                 &entry.clone().into(),
                 Timestamp::from_millis(self.time),
                 by,
@@ -1404,7 +1110,7 @@ fn a_claim_written_before_leases_reads_back_with_its_length() {
     let entry = decode(&mut rest).expect("a claim");
     assert!(rest.is_empty());
     let mut s = s;
-    fold(&mut s, &entry, Timestamp::from_millis(T), &key(2)).unwrap();
+    fold(&mut s.tables, &entry, Timestamp::from_millis(T), &key(2)).unwrap();
     let run = the_run(&s);
     assert_eq!((run.execution, run.lease_seconds), (2, 15));
 }
@@ -1428,7 +1134,13 @@ fn a_claim_with_its_deadline_before_its_record_folds_to_10_seconds() {
             execution: 2,
             lease_until: Timestamp::from_millis(lease_until),
         };
-        fold(&mut s, &entry.into(), Timestamp::from_millis(time), &key(2)).unwrap();
+        fold(
+            &mut s.tables,
+            &entry.into(),
+            Timestamp::from_millis(time),
+            &key(2),
+        )
+        .unwrap();
         let run = the_run(&s);
         let got = (run.execution, run.lease_until, run.lease_seconds);
         let want = (2, Some(Timestamp::from_millis(lease_until)), 10);
@@ -1810,6 +1522,11 @@ fn a_once_step_left_open_fails_with_an_unknown_outcome() {
         .unwrap()
         .into_parts();
     let run = the_run(&s);
+    assert_eq!(
+        s.step(run.id, 1).unwrap().failures,
+        0,
+        "engine failure spends no attempt"
+    );
     assert_eq!(outcome, failed);
     assert!(events.is_empty());
     assert_eq!(
@@ -2176,7 +1893,7 @@ fn with_functions(n: usize) -> Store {
 
 fn page(s: &Store, limit: Option<u32>, cursor: Option<&str>) -> ironflowx_execution::FunctionPage {
     let limit = limit.map(|l| std::num::NonZeroU32::new(l).unwrap());
-    ironflowx_execution::list_functions(s, token(1), limit, cursor).unwrap()
+    ironflowx_execution::list_functions(&s.tables, token(1), limit, cursor).unwrap()
 }
 
 /// Functions list by name, page by page; the last page, full or not, has no cursor, and an empty
@@ -2235,11 +1952,15 @@ fn a_function_cursor_is_stable_while_functions_are_put() {
 fn a_function_cursor_that_does_not_decode_or_names_another_incarnation_is_invalid() {
     let s = with_functions(3);
     let next = page(&s, Some(1), None).next.expect("more pages");
-    let other =
-        ironflowx_execution::list_functions(&s, token(2), std::num::NonZeroU32::new(1), None)
-            .unwrap()
-            .next
-            .expect("more pages");
+    let other = ironflowx_execution::list_functions(
+        &s.tables,
+        token(2),
+        std::num::NonZeroU32::new(1),
+        None,
+    )
+    .unwrap()
+    .next
+    .expect("more pages");
     let bad = [
         String::new(),
         "not-a-token".into(),
@@ -2253,7 +1974,7 @@ fn a_function_cursor_that_does_not_decode_or_names_another_incarnation_is_invali
         other,
     ];
     for cursor in &bad {
-        match ironflowx_execution::list_functions(&s, token(1), None, Some(cursor)) {
+        match ironflowx_execution::list_functions(&s.tables, token(1), None, Some(cursor)) {
             Err(Error::Refused(r)) => assert_eq!(
                 (r.kind(), r.message()),
                 (ErrorKind::Invalid, "invalid cursor"),
@@ -2265,7 +1986,7 @@ fn a_function_cursor_that_does_not_decode_or_names_another_incarnation_is_invali
     // The token as it prints, in lower case, only.
     let lettered = token(0xab);
     let upper = format!("{}.f.000", lettered.to_string().to_uppercase());
-    let listed = ironflowx_execution::list_functions(&s, lettered, None, Some(&upper));
+    let listed = ironflowx_execution::list_functions(&s.tables, lettered, None, Some(&upper));
     let Err(Error::Refused(r)) = listed else {
         panic!("an upper-case token was taken: {listed:?}");
     };
@@ -2274,7 +1995,7 @@ fn a_function_cursor_that_does_not_decode_or_names_another_incarnation_is_invali
         (ErrorKind::Invalid, "invalid cursor")
     );
     let lower = format!("{lettered}.f.000");
-    assert!(ironflowx_execution::list_functions(&s, lettered, None, Some(&lower)).is_ok());
+    assert!(ironflowx_execution::list_functions(&s.tables, lettered, None, Some(&lower)).is_ok());
     // A name of 128 bytes, the longest, is a cursor.
     let longest = format!("{}.{}", token(1), "x".repeat(128));
     assert_eq!(page(&s, None, Some(&longest)).functions.len(), 0);
@@ -2550,7 +2271,7 @@ impl Store {
             run_ids: &mut ids,
             retry_jitter: &mut std::iter::repeat(32_768),
         };
-        let entries = ironflowx_execution::trigger(&*self, events, draws);
+        let entries = ironflowx_execution::trigger(&self.tables, events, draws);
         self.drawn = drawn.get();
         let entries = entries.map_err(|e| match e {
             Error::Refused(r) => r,
@@ -2558,7 +2279,7 @@ impl Store {
         })?;
         for entry in &entries {
             let time = Timestamp::from_millis(self.time);
-            fold(self, &entry.clone().into(), time, by).unwrap();
+            fold(&mut self.tables, &entry.clone().into(), time, by).unwrap();
         }
         Ok(entries)
     }
@@ -3391,7 +3112,7 @@ fn a_failed_read_of_a_start_key_is_the_stores_error() {
         run_ids: &mut std::iter::empty(),
         retry_jitter: &mut std::iter::empty(),
     };
-    let decided = decide(&s, &cmd, &key(1), now(T), now(T), draws);
+    let decided = decide(&s.tables, &cmd, &key(1), now(T), now(T), draws);
     assert!(matches!(decided, Err(Error::Store(_))), "{decided:?}");
 }
 
@@ -3446,7 +3167,7 @@ fn a_start_key_is_kind_19() {
 
 fn runs_page(s: &Store, filter: &RunFilter, limit: Option<u32>, cursor: Option<&str>) -> RunPage {
     let limit = limit.map(|l| std::num::NonZeroU32::new(l).unwrap());
-    list_runs(s, token(1), filter, limit, cursor).unwrap()
+    list_runs(&s.tables, token(1), filter, limit, cursor).unwrap()
 }
 
 fn sequences(page: &RunPage) -> Vec<u64> {
@@ -3600,10 +3321,16 @@ fn a_run_cursor_that_does_not_decode_or_names_another_incarnation_is_invalid() {
     let s = listed_runs();
     let all = RunFilter::default();
     let next = runs_page(&s, &all, Some(1), None).next.expect("more pages");
-    let other = list_runs(&s, token(2), &all, std::num::NonZeroU32::new(1), None)
-        .unwrap()
-        .next
-        .expect("more pages");
+    let other = list_runs(
+        &s.tables,
+        token(2),
+        &all,
+        std::num::NonZeroU32::new(1),
+        None,
+    )
+    .unwrap()
+    .next
+    .expect("more pages");
     let bad = [
         String::new(),
         format!("{}", token(1)),
@@ -3621,7 +3348,7 @@ fn a_run_cursor_that_does_not_decode_or_names_another_incarnation_is_invalid() {
     };
     for cursor in &bad {
         for filter in [&all, &unparsed] {
-            match list_runs(&s, token(1), filter, None, Some(cursor)) {
+            match list_runs(&s.tables, token(1), filter, None, Some(cursor)) {
                 Err(Error::Refused(r)) => assert_eq!(
                     (r.kind(), r.message()),
                     (ErrorKind::Invalid, "invalid cursor"),
@@ -3675,6 +3402,11 @@ fn a_final_failure_without_a_code_is_a_recorded_step_outcome() {
         error: error.clone(),
     };
     assert_eq!(s.outcome(fail.clone(), &key(1)), Ok(expected.clone()));
+    assert_eq!(
+        s.step(the_run(&s).id, 1).unwrap().failures,
+        1,
+        "executor failure spends an attempt"
+    );
     assert_eq!(the_run(&s).error, Some(error.clone()));
     for cmd in [fail, complete_step(&lease, 1, b"1")] {
         let (outcome, entries, events) = s.run_cmd(cmd, &key(1)).unwrap().into_parts();
@@ -3687,6 +3419,57 @@ fn a_final_failure_without_a_code_is_a_recorded_step_outcome() {
         .into_parts();
     assert_eq!(outcome, Outcome::StepBegun(Begun::Failed { error }));
     assert!(entries.is_empty() && events.is_empty());
+}
+
+#[test]
+fn only_the_exact_engine_prefix_is_reserved_for_step_failures() {
+    for code in [
+        "worker.error",
+        "ironflowx",
+        "other.ironflowx.x",
+        "ironflowx.unknown_outcome",
+    ] {
+        let (mut s, lease) = claimed();
+        let run = lease.run;
+        let lease = lease.to_string();
+        s.outcome(begin(&lease, 1, "pay"), &key(1)).unwrap();
+        let result = s.outcome(
+            Command::FailStep {
+                lease,
+                position: 1,
+                code: Some(code.into()),
+                message: "payment refused".into(),
+                final_failure: true,
+                retry_after_seconds: None,
+            },
+            &key(1),
+        );
+        if code == "ironflowx.unknown_outcome" {
+            let refusal = result.expect_err("client engine-prefixed code is refused");
+            assert_eq!(refusal.kind(), ErrorKind::Invalid);
+            assert_eq!(
+                refusal.message(),
+                "an executor's error code cannot start with ironflowx."
+            );
+            assert_eq!(s.step(run, 1).unwrap().failures, 0);
+        } else {
+            assert_eq!(
+                result.expect("executor code is accepted"),
+                Outcome::StepFailed {
+                    error: RunError {
+                        code: Some(code.into()),
+                        message: "payment refused".into(),
+                        step: step_ref(1, "pay"),
+                    }
+                }
+            );
+            assert_eq!(
+                s.step(run, 1).unwrap().failures,
+                1,
+                "code {code} spends an attempt"
+            );
+        }
+    }
 }
 
 #[test]
@@ -3723,7 +3506,7 @@ fn the_retry_uses_one_supplied_draw_and_replays_without_another() {
                       run_ids: &mut std::iter::Empty<RunId>,
                       jitter: &mut std::array::IntoIter<u16, 1>| {
             decide(
-                view,
+                &view.tables,
                 &cmd,
                 &by,
                 time,
@@ -3754,7 +3537,7 @@ fn the_retry_uses_one_supplied_draw_and_replays_without_another() {
         );
         assert!(events.is_empty());
         fold(
-            &mut store,
+            &mut store.tables,
             &entries[0].clone().into(),
             time.timestamp(),
             &by,
@@ -3879,11 +3662,15 @@ fn a_failure_report_checks_byte_limits_and_owned_codes_before_the_fence() {
 fn a_queued_fail_run_answers_without_reading_the_named_step() {
     for queued_by in ["release", "step retry", "body retry"] {
         let (mut s, lease) = claimed();
+        let run = lease.run;
         let lease = lease.to_string();
-        s.outcome(begin(&lease, 1, "pay"), &key(1)).unwrap();
+        s.outcome(begin(&lease, 1, "reserve"), &key(1)).unwrap();
+        s.outcome(complete_step(&lease, 1, b"null"), &key(1))
+            .unwrap();
+        s.outcome(begin(&lease, 2, "pay"), &key(1)).unwrap();
         let step_report = Command::FailStep {
             lease: lease.clone(),
-            position: 1,
+            position: 2,
             code: None,
             message: "later".into(),
             final_failure: false,
@@ -3899,7 +3686,7 @@ fn a_queued_fail_run_answers_without_reading_the_named_step() {
         };
         let named = Command::FailRun {
             lease: lease.clone(),
-            failed_step: Some(1),
+            failed_step: Some(2),
             code: None,
             message: None,
             final_failure: None,
@@ -3907,7 +3694,7 @@ fn a_queued_fail_run_answers_without_reading_the_named_step() {
         };
         s.step_reads.set(0);
         let error = s.outcome(named.clone(), &key(1)).unwrap_err();
-        assert_eq!(error.message(), "step 1 has no recorded failure");
+        assert_eq!(error.message(), "step 2 has no recorded failure");
         assert_eq!(s.step_reads.get(), 1, "running FailRun checks the step");
         let queued = match queued_by {
             "release" => release(&lease),
@@ -3915,7 +3702,15 @@ fn a_queued_fail_run_answers_without_reading_the_named_step() {
             "body retry" => body_report,
             _ => unreachable!(),
         };
-        s.outcome(queued, &key(1)).unwrap();
+        s.outcome(queued, &key(1))
+            .expect("queue the run with its recorded target");
+        if queued_by == "step retry" {
+            assert_eq!(
+                the_run(&s).retry,
+                Some(ironflowx_execution::RetryTarget::Step(2))
+            );
+            assert_eq!(s.step(run, 2).unwrap().failures, 1);
+        }
         s.step_reads.set(0);
         let result = s.outcome(named, &key(1));
         assert_eq!(

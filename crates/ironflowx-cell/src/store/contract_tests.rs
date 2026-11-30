@@ -1,0 +1,344 @@
+//! Run the shared contract on SQL, with the same transaction boundary as a fold.
+
+use super::*;
+
+struct SqlTables(Connection);
+
+impl SqlTables {
+    fn empty() -> Self {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        // Make missing ordering visible even if the planner would normally produce it.
+        conn.pragma_update(None, "reverse_unordered_selects", true)
+            .unwrap();
+        Self(conn)
+    }
+}
+
+macro_rules! setters {
+    ($(fn $method:ident($($arg:ident: $ty:ty),*);)*) => {
+        $(fn $method(&mut self, $($arg: $ty),*) -> rusqlite::Result<()> {
+            let tx = self.0.transaction()?;
+            Tables(&tx).$method($($arg),*)?;
+            tx.commit()
+        })*
+    };
+}
+
+impl ExecutionTables for SqlTables {
+    type Error = rusqlite::Error;
+
+    setters! {
+        fn put_function(f: &Function);
+        fn create_run(run: &Run);
+        fn claim(run: RunId, execution: u32, lease_until: Timestamp, lease_seconds: u32, by: &Emitter);
+        fn renew(run: RunId, lease_until: Timestamp);
+        fn lose_lease(run: RunId, lost_leases: u32);
+        fn release(run: RunId, at: Timestamp);
+        fn begin_step(run: RunId, step: &Step);
+        fn complete_step(run: RunId, position: u32, output: &[u8]);
+        fn fail_step(run: RunId, position: u32, error: &RunError, counts: bool);
+        fn retry(run: RunId, error: &RunError, due_at: Timestamp, target: RetryTarget);
+        fn terminal_failure_reported(run: RunId, body: bool);
+        fn complete_run(run: RunId, output: &[u8], at: Timestamp);
+        fn fail_run(run: RunId, error: &RunError, at: Timestamp);
+        fn start_key(key: &str, run: RunId);
+    }
+}
+
+macro_rules! reads {
+    ($(fn $method:ident($($arg:ident: $ty:ty),*) -> $result:ty;)*) => {
+        $(fn $method(&self, $($arg: $ty),*) -> Result<$result, StoreError> {
+            ReadStore(&self.0).$method($($arg),*)
+        })*
+    };
+}
+
+impl ExecutionView for SqlTables {
+    type Error = StoreError;
+
+    reads! {
+        fn function(name: &str) -> Option<Function>;
+        fn triggered_by(event: &str, other_than: &str) -> u64;
+        fn function_count() -> u64;
+        fn functions_after(after: Option<&str>, limit: u32) -> Vec<Function>;
+        fn run(id: RunId) -> Option<Run>;
+        fn started(key: &str) -> Option<(RunId, String)>;
+        fn runs_before(function: Option<&str>, status: Option<Status>, event: Option<EventId>, before: Option<u64>, limit: u32) -> Vec<RunSummary>;
+        fn step(run: RunId, position: u32) -> Step;
+        fn triggered(event: &str) -> Vec<(String, String)>;
+        fn run_event(id: EventId) -> Event;
+        fn last_run_sequence() -> u64;
+        fn claimable(pairs: &[(String, String)], now: Timestamp, opened: Timestamp, skip: u32) -> Option<Run>;
+    }
+}
+
+#[test]
+fn sql_tables_follow_the_contract() {
+    ironflowx_execution::contract::run(SqlTables::empty);
+}
+
+fn emitter() -> Emitter {
+    "key:0190b5f0-0000-7000-8000-000000000001".parse().unwrap()
+}
+
+fn run_id(sequence: u32) -> RunId {
+    format!("0190b5f0-0000-7000-8000-{sequence:012}")
+        .parse()
+        .unwrap()
+}
+
+fn queued(t: &mut SqlTables, sequence: u32, function: &str, due: i64) -> RunId {
+    use ironflowx_execution::{Entry, fold};
+
+    let run = run_id(sequence);
+    let created = Entry::RunCreated {
+        run,
+        sequence: sequence.into(),
+        function: function.into(),
+        code: "v1".into(),
+        origin: Origin::Input(b"null".to_vec()),
+    };
+    fold(t, &created.into(), Timestamp::from_millis(due), &emitter()).unwrap();
+    run
+}
+
+fn begin_first_step(t: &mut SqlTables) -> (RunId, Step) {
+    let run = queued(t, 1, "charge", 100);
+    t.claim(run, 1, Timestamp::from_millis(10_100), 10, &emitter())
+        .unwrap();
+    let step = Step {
+        position: 1,
+        name: "reserve".into(),
+        once: false,
+        input: None,
+        execution: 1,
+        failures: 0,
+        output: None,
+        error: None,
+    };
+    t.begin_step(run, &step).unwrap();
+    (run, step)
+}
+
+#[test]
+#[ignore = "production bug ironflowx/foundation#308"]
+fn known_step_and_run_failure_should_match_without_a_step_reference() {
+    let mut t = SqlTables::empty();
+    let (run, step) = begin_first_step(&mut t);
+    let failure = RunError {
+        code: Some("worker.error".into()),
+        message: "reserve failed".into(),
+        step: None,
+    };
+    t.fail_step(run, step.position, &failure, true).unwrap();
+    let recorded = t.run(run).unwrap().unwrap().error;
+    assert_eq!(recorded, Some(failure));
+    assert_eq!(t.step(run, step.position).unwrap().error, recorded);
+}
+
+#[test]
+#[ignore = "production bug ironflowx/foundation#309"]
+fn known_rebegin_should_refuse_a_missing_counted_step() {
+    let mut t = SqlTables::empty();
+    let (run, step) = begin_first_step(&mut t);
+    t.0.execute("DELETE FROM steps WHERE run_id = ?1", [run.to_string()])
+        .unwrap();
+    let before = t.run(run).unwrap().unwrap();
+    assert_eq!(before.steps, 1);
+    assert!(t.step(run, 1).is_err());
+    let replacement = Step {
+        name: "another-step".into(),
+        execution: 2,
+        ..step
+    };
+    assert!(
+        t.begin_step(run, &replacement).is_err(),
+        "begin repaired a missing step"
+    );
+    assert_eq!(t.run(run).unwrap().unwrap(), before);
+    assert!(t.step(run, 1).is_err());
+}
+
+/// Waiting claims read the same due ranges without a `now` cap.
+#[test]
+fn sql_waiting_due_is_the_earliest_of_matching_pairs() {
+    let mut t = SqlTables::empty();
+    let base = 1_000_000;
+    let refund = queued(&mut t, 1, "refund", base + 500);
+    queued(&mut t, 2, "charge", base + 2_000);
+    let charge = queued(&mut t, 3, "charge", base + 1_000);
+    let charge_v1 = ("charge".into(), "v1".into());
+    let charge_v2 = ("charge".into(), "v2".into());
+    let refund_v1 = ("refund".into(), "v1".into());
+    let charges = std::slice::from_ref(&charge_v1);
+    let refunds = std::slice::from_ref(&refund_v1);
+    let both = [charge_v1.clone(), refund_v1.clone()];
+    let due = |t: &SqlTables, pairs: &[_], opened| {
+        ReadStore(&t.0)
+            .earliest_due(pairs, Timestamp::from_millis(opened))
+            .unwrap()
+            .map(Timestamp::as_millis)
+    };
+
+    assert_eq!(due(&t, &[], 0), None, "no waiting claim pairs");
+    assert_eq!(
+        due(&t, charges, 0),
+        Some(base + 1_000),
+        "earliest queued time for the pair"
+    );
+    assert_eq!(
+        due(&t, std::slice::from_ref(&charge_v2), 0),
+        None,
+        "unmatched code"
+    );
+    assert_eq!(
+        due(&t, &[charge_v2, refund_v1.clone()], 0),
+        Some(base + 500),
+        "unknown pairs have no due time"
+    );
+    assert_eq!(
+        due(&t, &both, 0),
+        Some(base + 500),
+        "earliest due across both pairs"
+    );
+
+    t.claim(
+        charge,
+        1,
+        Timestamp::from_millis(base + 700),
+        10,
+        &emitter(),
+    )
+    .unwrap();
+    t.claim(
+        refund,
+        1,
+        Timestamp::from_millis(base + 400),
+        10,
+        &emitter(),
+    )
+    .unwrap();
+    assert_eq!(
+        due(&t, charges, 0),
+        Some(base + 700),
+        "lease deadline beats a later queued run"
+    );
+    assert_eq!(
+        due(&t, refunds, 0),
+        Some(base + 400),
+        "lease deadline when the open is earlier"
+    );
+    assert_eq!(
+        due(&t, charges, base + 100),
+        Some(base + 2_000),
+        "a queued run can beat a protected lease"
+    );
+    assert_eq!(
+        due(&t, refunds, base + 100),
+        Some(base + 10_100),
+        "protected lease is due at open plus length"
+    );
+
+    let cutoff = base + 700 - longest_lease();
+    assert_eq!(
+        due(&t, charges, cutoff),
+        Some(base + 700),
+        "deadline at the cutoff"
+    );
+    assert_eq!(
+        due(&t, charges, cutoff + 1),
+        Some(base + 700),
+        "deadline just below the cutoff"
+    );
+    assert_eq!(
+        due(&t, refunds, cutoff),
+        Some(base + 400),
+        "deadline below the cutoff"
+    );
+
+    // Probe the status predicates with ended rows that still hold both timestamps.
+    let mut ended = t.run(refund).unwrap().unwrap();
+    t.complete_run(refund, b"null", Timestamp::from_millis(base + 300))
+        .unwrap();
+    for (sequence, status) in [(4, Status::Completed), (5, Status::Failed)] {
+        ended.id = run_id(sequence);
+        ended.sequence = sequence.into();
+        ended.status = status;
+        ended.due_at = Some(Timestamp::from_millis(base + 200));
+        t.create_run(&ended).unwrap();
+    }
+    assert_eq!(
+        due(&t, refunds, 0),
+        None,
+        "ended runs are never due in the indexed range"
+    );
+    assert_eq!(
+        due(&t, refunds, base + 100),
+        None,
+        "ended runs are never due in the protected range"
+    );
+}
+
+/// A refused entry rolls back even changes made by earlier entries in its record.
+#[test]
+fn sql_a_refused_record_leaves_the_fold_unchanged() {
+    use ironflowx_execution::Entry;
+
+    let mut t = SqlTables::empty();
+    let previous = Uuid::from_u128(1);
+    t.0.execute(
+        "INSERT INTO meta VALUES (1, 'env', 'token', ?1, ?2)",
+        params![FORMAT, previous.to_string()],
+    )
+    .unwrap();
+    let (run, step) = begin_first_step(&mut t);
+    let before = t.run(run).unwrap();
+    let time = Timestamp::from_millis(200);
+    let entries = Entries {
+        record: ironflowx_events::Record {
+            time,
+            events: vec![],
+        },
+        execution: vec![
+            Entry::LeaseRenewed {
+                run,
+                lease_until: Timestamp::from_millis(10_200),
+            }
+            .into(),
+            Entry::StepCompleted {
+                run,
+                position: 2,
+                output: b"1".to_vec(),
+            }
+            .into(),
+        ],
+    };
+
+    let record = (Uuid::from_u128(2), &entries, &emitter());
+    let result = apply(&mut t.0, 1, Some(record), false);
+    assert!(
+        matches!(result, Err(rusqlite::Error::QueryReturnedNoRows)),
+        "record with a missing step is refused ({result:?})"
+    );
+    assert_eq!(
+        applied(&t.0).unwrap(),
+        1,
+        "refused record preserves the applied position"
+    );
+    assert_eq!(
+        last_record(&t.0).unwrap(),
+        Some(previous.to_string()),
+        "refused record preserves the last record ID"
+    );
+    assert_eq!(
+        t.run(run).unwrap(),
+        before,
+        "refused record rolled back the preceding renewal"
+    );
+    assert_eq!(
+        t.step(run, 1).unwrap(),
+        step,
+        "refused record preserves the open step"
+    );
+}

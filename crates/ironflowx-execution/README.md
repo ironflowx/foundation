@@ -7,3 +7,6 @@ to run the engine.
 
 See [the architecture](https://github.com/ironflowx/foundation/blob/main/docs/architecture.md#execution-rules)
 for the rules and their relationship to the ledger.
+
+`__tables-contract` is an internal, unstable feature for this repository's adapter tests. It
+exposes the shared contract suite and in-memory tables for those tests.

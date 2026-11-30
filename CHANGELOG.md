@@ -4,6 +4,8 @@ Each release lists what it adds and changes. All published crates share one vers
 
 ## Unreleased
 
+- **Execution fold owns derived values** ([#306](https://github.com/ironflowx/foundation/issues/306)). **Breaking Rust API change.** Implementers of `ExecutionTables` take `counts: bool` in `fail_step` and `target: RetryTarget` in `retry` (D137). The fold supplies both. Stored entries keep their encoding.
+
 - **Machine-readable refusal reasons** ([#203](https://github.com/ironflowx/foundation/issues/203)). Optional stable codes distinguish event validation refusals and shared execution rules in-process and over the wire (D134). **Breaking Rust API change.** Add `reason: None` to existing `OpError` literals that have no reason, and update exhaustive patterns.
 
 - **Guard key creation by label** ([#201](https://github.com/ironflowx/foundation/issues/201)). Opt in with `CreateKeyRequest::if_label_absent`. An existing key that still holds the label returns `Conflict`, and only a new key returns a secret. `ListKeysRequest::label` filters pages by exact label, including revoked and expired keys. Rust callers can use request defaults or supply the new fields (D135).
@@ -20,6 +22,8 @@ Each release lists what it adds and changes. All published crates share one vers
 - **CI: `ci/stable.sh`** ([#246](https://github.com/ironflowx/foundation/issues/246)): runs one test, or with `BEHAVIORS_TAG=@<ID>` one behaviors scenario, 1000 times with twice the CPUs at once, fails at the first failure and prints the PR's row. A PR that adds or changes a test with a wait, a barrier, a spawned task or a real-time bound records it (CODING_STANDARDS.md). `ci/purity.sh` proves it against `ci/fixtures/stable`. No crate changes.
 
 - **Composable HTTP door routes** ([#200](https://github.com/ironflowx/foundation/issues/200)). `ironflowx-doors` exports `rpc_routes(slot)` and `probe_routes(slot)`. `router(slot)` combines them. A host can keep its own fallback and health route, and can nest the door under a path prefix. Unknown RPCs follow the host's fallback or Axum's default 404. The proto client classifies the default 404 as `Unavailable` for a read and `Unknown` for a write. It still recognizes Connect's `unimplemented` from older doors (D130).
+
+- **Operation table** ([#303](https://github.com/ironflowx/foundation/issues/303)). `ironflowx_proto::for_each_operation!` and `ironflowx::proto::for_each_operation!` expose the service-grouped rows that generate operation metadata, HTTP handlers, access logging and test adapters (D136).
 
 ## 0.4.0 - Runs
 

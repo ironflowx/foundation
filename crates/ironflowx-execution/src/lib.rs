@@ -17,6 +17,10 @@
 
 mod codec;
 
+#[cfg(feature = "__tables-contract")]
+#[doc(hidden)]
+pub mod contract;
+
 use std::collections::BTreeSet;
 use std::num::NonZeroU32;
 use std::ops::RangeInclusive;
@@ -180,10 +184,16 @@ pub struct RunError {
     pub step: Option<StepRef>,
 }
 
-/// What the previous execution reported when the run was queued for a retry.
+/// The namespace reserved for engine errors (D111).
+fn is_engine_code(code: &str) -> bool {
+    code.starts_with("ironflowx.")
+}
+
+/// Whether a retry counts against the body or a step at the given position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RetryTarget {
     Body,
+    /// Step positions start at 1.
     Step(u32),
 }
 
@@ -282,9 +292,10 @@ pub enum Command {
     },
 }
 
-/// One entry of a record. It carries every value `decide` computed; [`fold`] reads no policy. Its
-/// time and attribution are the record's. No entry about a run but `RunCreated` carries a code
-/// label (RUN-7).
+/// One entry of a record. It carries every value [`decide`] computed. [`fold`] derives table
+/// values from the entry and its record using fixed rules. Retry policy is read during
+/// [`decide`]. Time and attribution come from the record. No entry about a run but `RunCreated`
+/// carries a code label (RUN-7).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Entry {
     FunctionPut(Definition),
@@ -605,12 +616,23 @@ pub trait ExecutionTables {
     ) -> Result<(), Self::Error>;
     /// Records the step's final failure, which is also the run's last error; no step is open
     /// after it, and the run has lost no lease in a row. A step with an outcome is the store's
-    /// error (RUN-3).
-    fn fail_step(&mut self, run: RunId, position: u32, error: &RunError)
-    -> Result<(), Self::Error>;
-    /// Records a reported failure, counts it, and queues the run for its absolute due time.
-    fn retry(&mut self, run: RunId, error: &RunError, due_at: Timestamp)
-    -> Result<(), Self::Error>;
+    /// error (RUN-3). Adds one to the step's failures when `counts` is true.
+    fn fail_step(
+        &mut self,
+        run: RunId,
+        position: u32,
+        error: &RunError,
+        counts: bool,
+    ) -> Result<(), Self::Error>;
+    /// Records a reported failure, counts it against `target`, and queues the run for its
+    /// absolute due time with that target. A step target must be open.
+    fn retry(
+        &mut self,
+        run: RunId,
+        error: &RunError,
+        due_at: Timestamp,
+        target: RetryTarget,
+    ) -> Result<(), Self::Error>;
     /// Resets consecutive lost leases; counts one failure for a body report.
     fn terminal_failure_reported(&mut self, run: RunId, body: bool) -> Result<(), Self::Error>;
     /// The run is completed with `output`, ended `at`.
@@ -1440,7 +1462,7 @@ impl<'a> Failure<'a> {
                     "an error code is 1 to {MAX_ERROR_CODE_BYTES} bytes with no NUL"
                 )));
             }
-            if code.starts_with("ironflowx.") {
+            if is_engine_code(code) {
                 return Err(invalid(
                     "an executor's error code cannot start with ironflowx.",
                 ));
@@ -1814,8 +1836,17 @@ pub fn fold<T: ExecutionTables>(
             run,
             position,
             error,
-        } => tables.fail_step(*run, *position, error),
-        Entry::RetryScheduled { run, error, due_at } => tables.retry(*run, error, *due_at),
+        } => {
+            let counts = !error.code.as_deref().is_some_and(is_engine_code);
+            tables.fail_step(*run, *position, error, counts)
+        }
+        Entry::RetryScheduled { run, error, due_at } => {
+            let target = error
+                .step
+                .as_ref()
+                .map_or(RetryTarget::Body, |step| RetryTarget::Step(step.position));
+            tables.retry(*run, error, *due_at, target)
+        }
         Entry::TerminalFailureReported { run, body } => {
             tables.terminal_failure_reported(*run, *body)
         }

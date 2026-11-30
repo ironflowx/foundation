@@ -117,6 +117,11 @@ The segment log has a storage seam of its own, private to `segment-log-core`; fo
 
 Shapes, abridged. Each crate's full public API is its snapshot in [`public-api/`](../public-api/), which CI checks (D21).
 
+The public `for_each_operation!` macro passes the operation table to a callback (D136).
+`Operation`, its metadata, the HTTP door handlers, host `Logged` and the test adapters
+expand from that table. `Engine`, `Client`, the `Operations` trait and the domain types
+are hand-written (D53).
+
 ```rust
 // ironflowx-proto. No dyn use; callers are generic over the trait.
 trait Operations: Send + Sync {
@@ -133,10 +138,10 @@ trait Operations: Send + Sync {
 enum Operation { Emit, EmitBatch, GetEvent, ListEvents, Whoami, ListEnvironments, CreateKey, ListKeys, RevokeKey }
 impl Operation {
     const ALL: &'static [Operation];               // one per method of the trait, in its order
-    const fn rpc(self) -> &'static str;            // "ironflowx.v1.EventService/Emit": an exhaustive match
-    const fn changes_state(self) -> bool;          // Emit, EmitBatch, CreateKey, RevokeKey: an exhaustive match
+    const fn rpc(self) -> &'static str;            // "ironflowx.v1.EventService/Emit"
+    const fn changes_state(self) -> bool;          // e.g., Emit, EmitBatch, CreateKey, RevokeKey
 }
-const fn required_scope(op: Operation) -> Option<Scope>;   // an exhaustive match (D37); None: any valid key
+const fn required_scope(op: Operation) -> Option<Scope>;   // D37; None: any valid key
 pub use ironflowx_core::limits;   // the size limits of what a request sends (D120)
 // EmitRequest      { name: String, data: Option<Vec<u8>> /* one JSON value (D22); None stores null */,
 //                    metadata: Option<Vec<u8>> /* one JSON object */, version: Option<i64> /* None stores 1 */,
@@ -407,7 +412,8 @@ fn decode(bytes: &mut &[u8]) -> Option<Stored>;   // a decoded RunCompleted join
 // started(key) (the run a start key names, and its function: a key without its run is the store's failure),
 // runs_before(function, status, event, before, limit) (newest first)
 // ExecutionTables: put_function, create_run, claim, renew, lose_lease, release, begin_step, complete_step,
-// fail_step, complete_run, fail_run, start_key   // a second outcome for a step is the store's error (RUN-3)
+// fail_step(run, position, error, counts), retry(run, error, due_at, target), terminal_failure_reported,
+// complete_run, fail_run, start_key   // a second outcome for a step is the store's error (RUN-3)
 ```
 
 ## Event rules
@@ -560,7 +566,7 @@ A report spends one attempt of its step or body (D98). A report is retried when 
 
 The log keeps every failure's code if present and its message. The record supplies the time, and the preceding claim of that run supplies its execution. `RetryScheduled` stores the absolute due time and error. A terminal report resets consecutive lost leases in `TerminalFailureReported` beside the `RunFailed` holding its error. It counts a body failure only when the executor reports one. The read store keeps each step's failure count, the body failure count, the last error and the queued retry's target. The retry updates each search a primary-key index and touch at most one run and one step. A claim clears the retry target.
 
-**Entries.** Each command that changes something appends one record of execution entries (D112), which carry every value `decide` computed; `fold` writes them and reads no policy, so a rebuilt `read.db` answers the same (RUN-11). No run entry but `RunCreated` carries a code label (RUN-7); `FunctionPut` carries the function's. A claim's record holds, for each run it takes while running or fails, `LeaseLost` before its `Claimed` or `RunFailed`; a step left open and begun again is a second `StepBegan` with its first begin's name, `once` and input and the new execution, which `fold` applies to the execution alone, refusing it for a step with an outcome or under another name; a `once` step's unknown outcome is `StepFailed`; a renewal is a `LeaseRenewed` beside the begin or output that renews, or one per accepted lease of a heartbeat; a release is `Released`. `RunFailed`'s fields are private, as `RunCompleted`'s: only `decide` makes one, with its end event (RUN-2). A record's entries read back as `Stored`, which `fold` applies and from which no `Entry` comes out, so a decoded `RunCompleted` or `RunFailed` joins no decision. A run's attribution is its record's: its creator, its claimant, and its end event's emitter come from the verified grant (TEN-6).
+**Entries.** Each command that changes something appends one record of execution entries (D112), which carry every value `decide` computed; `fold` derives table values from the stored entry and record using fixed rules (D137). It passes whether a step failure counts and what a retry targets to the tables. Retry policy is read when deciding the command, so a rebuilt `read.db` answers the same (RUN-11). No run entry but `RunCreated` carries a code label (RUN-7); `FunctionPut` carries the function's. A claim's record holds, for each run it takes while running or fails, `LeaseLost` before its `Claimed` or `RunFailed`; a step left open and begun again is a second `StepBegan` with its first begin's name, `once` and input and the new execution, which `fold` applies to the execution alone, refusing it for a step with an outcome or under another name; a `once` step's unknown outcome is `StepFailed`; a renewal is a `LeaseRenewed` beside the begin or output that renews, or one per accepted lease of a heartbeat; a release is `Released`. `RunFailed`'s fields are private, as `RunCompleted`'s: only `decide` makes one, with its end event (RUN-2). A record's entries read back as `Stored`, which `fold` applies and from which no `Entry` comes out, so a decoded `RunCompleted` or `RunFailed` joins no decision. A run's attribution is its record's: its creator, its claimant, and its end event's emitter come from the verified grant (TEN-6).
 
 **Execution model** (D123). The cell test submits generated commands and histories that reach
 each Steps and fence row to the real ledger. The model remembers claims, deadlines, attempts and

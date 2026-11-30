@@ -9,17 +9,7 @@ use ironflowx_core::{
     Address, ErrorKind, KeyId, KeyOrigin, Lease, RunId, Scope, Secret, Timestamp,
 };
 use ironflowx_doors::{Readiness, Slot, WaitingOn, router};
-use ironflowx_proto::{
-    BeginStepRequest, BeginStepResponse, Call, Claim, ClaimRunRequest, CompleteRunRequest,
-    CompleteStepRequest, CompleteStepResponse, CreateKeyRequest, CreatedKey, EmitBatchRequest,
-    EmitBatchResponse, EmitRequest, EmitResponse, Environment, Event, EventPage, FailRunRequest,
-    FailRunResponse, FailStepRequest, FailStepResponse, Function, FunctionPage, GetEventRequest,
-    GetFunctionRequest, GetRunRequest, HeartbeatRequest, HeartbeatResponse, KeyInfo, KeyPage,
-    KeyStatus, ListEnvironmentsRequest, ListEventsRequest, ListFunctionsRequest, ListKeysRequest,
-    ListRunsRequest, ListedError, OpError, Operations, PutFunctionRequest, PutFunctionResponse,
-    ReleaseRunRequest, RevokeKeyRequest, Run, RunEnd, RunError, RunPage, RunStatus, RunSummary,
-    StartRunRequest, StartRunResponse, StepRef, Whoami, WhoamiRequest,
-};
+use ironflowx_proto::*;
 use tokio::net::TcpListener;
 
 pub const KEY: &str =
@@ -426,154 +416,173 @@ impl Recording {
     }
 }
 
-impl Operations for Recording {
-    async fn whoami(&self, cx: &Call, req: WhoamiRequest) -> Result<Whoami, OpError> {
-        self.record(cx, req).await
+macro_rules! recording_operations {
+    ($(
+        $service:ident {
+            $($method:ident $operation:ident: $request:ty | wire::$wire_request:ident
+                => $response:ty | $wire_response:ident,
+                scope $scope:ident, $effect:ident;)*
+        }
+    )*) => {
+        impl Operations for Recording {
+            $($(
+                async fn $method(&self, cx: &Call, req: $request) -> Result<$response, OpError> {
+                    let answer = answers::$method(self, &req);
+                    self.record(cx, req).await.map(answer)
+                }
+            )*)*
+        }
+    };
+}
+
+for_each_operation!(recording_operations);
+
+/// Prepare the fixture before recording the call. The closure runs on a successful call.
+mod answers {
+    use super::*;
+
+    pub(super) fn emit(_: &Recording, _: &EmitRequest) -> fn(Whoami) -> EmitResponse {
+        |_| emitted()
     }
 
-    async fn list_environments(
-        &self,
-        cx: &Call,
-        req: ListEnvironmentsRequest,
-    ) -> Result<Vec<Environment>, OpError> {
-        self.record(cx, req).await.map(|_| environments())
+    pub(super) fn emit_batch(
+        _: &Recording,
+        req: &EmitBatchRequest,
+    ) -> impl FnOnce(Whoami) -> EmitBatchResponse + use<> {
+        let empty = req.items.is_empty();
+        move |_| {
+            if empty {
+                EmitBatchResponse { items: vec![] }
+            } else {
+                batch()
+            }
+        }
     }
 
-    async fn create_key(&self, cx: &Call, req: CreateKeyRequest) -> Result<CreatedKey, OpError> {
-        self.record(cx, req).await.map(|_| created())
+    pub(super) fn get_event(
+        recording: &Recording,
+        _: &GetEventRequest,
+    ) -> impl FnOnce(Whoami) -> Event + use<> {
+        let held = recording.event.lock().unwrap().clone();
+        move |_| held.unwrap_or_else(event)
     }
 
-    async fn list_keys(&self, cx: &Call, req: ListKeysRequest) -> Result<KeyPage, OpError> {
-        self.record(cx, req).await.map(|_| key_page())
+    pub(super) fn list_events(
+        recording: &Recording,
+        _: &ListEventsRequest,
+    ) -> impl FnOnce(Whoami) -> EventPage + use<> {
+        let page = recording.page.lock().unwrap().clone();
+        move |_| page.unwrap_or_else(event_page)
     }
 
-    async fn revoke_key(&self, cx: &Call, req: RevokeKeyRequest) -> Result<(), OpError> {
-        self.record(cx, req).await.map(|_| ())
+    pub(super) fn whoami(_: &Recording, _: &WhoamiRequest) -> fn(Whoami) -> Whoami {
+        |answer| answer
     }
 
-    async fn emit(&self, cx: &Call, req: EmitRequest) -> Result<EmitResponse, OpError> {
-        self.record(cx, req).await.map(|_| emitted())
+    pub(super) fn list_environments(
+        _: &Recording,
+        _: &ListEnvironmentsRequest,
+    ) -> fn(Whoami) -> Vec<Environment> {
+        |_| environments()
     }
 
-    async fn emit_batch(
-        &self,
-        cx: &Call,
-        req: EmitBatchRequest,
-    ) -> Result<EmitBatchResponse, OpError> {
-        let none = req.items.is_empty();
-        let answer = self.record(cx, req).await;
-        answer.map(|_| match none {
-            true => EmitBatchResponse { items: vec![] },
-            false => batch(),
-        })
+    pub(super) fn create_key(_: &Recording, _: &CreateKeyRequest) -> fn(Whoami) -> CreatedKey {
+        |_| created()
     }
 
-    async fn get_event(&self, cx: &Call, req: GetEventRequest) -> Result<Event, OpError> {
-        let held = self.event.lock().unwrap().clone();
-        let answer = self.record(cx, req).await;
-        answer.map(|_| held.unwrap_or_else(event))
+    pub(super) fn list_keys(_: &Recording, _: &ListKeysRequest) -> fn(Whoami) -> KeyPage {
+        |_| key_page()
     }
 
-    async fn list_events(&self, cx: &Call, req: ListEventsRequest) -> Result<EventPage, OpError> {
-        let page = self.page.lock().unwrap().clone();
-        let answer = self.record(cx, req).await;
-        answer.map(|_| page.unwrap_or_else(event_page))
+    pub(super) fn revoke_key(_: &Recording, _: &RevokeKeyRequest) -> fn(Whoami) {
+        |_| ()
     }
 
-    async fn put_function(
-        &self,
-        cx: &Call,
-        req: PutFunctionRequest,
-    ) -> Result<PutFunctionResponse, OpError> {
-        self.record(cx, req).await.map(|_| put())
+    pub(super) fn put_function(
+        _: &Recording,
+        _: &PutFunctionRequest,
+    ) -> fn(Whoami) -> PutFunctionResponse {
+        |_| put()
     }
 
-    async fn get_function(&self, cx: &Call, req: GetFunctionRequest) -> Result<Function, OpError> {
-        self.record(cx, req).await.map(|_| function())
+    pub(super) fn get_function(_: &Recording, _: &GetFunctionRequest) -> fn(Whoami) -> Function {
+        |_| function()
     }
 
-    async fn list_functions(
-        &self,
-        cx: &Call,
-        req: ListFunctionsRequest,
-    ) -> Result<FunctionPage, OpError> {
-        self.record(cx, req).await.map(|_| function_page())
+    pub(super) fn list_functions(
+        _: &Recording,
+        _: &ListFunctionsRequest,
+    ) -> fn(Whoami) -> FunctionPage {
+        |_| function_page()
     }
 
-    async fn start_run(
-        &self,
-        cx: &Call,
-        req: StartRunRequest,
-    ) -> Result<StartRunResponse, OpError> {
-        self.record(cx, req).await.map(|_| started())
+    pub(super) fn start_run(_: &Recording, _: &StartRunRequest) -> fn(Whoami) -> StartRunResponse {
+        |_| started()
     }
 
-    async fn get_run(&self, cx: &Call, req: GetRunRequest) -> Result<Run, OpError> {
-        let triggered = req.run_id == TRIGGERED;
-        let answer = if triggered { triggered_run() } else { run() };
-        self.record(cx, req).await.map(|_| answer)
+    pub(super) fn get_run(
+        _: &Recording,
+        req: &GetRunRequest,
+    ) -> impl FnOnce(Whoami) -> Run + use<> {
+        let answer = if req.run_id == TRIGGERED {
+            triggered_run()
+        } else {
+            run()
+        };
+        move |_| answer
     }
 
-    async fn list_runs(&self, cx: &Call, req: ListRunsRequest) -> Result<RunPage, OpError> {
-        self.record(cx, req).await.map(|_| run_page())
+    pub(super) fn list_runs(_: &Recording, _: &ListRunsRequest) -> fn(Whoami) -> RunPage {
+        |_| run_page()
     }
 
-    async fn claim_run(&self, cx: &Call, req: ClaimRunRequest) -> Result<Option<Claim>, OpError> {
-        let triggered = req.functions == [TRIGGERED];
-        let answer = if triggered {
+    pub(super) fn claim_run(
+        _: &Recording,
+        req: &ClaimRunRequest,
+    ) -> impl FnOnce(Whoami) -> Option<Claim> + use<> {
+        let answer = if req.functions == [TRIGGERED] {
             triggered_claim()
         } else {
             claim()
         };
-        self.record(cx, req).await.map(|_| answer)
+        move |_| answer
     }
 
-    async fn begin_step(
-        &self,
-        cx: &Call,
-        req: BeginStepRequest,
-    ) -> Result<BeginStepResponse, OpError> {
-        self.record(cx, req).await.map(|_| begun())
+    pub(super) fn begin_step(
+        _: &Recording,
+        _: &BeginStepRequest,
+    ) -> fn(Whoami) -> BeginStepResponse {
+        |_| begun()
     }
 
-    async fn complete_step(
-        &self,
-        cx: &Call,
-        req: CompleteStepRequest,
-    ) -> Result<CompleteStepResponse, OpError> {
-        self.record(cx, req).await.map(|_| step_output())
+    pub(super) fn complete_step(
+        _: &Recording,
+        _: &CompleteStepRequest,
+    ) -> fn(Whoami) -> CompleteStepResponse {
+        |_| step_output()
     }
 
-    async fn complete_run(&self, cx: &Call, req: CompleteRunRequest) -> Result<RunEnd, OpError> {
-        self.record(cx, req).await.map(|_| run_end())
+    pub(super) fn fail_step(_: &Recording, _: &FailStepRequest) -> fn(Whoami) -> FailStepResponse {
+        |_| FailStepResponse::Failed { error: error() }
     }
 
-    async fn fail_step(
-        &self,
-        cx: &Call,
-        req: FailStepRequest,
-    ) -> Result<FailStepResponse, OpError> {
-        self.record(cx, req)
-            .await
-            .map(|_| FailStepResponse::Failed { error: error() })
+    pub(super) fn complete_run(_: &Recording, _: &CompleteRunRequest) -> fn(Whoami) -> RunEnd {
+        |_| run_end()
     }
 
-    async fn fail_run(&self, cx: &Call, req: FailRunRequest) -> Result<FailRunResponse, OpError> {
-        self.record(cx, req)
-            .await
-            .map(|_| FailRunResponse::Retry { due_at: released() })
+    pub(super) fn fail_run(_: &Recording, _: &FailRunRequest) -> fn(Whoami) -> FailRunResponse {
+        |_| FailRunResponse::Retry { due_at: released() }
     }
 
-    async fn heartbeat(
-        &self,
-        cx: &Call,
-        req: HeartbeatRequest,
-    ) -> Result<HeartbeatResponse, OpError> {
-        self.record(cx, req).await.map(|_| renewed())
+    pub(super) fn heartbeat(
+        _: &Recording,
+        _: &HeartbeatRequest,
+    ) -> fn(Whoami) -> HeartbeatResponse {
+        |_| renewed()
     }
 
-    async fn release_run(&self, cx: &Call, req: ReleaseRunRequest) -> Result<Timestamp, OpError> {
-        self.record(cx, req).await.map(|_| released())
+    pub(super) fn release_run(_: &Recording, _: &ReleaseRunRequest) -> fn(Whoami) -> Timestamp {
+        |_| released()
     }
 }
 

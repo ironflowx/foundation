@@ -10,17 +10,7 @@ use std::task::{Context, Poll, Waker};
 use std::collections::BTreeSet;
 
 use ironflowx_core::{Address, ErrorKind, KeyOrigin, Lease, Scope, Secret, Timestamp};
-use ironflowx_proto::{
-    BeginStepRequest, BeginStepResponse, Call, Claim, ClaimRunRequest, CompleteRunRequest,
-    CompleteStepRequest, CompleteStepResponse, CreateKeyRequest, CreatedKey, EmitBatchRequest,
-    EmitBatchResponse, EmitRequest, EmitResponse, Environment, Event, EventPage, FailRunRequest,
-    FailRunResponse, FailStepRequest, FailStepResponse, Function, FunctionPage, GetEventRequest,
-    GetFunctionRequest, GetRunRequest, HeartbeatRequest, HeartbeatResponse, KeyInfo, KeyPage,
-    KeyStatus, ListEnvironmentsRequest, ListEventsRequest, ListFunctionsRequest, ListKeysRequest,
-    ListRunsRequest, OpError, Operation, Operations, PutFunctionRequest, PutFunctionResponse,
-    ReleaseRunRequest, RevokeKeyRequest, Run, RunEnd, RunPage, RunStatus, StartRunRequest,
-    StartRunResponse, Whoami, WhoamiRequest, required_scope,
-};
+use ironflowx_proto::*;
 
 #[test]
 fn get_event_defaults_to_an_empty_event_id() {
@@ -35,34 +25,30 @@ const KEY: &str =
 
 const ID: &str = "0190b5f0-0000-7000-8000-000000000000";
 
-/// Answers every call from fixed values; no logic.
+/// Fixtures for an implementation that answers immediately.
 struct Fixed;
 
-impl Operations for Fixed {
-    async fn emit(&self, _cx: &Call, _req: EmitRequest) -> Result<EmitResponse, OpError> {
-        Ok(EmitResponse {
+impl Fixed {
+    fn emit(_req: EmitRequest) -> EmitResponse {
+        EmitResponse {
             event_id: ID.parse().unwrap(),
             duplicate: false,
-        })
+        }
     }
 
-    async fn emit_batch(
-        &self,
-        _cx: &Call,
-        _req: EmitBatchRequest,
-    ) -> Result<EmitBatchResponse, OpError> {
-        Ok(EmitBatchResponse {
+    fn emit_batch(_req: EmitBatchRequest) -> EmitBatchResponse {
+        EmitBatchResponse {
             items: vec![Err(OpError {
                 reason: None,
                 kind: ErrorKind::Invalid,
                 message: "refused".into(),
                 hint: None,
             })],
-        })
+        }
     }
 
-    async fn get_event(&self, _cx: &Call, _req: GetEventRequest) -> Result<Event, OpError> {
-        Ok(Event {
+    fn get_event(_req: GetEventRequest) -> Event {
+        Event {
             event_id: ID.parse().unwrap(),
             name: "a".into(),
             data: b"null".to_vec(),
@@ -71,87 +57,69 @@ impl Operations for Fixed {
             idempotency_key: None,
             time: Timestamp::from_millis(0),
             emitted_by: "embedder:test".parse().unwrap(),
-        })
+        }
     }
 
-    async fn list_events(&self, _cx: &Call, _req: ListEventsRequest) -> Result<EventPage, OpError> {
-        Ok(EventPage {
+    fn list_events(_req: ListEventsRequest) -> EventPage {
+        EventPage {
             events: Vec::new(),
             next: None,
-        })
+        }
     }
 
-    async fn whoami(&self, _cx: &Call, _req: WhoamiRequest) -> Result<Whoami, OpError> {
-        Ok(Whoami {
+    fn whoami(_req: WhoamiRequest) -> Whoami {
+        Whoami {
             key_id: Some(KEY[4..40].parse().unwrap()),
             scopes: BTreeSet::from([Scope::Read]),
             environment: Address::new("default", "default"),
             expires_at: None,
-        })
+        }
     }
 
-    async fn list_environments(
-        &self,
-        _cx: &Call,
-        _req: ListEnvironmentsRequest,
-    ) -> Result<Vec<Environment>, OpError> {
-        Ok(Vec::new())
+    fn list_environments(_req: ListEnvironmentsRequest) -> Vec<Environment> {
+        Vec::new()
     }
 
-    async fn create_key(&self, _cx: &Call, req: CreateKeyRequest) -> Result<CreatedKey, OpError> {
-        Ok(created(req))
+    fn create_key(req: CreateKeyRequest) -> CreatedKey {
+        created(req)
     }
 
-    async fn list_keys(&self, _cx: &Call, _req: ListKeysRequest) -> Result<KeyPage, OpError> {
-        Ok(KeyPage {
+    fn list_keys(_req: ListKeysRequest) -> KeyPage {
+        KeyPage {
             keys: vec![created(CreateKeyRequest::default()).info],
             next: None,
-        })
+        }
     }
 
-    async fn revoke_key(&self, _cx: &Call, _req: RevokeKeyRequest) -> Result<(), OpError> {
-        Ok(())
-    }
+    fn revoke_key(_req: RevokeKeyRequest) {}
 
-    async fn put_function(
-        &self,
-        _cx: &Call,
-        req: PutFunctionRequest,
-    ) -> Result<PutFunctionResponse, OpError> {
-        Ok(PutFunctionResponse {
+    fn put_function(req: PutFunctionRequest) -> PutFunctionResponse {
+        PutFunctionResponse {
             function: function(&req.name),
             changed: true,
-        })
+        }
     }
 
-    async fn get_function(&self, _cx: &Call, req: GetFunctionRequest) -> Result<Function, OpError> {
-        Ok(function(&req.name))
+    fn get_function(req: GetFunctionRequest) -> Function {
+        function(&req.name)
     }
 
-    async fn list_functions(
-        &self,
-        _cx: &Call,
-        req: ListFunctionsRequest,
-    ) -> Result<FunctionPage, OpError> {
-        Ok(FunctionPage {
+    fn list_functions(req: ListFunctionsRequest) -> FunctionPage {
+        FunctionPage {
             functions: vec![function("charge")],
             next: req.cursor,
-        })
+        }
     }
 
-    async fn start_run(
-        &self,
-        _cx: &Call,
-        _req: StartRunRequest,
-    ) -> Result<StartRunResponse, OpError> {
-        Ok(StartRunResponse {
+    fn start_run(_req: StartRunRequest) -> StartRunResponse {
+        StartRunResponse {
             run_id: ID.parse().unwrap(),
             duplicate: false,
-        })
+        }
     }
 
-    async fn get_run(&self, _cx: &Call, req: GetRunRequest) -> Result<Run, OpError> {
-        Ok(Run {
+    fn get_run(req: GetRunRequest) -> Run {
+        Run {
             run_id: req.run_id.parse().unwrap(),
             function: "charge".into(),
             code: "v1".into(),
@@ -170,18 +138,18 @@ impl Operations for Fixed {
             error: None,
             ended_at: None,
             event_id: None,
-        })
+        }
     }
 
-    async fn list_runs(&self, _cx: &Call, req: ListRunsRequest) -> Result<RunPage, OpError> {
-        Ok(RunPage {
+    fn list_runs(req: ListRunsRequest) -> RunPage {
+        RunPage {
             runs: Vec::new(),
             next: req.cursor,
-        })
+        }
     }
 
-    async fn claim_run(&self, _cx: &Call, _req: ClaimRunRequest) -> Result<Option<Claim>, OpError> {
-        Ok(Some(Claim {
+    fn claim_run(_req: ClaimRunRequest) -> Option<Claim> {
+        Some(Claim {
             lease: Lease {
                 run: ID.parse().unwrap(),
                 execution: 1,
@@ -192,65 +160,49 @@ impl Operations for Fixed {
             lease_until: Timestamp::from_millis(60_000),
             renew_after_seconds: 20,
             event: None,
-        }))
-    }
-
-    async fn begin_step(
-        &self,
-        _cx: &Call,
-        _req: BeginStepRequest,
-    ) -> Result<BeginStepResponse, OpError> {
-        Ok(BeginStepResponse::Run { attempt: 1 })
-    }
-
-    async fn complete_step(
-        &self,
-        _cx: &Call,
-        req: CompleteStepRequest,
-    ) -> Result<CompleteStepResponse, OpError> {
-        Ok(CompleteStepResponse::Completed {
-            output: req.output.unwrap_or_default(),
         })
     }
 
-    async fn complete_run(&self, _cx: &Call, req: CompleteRunRequest) -> Result<RunEnd, OpError> {
+    fn begin_step(_req: BeginStepRequest) -> BeginStepResponse {
+        BeginStepResponse::Run { attempt: 1 }
+    }
+
+    fn complete_step(req: CompleteStepRequest) -> CompleteStepResponse {
+        CompleteStepResponse::Completed {
+            output: req.output.unwrap_or_default(),
+        }
+    }
+
+    fn complete_run(req: CompleteRunRequest) -> RunEnd {
         let lease: Lease = req.lease.parse().unwrap();
-        Ok(RunEnd {
+        RunEnd {
             run_id: lease.run,
             status: RunStatus::Completed,
             error: None,
-        })
+        }
     }
 
-    async fn fail_step(
-        &self,
-        _cx: &Call,
-        _req: FailStepRequest,
-    ) -> Result<FailStepResponse, OpError> {
-        Ok(FailStepResponse::Retry {
+    fn fail_step(_req: FailStepRequest) -> FailStepResponse {
+        FailStepResponse::Retry {
             due_at: Timestamp::from_millis(2_000),
-        })
+        }
     }
 
-    async fn fail_run(&self, _cx: &Call, _req: FailRunRequest) -> Result<FailRunResponse, OpError> {
-        Ok(FailRunResponse::Retry {
+    fn fail_run(_req: FailRunRequest) -> FailRunResponse {
+        FailRunResponse::Retry {
             due_at: Timestamp::from_millis(2_000),
-        })
+        }
     }
 
-    async fn heartbeat(
-        &self,
-        _cx: &Call,
-        req: HeartbeatRequest,
-    ) -> Result<HeartbeatResponse, OpError> {
+    fn heartbeat(req: HeartbeatRequest) -> HeartbeatResponse {
         let renewed = |_| Ok(Timestamp::from_millis(60_000));
-        Ok(HeartbeatResponse {
+        HeartbeatResponse {
             results: req.leases.iter().map(renewed).collect(),
-        })
+        }
     }
 
-    async fn release_run(&self, _cx: &Call, _req: ReleaseRunRequest) -> Result<Timestamp, OpError> {
-        Ok(Timestamp::from_millis(0))
+    fn release_run(_req: ReleaseRunRequest) -> Timestamp {
+        Timestamp::from_millis(0)
     }
 }
 
@@ -293,158 +245,34 @@ impl Recording {
     }
 }
 
-impl Operations for Recording {
-    async fn emit(&self, cx: &Call, req: EmitRequest) -> Result<EmitResponse, OpError> {
-        self.record(Operation::Emit);
-        Fixed.emit(cx, req).await
-    }
+macro_rules! fake_operations {
+    ($(
+        $service:ident {
+            $($method:ident $operation:ident: $request:ty | wire::$wire_request:ident
+                => $response:ty | $wire_response:ident,
+                scope $scope:ident, $effect:ident;)*
+        }
+    )*) => {
+        impl Operations for Fixed {
+            $($(
+                async fn $method(&self, _: &Call, req: $request) -> Result<$response, OpError> {
+                    Ok(Fixed::$method(req))
+                }
+            )*)*
+        }
 
-    async fn emit_batch(
-        &self,
-        cx: &Call,
-        req: EmitBatchRequest,
-    ) -> Result<EmitBatchResponse, OpError> {
-        self.record(Operation::EmitBatch);
-        Fixed.emit_batch(cx, req).await
-    }
-
-    async fn get_event(&self, cx: &Call, req: GetEventRequest) -> Result<Event, OpError> {
-        self.record(Operation::GetEvent);
-        Fixed.get_event(cx, req).await
-    }
-
-    async fn list_events(&self, cx: &Call, req: ListEventsRequest) -> Result<EventPage, OpError> {
-        self.record(Operation::ListEvents);
-        Fixed.list_events(cx, req).await
-    }
-
-    async fn whoami(&self, cx: &Call, req: WhoamiRequest) -> Result<Whoami, OpError> {
-        self.record(Operation::Whoami);
-        Fixed.whoami(cx, req).await
-    }
-
-    async fn list_environments(
-        &self,
-        cx: &Call,
-        req: ListEnvironmentsRequest,
-    ) -> Result<Vec<Environment>, OpError> {
-        self.record(Operation::ListEnvironments);
-        Fixed.list_environments(cx, req).await
-    }
-
-    async fn create_key(&self, cx: &Call, req: CreateKeyRequest) -> Result<CreatedKey, OpError> {
-        self.record(Operation::CreateKey);
-        Fixed.create_key(cx, req).await
-    }
-
-    async fn list_keys(&self, cx: &Call, req: ListKeysRequest) -> Result<KeyPage, OpError> {
-        self.record(Operation::ListKeys);
-        Fixed.list_keys(cx, req).await
-    }
-
-    async fn revoke_key(&self, cx: &Call, req: RevokeKeyRequest) -> Result<(), OpError> {
-        self.record(Operation::RevokeKey);
-        Fixed.revoke_key(cx, req).await
-    }
-
-    async fn put_function(
-        &self,
-        cx: &Call,
-        req: PutFunctionRequest,
-    ) -> Result<PutFunctionResponse, OpError> {
-        self.record(Operation::PutFunction);
-        Fixed.put_function(cx, req).await
-    }
-
-    async fn get_function(&self, cx: &Call, req: GetFunctionRequest) -> Result<Function, OpError> {
-        self.record(Operation::GetFunction);
-        Fixed.get_function(cx, req).await
-    }
-
-    async fn list_functions(
-        &self,
-        cx: &Call,
-        req: ListFunctionsRequest,
-    ) -> Result<FunctionPage, OpError> {
-        self.record(Operation::ListFunctions);
-        Fixed.list_functions(cx, req).await
-    }
-
-    async fn start_run(
-        &self,
-        cx: &Call,
-        req: StartRunRequest,
-    ) -> Result<StartRunResponse, OpError> {
-        self.record(Operation::StartRun);
-        Fixed.start_run(cx, req).await
-    }
-
-    async fn get_run(&self, cx: &Call, req: GetRunRequest) -> Result<Run, OpError> {
-        self.record(Operation::GetRun);
-        Fixed.get_run(cx, req).await
-    }
-
-    async fn list_runs(&self, cx: &Call, req: ListRunsRequest) -> Result<RunPage, OpError> {
-        self.record(Operation::ListRuns);
-        Fixed.list_runs(cx, req).await
-    }
-
-    async fn claim_run(&self, cx: &Call, req: ClaimRunRequest) -> Result<Option<Claim>, OpError> {
-        self.record(Operation::ClaimRun);
-        Fixed.claim_run(cx, req).await
-    }
-
-    async fn begin_step(
-        &self,
-        cx: &Call,
-        req: BeginStepRequest,
-    ) -> Result<BeginStepResponse, OpError> {
-        self.record(Operation::BeginStep);
-        Fixed.begin_step(cx, req).await
-    }
-
-    async fn complete_step(
-        &self,
-        cx: &Call,
-        req: CompleteStepRequest,
-    ) -> Result<CompleteStepResponse, OpError> {
-        self.record(Operation::CompleteStep);
-        Fixed.complete_step(cx, req).await
-    }
-
-    async fn complete_run(&self, cx: &Call, req: CompleteRunRequest) -> Result<RunEnd, OpError> {
-        self.record(Operation::CompleteRun);
-        Fixed.complete_run(cx, req).await
-    }
-
-    async fn fail_step(
-        &self,
-        cx: &Call,
-        req: FailStepRequest,
-    ) -> Result<FailStepResponse, OpError> {
-        self.record(Operation::FailStep);
-        Fixed.fail_step(cx, req).await
-    }
-
-    async fn fail_run(&self, cx: &Call, req: FailRunRequest) -> Result<FailRunResponse, OpError> {
-        self.record(Operation::FailRun);
-        Fixed.fail_run(cx, req).await
-    }
-
-    async fn heartbeat(
-        &self,
-        cx: &Call,
-        req: HeartbeatRequest,
-    ) -> Result<HeartbeatResponse, OpError> {
-        self.record(Operation::Heartbeat);
-        Fixed.heartbeat(cx, req).await
-    }
-
-    async fn release_run(&self, cx: &Call, req: ReleaseRunRequest) -> Result<Timestamp, OpError> {
-        self.record(Operation::ReleaseRun);
-        Fixed.release_run(cx, req).await
-    }
+        impl Operations for Recording {
+            $($(
+                async fn $method(&self, cx: &Call, req: $request) -> Result<$response, OpError> {
+                    self.record(Operation::$operation);
+                    Operations::$method(&Fixed, cx, req).await
+                }
+            )*)*
+        }
+    };
 }
+
+for_each_operation!(fake_operations);
 
 /// Polls a future that must be ready at once; `Fixed` never awaits anything pending.
 fn ready<F: Future>(f: F) -> F::Output {
@@ -635,13 +463,13 @@ fn drive<O: Operations>(ops: &O) {
 /// The scope table (architecture.md, "Keys"): `whoami` needs only a valid key.
 #[test]
 fn each_operation_requires_its_scope() {
-    for (op, scope) in [
+    let expected = [
         (Operation::Emit, Some(Scope::Write)),
         (Operation::EmitBatch, Some(Scope::Write)),
         (Operation::GetEvent, Some(Scope::Read)),
         (Operation::ListEvents, Some(Scope::Read)),
-        (Operation::ListEnvironments, Some(Scope::Read)),
         (Operation::Whoami, None),
+        (Operation::ListEnvironments, Some(Scope::Read)),
         (Operation::CreateKey, Some(Scope::Admin)),
         (Operation::ListKeys, Some(Scope::Admin)),
         (Operation::RevokeKey, Some(Scope::Admin)),
@@ -659,7 +487,13 @@ fn each_operation_requires_its_scope() {
         (Operation::FailRun, Some(Scope::Execute)),
         (Operation::Heartbeat, Some(Scope::Execute)),
         (Operation::ReleaseRun, Some(Scope::Execute)),
-    ] {
+    ];
+    assert_eq!(
+        expected.map(|(op, _)| op).as_slice(),
+        Operation::ALL,
+        "one scope expectation per operation",
+    );
+    for (op, scope) in expected {
         assert_eq!(required_scope(op), scope, "{op:?}");
     }
 }
@@ -670,104 +504,6 @@ fn one_call_of_each_method_is_all_the_operations() {
     let ops = Recording::default();
     drive(&ops);
     assert_eq!(ops.0.into_inner().unwrap(), Operation::ALL);
-}
-
-/// One RPC each.
-#[test]
-fn each_operation_has_its_rpc() {
-    let rpcs: Vec<_> = Operation::ALL.iter().map(|op| (*op, op.rpc())).collect();
-    assert_eq!(
-        rpcs,
-        [
-            (Operation::Emit, "ironflowx.v1.EventService/Emit"),
-            (Operation::EmitBatch, "ironflowx.v1.EventService/EmitBatch"),
-            (Operation::GetEvent, "ironflowx.v1.EventService/GetEvent"),
-            (
-                Operation::ListEvents,
-                "ironflowx.v1.EventService/ListEvents"
-            ),
-            (Operation::Whoami, "ironflowx.v1.IdentityService/Whoami"),
-            (
-                Operation::ListEnvironments,
-                "ironflowx.v1.EnvironmentService/ListEnvironments"
-            ),
-            (Operation::CreateKey, "ironflowx.v1.KeyService/CreateKey"),
-            (Operation::ListKeys, "ironflowx.v1.KeyService/ListKeys"),
-            (Operation::RevokeKey, "ironflowx.v1.KeyService/RevokeKey"),
-            (
-                Operation::PutFunction,
-                "ironflowx.v1.FunctionService/PutFunction"
-            ),
-            (
-                Operation::GetFunction,
-                "ironflowx.v1.FunctionService/GetFunction"
-            ),
-            (
-                Operation::ListFunctions,
-                "ironflowx.v1.FunctionService/ListFunctions"
-            ),
-            (Operation::StartRun, "ironflowx.v1.RunService/StartRun"),
-            (Operation::GetRun, "ironflowx.v1.RunService/GetRun"),
-            (Operation::ListRuns, "ironflowx.v1.RunService/ListRuns"),
-            (
-                Operation::ClaimRun,
-                "ironflowx.v1.ExecutionService/ClaimRun"
-            ),
-            (
-                Operation::BeginStep,
-                "ironflowx.v1.ExecutionService/BeginStep"
-            ),
-            (
-                Operation::CompleteStep,
-                "ironflowx.v1.ExecutionService/CompleteStep"
-            ),
-            (
-                Operation::FailStep,
-                "ironflowx.v1.ExecutionService/FailStep"
-            ),
-            (
-                Operation::CompleteRun,
-                "ironflowx.v1.ExecutionService/CompleteRun"
-            ),
-            (Operation::FailRun, "ironflowx.v1.ExecutionService/FailRun"),
-            (
-                Operation::Heartbeat,
-                "ironflowx.v1.ExecutionService/Heartbeat"
-            ),
-            (
-                Operation::ReleaseRun,
-                "ironflowx.v1.ExecutionService/ReleaseRun"
-            ),
-        ]
-    );
-}
-
-#[test]
-fn every_operation_but_the_reads_changes_state() {
-    let changing: Vec<_> = Operation::ALL
-        .iter()
-        .copied()
-        .filter(|op| op.changes_state())
-        .collect();
-    assert_eq!(
-        changing,
-        [
-            Operation::Emit,
-            Operation::EmitBatch,
-            Operation::CreateKey,
-            Operation::RevokeKey,
-            Operation::PutFunction,
-            Operation::StartRun,
-            Operation::ClaimRun,
-            Operation::BeginStep,
-            Operation::CompleteStep,
-            Operation::FailStep,
-            Operation::CompleteRun,
-            Operation::FailRun,
-            Operation::Heartbeat,
-            Operation::ReleaseRun,
-        ]
-    );
 }
 
 #[test]
