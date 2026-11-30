@@ -2648,7 +2648,7 @@ fn a_failed_read_of_triggers_or_of_a_runs_event_is_the_stores_error() {
     for read in ["triggered", "last_run_sequence"] {
         let view = Failing { store: &s, read };
         let draws = Draws {
-            run_ids: &mut std::iter::empty(),
+            run_ids: &mut std::iter::once("0190b5f0-0000-7000-8000-000000000123".parse().unwrap()),
             retry_jitter: &mut std::iter::empty(),
         };
         let made = ironflowx_execution::trigger(&view, std::slice::from_ref(&new), draws);
@@ -3347,6 +3347,25 @@ fn a_failed_read_of_a_start_key_is_the_stores_error() {
     };
     let decided = decide(&s, &cmd, &key(1), now(T), now(T), draws);
     assert!(matches!(decided, Err(Error::Store(_))), "{decided:?}");
+}
+
+/// A start whose last run sequence cannot be read returns the store's error.
+#[test]
+fn a_start_with_an_unreadable_run_sequence_is_the_stores_error() {
+    let s = two_functions();
+    let view = Failing {
+        store: &s,
+        read: "last_run_sequence",
+    };
+    let draws = Draws {
+        run_ids: &mut std::iter::once("0190b5f0-0000-7000-8000-000000000123".parse().unwrap()),
+        retry_jitter: &mut std::iter::empty(),
+    };
+    let decided = decide(&view, &start(), &key(1), now(T), now(T), draws);
+    assert_eq!(
+        decided,
+        Err(Error::Store("last_run_sequence failed".into()))
+    );
 }
 
 /// A start key reads back as it was written: kind 19, its key, then its run, whose ID must parse.
