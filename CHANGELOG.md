@@ -4,6 +4,8 @@ Each release lists what it adds and changes. All published crates share one vers
 
 ## Unreleased
 
+- **Embedded HTTP host** ([#196](https://github.com/ironflowx/foundation/issues/196)). The opt-in `ironflowx-host` crate supplies engine readiness, operation access logs and a server that drains HTTP work up to a deadline before closing its engine (D133).
+
 - **Find events by idempotency key and list by name** ([#199](https://github.com/ironflowx/foundation/issues/199)): `GetEvent` takes an event ID or an exact idempotency key. `ListEvents` can match an exact case-sensitive name before it budgets the page. Existing valid ID and unfiltered list requests keep their wire fields. Rust callers use a `GetEventRequest` variant and set the new `ListEventsRequest::name` field. The ledger gains `get_event_by_key` and takes an optional name in `list_events`.
 
 - **CI: `ci/survivors.sh`** ([#244](https://github.com/ironflowx/foundation/issues/244)): drops each `?` and `.map_err(..)?` on a PR's changed lines, or every line of the files named, and each SQL `AND` conjunct, `ORDER BY` and argument of `MIN` or `MAX`, which `cargo-mutants` never mutates; runs a command on each mutant and prints each survivor's row for the PR, with the counts survived, killed and unviable. A local tool, not a CI job (D129). `ci/purity.sh` proves it against `ci/fixtures/survivors`. No crate changes.

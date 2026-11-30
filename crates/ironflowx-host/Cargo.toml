@@ -1,0 +1,32 @@
+[package]
+name = "ironflowx-host"
+description = "Readiness, access logging and graceful shutdown for an embedded Ironflow X HTTP door."
+keywords = ["ironflowx", "workflow", "event-driven"]
+readme = "README.md"
+documentation = "https://docs.rs/ironflowx-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[dependencies]
+ironflowx-core.workspace = true
+ironflowx-doors = { workspace = true, features = ["http"] }
+ironflowx-operations.workspace = true
+ironflowx-proto.workspace = true
+axum = { version = "0.8.9", default-features = false }
+hyper = { version = "1.13.0", default-features = false }
+hyper-util = { version = "0.1.21", default-features = false, features = ["server-auto", "service", "tokio"] }
+tokio = { version = "1.54.1", default-features = false, features = ["macros", "net", "rt", "time"] }
+tokio-util = { version = "0.7.20", default-features = false, features = ["rt"] }
+tracing = { version = "0.1.44", default-features = false }
+
+[dev-dependencies]
+ironflowx-proto = { workspace = true, features = ["client"] }
+hyper = { version = "1.13.0", default-features = false, features = ["client", "http2"] }
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"] }
+tempfile = "3.27.0"
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt"] }
