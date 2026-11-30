@@ -102,8 +102,8 @@ pub const KINDS: [&str; 9] = [
     "conflict",
 ];
 
-/// A new event, a duplicate, then each kind of error without a hint, with an empty one and with
-/// one.
+/// A new event, a duplicate, then each kind of error with a reason and no hint, with an empty
+/// hint, and with a hint.
 pub fn batch() -> wire::EmitBatchResponse {
     let item = |result| wire::EmitBatchItem {
         result: Some(result),
@@ -116,6 +116,7 @@ pub fn batch() -> wire::EmitBatchResponse {
                 kind: kind.into(),
                 message: "réfusé % \"x\"".into(),
                 hint: hint.map(Into::into),
+                reason: hint.is_none().then(|| "future_code".into()),
                 ..Default::default()
             };
             items.push(item(error.into()));

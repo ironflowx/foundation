@@ -69,12 +69,16 @@ async fn every_error_crosses_to_the_client() {
     let (addr, operations) = serving(Ok(whoami())).await;
     let client = Client::new(&format!("http://{addr}")).unwrap();
     for kind in KINDS {
-        for hint in [None, Some(String::new()), Some("do this".to_owned())] {
+        for (hint, reason) in [
+            (None, Some("future_code")),
+            (Some(""), None),
+            (Some("do this"), Some("future_code")),
+        ] {
             let sent = OpError {
-                reason: hint.as_ref().map(|_| "future_code".into()),
+                reason: reason.map(str::to_owned),
                 kind,
                 message: "réfusé".into(),
-                hint,
+                hint: hint.map(str::to_owned),
             };
             *operations.answer.lock().unwrap() = Err(sent.clone());
             assert_eq!(ask(&client, &call(KEY)).await, Err(sent));

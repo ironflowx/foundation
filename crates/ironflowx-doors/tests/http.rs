@@ -1179,6 +1179,7 @@ const INFO: &str = r#"{"key_id":"0190b5f0-0000-7000-8000-000000000002","label":"
 #[tokio::test(flavor = "multi_thread")]
 async fn every_error_crosses_every_protocol() {
     let (addr, operations) = serving(Ok(whoami())).await;
+    let clients = PROTOCOLS.map(|protocol| (protocol, client_of(protocol, addr)));
     for (kind, code) in [
         (ErrorKind::Invalid, ErrorCode::InvalidArgument),
         (ErrorKind::Unauthenticated, ErrorCode::Unauthenticated),
@@ -1190,23 +1191,27 @@ async fn every_error_crosses_every_protocol() {
         (ErrorKind::Internal, ErrorCode::Internal),
         (ErrorKind::Conflict, ErrorCode::FailedPrecondition),
     ] {
-        for (message, hint) in [
-            ("missing scope: réad % \"x\"".to_owned(), None),
-            ("m".repeat(4_096), None),
+        for (message, hint, reason) in [
+            (
+                "missing scope: réad % \"x\"".to_owned(),
+                None,
+                Some("future_code"),
+            ),
+            ("m".repeat(4_096), None, None),
             (
                 String::new(),
                 Some("créez une clé\nwith scope read".to_owned()),
+                Some("future_code"),
             ),
         ] {
             let sent = OpError {
-                reason: hint.as_ref().map(|_| "future_code".into()),
+                reason: reason.map(str::to_owned),
                 kind,
                 message,
                 hint,
             };
             *operations.answer.lock().unwrap() = Err(sent.clone());
-            for protocol in PROTOCOLS {
-                let client = client_of(protocol, addr);
+            for (protocol, client) in &clients {
                 let e = client.whoami(WhoamiRequest::default()).await.err().unwrap();
                 assert_eq!(e.code, code, "{protocol}");
                 assert_eq!(e.message.as_ref(), Some(&sent.message), "{protocol}");

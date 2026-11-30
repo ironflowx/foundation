@@ -236,15 +236,9 @@ async fn a_batch_wide_refusal_names_the_limit() {
     let within_limit = EmitBatchRequest {
         items: items.clone(),
     };
-    assert!(
-        engine
-            .emit_batch(&cx, within_limit)
-            .await
-            .unwrap()
-            .items
-            .iter()
-            .all(Result::is_ok)
-    );
+    let answer = engine.emit_batch(&cx, within_limit).await.unwrap();
+    assert_eq!(answer.items.len(), items.len());
+    assert!(answer.items.iter().all(Result::is_ok));
     items.push(with_data(b"0"));
     let e = engine
         .emit_batch(&cx, EmitBatchRequest { items })

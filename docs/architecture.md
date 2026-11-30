@@ -672,7 +672,7 @@ below omit the reason. A reason contains no values from the request.
 | `check_emit`, `emit`, `emit_batch` item, `start_run` | `invalid_idempotency_key` | An idempotency key is empty, exceeds `MAX_IDEMPOTENCY_KEY_BYTES` or contains NUL |
 | `start_run`, `begin_step`, `complete_step`, `complete_run` | `value_too_large` | A run or step input or output exceeds its byte limit |
 | `check_emit`, `emit`, `emit_batch` item (data and metadata), `start_run`, `begin_step`, `complete_step`, `complete_run` | `json_duplicate_key` | A JSON object repeats a decoded key at any depth |
-| Same | `json_nul` | A JSON key or string contains NUL |
+| Same | `json_nul` | A decoded JSON key or string contains NUL |
 | Same, except event metadata | `data_reserved_key` | A top-level object key is `$redacted` |
 | All of the JSON fields above | `invalid_json` | The JSON validator refuses the bytes for another reason, such as malformed syntax, invalid UTF-8, an out-of-range number or excess nesting |
 | `emit_batch` (whole call) | `batch_too_many_items` | The number of items exceeds `MAX_BATCH_EVENTS` |

@@ -836,6 +836,7 @@ fn an_output_follows_the_event_data_rules() {
         )
         .unwrap_err();
     assert_eq!(r.message(), "run output exceeds 524288 bytes");
+    assert_eq!(r.reason(), Some("value_too_large"));
     let ended = s.outcome(
         Command::Complete {
             lease,
@@ -982,17 +983,30 @@ fn a_put_checks_its_names_and_triggers() {
             triggers: vec!["a".into(), "a".into()],
             ..definition()
         },
-        Definition {
-            triggers: vec!["order..placed".into()],
-            ..definition()
-        },
-        Definition {
-            triggers: vec!["ironflowx.run.completed".into()],
-            ..definition()
-        },
     ] {
         let refused = put(&mut s, bad.clone()).unwrap_err();
         assert_eq!(refused.kind(), ErrorKind::Invalid, "{bad:?}");
+        assert_eq!(refused.reason(), None, "{bad:?}");
+    }
+    for (trigger, reason) in [
+        ("", "name_required"),
+        ("order..placed", "name_empty_segment"),
+        ("order placed", "name_invalid_character"),
+        ("ironflowx.run.completed", "name_reserved"),
+        (
+            &"x".repeat(ironflowx_core::limits::MAX_EVENT_NAME_BYTES + 1),
+            "name_too_long",
+        ),
+    ] {
+        let bad = Definition {
+            triggers: vec![trigger.into()],
+            ..definition()
+        };
+        let refused = put(&mut s, bad).unwrap_err();
+        assert_eq!(
+            (refused.kind(), refused.reason()),
+            (ErrorKind::Invalid, Some(reason))
+        );
     }
     let longest = Definition {
         name: "x".repeat(128),
@@ -1882,8 +1896,12 @@ fn the_edges_of_a_put_a_claim_and_a_step_input() {
         .outcome(input(MAX_STEP_INPUT_BYTES + 1), &key(2))
         .unwrap_err();
     assert_eq!(
-        (refused.kind(), refused.message()),
-        (ErrorKind::Invalid, "step input exceeds 65536 bytes"),
+        (refused.kind(), refused.message(), refused.reason()),
+        (
+            ErrorKind::Invalid,
+            "step input exceeds 65536 bytes",
+            Some("value_too_large")
+        ),
         "before the fence, which would answer another key"
     );
     let begun = s.outcome(input(MAX_STEP_INPUT_BYTES), &key(1)).unwrap();
@@ -3291,16 +3309,23 @@ fn the_edges_of_a_run_input_and_a_start_key() {
         (
             start_with("charge", Some(&json(MAX_DATA_BYTES + 1)), None),
             "run input exceeds 524288 bytes",
+            "value_too_large",
         ),
         (
             start_with("charge", Some(br#"{"a": 1, "a": 2}"#), None),
             "run input is invalid: ",
+            "json_duplicate_key",
         ),
         (
             start_with("charge", Some(b""), None),
             "run input is invalid: ",
+            "invalid_json",
         ),
-        (start_with("charge", None, Some("")), key_rule),
+        (
+            start_with("charge", None, Some("")),
+            key_rule,
+            "invalid_idempotency_key",
+        ),
         (
             start_with(
                 "charge",
@@ -3308,16 +3333,26 @@ fn the_edges_of_a_run_input_and_a_start_key() {
                 Some(&"k".repeat(MAX_IDEMPOTENCY_KEY_BYTES + 1)),
             ),
             key_rule,
+            "invalid_idempotency_key",
         ),
-        (start_with("charge", None, Some("k\0")), key_rule),
+        (
+            start_with("charge", None, Some("k\0")),
+            key_rule,
+            "invalid_idempotency_key",
+        ),
         (
             start_with("charge", None, Some(&format!("{}x", "é".repeat(128)))),
             key_rule,
+            "invalid_idempotency_key",
         ),
     ];
-    for (cmd, message) in refused {
+    for (cmd, message, reason) in refused {
         let r = s.outcome(cmd.clone(), &key(1)).unwrap_err();
-        assert_eq!(r.kind(), ErrorKind::Invalid, "{cmd:?}");
+        assert_eq!(
+            (r.kind(), r.reason()),
+            (ErrorKind::Invalid, Some(reason)),
+            "{cmd:?}"
+        );
         // A JSON refusal goes on with what the value breaks; every other message is exact.
         if message.ends_with(": ") {
             assert!(
