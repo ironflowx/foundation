@@ -16,30 +16,6 @@ use ironflowx_proto::{
     WhoamiRequest, required_scope,
 };
 
-/// Every operation. A new one fails to compile in `call` until it joins this list too.
-const ALL: [Operation; 20] = [
-    Operation::Emit,
-    Operation::EmitBatch,
-    Operation::GetEvent,
-    Operation::ListEvents,
-    Operation::Whoami,
-    Operation::ListEnvironments,
-    Operation::CreateKey,
-    Operation::ListKeys,
-    Operation::RevokeKey,
-    Operation::PutFunction,
-    Operation::GetFunction,
-    Operation::ListFunctions,
-    Operation::StartRun,
-    Operation::GetRun,
-    Operation::ClaimRun,
-    Operation::BeginStep,
-    Operation::CompleteStep,
-    Operation::FailStep,
-    Operation::CompleteRun,
-    Operation::FailRun,
-];
-
 fn emit() -> EmitRequest {
     EmitRequest {
         name: "order.placed".into(),
@@ -52,14 +28,14 @@ fn emit() -> EmitRequest {
 
 /// What the operations act on: an event to read and a key to revoke, again and again; a function
 /// to put, read and start; a run to read; and the lease of a run the execute-only key claimed,
-/// whose step calls succeed in the order of `ALL`.
+/// whose step calls succeed in the order of `Operation::ALL`.
 struct Targets {
     event_id: String,
     key_id: String,
     run_id: String,
     lease: String,
-    /// Of a second run, which only `ReleaseRun` gives back: `CompleteRun` ends the first.
-    released: String,
+    /// `CompleteRun` ends the first run. `Heartbeat` and `ReleaseRun` use this second lease.
+    second_lease: String,
 }
 
 fn charge() -> PutFunctionRequest {
@@ -188,13 +164,16 @@ async fn call(engine: &Engine, op: Operation, cx: &Call, t: &Targets) -> Result<
         }
         Operation::Heartbeat => {
             let req = HeartbeatRequest {
-                leases: vec![t.lease.clone()],
+                leases: vec![t.second_lease.clone()],
             };
-            engine.heartbeat(cx, req).await.map(drop)
+            let answer = engine.heartbeat(cx, req).await?;
+            let [result]: [_; 1] = answer.results.try_into().expect("one heartbeat result");
+            result.expect("heartbeat renewed the live lease");
+            Ok(())
         }
         Operation::ReleaseRun => {
             let req = ReleaseRunRequest {
-                lease: t.released.clone(),
+                lease: t.second_lease.clone(),
             };
             engine.release_run(cx, req).await.map(drop)
         }
@@ -204,6 +183,7 @@ async fn call(engine: &Engine, op: Operation, cx: &Call, t: &Targets) -> Result<
 fn claim() -> ClaimRunRequest {
     ClaimRunRequest {
         functions: vec!["charge@v1".into()],
+        wait_seconds: Some(0),
         ..ClaimRunRequest::default()
     }
 }
@@ -268,17 +248,17 @@ async fn every_operation_admits_exactly_the_keys_holding_its_scope() {
     let lease = claimed.expect("the run is due").lease;
     assert_eq!(lease.run, run_id);
     let claimed = engine.claim_run(&executor, claim()).await.unwrap();
-    let released = claimed.expect("the second run is due").lease;
-    assert_eq!(released.run, second);
+    let second_lease = claimed.expect("the second run is due").lease;
+    assert_eq!(second_lease.run, second);
     let targets = Targets {
         event_id,
         key_id: victim.info.key_id.to_string(),
         run_id: run_id.to_string(),
         lease: lease.to_string(),
-        released: released.to_string(),
+        second_lease: second_lease.to_string(),
     };
 
-    for op in ALL {
+    for &op in Operation::ALL {
         let err = call(engine, op, &Call::anonymous(), &targets)
             .await
             .unwrap_err();
@@ -306,7 +286,9 @@ async fn every_operation_admits_exactly_the_keys_holding_its_scope() {
             let answer = call(engine, op, &cx, &targets).await;
             match required_scope(op) {
                 Some(needed) if needed != *held => {
-                    let err = answer.expect_err("refused");
+                    let Err(err) = answer else {
+                        panic!("{op:?} admitted {held}");
+                    };
                     let hint = err.hint.as_deref().unwrap_or_default();
                     assert_eq!(
                         (err.kind, err.message.as_str()),

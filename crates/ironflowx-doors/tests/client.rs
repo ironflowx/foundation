@@ -313,6 +313,11 @@ async fn each_operation_crosses_to_the_engine_and_back() {
         format!("{:?}", renewed()),
         format!("{:?}", released()),
     ];
+    assert_eq!(
+        answers.len(),
+        Operation::ALL.len(),
+        "one answer per operation"
+    );
     let mut asked = Vec::new();
     for (op, answer) in Operation::ALL.iter().zip(answers) {
         let got = ask_one(&client, &call(KEY), *op).await;
