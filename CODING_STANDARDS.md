@@ -18,7 +18,9 @@ Judgement rules for review. Anything a tool can check belongs in CI instead (`ci
   name the check, restores the file and prints the PR's table row. The other way round, each
   condition the change adds to the code under test (every SQL conjunct, every error branch, each
   `?` included, its error mapped to another outcome) is dropped once: a survivor gets a test, or
-  the PR says why no test can see it.
+  the PR says why no test can see it. Before review, `ci/survivors.sh -- <command>` drops each
+  changed `?` and `.map_err(..)?`, and each SQL `AND`, `ORDER BY`, `MIN` and `MAX`, and prints the
+  survivors' rows for the PR; a `WHERE`'s first or only conjunct is still dropped by hand.
 - **Interleavings are named.** For a decision made from more than one read (a row and the clock,
   two rows, a row and a lock), the reviewer states what another call can commit between the reads,
   and names the lock, the transaction or the test that closes it. A gap nothing closes is a defect.
