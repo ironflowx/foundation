@@ -1350,7 +1350,6 @@ name = "ironflowx-host"
 version = "0.4.0"
 dependencies = [
  "axum",
- "heck",
  "hyper",
  "hyper-util",
  "ironflowx-core",

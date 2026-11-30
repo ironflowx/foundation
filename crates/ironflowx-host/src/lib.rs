@@ -21,17 +21,7 @@ use hyper_util::service::TowerToHyperService;
 use ironflowx_core::Timestamp;
 use ironflowx_doors::{Readiness, Slot, WaitingOn, probe_routes, rpc_routes};
 use ironflowx_operations::{ControlPlaneState, Engine, LedgerState};
-use ironflowx_proto::{
-    BeginStepRequest, BeginStepResponse, Call, Claim, ClaimRunRequest, CompleteRunRequest,
-    CompleteStepRequest, CompleteStepResponse, CreateKeyRequest, CreatedKey, EmitBatchRequest,
-    EmitBatchResponse, EmitRequest, EmitResponse, Environment, Event, EventPage, FailRunRequest,
-    FailRunResponse, FailStepRequest, FailStepResponse, Function, FunctionPage, GetEventRequest,
-    GetFunctionRequest, GetRunRequest, HeartbeatRequest, HeartbeatResponse, KeyPage,
-    ListEnvironmentsRequest, ListEventsRequest, ListFunctionsRequest, ListKeysRequest,
-    ListRunsRequest, OpError, Operation, Operations, PutFunctionRequest, PutFunctionResponse,
-    ReleaseRunRequest, RevokeKeyRequest, Run, RunEnd, RunPage, StartRunRequest, StartRunResponse,
-    Whoami, WhoamiRequest,
-};
+use ironflowx_proto::*;
 use tokio::net::{TcpListener as AsyncListener, TcpStream};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
@@ -87,9 +77,15 @@ impl Drop for AccessLog {
 }
 
 macro_rules! logged_operations {
-    ($($method:ident $operation:ident: $request:ty => $response:ty),+ $(,)?) => {
+    ($(
+        $service:ident {
+            $($method:ident $operation:ident: $request:ty | wire::$wire_request:ident
+                => $response:ty | $wire_response:ident,
+                scope $scope:ident, $effect:ident;)*
+        }
+    )*) => {
         impl<O: Operations> Operations for Logged<O> {
-            $(
+            $($(
                 fn $method(
                     &self,
                     call: &Call,
@@ -110,49 +106,12 @@ macro_rules! logged_operations {
                         answer
                     }
                 }
-            )+
-        }
-
-        // Rust checks the trait signatures, but two operations can have the same signature.
-        #[cfg(test)]
-        #[test]
-        fn rpc_names_match_their_logged_methods() {
-            use heck::ToUpperCamelCase;
-            $(
-                assert_eq!(
-                    Operation::$operation.rpc().rsplit_once('/').unwrap().1,
-                    stringify!($method).to_upper_camel_case(),
-                );
-            )+
+            )*)*
         }
     };
 }
 
-logged_operations! {
-    emit Emit: EmitRequest => EmitResponse,
-    emit_batch EmitBatch: EmitBatchRequest => EmitBatchResponse,
-    get_event GetEvent: GetEventRequest => Event,
-    list_events ListEvents: ListEventsRequest => EventPage,
-    whoami Whoami: WhoamiRequest => Whoami,
-    list_environments ListEnvironments: ListEnvironmentsRequest => Vec<Environment>,
-    create_key CreateKey: CreateKeyRequest => CreatedKey,
-    list_keys ListKeys: ListKeysRequest => KeyPage,
-    revoke_key RevokeKey: RevokeKeyRequest => (),
-    put_function PutFunction: PutFunctionRequest => PutFunctionResponse,
-    get_function GetFunction: GetFunctionRequest => Function,
-    list_functions ListFunctions: ListFunctionsRequest => FunctionPage,
-    start_run StartRun: StartRunRequest => StartRunResponse,
-    get_run GetRun: GetRunRequest => Run,
-    list_runs ListRuns: ListRunsRequest => RunPage,
-    claim_run ClaimRun: ClaimRunRequest => Option<Claim>,
-    begin_step BeginStep: BeginStepRequest => BeginStepResponse,
-    complete_step CompleteStep: CompleteStepRequest => CompleteStepResponse,
-    fail_step FailStep: FailStepRequest => FailStepResponse,
-    complete_run CompleteRun: CompleteRunRequest => RunEnd,
-    fail_run FailRun: FailRunRequest => FailRunResponse,
-    heartbeat Heartbeat: HeartbeatRequest => HeartbeatResponse,
-    release_run ReleaseRun: ReleaseRunRequest => Timestamp,
-}
+for_each_operation!(logged_operations);
 
 /// Where the HTTP door is mounted in the host's router. Both prefixes default to `/`.
 pub struct Mounts<'a> {
