@@ -23,6 +23,8 @@ Each release lists what it adds and changes. All published crates share one vers
 
 - **Composable HTTP door routes** ([#200](https://github.com/ironflowx/foundation/issues/200)). `ironflowx-doors` exports `rpc_routes(slot)` and `probe_routes(slot)`. `router(slot)` combines them. A host can keep its own fallback and health route, and can nest the door under a path prefix. Unknown RPCs follow the host's fallback or Axum's default 404. The proto client classifies the default 404 as `Unavailable` for a read and `Unknown` for a write. It still recognizes Connect's `unimplemented` from older doors (D130).
 
+- **Operation table** ([#303](https://github.com/ironflowx/foundation/issues/303)). `ironflowx_proto::for_each_operation!` and `ironflowx::proto::for_each_operation!` expose the service-grouped rows that generate operation metadata, HTTP handlers, access logging and test adapters (D136).
+
 ## 0.4.0 - Runs
 
 Functions trigger durable runs, and an executor in any language can claim a run and replay its
