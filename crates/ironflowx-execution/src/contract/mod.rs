@@ -6,11 +6,11 @@ pub use memory::{MemoryTables, summary};
 
 use std::fmt::Debug;
 
-use ironflowx_core::{Emitter, RunId, Timestamp};
+use ironflowx_core::{Emitter, IncarnationToken, RunId, Timestamp};
 
 use crate::{
     Definition, ExecutionTables, ExecutionView, Function, Origin, RetryTarget, Run, RunError,
-    Status, Step, StepRef,
+    RunFilter, Status, Step, StepRef, list_runs,
 };
 
 /// Checks the same setters and reads on each implementation. `make` opens empty tables.
@@ -27,6 +27,7 @@ where
     ended_runs(&mut make());
     start_keys(&mut make());
     claims(&mut make());
+    run_sequence_bounds(&mut make());
 }
 
 fn at(millis: i64) -> Timestamp {
@@ -660,13 +661,25 @@ fn ended_runs(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error:
         "completion ends the run and clears the lease"
     );
     assert!(
+        t.renew(completed, at(10_600)).is_err(),
+        "cannot renew a completed run"
+    );
+    assert!(
+        t.lose_lease(completed, 4).is_err(),
+        "cannot lose a completed run's lease"
+    );
+    assert!(
+        t.release(completed, at(400)).is_err(),
+        "cannot release a completed run"
+    );
+    assert!(
         t.fail_run(completed, &body_error(), at(400)).is_err(),
         "cannot fail a completed run"
     );
     assert_eq!(
         read_run(t, completed),
         run,
-        "refused failure leaves the run alone"
+        "refused writes leave the completed run alone"
     );
 }
 
@@ -873,6 +886,28 @@ fn claims(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: Deb
         &[1, 2, 3, 4, 5],
         "saturating open protection at the limit",
     );
+}
+
+fn run_sequence_bounds(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: Debug>)) {
+    let first = queued(1, 100);
+    let last = Run {
+        sequence: i64::MAX.unsigned_abs(),
+        ..queued(2, 200)
+    };
+    t.create_run(&first).unwrap();
+    t.create_run(&last).unwrap();
+
+    let token: IncarnationToken = "00000000000000000000000000000001".parse().unwrap();
+    for (before, expected) in [
+        (None, vec![last.id, first.id]),
+        (Some(u64::MAX), vec![last.id, first.id]),
+        (Some(last.sequence), vec![first.id]),
+    ] {
+        let cursor = before.map(|sequence| format!("{token}.{sequence}"));
+        let page = list_runs(t, token, &RunFilter::default(), None, cursor.as_deref()).unwrap();
+        let ids: Vec<_> = page.runs.into_iter().map(|run| run.id).collect();
+        assert_eq!(ids, expected, "run listing with cursor {cursor:?}");
+    }
 }
 
 #[cfg(test)]
