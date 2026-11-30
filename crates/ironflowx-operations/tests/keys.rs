@@ -57,6 +57,7 @@ async fn an_admin_key_creates_a_key_that_works_until_its_expiry() {
                 scopes: BTreeSet::new(),
                 expires_at: Some(at(T + HOUR)),
                 label: Some("agent-7".into()),
+                if_label_absent: false,
             },
         )
         .await
@@ -115,6 +116,7 @@ async fn a_key_grants_nothing_beyond_its_creator() {
                 scopes: scopes(&[Scope::Admin, Scope::Read]),
                 expires_at: Some(at(T + HOUR)),
                 label: None,
+                if_label_absent: false,
             },
         )
         .await
@@ -142,6 +144,7 @@ async fn a_key_grants_nothing_beyond_its_creator() {
             scopes,
             expires_at: expires_at.map(at),
             label,
+            if_label_absent: false,
         };
         let err = engine.create_key(&creator, req).await.expect_err(case);
         assert_eq!(err.kind, ErrorKind::Invalid, "{case}: {err:?}");
@@ -150,6 +153,7 @@ async fn a_key_grants_nothing_beyond_its_creator() {
         scopes: scopes(&[Scope::Read]),
         expires_at: Some(at(T + HOUR)),
         label: None,
+        if_label_absent: false,
     };
     engine
         .create_key(&creator, req)
@@ -189,6 +193,7 @@ async fn a_creator_that_expires_before_its_key_is_stored_is_refused() {
         scopes: scopes(&[Scope::Admin, Scope::Read]),
         expires_at: Some(at(T + HOUR)),
         label: None,
+        if_label_absent: false,
     };
     let creator = as_call(&engine.create_key(&admin, creator).await.unwrap());
 
@@ -206,6 +211,7 @@ async fn a_creator_that_expires_before_its_key_is_stored_is_refused() {
             scopes: scopes(&[Scope::Read]),
             expires_at: Some(at(T + HOUR)),
             label: None,
+            if_label_absent: false,
         };
         let err = engine.create_key(&creator, req).await.expect_err("refused");
         assert_eq!(

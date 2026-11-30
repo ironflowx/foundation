@@ -243,6 +243,7 @@ impl Tenancy {
             scopes,
             expires_at,
             label,
+            if_label_absent: false,
         };
         let created = self.engine().create_key(&self.bootstrap(), req).await;
         created
@@ -302,6 +303,7 @@ impl Tenancy {
         let req = ListKeysRequest {
             limit: std::num::NonZeroU32::new(1_000),
             cursor: None,
+            label: None,
         };
         let page = self.engine().list_keys(&self.bootstrap(), req).await;
         page.expect("the bootstrap key lists keys").keys
@@ -702,6 +704,7 @@ async fn client_creates(w: &mut Tenancy, scope: String, expiry: String) {
         scopes: scopes(&scope),
         expires_at: expires_at.map(Timestamp::from_millis),
         label: None,
+        if_label_absent: false,
     };
     let answer = w.engine().create_key(&w.key(), req).await;
     w.keep(answer);
@@ -850,6 +853,7 @@ async fn creates_with_scopes_label_expiry(w: &mut Tenancy, names: String, label:
         scopes: scopes(&names),
         expires_at: Some(Timestamp::from_millis(w.now().as_millis() + HOUR)),
         label: Some(label),
+        if_label_absent: false,
     };
     w.client_creates_key(req).await;
 }
@@ -960,6 +964,7 @@ async fn lists_keys_by(w: &mut Tenancy, n: u32) {
         let req = ListKeysRequest {
             limit: std::num::NonZeroU32::new(n),
             cursor,
+            label: None,
         };
         let page = w.engine().list_keys(&w.key(), req).await.unwrap();
         cursor = page.next.clone();
@@ -1424,6 +1429,7 @@ async fn listed_recovered(w: &mut Tenancy) {
     let req = ListKeysRequest {
         limit: None,
         cursor: None,
+        label: None,
     };
     let page = w.engine().list_keys(&call(w.text("R")), req).await;
     let id = &w.text("R")[4..40];

@@ -154,6 +154,8 @@ pub struct NewKey {
     pub scopes: BTreeSet<Scope>,
     pub label: Option<String>,
     pub expires_at: Option<Timestamp>,
+    /// Require a label and check that no key still holds it.
+    pub if_label_absent: bool,
 }
 
 /// A stored key: what credentials need, and what is listed beside it.
@@ -180,6 +182,10 @@ pub enum KeyChangeError {
     Caller,
     /// A creation request breaks a creation rule.
     Refused(CreateRefusal),
+    /// A guarded create did not supply a label.
+    LabelRequired,
+    /// The requested label is held by an unrevoked key with no recorded expiry.
+    LabelHeld,
     /// As many created keys as the cap allows hold a slot.
     Full,
     /// No key has that ID in this environment.
@@ -192,6 +198,8 @@ impl fmt::Display for KeyChangeError {
         match self {
             Self::Caller => f.write_str("the calling key is no longer valid"),
             Self::Refused(r) => r.fmt(f),
+            Self::LabelRequired => f.write_str("if_label_absent requires a label"),
+            Self::LabelHeld => f.write_str("key label already held"),
             Self::Full => f.write_str("key limit reached"),
             Self::NotFound => f.write_str("key not found"),
             Self::Store(e) => e.fmt(f),
@@ -581,12 +589,14 @@ impl ControlPlane {
     /// with the write lock held and now read from `clock`, a creating key's record is read again
     /// and checked (`recheck`), then the request (`may_create`, or `may_create_as_embedder`, as no
     /// record backs an embedder, D121), so no key outlives or outranks its creator (TEN-5), then
-    /// that fewer than `cap` created keys hold a slot: one does until it is revoked or its
+    /// that a guarded label is present and unheld, then that fewer than `cap` created keys
+    /// hold a slot: one does until it is revoked or its
     /// expiry is recorded, whatever the clock reads (TEN-15).
     ///
     /// # Errors
     ///
-    /// `Caller`, `Refused` or `Full` as the checks find, `Store` if SQLite fails; no key is
+    /// `Caller`, `Refused`, `LabelRequired`, `LabelHeld` or `Full` as the checks find,
+    /// `Store` if SQLite fails; no key is
     /// created, but for an unsettled commit (D48). A newly expired `creator` has its expiry
     /// recorded, unless that fails.
     pub fn insert_key(
@@ -612,6 +622,21 @@ impl ControlPlane {
             };
             if let Err(r) = allowed {
                 return Ok(Err(KeyChangeError::Refused(r)));
+            }
+            if new.if_label_absent {
+                let Some(label) = label else {
+                    return Ok(Err(KeyChangeError::LabelRequired));
+                };
+                let held: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM keys WHERE environment_id = ?1 \
+                     AND environment_token = ?2 AND label = ?3 \
+                     AND revoked_at IS NULL AND expiry_recorded = 0)",
+                    params![env.id().to_string(), env.token().to_string(), label],
+                    |r| r.get(0),
+                )?;
+                if held {
+                    return Ok(Err(KeyChangeError::LabelHeld));
+                }
             }
             let slots: u32 = tx.query_row(
                 "SELECT count(*) FROM keys WHERE environment_id = ?1 AND environment_token = ?2 \
@@ -708,7 +733,7 @@ impl ControlPlane {
     }
 
     /// Up to `limit` of `env`'s keys, newest first by `seq`, those before `before_seq` only
-    /// when it is given.
+    /// when it is given, with an exact match on `label` when supplied.
     ///
     /// # Errors
     ///
@@ -718,6 +743,7 @@ impl ControlPlane {
         env: &EnvRef,
         before_seq: Option<u64>,
         limit: u32,
+        label: Option<&str>,
     ) -> Result<Vec<KeyRow>, StoreError> {
         run(|| {
             let conn = self.lock()?;
@@ -725,11 +751,18 @@ impl ControlPlane {
                 "SELECT seq, id, scopes, digest, expires_at, expiry_recorded, revoked_at, origin, \
                  created_by, label, created_at FROM keys \
                  WHERE environment_id = ?1 AND environment_token = ?2 AND seq < ?3 \
+                 AND (?5 IS NULL OR label = ?5) \
                  ORDER BY seq DESC LIMIT ?4",
             )?;
             let before = before_seq.map_or(i64::MAX, |s| i64::try_from(s).unwrap_or(i64::MAX));
             let rows = stmt.query_map(
-                params![env.id().to_string(), env.token().to_string(), before, limit],
+                params![
+                    env.id().to_string(),
+                    env.token().to_string(),
+                    before,
+                    limit,
+                    label
+                ],
                 |r| {
                     Ok((
                         r.get::<_, i64>(0)?,

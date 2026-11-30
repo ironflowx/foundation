@@ -236,6 +236,7 @@ async fn create(host: &mut Host, engine: &Engine, by: &str, expires_at: Option<i
         scopes: BTreeSet::from([Scope::Read, Scope::Write, Scope::Admin, Scope::Execute]),
         expires_at: expires_at.map(at),
         label: Some("agent-7".into()),
+        if_label_absent: false,
     };
     let cx = Call::with_key(Secret::new(by.to_owned()));
     let created = engine.create_key(&cx, req).await.unwrap();

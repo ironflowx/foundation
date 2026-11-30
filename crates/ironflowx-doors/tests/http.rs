@@ -191,8 +191,8 @@ async fn an_operation_is_served_at_its_rpc() {
         "ListEventsRequest { limit: None, cursor: None, name: None }".to_owned(),
         "WhoamiRequest".to_owned(),
         "ListEnvironmentsRequest".to_owned(),
-        "CreateKeyRequest { scopes: {}, expires_at: None, label: None }".to_owned(),
-        "ListKeysRequest { limit: None, cursor: None }".to_owned(),
+        "CreateKeyRequest { scopes: {}, expires_at: None, label: None, if_label_absent: false }".to_owned(),
+        "ListKeysRequest { limit: None, cursor: None, label: None }".to_owned(),
         r#"RevokeKeyRequest { key_id: "" }"#.to_owned(),
         r#"PutFunctionRequest { name: "", code: "", triggers: [], max_attempts: None, first_delay_seconds: None, max_delay_seconds: None }"#.to_owned(),
         r#"GetFunctionRequest { name: "" }"#.to_owned(),
@@ -270,6 +270,7 @@ async fn call_and_answer(protocol: &str) {
     let mut request = wire::CreateKeyRequest {
         scopes: vec!["admin".into(), "read".into(), "read".into()],
         label: Some("clé".into()),
+        if_label_absent: true,
         ..Default::default()
     };
     let time = request.expires_at.get_or_insert_default();
@@ -290,6 +291,7 @@ async fn call_and_answer(protocol: &str) {
     let request = wire::ListKeysRequest {
         limit: Some(u32::MAX),
         cursor: Some(String::new()),
+        label: Some("clé".into()),
         ..Default::default()
     };
     let answer = keys
@@ -412,6 +414,7 @@ async fn call_and_answer(protocol: &str) {
                 scopes: [Scope::Read, Scope::Admin].into(),
                 expires_at: Some(Timestamp::from_millis(1_800_000_000_001)),
                 label: Some("clé".into()),
+                if_label_absent: true,
             }
         ),
         format!(
@@ -419,6 +422,7 @@ async fn call_and_answer(protocol: &str) {
             ironflowx_proto::ListKeysRequest {
                 limit: NonZeroU32::new(u32::MAX),
                 cursor: Some(String::new()),
+                label: Some("clé".into()),
             }
         ),
         format!(

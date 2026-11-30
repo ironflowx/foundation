@@ -28,6 +28,9 @@ A path derived for people and agents: `project/environment` on a single node, `t
 **Key**:
 A credential bound to one environment, holding a set of scopes.
 
+**Key label**:
+Optional text that helps an administrator identify a key. A guarded create can require the label to be free.
+
 **Admin key**:
 Any key holding the `admin` scope.
 

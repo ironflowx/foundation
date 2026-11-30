@@ -551,6 +551,9 @@ pub struct CreateKeyRequest {
     pub expires_at: Option<Timestamp>,
     /// 0 to [`limits::MAX_KEY_LABEL_BYTES`] bytes of UTF-8, no control character.
     pub label: Option<String>,
+    /// Require a label and refuse with `Conflict` if a key with that exact label is unrevoked
+    /// and has no recorded expiry in this environment (D135).
+    pub if_label_absent: bool,
 }
 
 /// A created key: its secret, returned only here, and what is listed about it. Neither `Clone`
@@ -609,6 +612,8 @@ pub struct ListKeysRequest {
     pub limit: Option<NonZeroU32>,
     /// The `next` of the previous page; `None` starts at the newest key.
     pub cursor: Option<String>,
+    /// An exact, case-sensitive label filter across all statuses. Keep it across pages.
+    pub label: Option<String>,
 }
 
 /// A page of keys.

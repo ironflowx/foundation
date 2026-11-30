@@ -628,6 +628,7 @@ fn a_request_crosses_whole_or_is_invalid() {
             scopes: [Scope::Read, Scope::Admin].into(),
             expires_at: Some(Timestamp::from_millis(FIRST)),
             label: Some(String::new()),
+            if_label_absent: true,
         },
         CreateKeyRequest {
             expires_at: Some(Timestamp::from_millis(LAST)),
@@ -657,7 +658,12 @@ fn a_request_crosses_whole_or_is_invalid() {
         (Some(NonZeroU32::MAX), Some("x")),
     ] {
         let cursor = cursor.map(str::to_owned);
-        let sent = ListKeysRequest { limit, cursor };
+        let label = limit.map(|_| "clé".to_owned());
+        let sent = ListKeysRequest {
+            limit,
+            cursor,
+            label,
+        };
         let wire = wire::ListKeysRequest::try_from(sent.clone()).unwrap();
         assert_eq!(ListKeysRequest::try_from(wire), Ok(sent));
     }

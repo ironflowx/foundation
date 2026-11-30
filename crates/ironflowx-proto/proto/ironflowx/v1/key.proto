@@ -13,14 +13,15 @@ service KeyService {
     option (ironflowx.v1.summary) =
       "Create a key, read-only unless scopes are asked for, and show it this once. "
       "After unavailable or unknown, list the keys before the retry, and again after the engine "
-      "reopens: a key whose commit is unsettled shows only then. Revoke the one no holder has";
+      "reopens: a key whose commit is unsettled shows only then. Revoke the one no holder has. "
+      "Set if_label_absent to refuse creation when a key still holds that label";
     option (ironflowx.v1.example) = "{\"scopes\": [\"read\", \"write\"], \"label\": \"agent\"}";
   }
   // Lists a page of keys, newest first, never a secret.
   rpc ListKeys(ListKeysRequest) returns (ListKeysResponse) {
     option idempotency_level = NO_SIDE_EFFECTS;
     option (ironflowx.v1.cli) = "keys list";
-    option (ironflowx.v1.summary) = "List a page of keys, newest first, without their secrets";
+    option (ironflowx.v1.summary) = "List a page of keys, newest first, without their secrets, optionally by exact label";
     option (ironflowx.v1.example) = "{\"limit\": 100}";
   }
   // Revokes a key; revoking a revoked key succeeds.
@@ -39,6 +40,9 @@ message CreateKeyRequest {
   // In whole milliseconds. Absent: no expiry, which a key with none may ask for.
   optional google.protobuf.Timestamp expires_at = 2 [json_name = "expires_at"];
   optional string label = 3;
+  // Require a label and refuse with conflict if it is held by an unrevoked key without
+  // recorded expiry. Absent: false.
+  bool if_label_absent = 4 [json_name = "if_label_absent"];
 }
 
 message CreateKeyResponse {
@@ -69,6 +73,8 @@ message ListKeysRequest {
   optional uint32 limit = 1;
   // The `next` of the previous page. Absent: from the newest key.
   optional string cursor = 2;
+  // An exact, case-sensitive label filter across all statuses. Keep it across pages.
+  optional string label = 3;
 }
 
 message ListKeysResponse {

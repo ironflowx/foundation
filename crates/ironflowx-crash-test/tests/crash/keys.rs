@@ -335,7 +335,7 @@ impl Killed {
         let control = ControlPlane::open(&copy.path().join("control.db"));
         let rows = control
             .expect("the copy opens")
-            .list_keys(&self.home.env, None, 1_000);
+            .list_keys(&self.home.env, None, 1_000, None);
         let mut rows = rows.expect("the keys list");
         rows.reverse();
         let seen: Vec<_> = rows

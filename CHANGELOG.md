@@ -6,6 +6,8 @@ Each release lists what it adds and changes. All published crates share one vers
 
 - **Machine-readable refusal reasons** ([#203](https://github.com/ironflowx/foundation/issues/203)). Optional stable codes distinguish event validation refusals and shared execution rules in-process and over the wire (D134). **Breaking Rust API change.** Add `reason: None` to existing `OpError` literals that have no reason, and update exhaustive patterns.
 
+- **Guard key creation by label** ([#201](https://github.com/ironflowx/foundation/issues/201)). Opt in with `CreateKeyRequest::if_label_absent`. An existing key that still holds the label returns `Conflict`, and only a new key returns a secret. `ListKeysRequest::label` filters pages by exact label, including revoked and expired keys. Rust callers can use request defaults or supply the new fields (D135).
+
 - **Rust embedding API ergonomics** ([#204](https://github.com/ironflowx/foundation/issues/204)). All operation requests implement `Default`. **Breaking Rust API change.** Pass `Option<&Secret>` to `Engine::open` and reuse the original seed in `Call::with_key`. The facade re-exports its operation types from a `proto` module so rustc can print paths such as `ironflowx::proto::ListEventsRequest` (D132).
 
 - **Embedded HTTP host** ([#196](https://github.com/ironflowx/foundation/issues/196)). The opt-in `ironflowx-host` crate supplies engine readiness, operation access logs and a server that drains HTTP work up to a deadline before closing its engine (D133).

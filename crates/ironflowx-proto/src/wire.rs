@@ -413,6 +413,7 @@ impl TryFrom<CreateKeyRequest> for crate::CreateKeyRequest {
                 .map_err(|_| invalid("a scope is read, write, admin or execute"))?,
             expires_at: expires_at.map_err(|_| no_time())?,
             label: r.label,
+            if_label_absent: r.if_label_absent,
         })
     }
 }
@@ -430,6 +431,7 @@ impl TryFrom<crate::CreateKeyRequest> for CreateKeyRequest {
             scopes: sent_scopes(&r.scopes),
             expires_at: r.expires_at.map(sent).transpose()?.into(),
             label: r.label,
+            if_label_absent: r.if_label_absent,
             ..Self::default()
         })
     }
@@ -517,6 +519,7 @@ impl TryFrom<ListKeysRequest> for crate::ListKeysRequest {
         Ok(Self {
             limit: read_limit(r.limit)?,
             cursor: r.cursor,
+            label: r.label,
         })
     }
 }
@@ -528,6 +531,7 @@ impl TryFrom<crate::ListKeysRequest> for ListKeysRequest {
         Ok(Self {
             limit: r.limit.map(NonZeroU32::get),
             cursor: r.cursor,
+            label: r.label,
             ..Self::default()
         })
     }
