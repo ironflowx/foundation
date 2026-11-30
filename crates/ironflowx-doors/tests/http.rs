@@ -1090,9 +1090,13 @@ async fn the_json_names_are_the_protos() {
         r#"{"ok":{"event_id":"0190b5f0-0000-7000-8000-000000000005","duplicate":true}}"#.to_owned(),
     ];
     for kind in replies::KINDS {
-        for hint in ["", r#","hint":"""#, r#","hint":"do\nthis""#] {
+        for detail in [
+            r#","reason":"future_code""#,
+            r#","hint":"""#,
+            r#","hint":"do\nthis""#,
+        ] {
             items.push(format!(
-                r#"{{"error":{{"kind":"{kind}","message":"réfusé % \"x\""{hint}}}}}"#
+                r#"{{"error":{{"kind":"{kind}","message":"réfusé % \"x\""{detail}}}}}"#
             ));
         }
     }
