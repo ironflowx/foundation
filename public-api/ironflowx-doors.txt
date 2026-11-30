@@ -21,4 +21,6 @@ pub fn ironflowx_doors::Slot<O, R>::open(&self, alloc::rcs::arc::Arc<O>, R)
 pub const fn ironflowx_doors::Slot<O, R>::starting() -> Self
 pub trait ironflowx_doors::Readiness: core::marker::Send + core::marker::Sync
 pub fn ironflowx_doors::Readiness::ready(&self) -> impl core::future::future::Future<Output = core::result::Result<(), ironflowx_doors::WaitingOn>> + core::marker::Send
+pub fn ironflowx_doors::probe_routes<O: ironflowx_proto::Operations + 'static, R: ironflowx_doors::Readiness + 'static>(alloc::rcs::arc::Arc<ironflowx_doors::Slot<O, R>>) -> axum::routing::Router
 pub fn ironflowx_doors::router<O: ironflowx_proto::Operations + 'static, R: ironflowx_doors::Readiness + 'static>(alloc::rcs::arc::Arc<ironflowx_doors::Slot<O, R>>) -> axum::routing::Router
+pub fn ironflowx_doors::rpc_routes<O: ironflowx_proto::Operations + 'static, R: ironflowx_doors::Readiness + 'static>(alloc::rcs::arc::Arc<ironflowx_doors::Slot<O, R>>) -> axum::routing::Router

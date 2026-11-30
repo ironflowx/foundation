@@ -57,6 +57,7 @@ use crate::{
 ///   operation.
 /// - Any other failure, as a drop, the timeout or a proxy's error: `Unavailable` of a read, and
 ///   `Unknown` of a call that changes state, which may have run; its hint says what to do.
+///   This includes a bare HTTP 404 from a host's fallback for an unmounted RPC.
 pub struct Client {
     events: EventServiceClient<Transport>,
     identity: IdentityServiceClient<Transport>,

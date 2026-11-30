@@ -20,15 +20,15 @@ use connectrpc::client::{
 };
 use connectrpc::{ErrorCode, Protocol};
 use ironflowx_core::{ErrorKind, Scope, Timestamp};
-use ironflowx_doors::{Slot, WaitingOn};
+use ironflowx_doors::{Slot, WaitingOn, router, rpc_routes};
 use ironflowx_proto::wire::{
     self, EnvironmentServiceClient, EventServiceClient, ExecutionServiceClient,
     FunctionServiceClient, IdentityServiceClient, KeyServiceClient, RunServiceClient,
     WhoamiRequest, WhoamiResponse,
 };
 use ironflowx_proto::{
-    CreatedKey, EmitBatchResponse, EmitRequest, EmitResponse, Environment, Event, EventPage,
-    KeyPage, OpError, Operation, Whoami,
+    Call, Client, CreatedKey, EmitBatchResponse, EmitRequest, EmitResponse, Environment, Event,
+    EventPage, KeyPage, OpError, Operation, Operations, Whoami,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
@@ -110,6 +110,74 @@ async fn send(
 
 const WHOAMI: &str = "POST /ironflowx.v1.IdentityService/Whoami";
 const GET_EVENT_JSON: &[u8] = br#"{"event_id":""}"#;
+
+async fn serve_app(app: axum::Router) -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    addr
+}
+
+#[tokio::test]
+async fn a_host_keeps_its_health_route_and_fallback() {
+    let slot = Arc::new(Slot::starting());
+    slot.open(
+        Recording::answering(Ok(whoami())),
+        Ready(Arc::new(Mutex::new(Ok(())))),
+    );
+    let app = axum::Router::new()
+        .route("/health", axum::routing::get(|| async { "host health" }))
+        .fallback(|| async { (http::StatusCode::NOT_FOUND, "host fallback") })
+        .merge(rpc_routes(slot));
+    let addr = serve_app(app).await;
+
+    let (_, body) = send(addr, "GET /health", &[], b"").await;
+    assert_eq!(body, "host health");
+    for (line, headers, request) in [
+        ("GET /ready", [].as_slice(), b"".as_slice()),
+        ("POST /ironflowx.v1.IdentityService/Missing", &[JSON], b"{}"),
+    ] {
+        let (head, body) = send(addr, line, headers, request).await;
+        assert!(head.starts_with("HTTP/1.0 404 "), "{line}: {head}");
+        assert_eq!(body, "host fallback", "{line}");
+    }
+    let answer = client_of("Connect binary", addr)
+        .whoami(WhoamiRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(Whoami::try_from(answer.into_owned()), Ok(whoami()));
+}
+
+#[tokio::test]
+async fn a_host_mounts_the_door_under_a_prefix() {
+    let slot = Arc::new(Slot::starting());
+    slot.open(
+        Recording::answering(Ok(whoami())),
+        Ready(Arc::new(Mutex::new(Ok(())))),
+    );
+    let engine = axum::Router::new()
+        .fallback(|| async { (http::StatusCode::NOT_FOUND, "engine host fallback") })
+        .merge(router(slot));
+    let app = axum::Router::new().nest("/engine", engine);
+    let addr = serve_app(app).await;
+
+    let client = Client::new(&format!("http://{addr}/engine")).unwrap();
+    let answer = client
+        .whoami(&Call::anonymous(), ironflowx_proto::WhoamiRequest {})
+        .await;
+    assert_eq!(answer, Ok(whoami()));
+    for (line, expected) in [
+        ("GET /engine/health", ""),
+        ("GET /engine/ready", r#"{"ready":true}"#),
+    ] {
+        let (head, body) = send(addr, line, &[], b"").await;
+        assert!(head.starts_with("HTTP/1.0 200 "), "{line}: {head}");
+        assert_eq!(body, expected, "{line}");
+    }
+    let (head, body) = send(addr, "GET /engine/missing", &[], b"").await;
+    assert!(head.starts_with("HTTP/1.0 404 "), "{head}");
+    assert_eq!(body, "engine host fallback");
+}
 
 /// SRV-2: what is served, at the name its operation has.
 #[tokio::test]

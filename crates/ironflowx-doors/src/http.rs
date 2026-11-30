@@ -7,7 +7,7 @@ use axum::Router;
 use axum::extract::Request;
 use axum::middleware::{self, Next};
 use axum::response::Response as HttpResponse;
-use axum::routing::get;
+use axum::routing::{any_service, get};
 use connectrpc::{
     Chain, CompressionRegistry, ConnectError, ConnectRpcService, Encodable, Limits, RequestContext,
     Response, ServiceRequest, ServiceResult,
@@ -36,6 +36,18 @@ use crate::{Readiness, Slot, State, WaitingOn};
 
 /// The HTTP door of the engine in `slot`: its RPCs, `/health` and `/ready`.
 pub fn router<O: Operations + 'static, R: Readiness + 'static>(slot: Arc<Slot<O, R>>) -> Router {
+    // Axum takes the second router's default fallback when both routers have one.
+    // Layer the empty router so only unmatched requests reach this logger.
+    let unmatched = Router::new().layer(middleware::from_fn(log_unknown_rpc));
+    rpc_routes(slot.clone())
+        .merge(probe_routes(slot))
+        .merge(unmatched)
+}
+
+/// The HTTP door's RPCs at their operation paths. The host controls the fallback.
+pub fn rpc_routes<O: Operations + 'static, R: Readiness + 'static>(
+    slot: Arc<Slot<O, R>>,
+) -> Router {
     let limits = Limits::default()
         .with_max_request_body_size(wire::MAX_MESSAGE)
         .with_max_message_size(wire::MAX_MESSAGE);
@@ -45,7 +57,7 @@ pub fn router<O: Operations + 'static, R: Readiness + 'static>(slot: Arc<Slot<O,
     let keys = KeyServiceServer::new(Door(slot.clone()));
     let functions = FunctionServiceServer::new(Door(slot.clone()));
     let runs = RunServiceServer::new(Door(slot.clone()));
-    let executions = ExecutionServiceServer::new(Door(slot.clone()));
+    let executions = ExecutionServiceServer::new(Door(slot));
     let services = Chain(
         events,
         Chain(
@@ -60,11 +72,25 @@ pub fn router<O: Operations + 'static, R: Readiness + 'static>(slot: Arc<Slot<O,
         .with_limits(limits)
         // Another crate of the build may switch gzip or zstd on in `connectrpc`.
         .with_compression(CompressionRegistry::new());
+    let mut routes = Router::new();
+    for op in Operation::ALL {
+        let operation = op.rpc();
+        // ConnectRPC decides which HTTP methods each RPC and protocol accept.
+        let service = any_service(rpcs.clone()).layer(middleware::from_fn(move |req, next| {
+            log_refusal(operation, req, next)
+        }));
+        routes = routes.route(&format!("/{operation}"), service);
+    }
+    routes
+}
+
+/// The HTTP door's probes at `/health` and `/ready`.
+pub fn probe_routes<O: Operations + 'static, R: Readiness + 'static>(
+    slot: Arc<Slot<O, R>>,
+) -> Router {
     Router::new()
         .route("/health", get(|| async { StatusCode::OK }))
         .route("/ready", get(move || async move { ready(&slot).await }))
-        .fallback_service(rpcs)
-        .layer(middleware::from_fn(log_refusal))
 }
 
 /// Shared with the generated handler through the request extensions. An operation owns its
@@ -102,15 +128,7 @@ impl Drop for RefusalLog {
     }
 }
 
-async fn log_refusal(mut req: Request, next: Next) -> HttpResponse {
-    let path = req.uri().path().strip_prefix('/').unwrap_or_default();
-    if !path.starts_with("ironflowx.v1.") {
-        return next.run(req).await;
-    }
-    let operation = Operation::ALL
-        .iter()
-        .find(|op| op.rpc() == path)
-        .map_or("unknown", |op| op.rpc());
+async fn log_refusal(operation: &'static str, mut req: Request, next: Next) -> HttpResponse {
     let dispatch = Dispatch::default();
     req.extensions_mut().insert(dispatch.clone());
     let mut log = RefusalLog {
@@ -122,6 +140,14 @@ async fn log_refusal(mut req: Request, next: Next) -> HttpResponse {
     let response = next.run(req).await;
     log.finished = true;
     response
+}
+
+async fn log_unknown_rpc(req: Request, next: Next) -> HttpResponse {
+    if req.uri().path().starts_with("/ironflowx.v1.") {
+        log_refusal("unknown", req, next).await
+    } else {
+        next.run(req).await
+    }
 }
 
 type Json = (StatusCode, [(HeaderName, &'static str); 1], &'static str);

@@ -1238,7 +1238,7 @@ async fn a_code_of_the_library_is_the_kind_it_means() {
     }
 }
 
-/// SRV-4: from a door that has no such operation, as an older engine's has not.
+/// SRV-4: a pre-D130 door answers an unknown operation with Connect's `unimplemented`.
 #[tokio::test]
 async fn an_older_engine_says_so() {
     use connectrpc::{ConnectRpcService, Router};
