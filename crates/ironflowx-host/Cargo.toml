@@ -17,7 +17,7 @@ ironflowx-core.workspace = true
 ironflowx-doors = { workspace = true, features = ["http"] }
 ironflowx-operations.workspace = true
 ironflowx-proto.workspace = true
-axum = { version = "0.8.9", default-features = false }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
 hyper = { version = "1.13.0", default-features = false }
 hyper-util = { version = "0.1.21", default-features = false, features = ["server-auto", "service", "tokio"] }
 tokio = { version = "1.54.1", default-features = false, features = ["macros", "net", "rt", "time"] }

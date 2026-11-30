@@ -65,8 +65,8 @@ pub use recover::recover_admin_key;
 ///
 /// Its operations, `open`, `health` and `close` need a tokio runtime: outside one, they panic at
 /// the first step that runs on it, if they are not refused before. Dropping it
-/// without `close` blocks until the emit in hand is done, ends queued ones `Unavailable` and
-/// releases the root; async code calls `close`.
+/// without `close` blocks until the emit in hand is done and ends queued ones `Unavailable`.
+/// Submitted control-plane jobs hold the root until they finish. Async code calls `close`.
 pub struct Engine {
     ledger: Ledger,
     control: Arc<ControlPlane>,
@@ -75,8 +75,10 @@ pub struct Engine {
     clock: Arc<dyn Clock + Send + Sync>,
     /// Set by `begin_drain`: claims answer `Unavailable`.
     drain: watch::Sender<bool>,
-    // Held until `close`, after the ledger closes.
-    _lock: Arc<File>,
+    // Each blocking control-plane job holds a receiver until it leaves the directory.
+    control_jobs: watch::Sender<()>,
+    // Held by the engine and its blocking control-plane jobs.
+    lock: Arc<File>,
 }
 
 /// What an open returns.
@@ -121,7 +123,7 @@ impl Engine {
     /// Outside a tokio runtime.
     pub async fn health(&self) -> Health {
         let (control, env) = (self.control.clone(), self.env);
-        let read = blocking(move || control.environment(&env)).await;
+        let read = self.blocking(move || control.environment(&env)).await;
         Health {
             control_plane: match read {
                 Ok(_) => ControlPlaneState::Ok,
@@ -142,15 +144,16 @@ impl Engine {
         self.ledger.faulted()
     }
 
-    /// Closes the ledger, then releases the root. What [`Engine::faulted`] gave stays pending,
-    /// unless the ledger has failed or does before this returns.
+    /// Closes the ledger and waits for submitted control-plane work before releasing the root.
+    /// What [`Engine::faulted`] gave stays pending unless the ledger has failed or does before
+    /// this returns.
     ///
     /// # Panics
     ///
     /// Outside a tokio runtime, or on one that has shut down: the engine is dropped then, its
     /// ledger's queue already ended.
     pub async fn close(self) {
-        self.ledger.close().await;
+        self.close_with_state().await;
     }
 
     /// Closes as [`Self::close`] does and returns the ledger state at the start of close.
@@ -162,7 +165,9 @@ impl Engine {
     ///
     /// As [`Self::close`].
     pub async fn close_with_state(self) -> LedgerState {
-        self.ledger.close_with_state().await
+        let at_start = self.ledger.close_with_state().await;
+        self.control_jobs.closed().await;
+        at_start
     }
 
     /// A call for the embedding process itself, attributed `embedder:<name>`: admitted as admin
@@ -252,7 +257,7 @@ impl Engine {
     async fn environment(&self, a: &Authorized) -> Result<EnvironmentRecord, OpError> {
         let keys = self.keys(a);
         let env = a.env();
-        blocking(move || keys.environment(&env)).await
+        self.blocking(move || keys.environment(&env)).await
     }
 }
 
@@ -399,7 +404,8 @@ impl Operations for Engine {
             expires_at: req.expires_at,
         };
         let (keys, env, clock) = (self.keys(&a), self.env, self.clock.clone());
-        let row = key_change(move || keys.insert_key(&env, new, &creator, &*clock, KEY_CAP))
+        let row = self
+            .key_change(move || keys.insert_key(&env, new, &creator, &*clock, KEY_CAP))
             .await
             .map_err(|e| match e.kind {
                 // Its commit may be unsettled (D48), and a retry would make a second key.
@@ -439,7 +445,9 @@ impl Operations for Engine {
         let limit = req.limit.map_or(KEY_PAGE, |l| l.get().min(MAX_KEY_PAGE));
         let (keys, env) = (self.keys(&a), self.env);
         // One more than the page, so a full last page carries no cursor.
-        let mut rows = blocking(move || keys.list_keys(&env, before, limit + 1)).await?;
+        let mut rows = self
+            .blocking(move || keys.list_keys(&env, before, limit + 1))
+            .await?;
         let limit = limit as usize;
         let next = (rows.len() > limit).then(|| {
             rows.truncate(limit);
@@ -465,7 +473,8 @@ impl Operations for Engine {
         let id = req.key_id.parse().map_err(|_| key_not_found())?;
         let by = Emitter::from(a.submit_as());
         let (keys, env, clock) = (self.keys(&a), self.env, self.clock.clone());
-        key_change(move || keys.revoke_key(&env, id, &by, &*clock)).await
+        self.key_change(move || keys.revoke_key(&env, id, &by, &*clock))
+            .await
     }
 
     /// Puts a function's definition, attributed to the calling key; one identical to the current
@@ -827,42 +836,61 @@ fn key_not_found() -> OpError {
     }
 }
 
-/// Runs a key change off the runtime and answers its refusal.
-async fn key_change<T: Send + 'static>(
-    f: impl FnOnce() -> Result<T, KeyChangeError> + Send + 'static,
-) -> Result<T, OpError> {
-    tokio::task::spawn_blocking(f)
-        .await
-        .map_err(|_| unavailable())?
-        .map_err(|e| match e {
-            KeyChangeError::Caller => admission::unauthenticated("invalid API key", None),
-            KeyChangeError::Refused(why) => OpError {
-                kind: ErrorKind::Invalid,
-                message: why.to_string(),
-                hint: None,
-            },
-            KeyChangeError::Full => OpError {
-                kind: ErrorKind::ResourceExhausted,
-                message: "key limit reached".into(),
-                hint: Some("revoke keys, expired ones first".into()),
-            },
-            KeyChangeError::NotFound => key_not_found(),
-            KeyChangeError::Store(_) => unavailable(),
-        })
-}
-
 fn address(record: &EnvironmentRecord) -> Address {
     Address::new(&record.project_name, &record.name)
 }
 
-/// Runs a control-plane read, or admission's `record_expiry`, off the runtime; any failure is
-/// `Unavailable`.
-async fn blocking<T: Send + 'static>(
-    f: impl FnOnce() -> Result<T, StoreError> + Send + 'static,
-) -> Result<T, OpError> {
-    match tokio::task::spawn_blocking(f).await {
-        Ok(Ok(value)) => Ok(value),
-        Ok(Err(_)) | Err(_) => Err(unavailable()),
+impl Engine {
+    /// Runs a key change off the runtime and answers its refusal.
+    async fn key_change<T: Send + 'static>(
+        &self,
+        f: impl FnOnce() -> Result<T, KeyChangeError> + Send + 'static,
+    ) -> Result<T, OpError> {
+        self.control_job(f)
+            .await
+            .map_err(|_| unavailable())?
+            .map_err(|e| match e {
+                KeyChangeError::Caller => admission::unauthenticated("invalid API key", None),
+                KeyChangeError::Refused(why) => OpError {
+                    kind: ErrorKind::Invalid,
+                    message: why.to_string(),
+                    hint: None,
+                },
+                KeyChangeError::Full => OpError {
+                    kind: ErrorKind::ResourceExhausted,
+                    message: "key limit reached".into(),
+                    hint: Some("revoke keys, expired ones first".into()),
+                },
+                KeyChangeError::NotFound => key_not_found(),
+                KeyChangeError::Store(_) => unavailable(),
+            })
+    }
+
+    /// Runs a control-plane read, or admission's `record_expiry`, off the runtime; any failure is
+    /// `Unavailable`.
+    async fn blocking<T: Send + 'static>(
+        &self,
+        f: impl FnOnce() -> Result<T, StoreError> + Send + 'static,
+    ) -> Result<T, OpError> {
+        match self.control_job(f).await {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(_)) | Err(_) => Err(unavailable()),
+        }
+    }
+
+    /// A job can outlive its call if the caller drops its future, including at an HTTP drain
+    /// deadline. Keep the root locked for the job and let close wait for it. Drop the lock
+    /// before the receiver wakes close, which releases the engine's own reference.
+    async fn control_job<T: Send + 'static>(
+        &self,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, tokio::task::JoinError> {
+        let active = (self.lock.clone(), self.control_jobs.subscribe());
+        tokio::task::spawn_blocking(move || {
+            let _active = active;
+            f()
+        })
+        .await
     }
 }
 

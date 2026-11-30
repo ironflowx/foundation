@@ -13,7 +13,7 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum::Router;
+use axum::{Router, serve::Listener};
 use hyper::rt::Executor;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
@@ -60,7 +60,7 @@ impl Readiness for EngineReadiness {
     }
 }
 
-/// Records one INFO tracing event for each polled operation, including errors and cancellation.
+/// Records one INFO tracing event for each operation, including errors and cancellation.
 /// The event has the RPC name, outcome and duration in milliseconds. It carries no credentials,
 /// request or response data, or error text. The host installs the subscriber.
 pub struct Logged<O>(Arc<O>);
@@ -92,18 +92,25 @@ macro_rules! logged_operations {
     ($($method:ident $operation:ident: $request:ty => $response:ty),+ $(,)?) => {
         impl<O: Operations> Operations for Logged<O> {
             $(
-                async fn $method(&self, call: &Call, request: $request) -> Result<$response, OpError> {
-                    let mut log = AccessLog {
+                fn $method(
+                    &self,
+                    call: &Call,
+                    request: $request,
+                ) -> impl Future<Output = Result<$response, OpError>> + Send {
+                    let log = AccessLog {
                         operation: Operation::$operation,
                         outcome: "cancelled",
                         started: Instant::now(),
                     };
-                    let answer = self.0.$method(call, request).await;
-                    log.outcome = match &answer {
-                        Ok(_) => "ok",
-                        Err(error) => error.kind.as_str(),
-                    };
-                    answer
+                    async move {
+                        let mut log = log;
+                        let answer = self.0.$method(call, request).await;
+                        log.outcome = match &answer {
+                            Ok(_) => "ok",
+                            Err(error) => error.kind.as_str(),
+                        };
+                        answer
+                    }
                 }
             )+
         }
@@ -155,7 +162,7 @@ impl Default for Mounts<'_> {
 /// Keep the runtime alive until [`Self::close`] returns to wait for the engine to close.
 pub struct ServeHandle {
     stop: CancellationToken,
-    task: JoinHandle<io::Result<()>>,
+    task: JoinHandle<()>,
 }
 
 impl ServeHandle {
@@ -167,14 +174,14 @@ impl ServeHandle {
 
     /// Requests shutdown and waits for the HTTP server and engine to close.
     /// The HTTP deadline bounds the grace period. Engine close can outlast it when the
-    /// ledger has work to finish. Cancelling this wait leaves shutdown running.
+    /// ledger or control plane has work to finish. Cancelling this wait leaves shutdown running.
     ///
     /// # Errors
     ///
-    /// Returns the listener's accept error or an error from joining the server task.
+    /// Returns an error if the server task cannot be joined.
     pub async fn close(mut self) -> io::Result<()> {
         self.drain();
-        (&mut self.task).await.map_err(io::Error::other)?
+        (&mut self.task).await.map_err(io::Error::other)
     }
 }
 
@@ -184,7 +191,7 @@ impl Drop for ServeHandle {
     }
 }
 
-/// Starts an HTTP/1 and HTTP/2 server on the bound TCP listener and takes ownership of the engine.
+/// Starts an HTTP/1 and HTTP/2 server on the plain TCP listener and takes ownership of the engine.
 /// The host's router keeps its fallback and application routes.
 /// A host can take [`Engine::faulted`] before passing its engine here.
 ///
@@ -256,27 +263,26 @@ impl<F: Future + Send + 'static> Executor<F> for Streams {
 async fn run(
     engine: Arc<Engine>,
     slot: Arc<Slot<Logged<Engine>, EngineReadiness>>,
-    listener: AsyncListener,
+    mut listener: AsyncListener,
     router: Router,
     stop: CancellationToken,
     drain_timeout: Duration,
-) -> io::Result<()> {
+) {
     let graceful = CancellationToken::new();
     let streams = Streams::default();
     let mut connections = JoinSet::new();
-    let result = loop {
+    loop {
         tokio::select! {
             biased;
-            () = stop.cancelled() => break Ok(()),
+            () = stop.cancelled() => break,
             _ = connections.join_next(), if !connections.is_empty() => {}
-            accepted = listener.accept() => match accepted {
-                Ok((stream, _)) => {
-                    connections.spawn(connection(stream, router.clone(), streams.clone(), graceful.clone()));
-                }
-                Err(error) => break Err(error),
+            (stream, _) = Listener::accept(&mut listener) => {
+                connections.spawn(connection(
+                    stream, router.clone(), streams.clone(), graceful.clone(),
+                ));
             }
         }
-    };
+    }
 
     engine.begin_drain();
     slot.drain();
@@ -303,7 +309,6 @@ async fn run(
         .expect("only the server owns the drained engine")
         .close()
         .await;
-    result
 }
 
 async fn connection(

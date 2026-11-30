@@ -932,7 +932,7 @@ over. The door records refusals that occur before the operation takes over.
 Shutdown ends claim waits, closes admission and stops accepting connections. Active HTTP/1 and
 HTTP/2 connections get the configured grace period. At expiry the host cancels the remaining
 connections and HTTP/2 streams and waits for their tasks to exit. It then closes the engine, which
-can take longer than the grace period to finish ledger work. Dropping the handle requests the same
+waits for ledger and control-plane work already submitted, which can outlast the grace period. Dropping the handle requests the same
 shutdown. The runtime must remain alive for it to finish.
 
 Foundation 0.4.0 publishes the reusable libraries and the `ironflowx` facade at one version
