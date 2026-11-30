@@ -7,8 +7,9 @@
 # (SRV-1); what the generator refuses (SRV-2, SRV-12); the crash test's fault points in no
 # published build; the licence text in every published crate's package; ci/red.sh, which records
 # test checks landing red; ci/stable.sh, which runs a test many times under load; ci/app-ref.sh,
-# which reads the app branch conformance tests (D122); and each check rejecting its fixture. The
-# clippy job enforces the call bans on the real crates.
+# which reads the app branch conformance tests (D122); ci/survivors.sh, which mutates changed `?`s
+# and SQL (D129); and each check rejecting its fixture. The clippy job enforces the call bans on
+# the real crates.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -420,3 +421,127 @@ read_ref=$(ci/app-ref.sh) || {
   echo "purity: ci/app-ref.sh does not read ci/app-ref"
   exit 1
 }
+
+# ci/survivors.sh, against ci/fixtures/survivors: its exact mutants and what became of each, the
+# file restored with a fresh mtime and no copy left; the changed lines alone of a git diff; and
+# each way it cannot check.
+# shellcheck disable=SC2016 # the backticks are the rows'
+{
+  fixture=ci/fixtures/survivors/src/lib.rs
+  row() { printf '| `%s:%s` | `%s` | `%s` |' "$fixture" "$1" "$2" "$3"; }
+  map_err='.map_err(\|e\| Error(e.to_string()))? -> .unwrap_or_default()'
+  mutants="$(row 22 '.map_err(..)?' "$map_err")
+$(row 28 '.map_err(..)?' "$map_err")
+$(row 34 '?' 'wrapped(s)? -> wrapped(s).unwrap_or_default()')
+$(row 40 AND 'AND due <= ?1 -> ')
+$(row 40 AND 'AND kind = ?2 -> ')
+$(row 40 'ORDER BY' 'ORDER BY due -> ')
+$(row 45 MIN 'MIN(?1, ?5 - 1) -> (?1)')
+$(row 45 MIN 'MIN(?1, ?5 - 1) -> (?5 - 1)')"
+  survived="$(row 28 '.map_err(..)?' "$map_err") survives |
+$(row 40 AND 'AND kind = ?2 -> ') survives |
+$(row 40 'ORDER BY' 'ORDER BY due -> ') survives |
+$(row 45 MIN 'MIN(?1, ?5 - 1) -> (?1)') survives |
+survivors: 4 survived, 3 killed, 1 unviable (8 mutants)"
+}
+# ci/survivors.sh exits <code> printing exactly <output>, or with <output> in a line if <code> is 2.
+survivors_exits() {
+  local code=$1 expected=$2 output got=0
+  shift 2
+  output=$("$@" 2>&1) || got=$?
+  if [ "$got" != "$code" ] || { [ "$code" = 2 ] && ! grep -qF -- "$expected" <<<"$output"; } ||
+    { [ "$code" != 2 ] && [ "$output" != "$expected" ]; }; then
+    echo "$output"
+    echo "purity: '$*' exits $got, not $code with:"
+    echo "$expected"
+    exit 1
+  fi
+}
+survivors_exits 0 "$mutants" ci/survivors.sh --list "$fixture"
+pristine=$(mktemp)
+cp "$fixture" "$pristine"
+tmp=$(mktemp -d)
+sleep 1
+survivors_exits 1 "$survived" env TMPDIR="$tmp" ci/survivors.sh "$fixture" -- \
+  cargo test --locked --manifest-path ci/fixtures/survivors/Cargo.toml
+cmp -s "$fixture" "$pristine" || { echo "purity: ci/survivors.sh did not restore $fixture"; exit 1; }
+[ "$fixture" -nt "$pristine" ] || {
+  echo "purity: ci/survivors.sh restored $fixture with its old mtime"
+  exit 1
+}
+[ -z "$(ls -A "$tmp")" ] || { echo "purity: ci/survivors.sh left $tmp full"; exit 1; }
+# Every mutant killed: none survives.
+survivors_exits 0 "survivors: 0 survived, 8 killed, 0 unviable (8 mutants)" \
+  ci/survivors.sh "$fixture" -- cmp -s "$fixture" "$pristine"
+# A git diff's added lines, committed or not, under crates/*/src only, from the repository's top,
+# with one file mutated at a time: the command passes only while at most one line is.
+repo=$(mktemp -d)
+survivors=$PWD/ci/survivors.sh
+(
+  cd "$repo"
+  git() { command git -c user.name=purity -c user.email=purity@example.invalid \
+    -c commit.gpgsign=false "$@"; }
+  git init -q
+  mkdir -p crates/x/src crates/x/tests crates/y/src
+  printf '%s\n' 'fn a() -> Option<u8> {' '    let b = c()?;' '    Some(b)' '}' >crates/x/src/lib.rs
+  git add .
+  git commit -qm base --no-verify
+  git branch base
+  printf '%s\n' 'fn a() -> Option<u8> {' '    let b = c()?;' '    let d = e()?;' '    Some(b)' '}' \
+    >crates/x/src/lib.rs
+  printf '%s\n' 'fn h() -> Option<u8> {' '    Some(i()?)' '}' >crates/y/src/lib.rs
+  cp crates/y/src/lib.rs crates/x/tests/t.rs
+  git add .
+  git commit -qm change --no-verify
+  printf '%s\n' 'fn a() -> Option<u8> {' '    let b = c()?;' '    let d = e()?;' '    let f = g()?;' \
+    '    Some(b)' '}' >crates/x/src/lib.rs
+  cp crates/x/src/lib.rs crates/x/tests/t.rs
+)
+# shellcheck disable=SC2016 # the backticks are the rows'
+changed='| `crates/x/src/lib.rs:3` | `?` | `e()? -> e().unwrap_or_default()` |
+| `crates/x/src/lib.rs:4` | `?` | `g()? -> g().unwrap_or_default()` |
+| `crates/y/src/lib.rs:2` | `?` | `i()? -> i().unwrap_or_default()` |'
+survivors_exits 0 "$changed" sh -c "cd '$repo/crates/x' && BASE=base '$survivors' --list"
+cp -R "$repo/crates" "$tmp/crates"
+# shellcheck disable=SC2016 # the backticks are the rows'
+survivors_exits 1 '| `crates/x/src/lib.rs:3` | `?` | `e()? -> e().unwrap_or_default()` | survives |
+| `crates/x/src/lib.rs:4` | `?` | `g()? -> g().unwrap_or_default()` | survives |
+| `crates/y/src/lib.rs:2` | `?` | `i()? -> i().unwrap_or_default()` | survives |
+survivors: 3 survived, 0 killed, 0 unviable (3 mutants)' \
+  sh -c "cd '$repo' && BASE=base '$survivors' -- \
+    sh -c 'test \"\$(cat crates/*/src/lib.rs | grep -c unwrap_or_default)\" -le 1'"
+diff -r "$repo/crates" "$tmp/crates" || {
+  echo "purity: ci/survivors.sh did not restore $repo/crates"
+  exit 1
+}
+rm -rf "$tmp/crates"
+survivors_exits 2 "BASE 'nope' names no commit" sh -c "cd '$repo' && BASE=nope '$survivors' --list"
+rm -rf "$repo"
+survivors_exits 2 "usage:" ci/survivors.sh "$fixture"
+survivors_exits 2 "usage:" ci/survivors.sh "$fixture" --
+survivors_exits 2 "nope.rs is not a readable file" ci/survivors.sh --list nope.rs
+survivors_exits 2 "fails with no mutant" ci/survivors.sh "$fixture" -- false
+# A TERM at the first mutant stops it, the file restored and no copy left. Its own process group,
+# so the command's kill reaches it and nothing above.
+dir=$(mktemp -d)
+cp "$fixture" "$dir/lib.rs"
+# shellcheck disable=SC2016 # $0 is the inner shell's
+survivors_exits 2 "" env TMPDIR="$tmp" perl -e 'setpgrp; exec @ARGV' ci/survivors.sh "$dir/lib.rs" \
+  -- sh -c 'grep -q "s).unwrap_or_default" "$0" && kill -TERM 0; exit 0' "$dir/lib.rs"
+cmp -s "$dir/lib.rs" "$fixture" || {
+  echo "purity: ci/survivors.sh did not restore $dir/lib.rs at a TERM"
+  exit 1
+}
+[ -z "$(ls -A "$tmp")" ] || { echo "purity: ci/survivors.sh left $tmp full at a TERM"; exit 1; }
+rm -rf "$dir"
+# A file it cannot restore keeps its copy, named: here the command makes the file read-only.
+dir=$(mktemp -d)
+cp "$fixture" "$dir/lib.rs"
+survivors_exits 2 "cannot restore $dir/lib.rs; its copy is $tmp/survivors." \
+  env TMPDIR="$tmp" ci/survivors.sh "$dir/lib.rs" -- chmod a-w "$dir/lib.rs"
+chmod u+w "$dir/lib.rs"
+cmp -s "$tmp"/survivors.*/0 "$fixture" || {
+  echo "purity: ci/survivors.sh did not keep the copy of $dir/lib.rs"
+  exit 1
+}
+rm -rf "$dir" "$tmp" "$pristine"
