@@ -22,6 +22,14 @@ use ironflowx_proto::{
     StartRunResponse, Whoami, WhoamiRequest, required_scope,
 };
 
+#[test]
+fn get_event_defaults_to_an_empty_event_id() {
+    assert_eq!(
+        GetEventRequest::default(),
+        GetEventRequest::EventId(String::new())
+    );
+}
+
 const KEY: &str =
     "ixk_0190b5f0-0000-7000-8000-000000000001_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 

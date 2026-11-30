@@ -9,7 +9,7 @@ use std::time::Duration;
 use ironflowx_authz::mint;
 use ironflowx_cell::{Ledger, ManualClock, OpenError};
 use ironflowx_core::{Clock, EnvRef, ErrorKind, Secret, Timestamp};
-use ironflowx_operations::{Engine, EngineError, Opened, SeedState};
+use ironflowx_operations::{Engine, EngineError, Opened, SeedState, generate_seed};
 use ironflowx_proto::{Call, ListEnvironmentsRequest, Operations, WhoamiRequest};
 
 fn clock() -> ManualClock {
@@ -30,7 +30,7 @@ fn secret(text: &str) -> Secret {
 }
 
 async fn open(dir: &Path, seed: Option<&str>) -> Result<Opened, EngineError> {
-    Engine::open(dir, clock(), seed.map(secret)).await
+    Engine::open(dir, clock(), seed.map(secret).as_ref()).await
 }
 
 /// Whether `key` is accepted; if not, it must be refused as an invalid key.
@@ -54,6 +54,23 @@ async fn refused(dir: &Path, seed: &str) -> EngineError {
         assert!(!shown.contains(&seed[41..]), "{shown}");
     }
     err
+}
+
+#[tokio::test]
+async fn the_seed_borrowed_by_open_can_authenticate_a_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let (id, seed) = generate_seed();
+    let opened = Engine::open(dir.path(), clock(), Some(&seed))
+        .await
+        .unwrap();
+    let call = Call::with_key(seed);
+    let caller = opened
+        .engine
+        .whoami(&call, WhoamiRequest {})
+        .await
+        .expect("the seed authenticates");
+    assert_eq!(caller.key_id, Some(id));
+    opened.engine.close().await;
 }
 
 #[tokio::test]
@@ -225,7 +242,8 @@ async fn cancel_inside_a_write(dir: &Path, seed: &str, skip: usize) -> Result<Op
         go: wait,
     });
     let (root, seed) = (dir.to_owned(), Some(secret(seed)));
-    let task = tokio::spawn(async move { Engine::open(&root, held, seed).await.map(drop) });
+    let task =
+        tokio::spawn(async move { Engine::open(&root, held, seed.as_ref()).await.map(drop) });
     while writing.try_recv().is_err() {
         assert!(!task.is_finished(), "the open ended without that reading");
         tokio::task::yield_now().await;

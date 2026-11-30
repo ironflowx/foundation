@@ -8,4 +8,7 @@
 pub use ironflowx_cell as cell;
 pub use ironflowx_core as core;
 pub use ironflowx_operations as operations;
-pub use ironflowx_proto as proto;
+/// The operations interface and its request and answer types.
+pub mod proto {
+    pub use ironflowx_proto::*;
+}

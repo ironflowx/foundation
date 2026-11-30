@@ -4,6 +4,8 @@ Each release lists what it adds and changes. All published crates share one vers
 
 ## Unreleased
 
+- **Rust embedding API ergonomics** ([#204](https://github.com/ironflowx/foundation/issues/204)). All operation requests implement `Default`. **Breaking Rust API change.** Pass `Option<&Secret>` to `Engine::open` and reuse the original seed in `Call::with_key`. The facade re-exports its operation types from a `proto` module so rustc can print paths such as `ironflowx::proto::ListEventsRequest` (D132).
+
 - **Embedded HTTP host** ([#196](https://github.com/ironflowx/foundation/issues/196)). The opt-in `ironflowx-host` crate supplies engine readiness, operation access logs and a server that drains HTTP work up to a deadline before closing its engine (D133).
 
 - **Find events by idempotency key and list by name** ([#199](https://github.com/ironflowx/foundation/issues/199)): `GetEvent` takes an event ID or an exact idempotency key. `ListEvents` can match an exact case-sensitive name before it budgets the page. Existing valid ID and unfiltered list requests keep their wire fields. Rust callers use a `GetEventRequest` variant and set the new `ListEventsRequest::name` field. The ledger gains `get_event_by_key` and takes an optional name in `list_events`.

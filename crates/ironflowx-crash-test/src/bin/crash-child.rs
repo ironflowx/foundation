@@ -217,7 +217,7 @@ fn main() {
     runtime.block_on(async {
         let clock = ManualClock::new(Timestamp::from_millis(1_700_000_000_000));
         assert!(CLOCK.set(clock.clone()).is_ok(), "set once");
-        let opened = Engine::open(&root, clock.clone(), (seed != "-").then(secret))
+        let opened = Engine::open(&root, clock.clone(), (seed != "-").then(secret).as_ref())
             .await
             .expect("the engine opens");
         let engine = opened.engine;

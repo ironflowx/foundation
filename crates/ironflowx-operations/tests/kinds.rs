@@ -39,7 +39,7 @@ fn parts(text: &str) -> KeyParts {
 }
 
 async fn open(root: &Path, seed: Option<&str>) -> Result<Opened, EngineError> {
-    Engine::open(root, clock(), seed.map(secret)).await
+    Engine::open(root, clock(), seed.map(secret).as_ref()).await
 }
 
 async fn refused(root: &Path, seed: Option<&str>) -> EngineError {
@@ -204,7 +204,7 @@ async fn a_bootstrapping_open_that_fails_before_its_rename_leaves_nothing() {
             std::fs::create_dir_all(&staging).unwrap();
             std::fs::write(staging.join("log"), "in the way").unwrap();
         })))));
-        let err = Engine::open(dir.path(), block, seed()).await.err();
+        let err = Engine::open(dir.path(), block, seed().as_ref()).await.err();
         let built = matches!(err, Some(EngineError::Ledger(OpenError::Io(_))));
         assert!(built, "{case}: {err:?}");
         nothing_remains(dir.path(), &a, case).await;
@@ -217,7 +217,7 @@ async fn a_bootstrapping_open_that_fails_before_its_rename_leaves_nothing() {
             unmarked(&root);
             std::fs::rename(staging, away).unwrap();
         });
-        let err = Engine::open(dir.path(), block, seed()).await.err();
+        let err = Engine::open(dir.path(), block, seed().as_ref()).await.err();
         assert!(matches!(err, Some(EngineError::Io(_))), "{case}: {err:?}");
         nothing_remains(dir.path(), &a, case).await;
     }
@@ -238,7 +238,7 @@ async fn a_bootstrapping_open_whose_undo_fails_is_finished_by_the_next() {
             sql(&root, fail);
             std::fs::rename(staging, away).unwrap();
         });
-        let err = Engine::open(dir.path(), block, given.map(secret)).await;
+        let err = Engine::open(dir.path(), block, given.map(secret).as_ref()).await;
         let err = err.err().expect("refused");
         let renaming =
             matches!(&err, EngineError::Io(e) if e.kind() == std::io::ErrorKind::NotFound);
@@ -289,7 +289,7 @@ async fn a_bootstrapping_open_that_fails_after_its_rename_is_finished_by_the_nex
                     std::fs::create_dir(lock).unwrap();
                 }
             });
-            let err = Engine::open(dir.path(), block, given.map(secret)).await;
+            let err = Engine::open(dir.path(), block, given.map(secret).as_ref()).await;
             let err = err.err().expect("refused");
             let env = unmarked(dir.path());
             if mark_fails {

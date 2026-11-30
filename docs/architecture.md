@@ -31,6 +31,12 @@ Around the engine, beyond the interfaces shown in the diagram:
 
 The `ironflowx` facade lets an embedder opt in to the proto client. The facade's `client` feature enables `ironflowx-proto/client`. Its `client-tls` feature enables `client` and `ironflowx-proto/client-tls`. Both are off by default, so a standalone in-process embedder builds no HTTP stack.
 
+The facade's `proto` module re-exports the original operation types. Rust diagnostics can
+refer to them by paths such as `ironflowx::proto::ListEventsRequest`. Each Rust operation request
+implements `Default` for construction. Struct update syntax lets the caller set just the fields
+it needs. Required fields still need valid values before sending. The default `GetEventRequest`
+is an empty event ID, which answers `NotFound` (D132).
+
 ## C3: Modules and seams
 
 ![C3 modules and seams](img/c3-modules.svg)
@@ -212,7 +218,7 @@ fn is_bootstrapped(root: &Path) -> Result<bool, EngineError>;   // blocking; rea
 fn check_emit(req: &EmitRequest) -> Result<(), OpError>;      // event rules' checks of one emit, without a submit (D120)
 // These Engine methods use tokio.
 impl Engine {
-    async fn open(root: &Path, clock: impl Clock + Clone + Send + Sync + 'static, seed: Option<Secret>)
+    async fn open(root: &Path, clock: impl Clock + Clone + Send + Sync + 'static, seed: Option<&Secret>)
         -> Result<Opened, EngineError>;
     async fn health(&self) -> Health;   // reads the control plane once (no key record), then the ledger's state; no key, not an operation
     fn faulted(&self) -> impl Future<Output = Fault> + Send + 'static;   // Ledger::faulted; no key, not an operation
@@ -718,6 +724,9 @@ A sealed log, after a lossy repair, opens and reads until the first emit that ap
 
 ## Engine open
 
+`Engine::open` borrows the seed. After it returns, the host can move the same `Secret` into
+`Call::with_key` to authenticate a call (D132).
+
 `Engine::open(root, clock, seed)` runs these steps in order (D32):
 
 1. Parse the seed, if it is given one: a malformed seed is `MalformedSeed`, which names the key format and never echoes the seed. Nothing is read.
@@ -758,7 +767,7 @@ An open is one of three kinds (D41):
 
 It is refused, `RecoverError::NotReady`, unless the bootstrap is marked. `insert_recovered` checks that in the transaction that inserts, and an undo checks "unmarked" in its own, so a recovered key is never undone (TEN-14). With no `control.db`, or an empty file with no WAL, it creates and changes nothing; on an unmarked one it waits for a mark under way, which it then follows, and stores no row otherwise. After a crash, a refused recovery can still change what SQLite keeps: reading a WAL rebuilds `control.db-shm`, as for a refused open, and on an unmarked bootstrap, which it opens to write, the WAL is checkpointed into `control.db`. `control.db` in another format is `Store(Format)`. A recovery and an engine's writes wait a bounded time for each other's write lock; the one that gives up fails and changes nothing.
 
-The current seed is the one unrevoked key of origin `Seed`; there is at most one. A seed must parse as a key; nothing else about it is judged, and it is dropped once parsed, its digest alone going on. `apply_seed` runs in its own transaction, on a finishing or later open, after the ledger opens, so a failed open rotates no seed, but for an unsettled commit (D33, D48, TEN-9):
+The current seed is the one unrevoked key of origin `Seed`; there is at most one. A seed must parse as a key. The caller owns the secret and controls when it is dropped. Only the parsed key ID and digest go on to the open steps (D132). `apply_seed` runs in its own transaction, on a finishing or later open, after the ledger opens, so a failed open rotates no seed, but for an unsettled commit (D33, D48, TEN-9):
 
 | Seed | Result | `Opened.seed` |
 |---|---|---|

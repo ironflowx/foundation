@@ -23,7 +23,7 @@ fn seed(n: u8) -> Secret {
 }
 
 async fn open(root: &Path, n: u8) -> Result<Opened, EngineError> {
-    Engine::open(root, clock(), Some(seed(n))).await
+    Engine::open(root, clock(), Some(&seed(n))).await
 }
 
 /// Fails naming only the paths that differ: whole files make no readable message.
@@ -296,7 +296,7 @@ async fn a_refusal_after_a_crash_keeps_the_control_plane_and_its_wal() {
 async fn open_conflicting(root: &Path) -> EngineError {
     let id = "019a9f3e-7c2b-7d41-8a3e-200000000001".parse().unwrap();
     let other_secret = mint(id, [9; 32]).0;
-    let opened = Engine::open(root, clock(), Some(other_secret)).await;
+    let opened = Engine::open(root, clock(), Some(&other_secret)).await;
     opened.err().expect("refused")
 }
 

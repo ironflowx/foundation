@@ -102,7 +102,8 @@ when:
 - it adds an operation, a scope or an error kind:
   [`ironflowx/ironflow`](https://github.com/ironflowx/ironflow) implements `Operations` itself and
   lists the operations in its scenarios;
-- it adds a field to a type the app's own code or tests build or destructure in full: `OpError`,
+- it changes a signature the app calls, or adds a field to a type the app's own code or tests
+  build or destructure in full: `OpError`,
   `Opened`, `EmitRequest`, `EmitBatchRequest`, `CreateKeyRequest`, `RevokeKeyRequest`,
   `GetEventRequest`, `ListEventsRequest`, `ListKeysRequest`, `EventPage`, `WhoamiRequest`,
   `ListEnvironmentsRequest`, `Bootstrap` and `KeyParts`, as of 0.4;

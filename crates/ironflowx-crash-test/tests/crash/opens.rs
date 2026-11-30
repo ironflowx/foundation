@@ -409,7 +409,7 @@ impl Root {
             .expect("a runtime");
         let returned = runtime.block_on(async {
             let seeded = seed.map(|s| Secret::new(s.to_owned()));
-            let opened = Engine::open(self.dir.path(), clock(), seeded).await;
+            let opened = Engine::open(self.dir.path(), clock(), seeded.as_ref()).await;
             let opened = opened.unwrap_or_else(|e| panic!("the engine opens after the kill: {e}"));
             let minted = opened.minted.as_ref().map(Secret::expose);
             let returned = Returned {
