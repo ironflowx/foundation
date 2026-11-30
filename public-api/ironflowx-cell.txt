@@ -147,9 +147,10 @@ pub async fn ironflowx_cell::Ledger::close_with_state(self) -> ironflowx_cell::L
 pub const fn ironflowx_cell::Ledger::env(&self) -> ironflowx_core::id::EnvRef
 pub fn ironflowx_cell::Ledger::faulted(&self) -> impl core::future::future::Future<Output = ironflowx_cell::Fault> + core::marker::Send + 'static + use<>
 pub async fn ironflowx_cell::Ledger::get_event(&self, &str) -> core::result::Result<ironflowx_events::Event, ironflowx_cell::ReadError>
+pub async fn ironflowx_cell::Ledger::get_event_by_key(&self, &str) -> core::result::Result<ironflowx_events::Event, ironflowx_cell::ReadError>
 pub async fn ironflowx_cell::Ledger::get_function(&self, &str) -> core::result::Result<ironflowx_execution::Function, ironflowx_cell::ReadError>
 pub async fn ironflowx_cell::Ledger::get_run(&self, &str) -> core::result::Result<ironflowx_execution::Run, ironflowx_cell::ReadError>
-pub async fn ironflowx_cell::Ledger::list_events(&self, core::option::Option<core::num::nonzero::NonZeroU32>, core::option::Option<&str>) -> core::result::Result<ironflowx_events::EventPage, ironflowx_cell::ReadError>
+pub async fn ironflowx_cell::Ledger::list_events(&self, core::option::Option<core::num::nonzero::NonZeroU32>, core::option::Option<&str>, core::option::Option<&str>) -> core::result::Result<ironflowx_events::EventPage, ironflowx_cell::ReadError>
 pub async fn ironflowx_cell::Ledger::list_functions(&self, core::option::Option<core::num::nonzero::NonZeroU32>, core::option::Option<&str>) -> core::result::Result<ironflowx_execution::FunctionPage, ironflowx_cell::ReadError>
 pub async fn ironflowx_cell::Ledger::list_runs(&self, ironflowx_execution::RunFilter, core::option::Option<core::num::nonzero::NonZeroU32>, core::option::Option<&str>) -> core::result::Result<ironflowx_execution::RunPage, ironflowx_cell::ReadError>
 pub async fn ironflowx_cell::Ledger::open(&std::path::Path, ironflowx_core::id::EnvRef, impl ironflowx_core::time::Clock + core::marker::Send + 'static) -> core::result::Result<Self, ironflowx_cell::OpenError>

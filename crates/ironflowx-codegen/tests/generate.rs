@@ -537,6 +537,19 @@ fn the_whole_proto_generates() {
         let limit = r#"\"limit\":{\"maximum\":4294967295,\"minimum\":1,\"type\":\"integer\"}"#;
         assert!(line(list).contains(limit), "{list}: {}", line(list));
     }
+    let get = line("events get");
+    assert!(
+        get.contains(
+            r#"\"oneOf\":[{\"required\":[\"event_id\"]},{\"required\":[\"idempotency_key\"]}]"#
+        ),
+        "{get}"
+    );
+    assert!(
+        line("events list")
+            .contains(r#"Field { name: "name", kind: Kind::Text, list: false, default: None }"#),
+        "{}",
+        line("events list"),
+    );
     // A heartbeat's result is a renewal or an error.
     let heartbeat = line("executions heartbeat");
     let results = r#"\"oneOf\":[{\"required\":[\"renewed\"]},{\"required\":[\"error\"]}]"#;

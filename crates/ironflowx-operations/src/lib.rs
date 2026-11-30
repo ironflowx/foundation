@@ -334,18 +334,19 @@ impl Operations for Engine {
     ///
     /// # Errors
     ///
-    /// As [`Engine::whoami`]; `PermissionDenied` without `read`; `NotFound` for an unknown ID;
-    /// `Unavailable` if the ledger failed.
+    /// As [`Engine::whoami`]; `PermissionDenied` without `read`; `NotFound` for an unknown
+    /// ID or idempotency key; `Unavailable` if the ledger failed.
     async fn get_event(&self, cx: &Call, req: GetEventRequest) -> Result<Event, OpError> {
         let a = self.admit(cx, Operation::GetEvent).await?;
-        self.ledger(&a)
-            .get_event(&req.event_id)
-            .await
-            .map(events::event)
-            .map_err(events::read_error)
+        let ledger = self.ledger(&a);
+        let result = match req {
+            GetEventRequest::EventId(id) => ledger.get_event(&id).await,
+            GetEventRequest::IdempotencyKey(key) => ledger.get_event_by_key(&key).await,
+        };
+        result.map(events::event).map_err(events::read_error)
     }
 
-    /// Lists a page of the key's environment's events, newest first.
+    /// Lists a page of the key's environment's events, newest first, optionally by exact name.
     ///
     /// # Errors
     ///
@@ -355,7 +356,7 @@ impl Operations for Engine {
         let a = self.admit(cx, Operation::ListEvents).await?;
         let page = self
             .ledger(&a)
-            .list_events(req.limit, req.cursor.as_deref())
+            .list_events(req.limit, req.cursor.as_deref(), req.name.as_deref())
             .await
             .map_err(events::read_error)?;
         Ok(EventPage {

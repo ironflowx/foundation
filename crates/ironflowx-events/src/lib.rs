@@ -188,12 +188,13 @@ pub trait EventsView {
     /// The highest event sequence stored; 0 when none is.
     fn last_sequence(&self) -> Result<u64, Self::Error>;
     fn event(&self, id: EventId) -> Result<Option<Event>, Self::Error>;
-    /// The events with a sequence below `before`, or any when `None`, newest first, up to the
-    /// first that `budget` refuses. It is asked about each in turn, before that event is loaded;
-    /// nothing older than a refused event is looked at.
+    /// Events with a sequence below `before` and with exactly `name`, newest first. Each
+    /// `None` removes that restriction. Ask `budget` about each match before loading it, and
+    /// stop at the first it refuses.
     fn events_before(
         &self,
         before: Option<u64>,
+        name: Option<&str>,
         budget: &mut PageBudget,
     ) -> Result<Vec<Event>, Self::Error>;
 }
@@ -627,15 +628,16 @@ pub struct EventPage {
     pub next: Option<String>,
 }
 
-/// Lists events newest first by event sequence. `limit` is 20 when `None` and at most 200. A
-/// page, and the read behind it, stops before its data and metadata pass 3 MiB, but holds at
-/// least one event if any is left (D73). A cursor that does not decode, or names an incarnation
+/// Lists events newest first by event sequence, optionally by exact name. `limit` is 20 when
+/// `None` and at most 200. A page stops before its data and metadata pass 3 MiB, but holds at
+/// least one match if any is left (D73). A cursor that does not decode, or names an incarnation
 /// other than `token`, is `Invalid`.
 pub fn list_events<V: EventsView>(
     view: &V,
     token: IncarnationToken,
     limit: Option<NonZeroU32>,
     cursor: Option<&str>,
+    name: Option<&str>,
 ) -> Result<EventPage, Error<V::Error>> {
     let before = cursor
         .map(|cursor| {
@@ -650,7 +652,7 @@ pub fn list_events<V: EventsView>(
         refused: false,
     };
     let events = view
-        .events_before(before, &mut budget)
+        .events_before(before, name, &mut budget)
         .map_err(Error::Store)?;
     // Refused: an event is left. So a full last page carries no cursor.
     let last = events.last().filter(|_| budget.refused);
@@ -660,7 +662,17 @@ pub fn list_events<V: EventsView>(
 
 /// Reads one event by ID. An unknown ID, or one that does not parse, is `NotFound`.
 pub fn get_event<V: EventsView>(view: &V, id: &str) -> Result<Event, Error<V::Error>> {
+    read_event(view, id.parse().ok())
+}
+
+/// Reads one event by its exact idempotency key. An unknown key is `NotFound`.
+pub fn get_event_by_key<V: EventsView>(view: &V, key: &str) -> Result<Event, Error<V::Error>> {
+    let id = view.event_by_key(key).map_err(Error::Store)?;
+    read_event(view, id)
+}
+
+fn read_event<V: EventsView>(view: &V, id: Option<EventId>) -> Result<Event, Error<V::Error>> {
     let not_found = || Error::Refused(Refusal::not_found("event not found"));
-    let id = id.parse().map_err(|_| not_found())?;
+    let id = id.ok_or_else(not_found)?;
     view.event(id).map_err(Error::Store)?.ok_or_else(not_found)
 }

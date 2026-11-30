@@ -60,6 +60,18 @@ pub fn ironflowx_proto::FailStepResponse::eq(&self, &Self) -> bool
 impl core::fmt::Debug for ironflowx_proto::FailStepResponse
 pub fn ironflowx_proto::FailStepResponse::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for ironflowx_proto::FailStepResponse
+pub enum ironflowx_proto::GetEventRequest
+pub ironflowx_proto::GetEventRequest::EventId(alloc::string::String)
+pub ironflowx_proto::GetEventRequest::IdempotencyKey(alloc::string::String)
+impl core::clone::Clone for ironflowx_proto::GetEventRequest
+pub fn ironflowx_proto::GetEventRequest::clone(&self) -> Self
+impl core::cmp::Eq for ironflowx_proto::GetEventRequest
+pub fn ironflowx_proto::GetEventRequest::assert_fields_are_eq(&self)
+impl core::cmp::PartialEq for ironflowx_proto::GetEventRequest
+pub fn ironflowx_proto::GetEventRequest::eq(&self, &Self) -> bool
+impl core::fmt::Debug for ironflowx_proto::GetEventRequest
+pub fn ironflowx_proto::GetEventRequest::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for ironflowx_proto::GetEventRequest
 pub enum ironflowx_proto::KeyStatus
 pub ironflowx_proto::KeyStatus::Active
 pub ironflowx_proto::KeyStatus::Expired
@@ -431,17 +443,6 @@ pub fn ironflowx_proto::FunctionPage::eq(&self, &Self) -> bool
 impl core::fmt::Debug for ironflowx_proto::FunctionPage
 pub fn ironflowx_proto::FunctionPage::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for ironflowx_proto::FunctionPage
-pub struct ironflowx_proto::GetEventRequest
-pub ironflowx_proto::GetEventRequest::event_id: alloc::string::String
-impl core::clone::Clone for ironflowx_proto::GetEventRequest
-pub fn ironflowx_proto::GetEventRequest::clone(&self) -> Self
-impl core::cmp::Eq for ironflowx_proto::GetEventRequest
-pub fn ironflowx_proto::GetEventRequest::assert_fields_are_eq(&self)
-impl core::cmp::PartialEq for ironflowx_proto::GetEventRequest
-pub fn ironflowx_proto::GetEventRequest::eq(&self, &Self) -> bool
-impl core::fmt::Debug for ironflowx_proto::GetEventRequest
-pub fn ironflowx_proto::GetEventRequest::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::marker::StructuralPartialEq for ironflowx_proto::GetEventRequest
 pub struct ironflowx_proto::GetFunctionRequest
 pub ironflowx_proto::GetFunctionRequest::name: alloc::string::String
 impl core::clone::Clone for ironflowx_proto::GetFunctionRequest
@@ -544,6 +545,7 @@ impl core::marker::StructuralPartialEq for ironflowx_proto::ListEnvironmentsRequ
 pub struct ironflowx_proto::ListEventsRequest
 pub ironflowx_proto::ListEventsRequest::cursor: core::option::Option<alloc::string::String>
 pub ironflowx_proto::ListEventsRequest::limit: core::option::Option<core::num::nonzero::NonZeroU32>
+pub ironflowx_proto::ListEventsRequest::name: core::option::Option<alloc::string::String>
 impl core::clone::Clone for ironflowx_proto::ListEventsRequest
 pub fn ironflowx_proto::ListEventsRequest::clone(&self) -> Self
 impl core::cmp::Eq for ironflowx_proto::ListEventsRequest

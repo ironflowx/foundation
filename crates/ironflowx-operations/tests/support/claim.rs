@@ -25,6 +25,7 @@ pub async fn claim_after_fold(
         let req = ListEventsRequest {
             limit: NonZeroU32::new(1),
             cursor: None,
+            name: None,
         };
         ops.list_events(reader, req)
             .await

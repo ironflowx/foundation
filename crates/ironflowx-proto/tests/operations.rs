@@ -475,12 +475,9 @@ fn drive<O: Operations>(ops: &O) {
         ErrorKind::Invalid
     );
 
-    let event = ready(assert_send(ops.get_event(
-        &cx,
-        GetEventRequest {
-            event_id: emitted.event_id.to_string(),
-        },
-    )))
+    let event = ready(assert_send(
+        ops.get_event(&cx, GetEventRequest::EventId(emitted.event_id.to_string())),
+    ))
     .unwrap();
     assert_eq!(event.event_id, emitted.event_id);
 
@@ -489,6 +486,7 @@ fn drive<O: Operations>(ops: &O) {
         ListEventsRequest {
             limit: NonZeroU32::new(5),
             cursor: None,
+            name: None,
         },
     )))
     .unwrap();

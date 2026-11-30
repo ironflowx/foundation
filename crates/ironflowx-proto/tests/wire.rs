@@ -664,16 +664,25 @@ fn a_request_crosses_whole_or_is_invalid() {
         (Some(NonZeroU32::MAX), Some("x")),
     ] {
         let cursor = cursor.map(str::to_owned);
-        let sent = ListEventsRequest { limit, cursor };
+        let sent = ListEventsRequest {
+            limit,
+            cursor,
+            name: None,
+        };
         let wire = wire::ListEventsRequest::try_from(sent.clone()).unwrap();
         assert_eq!(ListEventsRequest::try_from(wire), Ok(sent));
     }
     for event_id in ["", ID, "no ID"] {
         let event_id = event_id.to_owned();
-        let sent = GetEventRequest { event_id };
+        let sent = GetEventRequest::EventId(event_id);
         let wire = wire::GetEventRequest::try_from(sent.clone()).unwrap();
         assert_eq!(GetEventRequest::try_from(wire), Ok(sent));
     }
+    let key = "order-1:request";
+    let sent = GetEventRequest::IdempotencyKey(key.into());
+    let wire = wire::GetEventRequest::try_from(sent.clone()).unwrap();
+    assert_eq!(wire.idempotency_key.as_deref(), Some(key));
+    assert_eq!(GetEventRequest::try_from(wire), Ok(sent));
     for key_id in ["", ID, "no ID"] {
         let key_id = key_id.to_owned();
         let sent = RevokeKeyRequest { key_id };

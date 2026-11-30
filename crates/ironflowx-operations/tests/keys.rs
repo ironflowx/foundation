@@ -31,6 +31,7 @@ const fn page() -> ListEventsRequest {
     ListEventsRequest {
         limit: None,
         cursor: None,
+        name: None,
     }
 }
 

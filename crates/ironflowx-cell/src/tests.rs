@@ -95,7 +95,7 @@ async fn get(ledger: &Ledger, id: EventId) -> Result<Event, ReadError> {
 
 async fn all(ledger: &Ledger) -> Result<Vec<Event>, ReadError> {
     ledger
-        .list_events(200.try_into().ok(), None)
+        .list_events(200.try_into().ok(), None, None)
         .await
         .map(|p| p.events)
 }
@@ -464,7 +464,7 @@ async fn a_cursor_past_every_sequence_lists_from_the_newest() {
     emit(&ledger, named("a")).await.unwrap();
     let cursor = format!("{}.{}", env.token(), u64::MAX);
     let page = ledger
-        .read(move |v| ironflowx_events::list_events(v, env.token(), None, Some(&cursor)))
+        .read(move |v| ironflowx_events::list_events(v, env.token(), None, Some(&cursor), None))
         .await
         .unwrap();
     assert_eq!(page.events.len(), 1);
@@ -527,7 +527,8 @@ async fn a_page_of_events_reads_no_event_past_its_end() {
         let path = dir.path().join("read.db");
         let list = |cursor: Option<&str>| {
             let conn = rusqlite::Connection::open(&path).unwrap();
-            let page = ironflowx_events::list_events(&ReadStore(&conn), env.token(), limit, cursor);
+            let page =
+                ironflowx_events::list_events(&ReadStore(&conn), env.token(), limit, cursor, None);
             page.map(|p| {
                 let sequences: Vec<u64> = p.events.iter().map(|e| e.sequence).collect();
                 (sequences, p.next)
@@ -596,7 +597,7 @@ fn a_page_fails_when_the_read_store_cannot_read_an_event_on_it() {
     ] {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch(schema).unwrap();
-        let page = ironflowx_events::list_events(&ReadStore(&conn), token, None, None);
+        let page = ironflowx_events::list_events(&ReadStore(&conn), token, None, None, None);
         let message = store_message(page.unwrap_err());
         // Less what rusqlite adds: the statement, or the column's name.
         let cause = message.split(" in SELECT").next().unwrap();
@@ -619,7 +620,7 @@ fn a_page_looks_at_no_event_older_than_the_one_that_ends_it() {
     )
     .unwrap();
     let list = |cursor: Option<&str>| {
-        ironflowx_events::list_events(&ReadStore(&conn), token, 1.try_into().ok(), cursor)
+        ironflowx_events::list_events(&ReadStore(&conn), token, 1.try_into().ok(), cursor, None)
     };
     let page = list(None).unwrap();
     assert_eq!(page.events.len(), 1);
@@ -1777,7 +1778,7 @@ async fn each_failure_is_signalled_with_no_call_in_flight() {
             let read = ledger.read(move |v| {
                 gone.recv().unwrap();
                 assert!(!way.panics, "a query bug");
-                ironflowx_events::list_events(v, env.token(), None, None)
+                ironflowx_events::list_events(v, env.token(), None, None, None)
             });
             abandon(read).await;
         } else {
@@ -1827,7 +1828,7 @@ async fn neither_a_refusal_nor_a_close_is_a_fault() {
         assert_eq!((r.kind(), r.message()), name);
         let token = ledger.env().token();
         let refused = ledger
-            .read(move |v| ironflowx_events::list_events(v, token, None, Some("bad")))
+            .read(move |v| ironflowx_events::list_events(v, token, None, Some("bad"), None))
             .await;
         let Err(ReadError::Refused(r)) = refused else {
             panic!("{refused:?}");
@@ -1974,7 +1975,7 @@ fn a_query_that_fails_after_close_is_no_fault() {
                 start.send(()).unwrap();
                 gone.recv().unwrap();
                 assert!(!panics, "a query bug");
-                ironflowx_events::list_events(v, token, None, None)
+                ironflowx_events::list_events(v, token, None, None, None)
             });
             abandon(read).await;
             started.recv().unwrap();
@@ -2063,13 +2064,16 @@ async fn the_ledger_gets_an_event_and_lists_pages_of_its_own() {
         (r.kind(), r.message()),
         (ErrorKind::NotFound, "event not found")
     );
-    let first = ledger.list_events(1.try_into().ok(), None).await.unwrap();
+    let first = ledger
+        .list_events(1.try_into().ok(), None, None)
+        .await
+        .unwrap();
     assert_eq!(
         first.events.iter().map(|e| &*e.name).collect::<Vec<_>>(),
         ["b"]
     );
     let rest = ledger
-        .list_events(None, first.next.as_deref())
+        .list_events(None, first.next.as_deref(), None)
         .await
         .unwrap();
     assert_eq!(
@@ -2080,19 +2084,54 @@ async fn the_ledger_gets_an_event_and_lists_pages_of_its_own() {
 }
 
 #[tokio::test]
+async fn reopening_an_existing_read_store_adds_the_event_name_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = new_env_ref();
+    let ledger = open(dir.path(), env).await;
+    let event = emit(&ledger, named("a")).await.unwrap();
+    ledger.close().await;
+
+    let db = dir.path().join("read.db");
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute("DROP INDEX events_by_name", []).unwrap();
+    }
+
+    let ledger = open(dir.path(), env).await;
+    let page = ledger.list_events(None, None, Some("a")).await.unwrap();
+    assert_eq!(
+        page.events.iter().map(|e| e.id).collect::<Vec<_>>(),
+        [event]
+    );
+    assert_eq!(page.next, None);
+    ledger.close().await;
+
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let mut cols = conn
+        .prepare("SELECT name FROM pragma_index_info('events_by_name') ORDER BY seqno")
+        .unwrap();
+    let cols = cols
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(cols, ["name", "sequence"]);
+}
+
+#[tokio::test]
 async fn a_cursor_from_another_incarnation_is_refused() {
     let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let other = open(one.path(), new_env_ref()).await;
     emit(&other, named("a")).await.unwrap();
     emit(&other, named("b")).await.unwrap();
     let cursor = other
-        .list_events(1.try_into().ok(), None)
+        .list_events(1.try_into().ok(), None, None)
         .await
         .unwrap()
         .next;
     let ledger = open(two.path(), new_env_ref()).await;
     emit(&ledger, named("a")).await.unwrap();
-    let Err(ReadError::Refused(r)) = ledger.list_events(None, cursor.as_deref()).await else {
+    let Err(ReadError::Refused(r)) = ledger.list_events(None, cursor.as_deref(), None).await else {
         panic!("another incarnation's cursor was accepted");
     };
     assert_eq!(

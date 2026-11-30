@@ -88,9 +88,7 @@ fn main() {
         let event = engine
             .get_event(
                 &reader,
-                GetEventRequest {
-                    event_id: emitted.event_id.to_string(),
-                },
+                GetEventRequest::EventId(emitted.event_id.to_string()),
             )
             .await
             .expect("the event reads back");
@@ -137,9 +135,7 @@ fn main() {
         let again = engine
             .get_event(
                 &Call::with_key(seed(&seed_path)),
-                GetEventRequest {
-                    event_id: emitted.event_id.to_string(),
-                },
+                GetEventRequest::EventId(emitted.event_id.to_string()),
             )
             .await
             .expect("the seed reads the event after the restart");
@@ -157,9 +153,7 @@ fn main() {
         let shipped = engine
             .get_event(
                 &reader,
-                GetEventRequest {
-                    event_id: emitted.event_id.to_string(),
-                },
+                GetEventRequest::EventId(emitted.event_id.to_string()),
             )
             .await
             .expect("the read key reads the app's event");

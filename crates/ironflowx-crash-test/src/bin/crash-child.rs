@@ -270,6 +270,7 @@ fn main() {
                         let req = ListEventsRequest {
                             limit: NonZeroU32::new(limit.parse().expect("a limit")),
                             cursor: (cursor != "-").then(|| cursor.to_owned()),
+                            name: None,
                         };
                         match engine.list_events(&callers["1"], req).await {
                             Ok(page) => {

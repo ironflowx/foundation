@@ -542,6 +542,7 @@ const fn first_page() -> ListEventsRequest {
     ListEventsRequest {
         limit: None,
         cursor: None,
+        name: None,
     }
 }
 
@@ -624,9 +625,7 @@ async fn client_emits(w: &mut Tenancy, name: String) {
 
 #[when("the second client reads that event by ID")]
 async fn second_reads(w: &mut Tenancy) {
-    let req = GetEventRequest {
-        event_id: w.emitted[0].clone(),
-    };
+    let req = GetEventRequest::EventId(w.emitted[0].clone());
     let answer = w
         .engine()
         .get_event(&call(w.second.as_deref().unwrap()), req)
@@ -742,9 +741,7 @@ async fn client_emits_batch(w: &mut Tenancy, n: usize) {
 
 #[then(regex = r#"^reading the event shows emitted_by "key:" followed by K's ID$"#)]
 async fn reads_emitter(w: &mut Tenancy) {
-    let req = GetEventRequest {
-        event_id: w.emitted[0].clone(),
-    };
+    let req = GetEventRequest::EventId(w.emitted[0].clone());
     let event = w.engine().get_event(&w.key(), req).await.unwrap();
     assert_eq!(event.emitted_by.to_string(), format!("key:{}", w.key_id()));
 }
@@ -754,7 +751,7 @@ async fn each_shows_emitter(w: &mut Tenancy, n: usize) {
     assert_eq!(w.emitted.len(), n);
     let by = format!("key:{}", w.key_id());
     for id in w.emitted.clone() {
-        let req = GetEventRequest { event_id: id };
+        let req = GetEventRequest::EventId(id);
         let event = w.engine().get_event(&w.key(), req).await.unwrap();
         assert_eq!(event.emitted_by.to_string(), by);
     }
@@ -779,9 +776,7 @@ async fn client_calls(w: &mut Tenancy, operation: String) {
     let answer = match operation.as_str() {
         "list events" => engine.list_events(&cx, first_page()).await.map(drop),
         "get the event" => {
-            let req = GetEventRequest {
-                event_id: w.emitted[0].clone(),
-            };
+            let req = GetEventRequest::EventId(w.emitted[0].clone());
             engine.get_event(&cx, req).await.map(drop)
         }
         "list environments" => engine

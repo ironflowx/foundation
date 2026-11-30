@@ -55,14 +55,14 @@ pub trait Operations: Send + Sync {
         req: EmitBatchRequest,
     ) -> impl Future<Output = Result<EmitBatchResponse, OpError>> + Send;
 
-    /// Reads one event by ID.
+    /// Reads one event by ID or idempotency key.
     fn get_event(
         &self,
         cx: &Call,
         req: GetEventRequest,
     ) -> impl Future<Output = Result<Event, OpError>> + Send;
 
-    /// Lists a page of events, newest first.
+    /// Lists a page of events, newest first, optionally by exact name.
     fn list_events(
         &self,
         cx: &Call,
@@ -459,9 +459,11 @@ pub struct EmitBatchResponse {
 
 /// Which event to read.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GetEventRequest {
+pub enum GetEventRequest {
     /// The ID as text; one that does not parse is answered `NotFound`.
-    pub event_id: String,
+    EventId(String),
+    /// The exact idempotency key in the calling key's environment.
+    IdempotencyKey(String),
 }
 
 /// A stored event.
@@ -484,8 +486,10 @@ pub struct Event {
 pub struct ListEventsRequest {
     /// `None` takes event rules' default; zero cannot be expressed.
     pub limit: Option<NonZeroU32>,
-    /// The `next` of the previous page; `None` starts at the newest event.
+    /// The `next` of the previous page; `None` starts at the newest matching event.
     pub cursor: Option<String>,
+    /// Match this name exactly, including case. Repeat it when continuing a filtered list.
+    pub name: Option<String>,
 }
 
 /// A page of events. It can hold fewer than the limit and not be the last: it stops before its

@@ -529,6 +529,7 @@ impl Root {
         let page = ListEventsRequest {
             limit: NonZeroU32::new(200),
             cursor: None,
+            name: None,
         };
         let page = engine.list_events(&call(&keys[0]), page).await;
         let page = page.unwrap_or_else(|e| panic!("the events list: {:?}", e.kind));

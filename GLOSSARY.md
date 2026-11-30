@@ -130,7 +130,7 @@ An event's place in commit order, counted from 1. Each event has one, so a recor
 What a ledger's writer stamps records with: the clock the ledger was opened with, held from going back. It stamps every record after the genesis record.
 
 **Idempotency key**:
-An optional client value on an emit. A second emit with a key already used in the environment returns the original event's ID, marked a duplicate, instead of storing another.
+An optional client value on an emit. A second emit with a key already used in the environment returns the original event's ID, marked a duplicate, instead of storing another. The same key can read the original event in that environment.
 
 **Run ID** (`RunId`):
 A run's identity: an opaque UUIDv7, as an event ID is, drawn by the writer.

@@ -521,7 +521,7 @@ impl Operations for Client {
         answered(Operation::EmitBatch, Some(RETRY_BATCH), answer)
     }
 
-    /// Reads one event by ID.
+    /// Reads one event by ID or idempotency key.
     ///
     /// # Errors
     ///
@@ -537,8 +537,8 @@ impl Operations for Client {
         )
     }
 
-    /// Lists a page of events, newest first. A page shorter than its limit is not necessarily the
-    /// last: only one without `next` is.
+    /// Lists a page of events, newest first, optionally by exact name. A page shorter than its
+    /// limit is not necessarily the last: only one without `next` is.
     ///
     /// # Errors
     ///

@@ -84,7 +84,7 @@ impl Model {
         }
         let listed = self
             .ledger
-            .list_events(200.try_into().ok(), None)
+            .list_events(200.try_into().ok(), None, None)
             .await
             .unwrap();
         assert_eq!(listed.next, None, "one page holds the case's events");

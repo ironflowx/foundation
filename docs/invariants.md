@@ -105,6 +105,7 @@ A public-API check compares `cargo-public-api` output for every workspace crate 
 | Two engines in one process, emits interleaved: each event records its own engine's bootstrap key | TEN-6 |
 | Through the engine with an embedder call: each operation is admitted as admin; its emits and batches record `embedder:app`; a key it creates names it in `created_by`, across a reopen, and works; `whoami` shows every scope, no key ID and no expiry; a call made before a restart is admitted after it; another engine's call, a grant of another type and a bad name are refused. A key's `WhoamiResponse` and a key-created `KeyInfo` encode to the bytes they had at `44fb45a`, in binary and JSON | TEN-1, TEN-6, D121 |
 | 10 events of 512 KiB with no metadata list as 6, then 4. Pages exactly at 3 MiB and a byte over, and an event over 3 MiB by itself. Over random sizes and limits, following `next` lists every event once, and each page ends only at a limit. A view, and a read store, in which no event past the page can be read: the page lists all the same | D73 |
+| Read the original event by its idempotency key after a duplicate emit. A missing key returns `NotFound`. An exact name filter pages only matching events even across unrelated events that would fill the page. The wire forwards both selectors and refuses both or neither | #199 |
 
 ## Execution model
 

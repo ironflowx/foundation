@@ -165,7 +165,11 @@ impl Env {
         cursor: Option<String>,
     ) -> Result<EventPage, OpError> {
         let limit = limit.map(|l| l.try_into().unwrap());
-        let req = ListEventsRequest { limit, cursor };
+        let req = ListEventsRequest {
+            limit,
+            cursor,
+            name: None,
+        };
         self.ops().list_events(cx, req).await
     }
 
@@ -174,7 +178,9 @@ impl Env {
     }
 
     async fn get_as(&self, cx: &Call, event_id: String) -> Result<Event, OpError> {
-        self.ops().get_event(cx, GetEventRequest { event_id }).await
+        self.ops()
+            .get_event(cx, GetEventRequest::EventId(event_id))
+            .await
     }
 
     /// Every stored event, newest first.
@@ -713,7 +719,10 @@ async fn foreign_cursor(w: &mut Env) {
             .await
             .unwrap();
     }
-    let page = ledger.list_events(1.try_into().ok(), None).await.unwrap();
+    let page = ledger
+        .list_events(1.try_into().ok(), None, None)
+        .await
+        .unwrap();
     w.cursor = page.next;
     ledger.close().await;
 }

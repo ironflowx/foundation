@@ -12,7 +12,7 @@ use ironflowx_core::{Emitter, ErrorKind, EventId, IncarnationToken, SequencedTim
 use ironflowx_events::{
     Decision, Emit, EngineEmit, EngineEvent, Error, Event, EventPage, EventTables, EventsView,
     ItemOutcome, NewEvent, PageBudget, Record, Submission, check_emit, decide, engine_event, fold,
-    get_event, list_events, sequence,
+    get_event, get_event_by_key, list_events, sequence,
 };
 
 /// The read tables, in memory: the one seam.
@@ -39,6 +39,7 @@ impl EventsView for Store {
     fn events_before(
         &self,
         before: Option<u64>,
+        name: Option<&str>,
         budget: &mut PageBudget,
     ) -> Result<Vec<Event>, Infallible> {
         Ok(self
@@ -46,6 +47,7 @@ impl EventsView for Store {
             .range((Unbounded, before.map_or(Unbounded, Excluded)))
             .rev()
             .map(|(_, e)| e)
+            .filter(|e| name.is_none_or(|name| e.name == name))
             .take_while(|e| budget.take(size(e)))
             .cloned()
             .collect())
@@ -619,6 +621,7 @@ impl EventsView for Failing<'_> {
     fn events_before(
         &self,
         _: Option<u64>,
+        _: Option<&str>,
         _: &mut PageBudget,
     ) -> Result<Vec<Event>, &'static str> {
         unreachable!()
@@ -670,6 +673,18 @@ fn a_failed_lookup_draws_no_id() {
         Err(Error::Store("lookup failed"))
     );
     assert_eq!(fresh.next(), Some(id(1)));
+}
+
+#[test]
+fn a_failed_event_lookup_by_key_reports_the_store_error() {
+    let view = Failing {
+        store: &Store::default(),
+        bad_key: "bad",
+    };
+    assert_eq!(
+        get_event_by_key(&view, "bad"),
+        Err(Error::Store("lookup failed"))
+    );
 }
 
 #[test]
@@ -834,6 +849,7 @@ fn list(env: &Env, limit: Option<u32>, cursor: Option<&str>) -> EventPage {
         token(1),
         limit.and_then(NonZeroU32::new),
         cursor,
+        None,
     )
     .expect("listed")
 }
@@ -1085,6 +1101,7 @@ impl EventsView for FailsPast<'_> {
     fn events_before(
         &self,
         before: Option<u64>,
+        _: Option<&str>,
         budget: &mut PageBudget,
     ) -> Result<Vec<Event>, u64> {
         let mut events = Vec::new();
@@ -1116,10 +1133,10 @@ fn a_view_that_fails_past_a_page_does_not_fail_it() {
             store: &env.store,
             past,
         };
-        let page = list_events(&view, token(1), limit, None).expect("listed");
+        let page = list_events(&view, token(1), limit, None, None).expect("listed");
         let listed: Vec<_> = page.events.iter().map(|e| e.sequence).collect();
         assert_eq!(listed, (past + 1..=10).rev().collect::<Vec<_>>());
-        let next = list_events(&view, token(1), limit, page.next.as_deref());
+        let next = list_events(&view, token(1), limit, page.next.as_deref(), None);
         assert_eq!(next, Err(Error::Store(past)));
     }
 }
@@ -1144,6 +1161,7 @@ impl EventsView for AsksOn<'_> {
     fn events_before(
         &self,
         _: Option<u64>,
+        _: Option<&str>,
         budget: &mut PageBudget,
     ) -> Result<Vec<Event>, Infallible> {
         let events = self.store.events.values().rev().zip(self.newest_first);
@@ -1169,7 +1187,7 @@ fn a_refused_event_ends_the_page_for_every_older_one() {
             store: &env.store,
             newest_first: &newest_first,
         };
-        let page = list_events(&view, token(1), limit, None).expect("listed");
+        let page = list_events(&view, token(1), limit, None, None).expect("listed");
         assert_eq!(names(&page), ["e.3"], "{newest_first:?}");
         assert_eq!(page.next, Some(format!("{}.3", token(1))));
     }
@@ -1234,13 +1252,13 @@ fn a_cursor_that_does_not_decode_or_names_another_incarnation_is_invalid() {
         format!("+{next}"),
         next.replace('.', ".0"),
     ];
-    let other = list_events(&env.store, token(2), NonZeroU32::new(1), None)
+    let other = list_events(&env.store, token(2), NonZeroU32::new(1), None, None)
         .expect("listed")
         .next
         .expect("more pages");
     bad.push(other);
     for cursor in &bad {
-        match list_events(&env.store, token(1), None, Some(cursor)) {
+        match list_events(&env.store, token(1), None, Some(cursor), None) {
             Err(Error::Refused(r)) => assert_eq!(r.kind(), ErrorKind::Invalid),
             other => panic!("expected invalid for {cursor:?}, got {other:?}"),
         }
@@ -1364,7 +1382,12 @@ impl EventsView for Unread {
     fn event(&self, _: EventId) -> Result<Option<Event>, Infallible> {
         unreachable!("read")
     }
-    fn events_before(&self, _: Option<u64>, _: &mut PageBudget) -> Result<Vec<Event>, Infallible> {
+    fn events_before(
+        &self,
+        _: Option<u64>,
+        _: Option<&str>,
+        _: &mut PageBudget,
+    ) -> Result<Vec<Event>, Infallible> {
         unreachable!("read")
     }
 }

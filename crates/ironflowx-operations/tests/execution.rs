@@ -718,6 +718,7 @@ async fn the_tenth_lost_lease_fails_the_run_with_its_event() {
         ListEventsRequest {
             limit: None,
             cursor: None,
+            name: None,
         },
     );
     let events = events.await.unwrap().events;
@@ -771,6 +772,7 @@ async fn a_completed_run_is_an_event_of_its_executor() {
         ListEventsRequest {
             limit: None,
             cursor: None,
+            name: None,
         },
     );
     let events = events.await.unwrap().events;
@@ -1104,9 +1106,7 @@ async fn a_run_an_event_creates_names_it_and_is_created_by_the_emits_key() {
         idempotency_key: Some("k-1".into()),
     };
     let emitted = f.engine.emit(&f.admin, emit).await.unwrap();
-    let req = GetEventRequest {
-        event_id: emitted.event_id.to_string(),
-    };
+    let req = GetEventRequest::EventId(emitted.event_id.to_string());
     let event = f.engine.get_event(&f.admin, req).await.unwrap();
     let claim = f
         .engine
@@ -1651,6 +1651,7 @@ async fn a_codeless_final_step_failure_stands_through_replay_and_rebuild() {
                 ListEventsRequest {
                     limit: None,
                     cursor: None,
+                    name: None,
                 },
             )
             .await

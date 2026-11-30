@@ -168,10 +168,13 @@ async fn every_call(engine: &Engine, key: &str, works: bool) {
     let event_id = event_id.unwrap_or_default();
     let items = vec![emit()];
     let batch = engine.emit_batch(&cx(), EmitBatchRequest { items }).await;
-    let got = engine.get_event(&cx(), GetEventRequest { event_id }).await;
+    let got = engine
+        .get_event(&cx(), GetEventRequest::EventId(event_id))
+        .await;
     let req = ListEventsRequest {
         limit: None,
         cursor: None,
+        name: None,
     };
     let events = engine.list_events(&cx(), req).await;
     let me = engine.whoami(&cx(), WhoamiRequest {}).await;

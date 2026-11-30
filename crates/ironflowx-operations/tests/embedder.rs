@@ -82,7 +82,7 @@ fn emit(name: &str) -> EmitRequest {
 }
 
 async fn emitted_by(engine: &Engine, cx: &Call, event_id: String) -> Emitter {
-    let req = GetEventRequest { event_id };
+    let req = GetEventRequest::EventId(event_id);
     engine.get_event(cx, req).await.unwrap().emitted_by
 }
 
@@ -90,6 +90,7 @@ const fn first_page() -> ListEventsRequest {
     ListEventsRequest {
         limit: None,
         cursor: None,
+        name: None,
     }
 }
 
