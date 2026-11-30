@@ -1205,3 +1205,6 @@ mod retry_plan {
         }
     }
 }
+
+#[cfg(test)]
+mod contract_tests;

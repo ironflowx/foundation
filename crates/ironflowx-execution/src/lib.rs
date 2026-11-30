@@ -17,6 +17,10 @@
 
 mod codec;
 
+#[cfg(feature = "__tables-contract")]
+#[doc(hidden)]
+pub mod contract;
+
 use std::collections::BTreeSet;
 use std::num::NonZeroU32;
 use std::ops::RangeInclusive;

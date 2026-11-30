@@ -15,3 +15,11 @@ authors.workspace = true
 [dependencies]
 ironflowx-core.workspace = true
 ironflowx-events.workspace = true
+
+[features]
+# Internal and unstable, outside the public API. For this repository's tests only.
+__tables-contract = []
+
+[dev-dependencies]
+# Enable the internal helpers for this crate's standalone integration tests as well.
+ironflowx-execution = { path = ".", features = ["__tables-contract"] }

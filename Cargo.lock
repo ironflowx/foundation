@@ -1343,6 +1343,7 @@ version = "0.4.0"
 dependencies = [
  "ironflowx-core",
  "ironflowx-events",
+ "ironflowx-execution",
 ]
 
 [[package]]
