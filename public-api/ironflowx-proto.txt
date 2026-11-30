@@ -69,6 +69,8 @@ impl core::cmp::Eq for ironflowx_proto::GetEventRequest
 pub fn ironflowx_proto::GetEventRequest::assert_fields_are_eq(&self)
 impl core::cmp::PartialEq for ironflowx_proto::GetEventRequest
 pub fn ironflowx_proto::GetEventRequest::eq(&self, &Self) -> bool
+impl core::default::Default for ironflowx_proto::GetEventRequest
+pub fn ironflowx_proto::GetEventRequest::default() -> Self
 impl core::fmt::Debug for ironflowx_proto::GetEventRequest
 pub fn ironflowx_proto::GetEventRequest::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for ironflowx_proto::GetEventRequest
@@ -291,6 +293,8 @@ impl core::cmp::Eq for ironflowx_proto::EmitBatchRequest
 pub fn ironflowx_proto::EmitBatchRequest::assert_fields_are_eq(&self)
 impl core::cmp::PartialEq for ironflowx_proto::EmitBatchRequest
 pub fn ironflowx_proto::EmitBatchRequest::eq(&self, &Self) -> bool
+impl core::default::Default for ironflowx_proto::EmitBatchRequest
+pub fn ironflowx_proto::EmitBatchRequest::default() -> Self
 impl core::fmt::Debug for ironflowx_proto::EmitBatchRequest
 pub fn ironflowx_proto::EmitBatchRequest::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for ironflowx_proto::EmitBatchRequest
@@ -317,6 +321,8 @@ impl core::cmp::Eq for ironflowx_proto::EmitRequest
 pub fn ironflowx_proto::EmitRequest::assert_fields_are_eq(&self)
 impl core::cmp::PartialEq for ironflowx_proto::EmitRequest
 pub fn ironflowx_proto::EmitRequest::eq(&self, &Self) -> bool
+impl core::default::Default for ironflowx_proto::EmitRequest
+pub fn ironflowx_proto::EmitRequest::default() -> Self
 impl core::fmt::Debug for ironflowx_proto::EmitRequest
 pub fn ironflowx_proto::EmitRequest::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for ironflowx_proto::EmitRequest
@@ -451,6 +457,8 @@ impl core::cmp::Eq for ironflowx_proto::GetFunctionRequest
 pub fn ironflowx_proto::GetFunctionRequest::assert_fields_are_eq(&self)
 impl core::cmp::PartialEq for ironflowx_proto::GetFunctionRequest
 pub fn ironflowx_proto::GetFunctionRequest::eq(&self, &Self) -> bool
+impl core::default::Default for ironflowx_proto::GetFunctionRequest
+pub fn ironflowx_proto::GetFunctionRequest::default() -> Self
 impl core::fmt::Debug for ironflowx_proto::GetFunctionRequest
 pub fn ironflowx_proto::GetFunctionRequest::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for ironflowx_proto::GetFunctionRequest
@@ -462,6 +470,8 @@ impl core::cmp::Eq for ironflowx_proto::GetRunRequest
 pub fn ironflowx_proto::GetRunRequest::assert_fields_are_eq(&self)
 impl core::cmp::PartialEq for ironflowx_proto::GetRunRequest
 pub fn ironflowx_proto::GetRunRequest::eq(&self, &Self) -> bool
+impl core::default::Default for ironflowx_proto::GetRunRequest
+pub fn ironflowx_proto::GetRunRequest::default() -> Self
 impl core::fmt::Debug for ironflowx_proto::GetRunRequest
 pub fn ironflowx_proto::GetRunRequest::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for ironflowx_proto::GetRunRequest
@@ -552,6 +562,8 @@ impl core::cmp::Eq for ironflowx_proto::ListEventsRequest
 pub fn ironflowx_proto::ListEventsRequest::assert_fields_are_eq(&self)
 impl core::cmp::PartialEq for ironflowx_proto::ListEventsRequest
 pub fn ironflowx_proto::ListEventsRequest::eq(&self, &Self) -> bool
+impl core::default::Default for ironflowx_proto::ListEventsRequest
+pub fn ironflowx_proto::ListEventsRequest::default() -> Self
 impl core::fmt::Debug for ironflowx_proto::ListEventsRequest
 pub fn ironflowx_proto::ListEventsRequest::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for ironflowx_proto::ListEventsRequest
@@ -679,6 +691,8 @@ impl core::cmp::Eq for ironflowx_proto::RevokeKeyRequest
 pub fn ironflowx_proto::RevokeKeyRequest::assert_fields_are_eq(&self)
 impl core::cmp::PartialEq for ironflowx_proto::RevokeKeyRequest
 pub fn ironflowx_proto::RevokeKeyRequest::eq(&self, &Self) -> bool
+impl core::default::Default for ironflowx_proto::RevokeKeyRequest
+pub fn ironflowx_proto::RevokeKeyRequest::default() -> Self
 impl core::fmt::Debug for ironflowx_proto::RevokeKeyRequest
 pub fn ironflowx_proto::RevokeKeyRequest::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for ironflowx_proto::RevokeKeyRequest

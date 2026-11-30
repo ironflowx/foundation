@@ -81,7 +81,7 @@ impl Host {
     /// Opens the engine, with `seed` if given, keeping what it returns.
     async fn open(&mut self, seed: Option<&str>) -> Result<(Engine, Option<String>), EngineError> {
         let seed = seed.map(|s| Secret::new(s.to_owned()));
-        let opened = Engine::open(self.root.path(), self.clock.clone(), seed).await;
+        let opened = Engine::open(self.root.path(), self.clock.clone(), seed.as_ref()).await;
         let Opened {
             engine,
             minted,

@@ -204,7 +204,7 @@ impl Engine {
     /// once the ledger is open, rotating to it if its key ID is new (D33). An open that finds a
     /// bootstrap an earlier one did not finish, and succeeds, finishes it: a minted key whose
     /// secret that one never returned is revoked (`Opened::lost_secret`), and replaced if there is
-    /// no seed.
+    /// no seed. The host retains the supplied secret and can use it in a call after open.
     ///
     /// # Errors
     ///
@@ -236,10 +236,10 @@ impl Engine {
     pub async fn open(
         root: &Path,
         clock: impl Clock + Clone + Send + Sync + 'static,
-        seed: Option<Secret>,
+        seed: Option<&Secret>,
     ) -> Result<Opened, EngineError> {
-        // The secret goes out of memory here; only its digest goes on.
-        let seed = match seed.map(|s| parse(&s)) {
+        // Only the parsed key ID and digest go on to the open steps.
+        let seed = match seed.map(parse) {
             Some(Err(Malformed)) => return Err(EngineError::MalformedSeed),
             Some(Ok(parts)) => Some(parts),
             None => None,

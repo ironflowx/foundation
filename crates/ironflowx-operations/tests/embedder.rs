@@ -86,14 +86,6 @@ async fn emitted_by(engine: &Engine, cx: &Call, event_id: String) -> Emitter {
     engine.get_event(cx, req).await.unwrap().emitted_by
 }
 
-const fn first_page() -> ListEventsRequest {
-    ListEventsRequest {
-        limit: None,
-        cursor: None,
-        name: None,
-    }
-}
-
 #[tokio::test]
 async fn emit_is_attributed_to_the_embedder() {
     let dir = tempfile::tempdir().unwrap();
@@ -137,7 +129,10 @@ async fn list_events_lists_every_event() {
     let (engine, admin, app_call) = open(dir.path()).await;
     engine.emit(&admin, emit("a")).await.unwrap();
     engine.emit(&app_call, emit("b")).await.unwrap();
-    let page = engine.list_events(&app_call, first_page()).await.unwrap();
+    let page = engine
+        .list_events(&app_call, ListEventsRequest::default())
+        .await
+        .unwrap();
     let names: Vec<_> = page.events.iter().map(|e| e.name.as_str()).collect();
     assert_eq!(names, ["b", "a"]);
     assert_eq!(page.events[0].emitted_by, app());
@@ -462,7 +457,10 @@ async fn a_run_the_embedder_completes_is_its_event() {
         (end.run_id.to_string(), end.status),
         (run_id, RunStatus::Completed)
     );
-    let page = engine.list_events(&admin, first_page()).await.unwrap();
+    let page = engine
+        .list_events(&admin, ListEventsRequest::default())
+        .await
+        .unwrap();
     let [event] = page.events.as_slice() else {
         panic!("one event: {:?}", page.events);
     };
@@ -591,7 +589,10 @@ async fn a_run_the_embedder_fails_is_its_event() {
             error: Some(error),
         })
     );
-    let page = engine.list_events(&admin, first_page()).await.unwrap();
+    let page = engine
+        .list_events(&admin, ListEventsRequest::default())
+        .await
+        .unwrap();
     let [event] = page.events.as_slice() else {
         panic!("one event: {:?}", page.events);
     };

@@ -56,20 +56,21 @@ fn main() {
         .build()
         .expect("a runtime");
     runtime.block_on(async {
-        let opened = Engine::open(&root, HostClock, Some(seed(&seed_path)))
+        let key = seed(&seed_path);
+        let opened = Engine::open(&root, HostClock, Some(&key))
             .await
             .expect("the engine opens");
         assert!(opened.minted.is_none(), "a seeded bootstrap mints no key");
         assert_eq!(opened.seed, Some(SeedState::Current));
         let engine = opened.engine;
         // The seed is the bootstrap key.
-        let admin = Call::with_key(seed(&seed_path));
+        let admin = Call::with_key(key);
         let order = EmitRequest {
             name: "order.placed".to_owned(),
             data: Some(br#"{"total":42}"#.to_vec()),
             metadata: Some(br#"{"source":"embed"}"#.to_vec()),
-            version: None,
             idempotency_key: Some("order-1".to_owned()),
+            ..EmitRequest::default()
         };
         let before = HostClock.now();
         let emitted = engine
@@ -126,7 +127,8 @@ fn main() {
         engine.close().await;
 
         // A restart: the seed comes from disk, and still works.
-        let opened = Engine::open(&root, HostClock, Some(seed(&seed_path)))
+        let key = seed(&seed_path);
+        let opened = Engine::open(&root, HostClock, Some(&key))
             .await
             .expect("the engine opens again");
         assert!(opened.minted.is_none(), "a later open mints no key");
@@ -134,7 +136,7 @@ fn main() {
         let engine = opened.engine;
         let again = engine
             .get_event(
-                &Call::with_key(seed(&seed_path)),
+                &Call::with_key(key),
                 GetEventRequest::EventId(emitted.event_id.to_string()),
             )
             .await
@@ -144,10 +146,7 @@ fn main() {
         let app = engine.embedder_call("embed").expect("a valid name");
         let shipped = EmitRequest {
             name: "order.shipped".to_owned(),
-            data: None,
-            metadata: None,
-            version: None,
-            idempotency_key: None,
+            ..EmitRequest::default()
         };
         let emitted = engine.emit(&app, shipped).await.expect("the app emits");
         let shipped = engine

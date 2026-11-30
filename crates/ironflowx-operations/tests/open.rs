@@ -87,10 +87,12 @@ async fn a_never_bootstrapped_control_plane_is_bootstrapped() {
         let dir = tempfile::tempdir().unwrap();
         make(&dir.path().join("control.db"));
         let with_seed = given.is_some();
-        let opened = Engine::open(dir.path(), clock(), given).await.unwrap();
+        let opened = Engine::open(dir.path(), clock(), given.as_ref())
+            .await
+            .unwrap();
         assert_eq!(opened.minted.is_none(), with_seed);
         assert_eq!(opened.seed, with_seed.then_some(SeedState::Current));
-        let key = opened.minted.unwrap_or_else(seed);
+        let key = opened.minted.or(given).unwrap();
         let cx = Call::with_key(key);
         let whoami = opened.engine.whoami(&cx, WhoamiRequest {}).await;
         whoami.expect("the bootstrap key");

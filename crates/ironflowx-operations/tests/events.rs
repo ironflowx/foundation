@@ -166,6 +166,21 @@ async fn an_idempotency_key_reads_the_original_event() {
 }
 
 #[tokio::test]
+async fn an_event_read_without_an_id_answers_not_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, cx, _) = open(dir.path()).await;
+    let missing = engine
+        .get_event(&cx, GetEventRequest::default())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (missing.kind, missing.message.as_str(), missing.hint),
+        (ErrorKind::NotFound, "event not found", None)
+    );
+    engine.close().await;
+}
+
+#[tokio::test]
 async fn an_exact_name_pages_only_matching_events() {
     let dir = tempfile::tempdir().unwrap();
     let (engine, cx, _) = open(dir.path()).await;

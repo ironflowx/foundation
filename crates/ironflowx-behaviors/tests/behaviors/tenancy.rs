@@ -179,7 +179,7 @@ impl Tenancy {
     /// Opens the engine on the scenario's directory with `seed`, a key's text.
     async fn open_with(&mut self, seed: Option<&str>) -> Result<(), EngineError> {
         let seed = seed.map(|s| Secret::new(s.to_owned()));
-        let opened = Engine::open(self.dir.path(), self.clock.clone(), seed).await?;
+        let opened = Engine::open(self.dir.path(), self.clock.clone(), seed.as_ref()).await?;
         self.returned = Some(opened.minted.is_some());
         self.reported = opened.seed;
         if let Some(key) = opened.minted {
@@ -1376,7 +1376,7 @@ async fn open_with_a(w: &mut Tenancy) {
 async fn second_opened_with_b(w: &mut Tenancy) {
     let b = new_seed();
     w.texts.insert("B".into(), b.clone());
-    let second = Engine::open(w.dir.path(), w.clock.clone(), Some(Secret::new(b))).await;
+    let second = Engine::open(w.dir.path(), w.clock.clone(), Some(&Secret::new(b))).await;
     w.refused = second.err();
 }
 

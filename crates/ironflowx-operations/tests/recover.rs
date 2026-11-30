@@ -40,7 +40,9 @@ fn parts(text: &str) -> KeyParts {
 
 async fn open(root: &Path, seed: Option<&str>) -> Opened {
     let seed = seed.map(secret);
-    Engine::open(root, clock(), seed).await.expect("opens")
+    Engine::open(root, clock(), seed.as_ref())
+        .await
+        .expect("opens")
 }
 
 fn recover(root: &Path) -> Result<Secret, RecoverError> {
@@ -326,7 +328,7 @@ fn opening(
     seed: &str,
 ) -> tokio::task::JoinHandle<Outcome> {
     let (root, seed) = (root.to_owned(), Some(secret(seed)));
-    tokio::spawn(async move { Engine::open(&root, clock, seed).await })
+    tokio::spawn(async move { Engine::open(&root, clock, seed.as_ref()).await })
 }
 
 fn recovering(

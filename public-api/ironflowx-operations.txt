@@ -52,7 +52,7 @@ pub fn ironflowx_operations::Engine::embedder_call(&self, &str) -> core::result:
 pub fn ironflowx_operations::Engine::faulted(&self) -> impl core::future::future::Future<Output = ironflowx_cell::ledger::Fault> + core::marker::Send + 'static + use<>
 pub async fn ironflowx_operations::Engine::health(&self) -> ironflowx_operations::Health
 impl ironflowx_operations::Engine
-pub async fn ironflowx_operations::Engine::open(&std::path::Path, impl ironflowx_core::time::Clock + core::clone::Clone + core::marker::Send + core::marker::Sync + 'static, core::option::Option<ironflowx_core::secret::Secret>) -> core::result::Result<ironflowx_operations::Opened, ironflowx_operations::EngineError>
+pub async fn ironflowx_operations::Engine::open(&std::path::Path, impl ironflowx_core::time::Clock + core::clone::Clone + core::marker::Send + core::marker::Sync + 'static, core::option::Option<&ironflowx_core::secret::Secret>) -> core::result::Result<ironflowx_operations::Opened, ironflowx_operations::EngineError>
 impl ironflowx_proto::Operations for ironflowx_operations::Engine
 pub async fn ironflowx_operations::Engine::begin_step(&self, &ironflowx_proto::Call, ironflowx_proto::BeginStepRequest) -> core::result::Result<ironflowx_proto::BeginStepResponse, ironflowx_proto::OpError>
 pub async fn ironflowx_operations::Engine::claim_run(&self, &ironflowx_proto::Call, ironflowx_proto::ClaimRunRequest) -> core::result::Result<core::option::Option<ironflowx_proto::Claim>, ironflowx_proto::OpError>

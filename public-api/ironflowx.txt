@@ -2,4 +2,5 @@ pub mod ironflowx
 pub use ironflowx::cell
 pub use ironflowx::core
 pub use ironflowx::operations
-pub use ironflowx::proto
+pub mod ironflowx::proto
+pub use ironflowx::proto::<<ironflowx_proto::*>>

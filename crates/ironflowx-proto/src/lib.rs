@@ -3,6 +3,8 @@
 //! Types, a trait and each operation's required scope (D37), RPC name and whether it changes
 //! state. An event's defaults and checks belong to event rules (D1), a key's to the engine,
 //! credentials and the control plane; the size limits they check are in [`limits`] (D120).
+//! Every request type implements [`Default`] for construction. Supply any required fields
+//! before sending the request.
 //! No operation takes an environment: it runs on the one its key is bound to (LED-7).
 //!
 //! Features, none on by default: `client` is the proto client, [`Operations`] over the network, and
@@ -423,7 +425,7 @@ impl fmt::Display for OpError {
 impl std::error::Error for OpError {}
 
 /// One event to emit. Absent fields are `None`, never an empty value.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EmitRequest {
     pub name: String,
     /// The bytes of one JSON value; `None` stores `null` (D22).
@@ -445,7 +447,7 @@ pub struct EmitResponse {
 }
 
 /// Events to emit together.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EmitBatchRequest {
     pub items: Vec<EmitRequest>,
 }
@@ -457,13 +459,19 @@ pub struct EmitBatchResponse {
     pub items: Vec<Result<EmitResponse, OpError>>,
 }
 
-/// Which event to read.
+/// Which event to read. The default is an empty event ID, answered `NotFound`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GetEventRequest {
     /// The ID as text; one that does not parse is answered `NotFound`.
     EventId(String),
     /// The exact idempotency key in the calling key's environment.
     IdempotencyKey(String),
+}
+
+impl Default for GetEventRequest {
+    fn default() -> Self {
+        Self::EventId(String::new())
+    }
 }
 
 /// A stored event.
@@ -482,7 +490,7 @@ pub struct Event {
 }
 
 /// Which page of events to list.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ListEventsRequest {
     /// `None` takes event rules' default; zero cannot be expressed.
     pub limit: Option<NonZeroU32>,
@@ -610,7 +618,7 @@ pub struct KeyPage {
 }
 
 /// Which key to revoke.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RevokeKeyRequest {
     /// The key ID as text; one that does not parse is answered `NotFound`.
     pub key_id: String,
@@ -639,7 +647,7 @@ pub struct PutFunctionResponse {
 }
 
 /// Which function to read.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GetFunctionRequest {
     pub name: String,
 }
@@ -697,7 +705,7 @@ pub struct StartRunResponse {
 }
 
 /// Which run to read.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GetRunRequest {
     /// The ID as text; one that does not parse is answered `NotFound`.
     pub run_id: String,

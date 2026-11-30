@@ -16,7 +16,8 @@ crates=$(cd "$(dirname "$0")/../crates" && printf '%s|' * | tr - _)
 found=$(CRATES=${crates%|} perl -ne '
   my $line = $_;
   if (/^pub (use|extern crate) /
-      && !/^pub use ironflowx::(cell|core|operations|proto)$/
+      && !/^pub use ironflowx::(cell|core|operations)$/
+      && !/^pub use ironflowx::proto::<<ironflowx_proto::\*>>$/
       && !/^pub use ironflowx_cell::(Emit|Event|EventPage|EventSubmission|ItemOutcome|Refusal)$/
       && !/^pub use ironflowx_cell::(Begun|Claim|Command|Definition|ExecutionOutcome|Function)$/
       && !/^pub use ironflowx_cell::(FunctionPage|ListedError|Origin|Run|RunEnd|RunFilter|RunPage|RunSummary|Status)$/
