@@ -482,12 +482,12 @@ pub fn ironflowx_execution::ExecutionTables::complete_run(&mut self, ironflowx_c
 pub fn ironflowx_execution::ExecutionTables::complete_step(&mut self, ironflowx_core::id::RunId, u32, &[u8]) -> core::result::Result<(), Self::Error>
 pub fn ironflowx_execution::ExecutionTables::create_run(&mut self, &ironflowx_execution::Run) -> core::result::Result<(), Self::Error>
 pub fn ironflowx_execution::ExecutionTables::fail_run(&mut self, ironflowx_core::id::RunId, &ironflowx_execution::RunError, ironflowx_core::time::Timestamp) -> core::result::Result<(), Self::Error>
-pub fn ironflowx_execution::ExecutionTables::fail_step(&mut self, ironflowx_core::id::RunId, u32, &ironflowx_execution::RunError) -> core::result::Result<(), Self::Error>
+pub fn ironflowx_execution::ExecutionTables::fail_step(&mut self, ironflowx_core::id::RunId, u32, &ironflowx_execution::RunError, bool) -> core::result::Result<(), Self::Error>
 pub fn ironflowx_execution::ExecutionTables::lose_lease(&mut self, ironflowx_core::id::RunId, u32) -> core::result::Result<(), Self::Error>
 pub fn ironflowx_execution::ExecutionTables::put_function(&mut self, &ironflowx_execution::Function) -> core::result::Result<(), Self::Error>
 pub fn ironflowx_execution::ExecutionTables::release(&mut self, ironflowx_core::id::RunId, ironflowx_core::time::Timestamp) -> core::result::Result<(), Self::Error>
 pub fn ironflowx_execution::ExecutionTables::renew(&mut self, ironflowx_core::id::RunId, ironflowx_core::time::Timestamp) -> core::result::Result<(), Self::Error>
-pub fn ironflowx_execution::ExecutionTables::retry(&mut self, ironflowx_core::id::RunId, &ironflowx_execution::RunError, ironflowx_core::time::Timestamp) -> core::result::Result<(), Self::Error>
+pub fn ironflowx_execution::ExecutionTables::retry(&mut self, ironflowx_core::id::RunId, &ironflowx_execution::RunError, ironflowx_core::time::Timestamp, ironflowx_execution::RetryTarget) -> core::result::Result<(), Self::Error>
 pub fn ironflowx_execution::ExecutionTables::start_key(&mut self, &str, ironflowx_core::id::RunId) -> core::result::Result<(), Self::Error>
 pub fn ironflowx_execution::ExecutionTables::terminal_failure_reported(&mut self, ironflowx_core::id::RunId, bool) -> core::result::Result<(), Self::Error>
 pub trait ironflowx_execution::ExecutionView

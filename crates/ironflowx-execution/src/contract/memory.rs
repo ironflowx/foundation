@@ -304,35 +304,37 @@ impl ExecutionTables for MemoryTables {
         Ok(())
     }
 
-    fn fail_step(&mut self, run: RunId, position: u32, error: &RunError) -> Result<(), String> {
+    fn fail_step(
+        &mut self,
+        run: RunId,
+        position: u32,
+        error: &RunError,
+        counts: bool,
+    ) -> Result<(), String> {
         let r = stored_run(&mut self.runs, run)?;
         let step = open_step(&mut self.steps, run, position)?;
         step.error = Some(error.clone());
-        if !error
-            .code
-            .as_deref()
-            .is_some_and(|code| code.starts_with("ironflowx."))
-        {
-            step.failures += 1;
-        }
+        step.failures += u32::from(counts);
         r.step = None;
         r.lost_leases = 0;
         r.error = Some(error.clone());
         Ok(())
     }
 
-    fn retry(&mut self, run: RunId, error: &RunError, due_at: Timestamp) -> Result<(), String> {
+    fn retry(
+        &mut self,
+        run: RunId,
+        error: &RunError,
+        due_at: Timestamp,
+        target: RetryTarget,
+    ) -> Result<(), String> {
         let r = running_run(&mut self.runs, run)?;
-        let target = match &error.step {
-            Some(step) => {
-                open_step(&mut self.steps, run, step.position)?.failures += 1;
-                RetryTarget::Step(step.position)
+        match target {
+            RetryTarget::Step(position) => {
+                open_step(&mut self.steps, run, position)?.failures += 1;
             }
-            None => {
-                r.body_failures += 1;
-                RetryTarget::Body
-            }
-        };
+            RetryTarget::Body => r.body_failures += 1,
+        }
         r.status = Status::Queued;
         r.lease_until = None;
         r.due_at = Some(due_at);

@@ -1522,6 +1522,11 @@ fn a_once_step_left_open_fails_with_an_unknown_outcome() {
         .unwrap()
         .into_parts();
     let run = the_run(&s);
+    assert_eq!(
+        s.step(run.id, 1).unwrap().failures,
+        0,
+        "engine failure spends no attempt"
+    );
     assert_eq!(outcome, failed);
     assert!(events.is_empty());
     assert_eq!(
@@ -3397,6 +3402,11 @@ fn a_final_failure_without_a_code_is_a_recorded_step_outcome() {
         error: error.clone(),
     };
     assert_eq!(s.outcome(fail.clone(), &key(1)), Ok(expected.clone()));
+    assert_eq!(
+        s.step(the_run(&s).id, 1).unwrap().failures,
+        1,
+        "executor failure spends an attempt"
+    );
     assert_eq!(the_run(&s).error, Some(error.clone()));
     for cmd in [fail, complete_step(&lease, 1, b"1")] {
         let (outcome, entries, events) = s.run_cmd(cmd, &key(1)).unwrap().into_parts();

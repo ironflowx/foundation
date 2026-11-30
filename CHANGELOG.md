@@ -4,6 +4,8 @@ Each release lists what it adds and changes. All published crates share one vers
 
 ## Unreleased
 
+- **Execution fold owns derived values** ([#306](https://github.com/ironflowx/foundation/issues/306)). **Breaking Rust API change.** Implementers of `ExecutionTables` take `counts: bool` in `fail_step` and `target: RetryTarget` in `retry` (D137). The fold supplies both. Stored entries keep their encoding.
+
 - **Machine-readable refusal reasons** ([#203](https://github.com/ironflowx/foundation/issues/203)). Optional stable codes distinguish event validation refusals and shared execution rules in-process and over the wire (D134). **Breaking Rust API change.** Add `reason: None` to existing `OpError` literals that have no reason, and update exhaustive patterns.
 
 - **Guard key creation by label** ([#201](https://github.com/ironflowx/foundation/issues/201)). Opt in with `CreateKeyRequest::if_label_absent`. An existing key that still holds the label returns `Conflict`, and only a new key returns a secret. `ListKeysRequest::label` filters pages by exact label, including revoked and expired keys. Rust callers can use request defaults or supply the new fields (D135).
