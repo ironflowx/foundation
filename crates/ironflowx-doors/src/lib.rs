@@ -1,13 +1,46 @@
 //! The doors an Ironflow X engine is called through. A door holds no rule: it decodes a request,
 //! calls `Operations` once and sends the answer back (SRV-1).
+//!
+//! Enable the `http` feature for the HTTP door.
 
+#![cfg_attr(
+    feature = "http",
+    doc = r#"
+[`router`] serves the RPCs and both probes at their usual paths.
+A host that owns its root `/health` can merge [`rpc_routes`] into its app and mount
+[`probe_routes`] separately. The host's fallback handles paths absent from the app,
+including unknown RPCs. Axum returns 404 by default.
+The combined router logs unknown RPCs it answers with the default 404.
+
+```
+use std::sync::Arc;
+
+use axum::{Router, http::StatusCode, routing::get};
+use ironflowx_doors::{Readiness, Slot, probe_routes, rpc_routes};
+use ironflowx_proto::Operations;
+
+fn app<O: Operations + 'static, R: Readiness + 'static>(slot: Arc<Slot<O, R>>) -> Router {
+    Router::new()
+        .route("/health", get(|| async { "host is up" }))
+        .fallback(|| async { (StatusCode::NOT_FOUND, "no such route") })
+        .merge(rpc_routes(slot.clone()))
+        .nest("/engine", probe_routes(slot))
+}
+```
+
+This app serves the door's probes at `/engine/health` and `/engine/ready`. To mount
+the whole door under `/engine`, use `Router::new().nest("/engine", router(slot))`.
+Point `ironflowx_proto::Client::new` at the RPC base URL, for example
+`http://localhost:8080/engine` when the RPCs are nested there.
+"#
+)]
 #![forbid(unsafe_code)]
 
 #[cfg(feature = "http")]
 mod http;
 
 #[cfg(feature = "http")]
-pub use http::router;
+pub use http::{probe_routes, router, rpc_routes};
 
 use std::future::Future;
 use std::sync::{Arc, Mutex};

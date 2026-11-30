@@ -11,6 +11,8 @@ Each release lists what it adds and changes. All published crates share one vers
 - **`check_emit` no longer clones the request** ([#261](https://github.com/ironflowx/foundation/issues/261)): `ironflowx_operations::check_emit` checks the request's fields borrowed, so a payload over a limit is refused without a second copy of it. Event rules gain `EmitRef` and `check_emit_ref`, the item rules of borrowed fields, which `check_emit` and `decide` run too. The order of the rules and every refusal are unchanged.
 - **CI: `ci/stable.sh`** ([#246](https://github.com/ironflowx/foundation/issues/246)): runs one test, or with `BEHAVIORS_TAG=@<ID>` one behaviors scenario, 1000 times with twice the CPUs at once, fails at the first failure and prints the PR's row. A PR that adds or changes a test with a wait, a barrier, a spawned task or a real-time bound records it (CODING_STANDARDS.md). `ci/purity.sh` proves it against `ci/fixtures/stable`. No crate changes.
 
+- **Composable HTTP door routes** ([#200](https://github.com/ironflowx/foundation/issues/200)). `ironflowx-doors` exports `rpc_routes(slot)` and `probe_routes(slot)`. `router(slot)` combines them. A host can keep its own fallback and health route, and can nest the door under a path prefix. Unknown RPCs follow the host's fallback or Axum's default 404. The proto client classifies the default 404 as `Unavailable` for a read and `Unknown` for a write. It still recognizes Connect's `unimplemented` from older doors (D130).
+
 ## 0.4.0 - Runs
 
 Functions trigger durable runs, and an executor in any language can claim a run and replay its
