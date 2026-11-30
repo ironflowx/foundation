@@ -257,15 +257,17 @@ fn sql_waiting_due_is_the_earliest_of_matching_pairs() {
         "deadline below the cutoff"
     );
 
-    // Probe the status predicates with an ended row that still holds both timestamps.
+    // Probe the status predicates with ended rows that still hold both timestamps.
     let mut ended = t.run(refund).unwrap().unwrap();
     t.complete_run(refund, b"null", Timestamp::from_millis(base + 300))
         .unwrap();
-    ended.id = run_id(4);
-    ended.sequence = 4;
-    ended.status = Status::Completed;
-    ended.due_at = Some(Timestamp::from_millis(base + 200));
-    t.create_run(&ended).unwrap();
+    for (sequence, status) in [(4, Status::Completed), (5, Status::Failed)] {
+        ended.id = run_id(sequence);
+        ended.sequence = sequence.into();
+        ended.status = status;
+        ended.due_at = Some(Timestamp::from_millis(base + 200));
+        t.create_run(&ended).unwrap();
+    }
     assert_eq!(
         due(&t, refunds, 0),
         None,

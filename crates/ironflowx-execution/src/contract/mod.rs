@@ -651,6 +651,8 @@ fn ended_runs(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error:
         "refused report leaves the run alone"
     );
 
+    let failed_run = run;
+
     let mut run = read_run(t, completed);
     t.complete_run(completed, b"[ 3 ]", at(350)).unwrap();
     run.status = Status::Completed;
@@ -663,26 +665,29 @@ fn ended_runs(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error:
         "completion ends the run and clears the lease"
     );
     assert!(
-        t.renew(completed, at(10_600)).is_err(),
-        "cannot renew a completed run"
-    );
-    assert!(
-        t.lose_lease(completed, 4).is_err(),
-        "cannot lose a completed run's lease"
-    );
-    assert!(
-        t.release(completed, at(400)).is_err(),
-        "cannot release a completed run"
-    );
-    assert!(
         t.fail_run(completed, &body_error(), at(400)).is_err(),
         "cannot fail a completed run"
     );
-    assert_eq!(
-        read_run(t, completed),
-        run,
-        "refused writes leave the completed run alone"
-    );
+    for (id, expected) in [(failed, failed_run), (completed, run)] {
+        let status = expected.status.as_str();
+        assert!(
+            t.renew(id, at(10_600)).is_err(),
+            "cannot renew a {status} run"
+        );
+        assert!(
+            t.lose_lease(id, 4).is_err(),
+            "cannot lose a {status} run's lease"
+        );
+        assert!(
+            t.release(id, at(400)).is_err(),
+            "cannot release a {status} run"
+        );
+        assert_eq!(
+            read_run(t, id),
+            expected,
+            "refused writes leave the {status} run alone"
+        );
+    }
 }
 
 fn start_keys(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: Debug>)) {
@@ -730,6 +735,8 @@ fn claims(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: Deb
         queued(10, 50),
         queued(11, 50),
         queued(12, 50),
+        queued(13, 50),
+        queued(14, 50),
     ];
     // The effective due times of these runs are in the reverse order of their deadlines.
     // A stale due time exercises that a running run uses its lease alone.
@@ -754,6 +761,15 @@ fn claims(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: Deb
     runs[9].code = "near".into();
     runs[10].code = "near".into();
     runs[11].code = "near".into();
+    // These ended runs have deadlines in the indexed lease range for the open below.
+    for (index, status, deadline) in [
+        (12, Status::Completed, 10_100),
+        (13, Status::Failed, 10_200),
+    ] {
+        runs[index].status = status;
+        runs[index].code = "ended".into();
+        runs[index].lease_until = Some(at(deadline));
+    }
     for run in &runs {
         t.create_run(run).unwrap();
     }
@@ -851,6 +867,13 @@ fn claims(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: Deb
 
     // The same lease at and one millisecond below the cutoff appears once in either range.
     let longest_lease = i64::from(crate::MAX_LEASE_SECONDS) * 1_000;
+    check(
+        &[("charge".into(), "ended".into())],
+        10_200,
+        10_100 - longest_lease,
+        &[],
+        "ended runs are excluded from the indexed claim range",
+    );
     check(
         &near,
         10_300,
