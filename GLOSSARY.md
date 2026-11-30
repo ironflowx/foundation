@@ -248,8 +248,10 @@ The `.proto` files of `ironflowx.v1`, the one definition of the wire: each opera
 
 **Operation table**:
 The service-grouped rows that `ironflowx-proto`'s `for_each_operation!` supplies to a callback.
-Each names the operation, its request and answers, its scope and whether it changes state.
-`Operation` and the foundation adapters expand from it (D136).
+Each names the operation, its domain and wire request and answer, its scope and whether it
+changes state. `Operation`, the HTTP door handlers, host `Logged` and the test adapters
+expand from it (D136). `Engine`, `Client`, the `Operations` trait and the domain types are
+hand-written (D53).
 
 **Proto client**:
 `Operations` over the network: a caller that reaches an engine through a door. "A client" stays any caller.

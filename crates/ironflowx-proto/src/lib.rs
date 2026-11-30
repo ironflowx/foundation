@@ -207,12 +207,15 @@ pub trait Operations: Send + Sync {
 
 /// Calls a macro with the operation table, grouped by wire service in [`Operation::ALL`] order.
 ///
-/// Each row has a Rust method name, an [`Operation`] variant, a domain request type, a domain
-/// answer type, a wire answer name, a scope and an effect. Scopes are [`Scope`] variant names or
-/// `none` for any valid key. Effects are `changes` and `reads`. The RPC name is
-/// `ironflowx.v1.<Service>/<Variant>`, and the wire request name is `<Variant>Request`.
+/// Each row has a Rust method name, an [`Operation`] variant, a domain request type and its
+/// wire request name, a domain answer type and its wire answer name, a scope and an effect.
+/// Write the wire request as `wire::RequestName` and the wire answer as a bare identifier.
+/// Both names come from `ironflowx_proto::wire`. Scopes are [`Scope`] variant names or
+/// `none` for any valid key. Effects are `changes` and `reads`.
+/// The RPC name is `ironflowx.v1.<Service>/<Variant>`.
 ///
-/// The callback receives the domain types as written. Bring any types it uses into scope.
+/// The callback receives the domain types as written. Bring the types it uses into scope from
+/// `ironflowx_proto` and import [`ironflowx_core::Timestamp`] for the `release_run` answer.
 /// Adding a row is additive. Changing the row format is a breaking change.
 ///
 /// ```
@@ -220,7 +223,8 @@ pub trait Operations: Send + Sync {
 ///
 /// macro_rules! collect_methods {
 ///     ($($service:ident {
-///         $($method:ident $variant:ident: $request:ty => $answer:ty | $wire_answer:ident,
+///         $($method:ident $variant:ident: $request:ty | wire::$wire_request:ident
+///             => $answer:ty | $wire_answer:ident,
 ///             scope $scope:ident, $effect:ident;)*
 ///     })*) => {
 ///         [$($(stringify!($method),)*)*]
@@ -235,56 +239,64 @@ macro_rules! for_each_operation {
     ($($callback:tt)+) => {
         $($callback)+! {
             EventService {
-                emit Emit: EmitRequest => EmitResponse | EmitResponse, scope Write, changes;
-                emit_batch EmitBatch: EmitBatchRequest
+                emit Emit: EmitRequest | wire::EmitRequest
+                    => EmitResponse | EmitResponse, scope Write, changes;
+                emit_batch EmitBatch: EmitBatchRequest | wire::EmitBatchRequest
                     => EmitBatchResponse | EmitBatchResponse, scope Write, changes;
-                get_event GetEvent: GetEventRequest => Event | Event, scope Read, reads;
-                list_events ListEvents: ListEventsRequest
+                get_event GetEvent: GetEventRequest | wire::GetEventRequest
+                    => Event | Event, scope Read, reads;
+                list_events ListEvents: ListEventsRequest | wire::ListEventsRequest
                     => EventPage | ListEventsResponse, scope Read, reads;
             }
             IdentityService {
-                whoami Whoami: WhoamiRequest => Whoami | WhoamiResponse, scope none, reads;
+                whoami Whoami: WhoamiRequest | wire::WhoamiRequest
+                    => Whoami | WhoamiResponse, scope none, reads;
             }
             EnvironmentService {
                 list_environments ListEnvironments: ListEnvironmentsRequest
+                    | wire::ListEnvironmentsRequest
                     => Vec<Environment> | ListEnvironmentsResponse, scope Read, reads;
             }
             KeyService {
-                create_key CreateKey: CreateKeyRequest
+                create_key CreateKey: CreateKeyRequest | wire::CreateKeyRequest
                     => CreatedKey | CreateKeyResponse, scope Admin, changes;
-                list_keys ListKeys: ListKeysRequest => KeyPage | ListKeysResponse, scope Admin, reads;
-                revoke_key RevokeKey: RevokeKeyRequest => () | RevokeKeyResponse, scope Admin, changes;
+                list_keys ListKeys: ListKeysRequest | wire::ListKeysRequest
+                    => KeyPage | ListKeysResponse, scope Admin, reads;
+                revoke_key RevokeKey: RevokeKeyRequest | wire::RevokeKeyRequest
+                    => () | RevokeKeyResponse, scope Admin, changes;
             }
             FunctionService {
-                put_function PutFunction: PutFunctionRequest
+                put_function PutFunction: PutFunctionRequest | wire::PutFunctionRequest
                     => PutFunctionResponse | PutFunctionResponse, scope Write, changes;
-                get_function GetFunction: GetFunctionRequest
+                get_function GetFunction: GetFunctionRequest | wire::GetFunctionRequest
                     => Function | Function, scope Read, reads;
-                list_functions ListFunctions: ListFunctionsRequest
+                list_functions ListFunctions: ListFunctionsRequest | wire::ListFunctionsRequest
                     => FunctionPage | ListFunctionsResponse, scope Read, reads;
             }
             RunService {
-                start_run StartRun: StartRunRequest
+                start_run StartRun: StartRunRequest | wire::StartRunRequest
                     => StartRunResponse | StartRunResponse, scope Write, changes;
-                get_run GetRun: GetRunRequest => Run | Run, scope Read, reads;
-                list_runs ListRuns: ListRunsRequest => RunPage | ListRunsResponse, scope Read, reads;
+                get_run GetRun: GetRunRequest | wire::GetRunRequest
+                    => Run | Run, scope Read, reads;
+                list_runs ListRuns: ListRunsRequest | wire::ListRunsRequest
+                    => RunPage | ListRunsResponse, scope Read, reads;
             }
             ExecutionService {
-                claim_run ClaimRun: ClaimRunRequest
+                claim_run ClaimRun: ClaimRunRequest | wire::ClaimRunRequest
                     => Option<Claim> | ClaimRunResponse, scope Execute, changes;
-                begin_step BeginStep: BeginStepRequest
+                begin_step BeginStep: BeginStepRequest | wire::BeginStepRequest
                     => BeginStepResponse | BeginStepResponse, scope Execute, changes;
-                complete_step CompleteStep: CompleteStepRequest
+                complete_step CompleteStep: CompleteStepRequest | wire::CompleteStepRequest
                     => CompleteStepResponse | CompleteStepResponse, scope Execute, changes;
-                fail_step FailStep: FailStepRequest
+                fail_step FailStep: FailStepRequest | wire::FailStepRequest
                     => FailStepResponse | FailStepResponse, scope Execute, changes;
-                complete_run CompleteRun: CompleteRunRequest
+                complete_run CompleteRun: CompleteRunRequest | wire::CompleteRunRequest
                     => RunEnd | CompleteRunResponse, scope Execute, changes;
-                fail_run FailRun: FailRunRequest
+                fail_run FailRun: FailRunRequest | wire::FailRunRequest
                     => FailRunResponse | FailRunResponse, scope Execute, changes;
-                heartbeat Heartbeat: HeartbeatRequest
+                heartbeat Heartbeat: HeartbeatRequest | wire::HeartbeatRequest
                     => HeartbeatResponse | HeartbeatResponse, scope Execute, changes;
-                release_run ReleaseRun: ReleaseRunRequest
+                release_run ReleaseRun: ReleaseRunRequest | wire::ReleaseRunRequest
                     => Timestamp | ReleaseRunResponse, scope Execute, changes;
             }
         }
@@ -298,7 +310,8 @@ macro_rules! define_operations {
     (@effect reads) => { false };
     ($(
         $service:ident {
-            $($method:ident $variant:ident: $request:ty => $answer:ty | $wire_answer:ident,
+            $($method:ident $variant:ident: $request:ty | wire::$wire_request:ident
+                => $answer:ty | $wire_answer:ident,
                 scope $scope:ident, $effect:ident;)*
         }
     )*) => {

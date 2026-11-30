@@ -15,6 +15,25 @@ fn facade_features_are_opt_in() {
     );
 }
 
+#[test]
+fn facade_exports_the_operation_table() {
+    mod callback {
+        macro_rules! operations {
+            ($($service:ident {
+                $($method:ident $variant:ident: $request:ty | wire::$wire_request:ident
+                    => $answer:ty | $wire_answer:ident, scope $scope:ident, $effect:ident;)*
+            })*) => {
+                [$($(ironflowx::proto::Operation::$variant,)*)*]
+            };
+        }
+
+        pub(super) use operations;
+    }
+
+    let operations = ironflowx::proto::for_each_operation!(callback::operations);
+    assert_eq!(operations.as_slice(), ironflowx::proto::Operation::ALL);
+}
+
 #[cfg(feature = "client")]
 #[test]
 fn facade_client_supports_http() {

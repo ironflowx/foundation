@@ -100,8 +100,9 @@ fixture.
    Mark reads with `idempotency_level = NO_SIDE_EFFECTS`.
 2. Define the domain request and answer and the `Operations` method. Implement the method
    on the engine and the proto client.
-3. Add one row to the service in `for_each_operation!` (D136). The row supplies the RPC name,
-   scope, effect and the metadata and signatures the adapters use.
+3. Add one row to the service in `for_each_operation!` (D136). Name the domain and wire
+   requests and answers, required scope and effect. The table supplies the RPC name and the
+   signatures used by the HTTP door, host `Logged` and the test adapters.
 4. Extend the independent scope expectations and operation-specific test fixtures. Review
    and bless the public API snapshot, and follow the app-pair steps below.
 

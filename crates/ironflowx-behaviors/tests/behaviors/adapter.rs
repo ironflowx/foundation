@@ -109,7 +109,8 @@ impl Adapter {
 macro_rules! either {
     ($(
         $service:ident {
-            $($method:ident $operation:ident: $request:ty => $response:ty | $wire_response:ident,
+            $($method:ident $operation:ident: $request:ty | wire::$wire_request:ident
+                => $response:ty | $wire_response:ident,
                 scope $scope:ident, $effect:ident;)*
         }
     )*) => {

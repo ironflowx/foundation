@@ -1324,7 +1324,6 @@ dependencies = [
  "ironflowx-core",
  "ironflowx-doors",
  "ironflowx-proto",
- "pastey",
  "tokio",
  "tracing",
 ]
@@ -1844,12 +1843,6 @@ dependencies = [
  "smallvec",
  "windows-link",
 ]
-
-[[package]]
-name = "pastey"
-version = "0.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
 
 [[package]]
 name = "peg"

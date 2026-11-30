@@ -248,7 +248,8 @@ impl Recording {
 macro_rules! fake_operations {
     ($(
         $service:ident {
-            $($method:ident $operation:ident: $request:ty => $response:ty | $wire_response:ident,
+            $($method:ident $operation:ident: $request:ty | wire::$wire_request:ident
+                => $response:ty | $wire_response:ident,
                 scope $scope:ident, $effect:ident;)*
         }
     )*) => {
@@ -462,13 +463,13 @@ fn drive<O: Operations>(ops: &O) {
 /// The scope table (architecture.md, "Keys"): `whoami` needs only a valid key.
 #[test]
 fn each_operation_requires_its_scope() {
-    for (op, scope) in [
+    let expected = [
         (Operation::Emit, Some(Scope::Write)),
         (Operation::EmitBatch, Some(Scope::Write)),
         (Operation::GetEvent, Some(Scope::Read)),
         (Operation::ListEvents, Some(Scope::Read)),
-        (Operation::ListEnvironments, Some(Scope::Read)),
         (Operation::Whoami, None),
+        (Operation::ListEnvironments, Some(Scope::Read)),
         (Operation::CreateKey, Some(Scope::Admin)),
         (Operation::ListKeys, Some(Scope::Admin)),
         (Operation::RevokeKey, Some(Scope::Admin)),
@@ -486,7 +487,13 @@ fn each_operation_requires_its_scope() {
         (Operation::FailRun, Some(Scope::Execute)),
         (Operation::Heartbeat, Some(Scope::Execute)),
         (Operation::ReleaseRun, Some(Scope::Execute)),
-    ] {
+    ];
+    assert_eq!(
+        expected.map(|(op, _)| op).as_slice(),
+        Operation::ALL,
+        "one scope expectation per operation",
+    );
+    for (op, scope) in expected {
         assert_eq!(required_scope(op), scope, "{op:?}");
     }
 }

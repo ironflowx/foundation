@@ -118,8 +118,9 @@ The segment log has a storage seam of its own, private to `segment-log-core`; fo
 Shapes, abridged. Each crate's full public API is its snapshot in [`public-api/`](../public-api/), which CI checks (D21).
 
 The public `for_each_operation!` macro passes the operation table to a callback (D136).
-`Operation`, its metadata and the foundation adapters expand from that table. The
-`Operations` trait and domain types are hand-written (D53).
+`Operation`, its metadata, the HTTP door handlers, host `Logged` and the test adapters
+expand from that table. `Engine`, `Client`, the `Operations` trait and the domain types
+are hand-written (D53).
 
 ```rust
 // ironflowx-proto. No dyn use; callers are generic over the trait.

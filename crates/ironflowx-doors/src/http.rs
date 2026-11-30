@@ -217,27 +217,26 @@ impl<O: Operations, R: Readiness> Door<O, R> {
 macro_rules! handlers {
     ($(
         $service:ident {
-            $($method:ident $operation:ident: $request:ty => $response:ty | $wire_response:ident,
+            $($method:ident $operation:ident: $request:ty | wire::$wire_request:ident
+                => $response:ty | $wire_response:ident,
                 scope $scope:ident, $effect:ident;)*
         }
     )*) => {
-        pastey::paste! {
-            $(
-                impl<O: Operations + 'static, R: Readiness + 'static> wire::$service for Door<O, R> {
-                    $(
-                        async fn $method<'a>(
-                            &'a self,
-                            ctx: RequestContext,
-                            request: ServiceRequest<'_, wire::[<$operation Request>]>,
-                        ) -> ServiceResult<impl Encodable<wire::$wire_response> + Send + use<'a, O, R>> {
-                            let (operations, request) = self.admit(&ctx, request.to_owned_message())?;
-                            let answer = operations.$method(&call(ctx.headers()), request).await;
-                            Response::ok(wire::$wire_response::from(answer.map_err(refused)?))
-                        }
-                    )*
-                }
-            )*
-        }
+        $(
+            impl<O: Operations + 'static, R: Readiness + 'static> wire::$service for Door<O, R> {
+                $(
+                    async fn $method<'a>(
+                        &'a self,
+                        ctx: RequestContext,
+                        request: ServiceRequest<'_, wire::$wire_request>,
+                    ) -> ServiceResult<impl Encodable<wire::$wire_response> + Send + use<'a, O, R>> {
+                        let (operations, request) = self.admit(&ctx, request.to_owned_message())?;
+                        let answer = operations.$method(&call(ctx.headers()), request).await;
+                        Response::ok(wire::$wire_response::from(answer.map_err(refused)?))
+                    }
+                )*
+            }
+        )*
     };
 }
 
