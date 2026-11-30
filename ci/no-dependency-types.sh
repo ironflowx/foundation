@@ -3,7 +3,8 @@
 # Fails if a public API names a type from outside std and this workspace: the log's types stay
 # private to ironflowx-cell (architecture.md, "Depends on"), and neither the read store, the runtime
 # nor the wire's libraries may leak through a signature or a trait impl, where a version bump
-# becomes a breaking change. The exception is the router the HTTP door returns, which a host serves.
+# becomes a breaking change. The Axum Router is allowed where the door returns routes or the
+# host helper takes the host's router.
 # A re-export's line does not say whose type it is, so each is named here: ours. Not caught: one of
 # those names pointed at a dependency's type; a public alias of one
 # (`pub type ironflowx::Store = ironflowx_store::ControlPlane`); and a module of ours whose function
@@ -26,6 +27,10 @@ found=$(CRATES=${crates%|} perl -ne '
     next;
   }
   $line =~ s/-> axum::routing::Router$// if /^pub fn ironflowx_doors::(router|rpc_routes|probe_routes)</;
+  $line =~ s{
+    ^(pub[ ]fn[ ]ironflowx_host::serve\(ironflowx_operations::Engine,[ ]std::net::tcp::TcpListener)
+    ,[ ]axum::routing::Router(?=,[ ])
+  }{$1}x;
   while ($line =~ /(?<![\w:])([a-z_]\w*)::/g) {
     next if $1 =~ /^(core|alloc|std|$ENV{CRATES})$/;
     print "$ARGV:$.: $_";

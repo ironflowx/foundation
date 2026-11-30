@@ -10,7 +10,7 @@ use ironflowx_authz::{Grant, admit, parse, verify};
 use ironflowx_core::{EnvRef, ErrorKind, KeyId, Scope, SubmitAs, Timestamp};
 use ironflowx_proto::{Call, OpError, Operation, required_scope};
 
-use crate::{Engine, blocking};
+use crate::Engine;
 
 /// The embedding process's credential (D121): only [`Engine::embedder_call`] makes one, as no
 /// other crate can name the type, and a door has no field to carry one:
@@ -112,14 +112,16 @@ impl Engine {
             parse(key).map_err(|e| unauthenticated("invalid API key", Some(e.to_string())))?;
         let control = self.control.clone();
         let (id, env, clock) = (parts.id, self.env, self.clock.clone());
-        let (record, now) = blocking(move || control.lookup_key(id, &env, &*clock)).await?;
+        let (record, now) = self
+            .blocking(move || control.lookup_key(id, &env, &*clock))
+            .await?;
         let grant = match verify(&parts, record.as_ref(), &self.env, now) {
             Ok(grant) => grant,
             Err(refused) => {
                 if refused.newly_expired() {
                     let control = self.control.clone();
                     // If it fails, the next refusal tries again; the answer is the same (TEN-7).
-                    let _ = blocking(move || control.record_expiry(&env, id)).await;
+                    let _ = self.blocking(move || control.record_expiry(&env, id)).await;
                 }
                 // One answer for every invalid key (D30).
                 return Err(unauthenticated("invalid API key", None));

@@ -53,6 +53,7 @@ More diagrams (crates, modules and seams, crash recovery) and the details are in
 | ironflowx-operations | the engine: admits every call, then runs it on the ledger or the keys |
 | ironflowx | the crates an app uses, re-exported: `core`, `proto`, `cell` and `operations` |
 | ironflowx-doors | the HTTP door a host serves an engine through; published from 0.4 |
+| ironflowx-host | opt-in readiness, access logging and graceful shutdown for an embedded HTTP door |
 | ironflowx-codegen | the generator: a CLI's commands, from the proto, at build time; published from 0.4 |
 
 ## Use it

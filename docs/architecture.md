@@ -26,6 +26,7 @@ Around the engine, beyond the interfaces shown in the diagram:
 
 - `ironflowx-proto`, with a wire feature on: the proto, its generated messages and their mapping, and the proto client. It links `connectrpc` and `buffa`, and at build time `connectrpc-build` and `protox`. With none on, it links only `ironflowx-core`.
 - `ironflowx-doors`: the HTTP door, on `ironflowx-proto` and `ironflowx-core`, and no engine crate (SRV-1). Published from 0.4 (D85).
+- `ironflowx-host`: readiness, access logs and a bounded HTTP drain, on the door and the engine (D133).
 - `ironflowx-codegen`: the generator, which a CLI's `build.rs` calls; on no crate of ours. Published from 0.4 (D85).
 
 The `ironflowx` facade lets an embedder opt in to the proto client. The facade's `client` feature enables `ironflowx-proto/client`. Its `client-tls` feature enables `client` and `ironflowx-proto/client-tls`. Both are off by default, so a standalone in-process embedder builds no HTTP stack.
@@ -69,6 +70,7 @@ The rows behind it: [Open](#open); an engine's are in [Engine open](#engine-open
 | Wire mapping | Converts `Operations` requests and answers to and from wire messages, validating what arrives | `TryFrom` for requests, both ways; `From` for answers sent and `TryFrom` for answers received; `OpError` ↔ `ErrorInfo` ↔ the Connect error | `ironflowx-proto` (`wire`, `server`) |
 | Proto client | Calls `Operations` over Connect, sending each `Call`'s key | `Client::new(url)`, `with_timeout`, `Operations` | `ironflowx-proto` (`client`; `client-tls` for `https`) |
 | HTTP door | Serves `Operations` over Connect, gRPC and gRPC-Web, with `/health` and `/ready`. Holds no rule | `router(slot)`, `rpc_routes(slot)`, `probe_routes(slot)`, `Slot`, `Readiness` | `ironflowx-doors` (`http`) |
+| HTTP host helper | Mounts an open engine with readiness and access logs, and closes it after draining HTTP work | `EngineReadiness`, `Logged`, `Mounts`, `serve`, `ServeHandle` | `ironflowx-host` |
 | Generator | Derives a CLI's commands from the proto at build time, and refuses a proto that does not say enough | `generate(descriptor_set, out_dir)`, from `build.rs` | `ironflowx-codegen` |
 | Engine | Reads whether the bootstrap is marked; opens a data directory, bootstrapping it on first open; admits every call (its key parsed, looked up and verified, and its scope checked, or its grant the engine's own embedder grant) before the handler reaches the ledger or the key records; gives the embedding process its own call; lets a claim wait for a due run without appending, and ends waiting claims when the host drains; reports its health and a ledger fault to the host; checks an emit without a submit | `is_bootstrapped`, `Engine::open`, `embedder_call`, `begin_drain`, `health`, `faulted`, `close`, `Operations`, `recover_admin_key`, `check_emit` | `ironflowx-operations` |
 | Credentials | The key format and its digest; whether a presented key is valid for an environment at a time, whether a grant holds a scope, and what a new key may hold, from a key or from the embedding process. Pure | `parse`, `mint`, `verify`, `recheck`, `verify_seed`, `admit`, `may_create`, `may_create_as_embedder` | `ironflowx-authz` |
@@ -194,6 +196,14 @@ fn router<O: Operations + 'static, R: Readiness + 'static>(slot: Arc<Slot<O, R>>
 fn rpc_routes<O: Operations + 'static, R: Readiness + 'static>(slot: Arc<Slot<O, R>>) -> axum::Router;
 fn probe_routes<O: Operations + 'static, R: Readiness + 'static>(slot: Arc<Slot<O, R>>) -> axum::Router;
 
+// ironflowx-host; both mount prefixes default to "/"
+fn serve(engine: Engine, listener: std::net::TcpListener, router: axum::Router,
+         mounts: Mounts<'_>, drain_timeout: Duration) -> io::Result<ServeHandle>;
+impl ServeHandle {
+    fn drain(&self);
+    async fn close(self) -> io::Result<()>;
+}
+
 // ironflowx-codegen: build time only
 fn generate(descriptor_set: &[u8], out_dir: &Path) -> Result<(), CodegenError>;   // writes out_dir/cli.rs; what it refuses: Proto
 
@@ -312,7 +322,7 @@ impl Ledger {
     fn env(&self) -> EnvRef;
     fn state(&self) -> LedgerState;   // Open | Unavailable
     fn faulted(&self) -> impl Future<Output = Fault> + Send + 'static;   // resolves once, when the ledger fails; a close is no fault
-    async fn close(self);   // drains in-flight submits and the fold, then releases the directory lock
+    async fn close(self);   // drains ledger and control-plane work, then releases the directory lock
     async fn close_with_state(self) -> LedgerState;   // orders the start of close with fault publication
 }
 fn new_env_ref() -> EnvRef;   // a fresh UUIDv7 ID and a 128-bit token from the OS random source
@@ -911,6 +921,20 @@ With `client-tls`, `Client` calls an `https` URL as it does an `http` one. It tr
 
 The `ironflowx` binary, `ironflowx serve` with its settings, data directory, `admin.key`, exit codes and server crash test, and the CLI it carries, are built and documented in [`ironflowx/ironflow`](https://github.com/ironflowx/ironflow) (D85). It depends on these crates at one commit until they are on crates.io at 0.4.0. Foundation's `conformance` job builds and runs its suite against each foundation change that is not only `docs/` and Markdown, at the app branch `ci/app-ref` names: `main`, or, for a change the app must follow, such as a new operation, scope or error kind, the app's matching branch, until the next foundation change sets it back (D122; `ci/README.md`).
 
+The opt-in `ironflowx-host` crate (D133) takes a bound TCP listener, an open engine and an
+Axum router. It mounts the RPCs and probes at independent prefixes and keeps the host's fallback.
+The host chooses its signals and can take the engine's `faulted()` future before handing it over.
+`EngineReadiness` checks the control plane before the ledger on each probe. `Logged<O>` records
+the RPC name, outcome and elapsed time, including cancellation, for each operation the door hands
+over. The door records refusals that occur before the operation takes over.
+
+`ServeHandle::drain` requests shutdown. `close().await` requests it and waits for it to finish.
+Shutdown ends claim waits, closes admission and stops accepting connections. Active HTTP/1 and
+HTTP/2 connections get the configured grace period. At expiry the host cancels the remaining
+connections and HTTP/2 streams and waits for their tasks to exit. It then closes the engine, which
+waits for ledger and control-plane work already submitted, which can outlast the grace period. Dropping the handle requests the same
+shutdown. The runtime must remain alive for it to finish.
+
 Foundation 0.4.0 publishes the reusable libraries and the `ironflowx` facade at one version
 (D125). It is the first release of `ironflowx-execution` (execution rules),
 `ironflowx-doors` (including the `http` feature), and `ironflowx-codegen` (build-time CLI
@@ -936,10 +960,10 @@ runner and crash-test harness stay in the workspace for verification.
 | `prost-reflect` | A caret range (0.16.x) | `ironflowx-codegen`: reads the descriptor set and its custom options, at build time | Keeps options it does not know (D52) |
 | `jsonschema` | A caret range, without default features: it fetches nothing | `ironflowx-codegen`: checks each example, at build time | 2020-12, `format` checked (SRV-12) |
 | `base64`, `http`, `serde` | Caret ranges | `ironflowx-proto`'s wire features: an error detail's value, the client's URL and header, the generated JSON | |
-| `axum` | A caret range | `ironflowx-doors`: `/health` and `/ready` beside the RPCs | The door's router functions return its `Router`, the one dependency type in a published API, so a major version of axum is one of `ironflowx-doors` (D85) |
+| `axum` | A caret range | `ironflowx-doors`: `/health` and `/ready` beside the RPCs | The door returns its `Router` and the host helper accepts it. A breaking Axum version changes those APIs (D85, D133) |
 | `hyper-util` | A caret range | `ironflowx-proto`'s `client` | The error of a connection that never opened `is_connect`, and no other is; `connectrpc` keeps it as its error's source. With another `hyper-util` than `connectrpc`'s, rule 3 ([Wire](#wire)) would end as rule 2 |
 | `rustls`, `rustls-native-certs` | Caret ranges (0.23.x, 0.8.x) | `ironflowx-proto`'s `client-tls`, with `aws-lc-rs`, which compiles C | The roots of the system's store, or what `SSL_CERT_FILE` and `SSL_CERT_DIR` name; none, if there are none |
-| `tracing` | A caret range | `ironflowx-doors`: one event per call refused or cancelled before the engine admits it, which the host logs | |
+| `tracing` | A caret range | The door logs calls refused before forwarding them. The host helper logs forwarded calls on completion or cancellation | |
 
 How the ledger uses the log:
 
