@@ -35,7 +35,7 @@ pub fn unviable(s: &str) -> Result<usize, Error> {
     Ok(w.0)
 }
 
-/// Its first conjunct is killed; its second, and its order, survive.
+/// Dropping `AND due <= ?1` is killed; dropping `AND kind = ?2`, and its order, survive.
 pub fn claim() -> &'static str {
     "SELECT id FROM runs WHERE status = 'queued' AND due <= ?1 AND kind = ?2 ORDER BY due LIMIT 1"
 }
@@ -43,6 +43,46 @@ pub fn claim() -> &'static str {
 /// Keeping `?1` survives; keeping `?5 - 1` is killed.
 pub fn near() -> &'static str {
     "lease_until <= MIN(?1, ?5 - 1)"
+}
+
+/// Across lines: keeping `lease_until` is killed; keeping `?1 + 1` survives.
+pub fn later() -> &'static str {
+    "MAX(lease_until, \
+     ?1 + 1)"
+}
+
+/// Inside '..', neither `AND` nor `,` is SQL: dropping `AND name = 'A AND B'` is killed;
+/// dropping `AND b = ?2`, before `RETURNING`, survives; keeping `'a,b'` survives; keeping `x` is
+/// killed.
+pub fn quoted() -> &'static str {
+    "UPDATE t SET x = MIN('a,b', x) WHERE a = ?1 AND name = 'A AND B' AND b = ?2 RETURNING id"
+}
+
+/// Killed: a test sends a bad number. Its test arm ends at its `,`, before the next arm's block.
+pub fn arm(s: &str) -> Result<u32, ParseIntError> {
+    match s {
+        #[cfg(test)]
+        "probe" => Ok(0),
+        _ => {
+            let n = number(s)?;
+            Ok(n + 1)
+        }
+    }
+}
+
+/// Its test field ends at its `,`: the impl after it is no test item.
+pub struct Holder {
+    #[cfg(test)]
+    pub probe: u8,
+    pub len: usize,
+}
+
+impl Holder {
+    /// Killed: a test sends a bad number.
+    pub fn count(s: &str) -> Result<u32, ParseIntError> {
+        let n = number(s)?;
+        Ok(n + 1)
+    }
 }
 
 // None of these is a mutant: number(s)? in a comment, a debug format, a bound and a repetition.
@@ -57,9 +97,18 @@ macro_rules! listed {
     };
 }
 
-#[cfg(test)]
-mod tests {
+// A test item behind an attribute across lines, and one nested in it, before a `?` it still holds.
+#[rustfmt::skip]
+#[cfg(
+    test
+)]
+mod inline {
     use super::*;
+
+    #[cfg(test)]
+    fn bad() -> &'static str {
+        "x"
+    }
 
     fn twice(s: &str) -> Result<u32, Error> {
         Ok(checked(s)? * 2)
@@ -67,19 +116,9 @@ mod tests {
 
     #[test]
     fn checked_refuses_a_bad_number() {
-        assert_eq!(
-            twice("x"),
-            Err(Error("invalid digit found in string".into()))
-        );
-        assert_eq!(unchecked("2"), Ok(4));
-        assert_eq!(unviable("ab"), Ok(2));
-    }
-
-    #[test]
-    fn queries_hold_their_conditions() {
-        assert!(claim().contains("AND due <= ?1"));
-        assert!(near().contains("?1"));
-        assert_eq!(shown("a"), "\"a\", really?");
-        assert_eq!(listed![1, 2,], [1, 2]);
+        assert_eq!(twice(bad()), Err(Error("invalid digit found in string".into())));
     }
 }
+
+#[cfg(test)]
+mod tests;
