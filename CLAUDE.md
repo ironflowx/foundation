@@ -18,8 +18,12 @@ Milestone plans (PRDs, specs, slices) live in GitHub issues: one tracking issue 
 
 ## CI
 
-Changing a crate's dependencies or public API, or adding a crate: read `ci/README.md`.
+Before you push: `ci/check.sh` (or `git config core.hooksPath .githooks`). Changing a crate's dependencies or public API, adding a crate, or adding an operation, a scope, an error kind or a field to a type the app builds (a possible app pair, D122): read `ci/README.md`.
 
 ## Review
 
-Reviewing a change: apply `CODING_STANDARDS.md`. Diff against `origin/main` after `git fetch`; a local `main` may be stale. Each reviewer runs in its own worktree: `ci/red.sh` mutates source. The reviewers of a PR are the latest Fable and the latest Astra, both at high effort, each on every axis.
+Writing or reviewing a change: apply `CODING_STANDARDS.md`; its red, stable and *run*/*read* evidence is the author's to produce. Diff against `origin/main` after `git fetch`; a local `main` may be stale. Each reviewer runs in its own worktree: `ci/red.sh` mutates source. The reviewers of a PR are the latest Fable and the latest Astra, both at high effort, each on every axis.
+
+## Retros
+
+A lesson a tool can check becomes a CI check with a fixture; any other lesson becomes a rule in `CODING_STANDARDS.md`. After a slice merges: tick the tracking issue and leave the handoff comment (`docs/agents/issue-tracker.md`).
