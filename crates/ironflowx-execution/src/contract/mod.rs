@@ -373,8 +373,8 @@ fn step_outcomes(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Err
 
     t.begin_step(id, &next).unwrap();
     t.lose_lease(id, 3).unwrap();
-    let error = step_error(&next, None);
-    t.fail_step(id, 2, &error).unwrap();
+    let error = step_error(&next, Some("ironflowx.unknown_outcome"));
+    t.fail_step(id, 2, &error, true).unwrap();
     let failed = Step {
         failures: 1,
         error: Some(error.clone()),
@@ -385,7 +385,7 @@ fn step_outcomes(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Err
     assert_eq!(
         t.step(id, 2).unwrap(),
         failed,
-        "reported final step failure counts"
+        "step failure counts when requested even for an engine code"
     );
     assert_eq!(
         read_run(t, id),
@@ -398,24 +398,24 @@ fn step_outcomes(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Err
         "outcome only changes its own run's step"
     );
 
-    let engine_step = step(3);
-    let engine_error = step_error(&engine_step, Some("ironflowx.unknown_outcome"));
-    t.begin_step(id, &engine_step).unwrap();
-    t.fail_step(id, 3, &engine_error).unwrap();
-    let engine_failed = Step {
-        error: Some(engine_error),
-        ..engine_step
+    let uncounted_step = step(3);
+    let uncounted_error = step_error(&uncounted_step, None);
+    t.begin_step(id, &uncounted_step).unwrap();
+    t.fail_step(id, 3, &uncounted_error, false).unwrap();
+    let uncounted_failure = Step {
+        error: Some(uncounted_error),
+        ..uncounted_step
     };
     assert_eq!(
         t.step(id, 3).unwrap(),
-        engine_failed,
-        "engine step failure does not count"
+        uncounted_failure,
+        "step failure adds nothing when counts is false"
     );
 
     // Keep a different step open so a refused outcome cannot silently clear the run's open step.
     t.begin_step(id, &step(4)).unwrap();
     let before = read_run(t, id);
-    for resolved in [first, failed, engine_failed] {
+    for resolved in [first, failed, uncounted_failure] {
         let position = resolved.position;
         let error = step_error(&resolved, Some("other.error"));
         let again = Step {
@@ -431,11 +431,12 @@ fn step_outcomes(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Err
             "cannot complete resolved step {position}"
         );
         assert!(
-            t.fail_step(id, position, &error).is_err(),
+            t.fail_step(id, position, &error, true).is_err(),
             "cannot fail resolved step {position}"
         );
         assert!(
-            t.retry(id, &error, at(800)).is_err(),
+            t.retry(id, &error, at(800), RetryTarget::Step(position))
+                .is_err(),
             "cannot retry resolved step {position}"
         );
         assert_eq!(
@@ -470,11 +471,11 @@ fn missing_steps(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Err
         "cannot complete a missing step"
     );
     assert!(
-        t.fail_step(id, 1, &error).is_err(),
+        t.fail_step(id, 1, &error, true).is_err(),
         "cannot fail a missing step"
     );
     assert!(
-        t.retry(id, &error, at(400)).is_err(),
+        t.retry(id, &error, at(400), RetryTarget::Step(1)).is_err(),
         "cannot retry a missing step"
     );
     assert_eq!(
@@ -487,26 +488,30 @@ fn missing_steps(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Err
 fn retries(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: Debug>)) {
     let id = running(t, 1);
     let other = running(t, 2);
-    let open = step(1);
+    t.begin_step(id, &step(1)).unwrap();
+    t.complete_step(id, 1, b"1").unwrap();
+    let open = step(2);
+    let target = RetryTarget::Step(2);
     t.begin_step(id, &open).unwrap();
     t.begin_step(other, &open).unwrap();
     t.lose_lease(id, 3).unwrap();
     let mut run = read_run(t, id);
     let other_run = read_run(t, other);
-    let error = step_error(&open, Some("try.again"));
-    t.retry(id, &error, at(500)).unwrap();
+    // Error metadata describes the failure and cannot select the counter or retry target.
+    let error = body_error();
+    t.retry(id, &error, at(500), target).unwrap();
     run.status = Status::Queued;
     run.lease_until = None;
     run.due_at = Some(at(500));
     run.error = Some(error.clone());
     run.lost_leases = 0;
-    run.retry = Some(RetryTarget::Step(1));
+    run.retry = Some(target);
     let retried = Step {
         failures: 1,
         ..open.clone()
     };
     assert_eq!(
-        t.step(id, 1).unwrap(),
+        t.step(id, 2).unwrap(),
         retried,
         "step retry counts but leaves the step open"
     );
@@ -516,18 +521,18 @@ fn retries(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: De
         "step retry queues with its target and resets lost leases"
     );
     assert!(
-        t.retry(id, &error, at(600)).is_err(),
+        t.retry(id, &error, at(600), target).is_err(),
         "cannot retry a queued run's step"
     );
     assert_eq!(
-        t.step(id, 1).unwrap(),
+        t.step(id, 2).unwrap(),
         retried,
         "refused retry leaves its step alone"
     );
 
-    let error = body_error();
+    let error = step_error(&open, Some("try.again"));
     assert!(
-        t.retry(id, &error, at(700)).is_err(),
+        t.retry(id, &error, at(700), RetryTarget::Body).is_err(),
         "cannot retry a queued run's body"
     );
     assert_eq!(read_run(t, id), run, "refused retries leave the run alone");
@@ -552,25 +557,13 @@ fn retries(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: De
         ..retried
     };
     assert_eq!(
-        t.step(id, 1).unwrap(),
+        t.step(id, 2).unwrap(),
         retried,
         "begin again keeps the failure count"
     );
-    let final_error = step_error(&retried, Some("worker.error"));
-    t.fail_step(id, 1, &final_error).unwrap();
-    let retried = Step {
-        failures: 2,
-        error: Some(final_error),
-        ..retried
-    };
-    assert_eq!(
-        t.step(id, 1).unwrap(),
-        retried,
-        "worker-coded failure adds to the retry count"
-    );
     t.lose_lease(id, 2).unwrap();
     let mut run = read_run(t, id);
-    t.retry(id, &error, at(900)).unwrap();
+    t.retry(id, &error, at(900), RetryTarget::Body).unwrap();
     run.status = Status::Queued;
     run.due_at = Some(at(900));
     run.lease_until = None;
@@ -584,9 +577,23 @@ fn retries(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: De
         "body retry counts just the body failure"
     );
     assert_eq!(
-        t.step(id, 1).unwrap(),
+        t.step(id, 2).unwrap(),
         retried,
         "body retry leaves steps alone"
+    );
+
+    t.claim(id, 3, at(20_900), 20, &by(3)).unwrap();
+    let final_error = step_error(&retried, Some("worker.error"));
+    t.fail_step(id, 2, &final_error, true).unwrap();
+    let retried = Step {
+        failures: 2,
+        error: Some(final_error),
+        ..retried
+    };
+    assert_eq!(
+        t.step(id, 2).unwrap(),
+        retried,
+        "worker-coded failure adds to the retry count"
     );
 
     assert_eq!(
@@ -595,7 +602,7 @@ fn retries(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: De
         "other run untouched by retries"
     );
     assert_eq!(
-        t.step(other, 1).unwrap(),
+        t.step(other, 2).unwrap(),
         open,
         "other run's step untouched by retries"
     );

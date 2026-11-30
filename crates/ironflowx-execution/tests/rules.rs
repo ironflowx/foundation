@@ -1522,6 +1522,11 @@ fn a_once_step_left_open_fails_with_an_unknown_outcome() {
         .unwrap()
         .into_parts();
     let run = the_run(&s);
+    assert_eq!(
+        s.step(run.id, 1).unwrap().failures,
+        0,
+        "engine failure spends no attempt"
+    );
     assert_eq!(outcome, failed);
     assert!(events.is_empty());
     assert_eq!(
@@ -3397,6 +3402,11 @@ fn a_final_failure_without_a_code_is_a_recorded_step_outcome() {
         error: error.clone(),
     };
     assert_eq!(s.outcome(fail.clone(), &key(1)), Ok(expected.clone()));
+    assert_eq!(
+        s.step(the_run(&s).id, 1).unwrap().failures,
+        1,
+        "executor failure spends an attempt"
+    );
     assert_eq!(the_run(&s).error, Some(error.clone()));
     for cmd in [fail, complete_step(&lease, 1, b"1")] {
         let (outcome, entries, events) = s.run_cmd(cmd, &key(1)).unwrap().into_parts();
@@ -3409,6 +3419,57 @@ fn a_final_failure_without_a_code_is_a_recorded_step_outcome() {
         .into_parts();
     assert_eq!(outcome, Outcome::StepBegun(Begun::Failed { error }));
     assert!(entries.is_empty() && events.is_empty());
+}
+
+#[test]
+fn only_the_exact_engine_prefix_is_reserved_for_step_failures() {
+    for code in [
+        "worker.error",
+        "ironflowx",
+        "other.ironflowx.x",
+        "ironflowx.unknown_outcome",
+    ] {
+        let (mut s, lease) = claimed();
+        let run = lease.run;
+        let lease = lease.to_string();
+        s.outcome(begin(&lease, 1, "pay"), &key(1)).unwrap();
+        let result = s.outcome(
+            Command::FailStep {
+                lease,
+                position: 1,
+                code: Some(code.into()),
+                message: "payment refused".into(),
+                final_failure: true,
+                retry_after_seconds: None,
+            },
+            &key(1),
+        );
+        if code == "ironflowx.unknown_outcome" {
+            let refusal = result.expect_err("client engine-prefixed code is refused");
+            assert_eq!(refusal.kind(), ErrorKind::Invalid);
+            assert_eq!(
+                refusal.message(),
+                "an executor's error code cannot start with ironflowx."
+            );
+            assert_eq!(s.step(run, 1).unwrap().failures, 0);
+        } else {
+            assert_eq!(
+                result.expect("executor code is accepted"),
+                Outcome::StepFailed {
+                    error: RunError {
+                        code: Some(code.into()),
+                        message: "payment refused".into(),
+                        step: step_ref(1, "pay"),
+                    }
+                }
+            );
+            assert_eq!(
+                s.step(run, 1).unwrap().failures,
+                1,
+                "code {code} spends an attempt"
+            );
+        }
+    }
 }
 
 #[test]
@@ -3601,11 +3662,15 @@ fn a_failure_report_checks_byte_limits_and_owned_codes_before_the_fence() {
 fn a_queued_fail_run_answers_without_reading_the_named_step() {
     for queued_by in ["release", "step retry", "body retry"] {
         let (mut s, lease) = claimed();
+        let run = lease.run;
         let lease = lease.to_string();
-        s.outcome(begin(&lease, 1, "pay"), &key(1)).unwrap();
+        s.outcome(begin(&lease, 1, "reserve"), &key(1)).unwrap();
+        s.outcome(complete_step(&lease, 1, b"null"), &key(1))
+            .unwrap();
+        s.outcome(begin(&lease, 2, "pay"), &key(1)).unwrap();
         let step_report = Command::FailStep {
             lease: lease.clone(),
-            position: 1,
+            position: 2,
             code: None,
             message: "later".into(),
             final_failure: false,
@@ -3621,7 +3686,7 @@ fn a_queued_fail_run_answers_without_reading_the_named_step() {
         };
         let named = Command::FailRun {
             lease: lease.clone(),
-            failed_step: Some(1),
+            failed_step: Some(2),
             code: None,
             message: None,
             final_failure: None,
@@ -3629,7 +3694,7 @@ fn a_queued_fail_run_answers_without_reading_the_named_step() {
         };
         s.step_reads.set(0);
         let error = s.outcome(named.clone(), &key(1)).unwrap_err();
-        assert_eq!(error.message(), "step 1 has no recorded failure");
+        assert_eq!(error.message(), "step 2 has no recorded failure");
         assert_eq!(s.step_reads.get(), 1, "running FailRun checks the step");
         let queued = match queued_by {
             "release" => release(&lease),
@@ -3637,7 +3702,15 @@ fn a_queued_fail_run_answers_without_reading_the_named_step() {
             "body retry" => body_report,
             _ => unreachable!(),
         };
-        s.outcome(queued, &key(1)).unwrap();
+        s.outcome(queued, &key(1))
+            .expect("queue the run with its recorded target");
+        if queued_by == "step retry" {
+            assert_eq!(
+                the_run(&s).retry,
+                Some(ironflowx_execution::RetryTarget::Step(2))
+            );
+            assert_eq!(s.step(run, 2).unwrap().failures, 1);
+        }
         s.step_reads.set(0);
         let result = s.outcome(named, &key(1));
         assert_eq!(

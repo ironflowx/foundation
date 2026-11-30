@@ -37,8 +37,8 @@ impl ExecutionTables for SqlTables {
         fn release(run: RunId, at: Timestamp);
         fn begin_step(run: RunId, step: &Step);
         fn complete_step(run: RunId, position: u32, output: &[u8]);
-        fn fail_step(run: RunId, position: u32, error: &RunError);
-        fn retry(run: RunId, error: &RunError, due_at: Timestamp);
+        fn fail_step(run: RunId, position: u32, error: &RunError, counts: bool);
+        fn retry(run: RunId, error: &RunError, due_at: Timestamp, target: RetryTarget);
         fn terminal_failure_reported(run: RunId, body: bool);
         fn complete_run(run: RunId, output: &[u8], at: Timestamp);
         fn fail_run(run: RunId, error: &RunError, at: Timestamp);
@@ -118,7 +118,7 @@ fn known_step_and_run_failure_should_match_without_a_step_reference() {
         message: "reserve failed".into(),
         step: None,
     };
-    t.fail_step(run, step.position, &failure).unwrap();
+    t.fail_step(run, step.position, &failure, true).unwrap();
     let recorded = t.run(run).unwrap().unwrap().error;
     assert_eq!(recorded, Some(failure));
     assert_eq!(t.step(run, step.position).unwrap().error, recorded);

@@ -548,16 +548,18 @@ impl ExecutionTables for Tables<'_> {
         )?)
     }
 
-    fn fail_step(&mut self, run: RunId, position: u32, error: &RunError) -> rusqlite::Result<()> {
+    fn fail_step(
+        &mut self,
+        run: RunId,
+        position: u32,
+        error: &RunError,
+        counts: bool,
+    ) -> rusqlite::Result<()> {
         let id = run.to_string();
-        let reported = !error
-            .code
-            .as_deref()
-            .is_some_and(|code| code.starts_with("ironflowx."));
         one(self.0.execute(
             "UPDATE steps SET error_code = ?3, error_message = ?4, failures = failures + ?5
              WHERE run_id = ?1 AND position = ?2 AND output IS NULL AND error_message IS NULL",
-            params![id, position, error.code, error.message, reported],
+            params![id, position, error.code, error.message, counts],
         )?)?;
         let step = error.step.as_ref();
         one(self.0.execute(
@@ -573,20 +575,30 @@ impl ExecutionTables for Tables<'_> {
         )?)
     }
 
-    fn retry(&mut self, run: RunId, error: &RunError, due_at: Timestamp) -> rusqlite::Result<()> {
+    fn retry(
+        &mut self,
+        run: RunId,
+        error: &RunError,
+        due_at: Timestamp,
+        target: RetryTarget,
+    ) -> rusqlite::Result<()> {
         let id = run.to_string();
-        let step = error.step.as_ref();
         // At most one row by each primary key: the run, and for a step retry, its open step.
-        if let Some(step) = step {
-            one(self.0.execute(RETRY_STEP, params![id, step.position])?)?;
-        }
+        let position = match target {
+            RetryTarget::Body => 0,
+            RetryTarget::Step(position) => {
+                one(self.0.execute(RETRY_STEP, params![id, position])?)?;
+                position
+            }
+        };
+        let step = error.step.as_ref();
         one(self.0.execute(
             RETRY_RUN,
             params![
                 id,
                 Millis(due_at),
-                step.map_or(0, |s| s.position),
-                step.is_none(),
+                position,
+                target == RetryTarget::Body,
                 error.code,
                 error.message,
                 step.map(|s| s.position),
@@ -659,39 +671,50 @@ fn may_take(opened: &str) -> String {
     )
 }
 
-/// The claim's query of `pairs` pairs: ?1 is the time, ?2 how many to skip, ?3 one more, ?4 the
-/// open's time, ?5 the cutoff (the open's time plus the longest lease), and the pairs take ?6 on.
-/// Three branches per pair, each through an index, so none reads an ended run. A queued run is due
-/// at its due time; a running one at the later of its deadline and the open's time plus its lease's
-/// length (Opening). A deadline at or past the cutoff is that later time already. The queued and
-/// at-or-past-cutoff branches read in index order no further than the claim can go. The branch
-/// before the cutoff reads deadlines up to the earlier of the time and the millisecond before the
-/// cutoff, then sorts. `due` follows the columns `row_run` reads.
-pub(crate) fn claim_sql(pairs: usize) -> String {
-    let branch = |name: usize, status: &str, reached: &str, due: &str| {
-        let code = name + 1;
-        format!(
-            "SELECT * FROM (SELECT {RUN_FIELDS}, {due} AS due FROM runs
-             WHERE function = ?{name} AND code = ?{code} AND status = '{status}' AND {reached}
-             ORDER BY {due}, sequence LIMIT ?3)"
-        )
+/// The due expression and filter for each indexed range of a pair's runs. A running run is
+/// due at the later of its lease deadline and its protection until open plus lease length.
+/// Deadlines at or past the cutoff already hold that later time. With `now`, the range only
+/// has due rows, and the index read near the open caps its deadline at both bounds.
+fn due_ranges(opened: &str, cutoff: &str, now: Option<&str>) -> [(String, String); 3] {
+    let protected = may_take(opened);
+    let reached = |due: &str| now.map_or_else(String::new, |now| format!(" AND {due} <= {now}"));
+    let near = match now {
+        Some(now) => format!("lease_until <= MIN({now}, {cutoff} - 1)"),
+        None => format!("lease_until < {cutoff}"),
     };
-    let protected = may_take("?4");
-    // The index read stops at the earlier of now and the millisecond before the cutoff.
-    let near = format!("lease_until <= MIN(?1, ?5 - 1) AND {protected} <= ?1");
+    let protected_filter = format!("status = 'running' AND {near}{}", reached(&protected));
+    [
+        (
+            "due_at".into(),
+            format!("status = 'queued'{}", reached("due_at")),
+        ),
+        (
+            "lease_until".into(),
+            format!(
+                "status = 'running' AND lease_until >= {cutoff}{}",
+                reached("lease_until")
+            ),
+        ),
+        (protected, protected_filter),
+    ]
+}
+
+/// The claim's query of `pairs` pairs. ?1 is the time, ?2 how many to skip, ?3 one more, ?4 the
+/// open's time, ?5 the cutoff (the open's time plus the longest lease), and the pairs take ?6 on.
+/// The queued and at-or-past-cutoff ranges read only as far as the claim can go, in index order.
+/// The range before the cutoff sorts the due rows it reads. `due` follows `row_run`'s columns.
+pub(crate) fn claim_sql(pairs: usize) -> String {
+    let ranges = due_ranges("?4", "?5", Some("?1"));
     let branches: Vec<_> = (0..pairs)
         .flat_map(|i| {
-            let name = 2 * i + 6;
-            [
-                branch(name, "queued", "due_at <= ?1", "due_at"),
-                branch(
-                    name,
-                    "running",
-                    "lease_until >= ?5 AND lease_until <= ?1",
-                    "lease_until",
-                ),
-                branch(name, "running", &near, &protected),
-            ]
+            let (name, code) = (2 * i + 6, 2 * i + 7);
+            ranges.iter().map(move |(due, filter)| {
+                format!(
+                    "SELECT * FROM (SELECT {RUN_FIELDS}, {due} AS due FROM runs
+                 WHERE function = ?{name} AND code = ?{code} AND {filter}
+                 ORDER BY {due}, sequence LIMIT ?3)"
+                )
+            })
         })
         .collect();
     format!(
@@ -700,26 +723,23 @@ pub(crate) fn claim_sql(pairs: usize) -> String {
     )
 }
 
-/// The waiting claim's query of `pairs` pairs: ?1 is the open's time, ?2 that time plus the
-/// longest lease, and the pairs take ?3 on. Indexed MINs per pair: an OR of pairs scans every
-/// queued run of them. A deadline at least the longest lease past the open is the later of the
-/// two, so an indexed MIN finds it; only deadlines before that, of leases set near or before the
-/// open, are read one by one.
+/// The waiting claim's query of `pairs` pairs. ?1 is the open's time, ?2 that time plus the
+/// longest lease, and the pairs take ?3 on. Two indexed MINs per pair find the earliest queued
+/// and at-or-past-cutoff times. Only deadlines before the cutoff are read one by one.
 pub(crate) fn earliest_due_sql(pairs: usize) -> String {
-    let pair = |i: usize| {
-        let (name, code) = (2 * i + 3, 2 * i + 4);
-        let of = format!("FROM runs WHERE function = ?{name} AND code = ?{code}");
-        format!(
-            "SELECT MIN(due_at) AS d {of} AND status = 'queued' \
-             UNION ALL SELECT MIN(lease_until) {of} AND status = 'running' \
-             AND lease_until >= ?2 \
-             UNION ALL SELECT MIN({}) {of} \
-             AND status = 'running' AND lease_until < ?2",
-            may_take("?1")
-        )
-    };
-    let pairs_sql: Vec<_> = (0..pairs).map(pair).collect();
-    format!("SELECT MIN(d) FROM ({})", pairs_sql.join(" UNION ALL "))
+    let ranges = due_ranges("?1", "?2", None);
+    let branches: Vec<_> = (0..pairs)
+        .flat_map(|i| {
+            let (name, code) = (2 * i + 3, 2 * i + 4);
+            ranges.iter().map(move |(due, filter)| {
+                format!(
+                    "SELECT MIN({due}) AS d FROM runs
+                 WHERE function = ?{name} AND code = ?{code} AND {filter}"
+                )
+            })
+        })
+        .collect();
+    format!("SELECT MIN(d) FROM ({})", branches.join(" UNION ALL "))
 }
 
 const FUNCTION_COLUMNS: &str = "name, code, max_attempts, first_delay_seconds, \
