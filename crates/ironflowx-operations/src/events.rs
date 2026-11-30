@@ -7,7 +7,7 @@ use ironflowx_events::{Emit, EmitRef, ItemOutcome, Refusal};
 use ironflowx_proto::{EmitRequest, EmitResponse, Event, OpError};
 
 /// Runs event rules' checks of one emit without a submit (D120). An emit that admission lets
-/// through is refused by event rules, with the same kind and message, exactly when this refuses
+/// through is refused by event rules, with the same error, exactly when this refuses
 /// it, unless event sequences are used up; it reads no key, so it cannot say what admission will
 /// answer. A client sizes a payload with it before sending, rather than learning a limit from a
 /// refusal. It borrows the request, so a payload over a limit is refused without a copy.
@@ -36,9 +36,10 @@ pub(crate) fn emit(req: EmitRequest) -> Emit {
     }
 }
 
-/// The engine's one mapping of a rule's refusal to an error, its hint copied.
+/// The engine's one mapping of a rule's refusal to an error.
 pub(crate) fn refused(r: Refusal) -> OpError {
     OpError {
+        reason: r.reason().map(str::to_owned),
         kind: r.kind(),
         message: r.message().to_owned(),
         hint: r.hint().map(str::to_owned),
@@ -63,6 +64,7 @@ pub(crate) fn submit_error(e: SubmitError, if_unknown: &str) -> OpError {
     match e {
         SubmitError::Refused(r) => refused(r),
         SubmitError::Unknown => OpError {
+            reason: None,
             kind: ErrorKind::Unknown,
             message: "the outcome is unknown".into(),
             hint: Some(if_unknown.into()),
@@ -80,6 +82,7 @@ pub(crate) fn read_error(e: ReadError) -> OpError {
 
 fn unavailable() -> OpError {
     OpError {
+        reason: None,
         kind: ErrorKind::Unavailable,
         message: "the ledger is unavailable until it is reopened".into(),
         hint: Some("reopen the engine, then retry".into()),
@@ -122,6 +125,7 @@ mod tests {
     fn a_refusals_hint_crosses_into_its_op_error() {
         let base = ironflowx_events::check_emit(&Emit::default()).expect_err("no name");
         let error = |hint: Option<&str>| OpError {
+            reason: Some("name_required".into()),
             kind: ErrorKind::Invalid,
             message: "event name is required".into(),
             hint: hint.map(str::to_owned),

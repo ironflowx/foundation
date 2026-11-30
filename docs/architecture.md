@@ -84,7 +84,7 @@ The rows behind it: [Open](#open); an engine's are in [Engine open](#engine-open
 | Core types | Validated IDs, `EnvRef`, `Emitter`, `SubmitAs`, `Scope`, `KeyOrigin`, `Address`, `Secret`, `Timestamp`, `SequencedTime`, the `Clock` trait, errors; the size limits of what a caller sends; a page's cursor, `<incarnation token>.<last item>`, which every list writes and reads | Types, `limits`, `cursor` (`write`, `read`, `read_sequence`) | `ironflowx-core` |
 | Facade | Gives embedders one dependency on foundation | Re-exports `core`, `proto`, `cell` and `operations`, not the engine's own `store`, `authz` and `events` (D83). `proto::Client` with `client`, also accepting `https` with `client-tls` | `ironflowx` |
 
-`Engine` is the one in-process `Operations`, so `Operations` always means credentialed (D36). For an event or execution operation it maps the request to a submission or a query and the outcome to an answer, and holds no rule of either module: every check and default is in the rule modules, and the size limits they check are in `ironflowx_core::limits` (D120). `check_emit` runs event rules' checks of one emit without a submit, so an embedder or executor sizes a payload before it sends it instead of learning a limit from a refusal: an emit that admission lets through is refused by event rules, with the same kind and message, exactly when `check_emit` refuses it, unless event sequences are used up. It reads no key, so it cannot say what admission will answer, and checks the request's fields borrowed, through event rules' `check_emit_ref`, so a payload over a limit is refused without a copy (`check_emit_copy.rs`). It submits as its verified grant's `submit_as()`, so an event emitted with a key records `key:<key-id>`; an embedder's call submits as `embedder:<name>`, and a key it creates names it in `created_by` ([Keys](#keys), "The embedder's call"). An embedder that needs no engine calls `Ledger::submit`, `get_event` and `list_events` directly, as `SubmitAs::embedder(name)`; the ledger trusts it.
+`Engine` is the one in-process `Operations`, so `Operations` always means credentialed (D36). For an event or execution operation it maps the request to a submission or a query and the outcome to an answer, and holds no rule of either module: every check and default is in the rule modules, and the size limits they check are in `ironflowx_core::limits` (D120). `check_emit` runs event rules' checks of one emit without a submit, so an embedder or executor sizes a payload before it sends it instead of learning a limit from a refusal: an emit that admission lets through is refused by event rules, with the same error, exactly when `check_emit` refuses it, unless event sequences are used up. It reads no key, so it cannot say what admission will answer, and checks the request's fields borrowed, through event rules' `check_emit_ref`, so a payload over a limit is refused without a copy (`check_emit_copy.rs`). It submits as its verified grant's `submit_as()`, so an event emitted with a key records `key:<key-id>`; an embedder's call submits as `embedder:<name>`, and a key it creates names it in `created_by` ([Keys](#keys), "The embedder's call"). An embedder that needs no engine calls `Ledger::submit`, `get_event` and `list_events` directly, as `SubmitAs::embedder(name)`; the ledger trusts it.
 
 | Type | Is |
 |---|---|
@@ -153,7 +153,7 @@ pub use ironflowx_core::limits;   // the size limits of what a request sends (D1
 // Call             Call::anonymous() | Call::with_key(Secret)   // the key as presented (D45); not Clone
 //                  | Call::with_grant(impl Any + Send + Sync)   // only its maker reads it: the engine's embedder
 //                                                               // grant (D121); grant() -> Option<&dyn Any>
-// OpError          { kind: ErrorKind, message: String, hint: Option<String> }   // see Errors
+// OpError          { kind: ErrorKind, message: String, hint: Option<String>, reason: Option<String> }   // see Errors
 // Whoami           { key_id: Option<KeyId> /* None for an embedder's call */, scopes: BTreeSet<Scope>,
 //                    environment: Address, expires_at: Option<Timestamp> }
 // Environment      { env: EnvRef, name, address: Address, project_id: ProjectId, created_at: Timestamp }
@@ -445,7 +445,7 @@ The engine appends two events of its own, whose names are owned, so `decide` ref
 
 An engine event has version 1, no metadata and no idempotency key. Its data begins with `run_id`, `function` and `code` in that order. These values and the values inside the failure event's error object are JSON strings escaped by `serde_json`. A failed run's event has an error object with `message` and, when present, `code`. It holds no output. Error codes that begin with `ironflowx.` are the engine's own (D111). `sequence` gives engine events the next event sequences after every stored event, in order, one ID from `fresh` each, the sequences a client's events take. Their data meets event data's rules (no NUL, at most 524,288 bytes), or all of them are refused as an emit of that data would be, before anything is read or drawn. Execution rules check the values they put in one: a function name and a code label are `[A-Za-z0-9._-]`, so hold no NUL (LED-3, LED-4, LED-5 extended); this holds whatever they check. For none it reads nothing and draws no ID, and past the last sequence it refuses, as `decide` does. The record's time and attribution are the ledger's, as for an emit. `CompleteRun` appends `ironflowx.run.completed` in the record that completes the run, attributed as that record ([Execution rules](#execution-rules)); A run failure appends `ironflowx.run.failed`, with the run's error and attribution from the record that failed it.
 
-A refusal may carry a hint (`Refusal::hint`; `with_hint` adds one), which the engine copies into `OpError::hint`, and the wire carries as any other ([Errors](#errors)). No event rule gives one yet; execution rules give one with each `Conflict`. A rule builds a refusal with `Refusal::invalid`, `not_found` or `conflict`, and travels as `SubmitError::Refused` or `ReadError::Refused` to the engine's one mapping to `OpError`, which copies the hint.
+A refusal may carry a hint (`Refusal::hint`; `with_hint` adds one), which the engine copies into `OpError::hint`, and the wire carries as any other ([Errors](#errors)). No event rule gives one yet; execution rules give one with each `Conflict`. A rule builds a refusal with `Refusal::invalid`, `not_found` or `conflict`, and travels as `SubmitError::Refused` or `ReadError::Refused` to the engine's one mapping to `OpError`, which copies the hint and the reason.
 
 `GetEvent` reads by event ID or by the exact idempotency key in the calling key's environment. The wire requires exactly one of `event_id` and `idempotency_key`. Both or neither returns `Invalid`. An unknown key and an unknown or malformed ID return `NotFound`. The ledger resolves the idempotency key and reads its event under the same read-store lock.
 
@@ -649,6 +649,39 @@ The kind is contract. Nine messages are contract too: `event name is required`, 
 
 `ErrorKind::exit_code()` is the exit code of a process that ends with that kind; 0 is success. `Internal` is a server fault (D69), or, from the proto client, an engine without the operation; no operation of the engine answers it yet.
 
+### Refusal reasons
+
+`OpError::reason` is an optional stable snake_case code (D134). Match a known reason to
+handle a particular refusal and fall back to the kind for missing or unfamiliar codes. Older
+senders omit the field. The wire preserves a reason in top-level errors and item errors alike.
+The kind still determines the Connect code, retryability, and exit code. The message and hint
+are for people. Admission failures, client and transport errors, and refusals outside the rules
+below omit the reason. A reason contains no values from the request.
+
+| Operation | Reason | Rule |
+|---|---|---|
+| `check_emit`, `emit`, `emit_batch` item, `put_function` trigger | `name_required` | Empty event name |
+| Same | `name_too_long` | Event name exceeds `MAX_EVENT_NAME_BYTES` |
+| Same | `name_empty_segment` | Event name has an empty dot-separated segment |
+| Same | `name_invalid_character` | Event name contains whitespace or a control character |
+| Same | `name_reserved` | Event name belongs to the engine |
+| `check_emit`, `emit`, `emit_batch` item | `data_too_large` | Event data exceeds `MAX_DATA_BYTES` |
+| Same | `metadata_too_large` | Event metadata exceeds `MAX_METADATA_BYTES` |
+| Same | `metadata_not_object` | Event metadata is valid JSON but is not an object |
+| Same | `version_out_of_range` | Event version is outside 1 through 2,147,483,647 |
+| `check_emit`, `emit`, `emit_batch` item, `start_run` | `invalid_idempotency_key` | An idempotency key is empty, exceeds `MAX_IDEMPOTENCY_KEY_BYTES` or contains NUL |
+| `start_run`, `begin_step`, `complete_step`, `complete_run` | `value_too_large` | A run or step input or output exceeds its byte limit |
+| `check_emit`, `emit`, `emit_batch` item (data and metadata), `start_run`, `begin_step`, `complete_step`, `complete_run` | `json_duplicate_key` | A JSON object repeats a decoded key at any depth |
+| Same | `json_nul` | A JSON key or string contains NUL |
+| Same, except event metadata | `data_reserved_key` | A top-level object key is `$redacted` |
+| All of the JSON fields above | `invalid_json` | The JSON validator refuses the bytes for another reason, such as malformed syntax, invalid UTF-8, an out-of-range number or excess nesting |
+| `emit_batch` (whole call) | `batch_too_many_items` | The number of items exceeds `MAX_BATCH_EVENTS` |
+| Same | `batch_too_large` | The combined data and metadata of items that pass item validation exceed `MAX_BATCH_BYTES` |
+
+All listed reasons accompany `Invalid`. Validation reports the first refusal under the
+existing rule order. An otherwise valid repeated event idempotency key still returns the
+original event ID as a successful duplicate.
+
 ## Commit and read
 
 1. The writer processes one submission at a time (D15). Up to 16 more can wait in its queue. A submit waits asynchronously for a slot. Cancelling before admission leaves no job for the writer. Cancelling after admission, or timing out, only drops the answer: the write can still commit. Its outcome is unknown to the caller, so retry with the same idempotency key; no reopen is needed. For each submission it reads the event clock and calls `decide` against the read store, drawing IDs from a UUIDv7 generator.
@@ -840,7 +873,7 @@ Package `ironflowx.v1`, in `crates/ironflowx-proto/proto/ironflowx/v1/`, so the 
 | `run.proto` | `RunService`: `StartRun`, `GetRun` and `ListRuns`, likewise, `Run`, with its `event_id` or its `input`, `RunSummary`, a listed run with its `event_id` if any and its error as a `ListedError` (its code and `StepRef`, no message), `RunError` (with its `StepRef`) and `RunEnd` (with its error) |
 | `execution.proto` | `ExecutionService`: `ClaimRun`, `BeginStep`, `CompleteStep`, `FailStep`, `CompleteRun`, `FailRun`, `Heartbeat` and `ReleaseRun`, likewise, `Claim`, whose `event` is an `Event` of `event.proto`, the run's whole event, or whose `input` a started run's, and the answers' shapes |
 | `options.proto` | The custom options, which the generator reads |
-| `error.proto` | `ErrorInfo { kind, message, hint }`, the error a call fails with |
+| `error.proto` | `ErrorInfo { kind, message, hint, reason }`, the error a call fails with |
 
 | Option | On | Says |
 |---|---|---|
@@ -884,7 +917,7 @@ It writes `cli.rs`: each command with its RPC name, summary, input and output sc
 | A key's origin and status | Strings: `minted`, `seed`, `recovered`, `created`; `active`, `expired`, `revoked` |
 | A created key | `CreateKeyResponse.key`, the one field of any message that holds a key, marked `debug_redact`: built only to send, or to print as the answer of `keys create`, and read once, into a `Secret`, with its ID the answer's `key_id`; its `Debug`, and its view's, print none of it (TEN-3) |
 | What the wire cannot carry | `Invalid` before the key is read (D74): both or neither of `GetEvent`'s selectors, a `limit` of 0, a scope that is none of the four, a run status that is none of the four (`list_runs`), a time with a fraction finer than a millisecond or outside years 0001–9999. A text that is not UTF-8, in any field, and a JSON text that is no such time (year 10000, ten fraction digits), do not decode, so they are the library's `invalid_argument`, with no `ErrorInfo`, whose message can repeat the text to its sender. `Client` sends no data or metadata that is not UTF-8, and no batch that holds one |
-| Errors | `ErrorInfo`'s `kind` is the kind's name in snake_case (`permission_denied`). An `ErrorInfo` of a kind its reader does not know is no such error: what the client makes of its answer is [Wire](#wire)'s rule 2 |
+| Errors | `ErrorInfo`'s `kind` is the kind's name in snake_case (`permission_denied`). Its optional `reason` is field 4 and readers preserve unfamiliar codes. An `ErrorInfo` of a kind its reader does not know is no such error: what the client makes of its answer is [Wire](#wire)'s rule 2 |
 
 ## Wire
 

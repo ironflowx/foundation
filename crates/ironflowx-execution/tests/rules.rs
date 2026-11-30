@@ -733,6 +733,7 @@ fn every_execution_json_field_uses_the_event_data_rules() {
                 event_refusal.message(),
                 "{field} JSON diagnostic"
             );
+            assert_eq!(refused.reason(), event_refusal.reason(), "{field} reason");
         }
     }
     // Escapes, paired surrogates and the marker below the top level are all legitimate.
@@ -787,22 +788,32 @@ fn an_output_follows_the_event_data_rules() {
     s.outcome(begin(&lease, 1, "a"), &key(1)).unwrap();
     let largest = format!("\"{}\"", "x".repeat(MAX_DATA_BYTES - 2)).into_bytes();
     let over = format!("\"{}\"", "x".repeat(MAX_DATA_BYTES - 1)).into_bytes();
-    for (output, refused) in [
-        (over.as_slice(), "step output exceeds 524288 bytes"),
+    for (output, refused, reason) in [
+        (
+            over.as_slice(),
+            "step output exceeds 524288 bytes",
+            "value_too_large",
+        ),
         (
             br#"{"a": 1, "a": 2}"#.as_slice(),
             "step output is invalid: ",
+            "json_duplicate_key",
         ),
         (
             br#"{"$redacted": true}"#.as_slice(),
             "step output is invalid: ",
+            "data_reserved_key",
         ),
-        (b"not json".as_slice(), "step output is invalid: "),
+        (
+            b"not json".as_slice(),
+            "step output is invalid: ",
+            "invalid_json",
+        ),
     ] {
         let r = s
             .outcome(complete_step(&lease, 1, output), &key(1))
             .unwrap_err();
-        assert_eq!(r.kind(), ErrorKind::Invalid);
+        assert_eq!((r.kind(), r.reason()), (ErrorKind::Invalid, Some(reason)));
         assert!(r.message().starts_with(refused), "{}", r.message());
     }
     let done = s

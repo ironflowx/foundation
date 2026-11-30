@@ -87,6 +87,7 @@ impl Authorized {
 
 pub(crate) fn unauthenticated(message: &str, hint: Option<String>) -> OpError {
     OpError {
+        reason: None,
         kind: ErrorKind::Unauthenticated,
         message: message.into(),
         hint,
@@ -130,6 +131,7 @@ impl Engine {
         admit(&grant, required_scope(op)).map_err(|missing| {
             let scope = missing.scope();
             OpError {
+                reason: None,
                 kind: ErrorKind::PermissionDenied,
                 message: format!("missing scope: {scope}"),
                 hint: Some(format!(

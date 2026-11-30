@@ -1592,6 +1592,7 @@ fn read_run_status(text: &str) -> Result<RunStatus, Undecodable> {
 /// What the wire cannot carry.
 fn invalid(message: &str) -> OpError {
     OpError {
+        reason: None,
         kind: ErrorKind::Invalid,
         message: message.to_owned(),
         hint: None,
@@ -1725,6 +1726,7 @@ impl From<&OpError> for ErrorInfo {
             kind: e.kind.as_str().to_owned(),
             message: e.message.clone(),
             hint: e.hint.clone(),
+            reason: e.reason.clone(),
             ..Self::default()
         }
     }
@@ -1739,6 +1741,7 @@ impl TryFrom<ErrorInfo> for OpError {
             kind: KINDS.into_iter().find(of_text).ok_or(Undecodable)?,
             message: info.message,
             hint: info.hint,
+            reason: info.reason,
         })
     }
 }

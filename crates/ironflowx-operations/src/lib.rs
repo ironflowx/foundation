@@ -436,6 +436,7 @@ impl Operations for Engine {
             .cursor
             .map(|c| {
                 decode_cursor(&c, token).ok_or_else(|| OpError {
+                    reason: None,
                     kind: ErrorKind::Invalid,
                     message: "invalid cursor".into(),
                     hint: None,
@@ -830,6 +831,7 @@ fn decode_cursor(cursor: &str, token: IncarnationToken) -> Option<u64> {
 
 fn key_not_found() -> OpError {
     OpError {
+        reason: None,
         kind: ErrorKind::NotFound,
         message: "key not found".into(),
         hint: None,
@@ -852,11 +854,13 @@ impl Engine {
             .map_err(|e| match e {
                 KeyChangeError::Caller => admission::unauthenticated("invalid API key", None),
                 KeyChangeError::Refused(why) => OpError {
+                    reason: None,
                     kind: ErrorKind::Invalid,
                     message: why.to_string(),
                     hint: None,
                 },
                 KeyChangeError::Full => OpError {
+                    reason: None,
                     kind: ErrorKind::ResourceExhausted,
                     message: "key limit reached".into(),
                     hint: Some("revoke keys, expired ones first".into()),
@@ -915,6 +919,7 @@ async fn unless_drained<T>(
 
 fn draining() -> OpError {
     OpError {
+        reason: None,
         kind: ErrorKind::Unavailable,
         message: "the engine is stopping".into(),
         hint: Some("claim again once the engine is back".into()),
@@ -923,6 +928,7 @@ fn draining() -> OpError {
 
 fn unavailable() -> OpError {
     OpError {
+        reason: None,
         kind: ErrorKind::Unavailable,
         message: "the control plane is unavailable".into(),
         hint: Some("retry at once".into()),

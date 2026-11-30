@@ -1041,6 +1041,7 @@ async fn a_request_the_wire_cannot_carry_is_invalid_before_its_key_is_read() {
 
 fn invalid(message: &str) -> OpError {
     OpError {
+        reason: None,
         kind: ErrorKind::Invalid,
         message: message.into(),
         hint: None,
@@ -1174,7 +1175,7 @@ const RUNS: &str = concat!(
 
 const INFO: &str = r#"{"key_id":"0190b5f0-0000-7000-8000-000000000002","label":"agent é","scopes":["read","write"],"origin":"created","created_by":"0190b5f0-0000-7000-8000-000000000001","created_at":"2023-11-14T22:13:20.001Z","expires_at":"2027-01-15T08:00:00.120Z","status":"active"}"#;
 
-/// SRV-3: kind, message and hint, on every protocol, under the kind's Connect code.
+/// SRV-3: kind, message, hint and reason, on every protocol, under the kind's Connect code.
 #[tokio::test(flavor = "multi_thread")]
 async fn every_error_crosses_every_protocol() {
     let (addr, operations) = serving(Ok(whoami())).await;
@@ -1198,6 +1199,7 @@ async fn every_error_crosses_every_protocol() {
             ),
         ] {
             let sent = OpError {
+                reason: hint.as_ref().map(|_| "future_code".into()),
                 kind,
                 message,
                 hint,
@@ -1298,6 +1300,7 @@ async fn a_slot_answers_for_its_engine_until_it_is_open() {
     let slot = Arc::new(Slot::starting());
     let addr = serve(slot.clone()).await;
     let starting = OpError {
+        reason: None,
         kind: ErrorKind::Unavailable,
         message: "the engine is unavailable".into(),
         hint: Some("the engine is starting".into()),
@@ -1557,6 +1560,7 @@ fn a_slot_opens_once() {
 #[tokio::test]
 async fn draining_and_closed_slots_refuse_on_every_protocol() {
     let stopping = OpError {
+        reason: None,
         kind: ErrorKind::Unavailable,
         message: "the engine is unavailable".into(),
         hint: Some("the engine is stopping".into()),

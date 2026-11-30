@@ -198,6 +198,7 @@ async fn create_key_records_the_embedder_as_creator() {
     assert_eq!(
         refused,
         OpError {
+            reason: None,
             kind: ErrorKind::Invalid,
             message: label_rule.into(),
             hint: None,
@@ -232,6 +233,7 @@ async fn revoke_key_revokes_any_key() {
     engine.revoke_key(&app_call, req).await.unwrap();
     let err = engine.whoami(&admin, WhoamiRequest {}).await.unwrap_err();
     let invalid = OpError {
+        reason: None,
         kind: ErrorKind::Unauthenticated,
         message: "invalid API key".into(),
         hint: None,
@@ -269,6 +271,7 @@ async fn another_engines_grant_or_a_foreign_one_is_refused() {
         Call::with_grant(()),
     ] {
         let invalid = OpError {
+            reason: None,
             kind: ErrorKind::Unauthenticated,
             message: "invalid grant".into(),
             hint: None,

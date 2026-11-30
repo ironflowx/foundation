@@ -53,6 +53,7 @@ impl Operations for Fixed {
     ) -> Result<EmitBatchResponse, OpError> {
         Ok(EmitBatchResponse {
             items: vec![Err(OpError {
+                reason: None,
                 kind: ErrorKind::Invalid,
                 message: "refused".into(),
                 hint: None,
@@ -784,6 +785,7 @@ fn a_created_key_prints_no_key() {
 #[test]
 fn an_op_error_is_a_std_error_and_a_call_prints_no_field() {
     let boxed: Box<dyn std::error::Error + Send + Sync> = Box::new(OpError {
+        reason: None,
         kind: ErrorKind::NotFound,
         message: "event not found".into(),
         hint: None,

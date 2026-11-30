@@ -142,6 +142,9 @@ _Avoid_: system event
 **Hint**:
 What a refusal says the caller can do about it, beside its kind and message (`OpError::hint`, `Refusal::hint`). Optional.
 
+**Refusal reason**:
+An optional stable code identifying the rule that refused a request or item (`OpError::reason`, `Refusal::reason`). The kind still determines retryability. See [Refusal reasons](docs/architecture.md#refusal-reasons) (D134).
+
 **Size limit**:
 The most a caller may send: the bytes of an event's name, data, metadata and idempotency key, a batch's events and their data and metadata together, a key's label, an embedder's name; and a message on the wire. Each is a constant in `ironflowx_core::limits`. **Checking an emit** (`check_emit`) runs event rules' checks of one emit without submitting it, so a payload is sized before it is sent.
 

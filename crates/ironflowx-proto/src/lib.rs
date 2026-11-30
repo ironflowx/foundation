@@ -414,6 +414,9 @@ pub struct OpError {
     pub kind: ErrorKind,
     pub message: String,
     pub hint: Option<String>,
+    /// An optional stable code for a specific refusal. Handle absent or unfamiliar
+    /// codes using the kind.
+    pub reason: Option<String>,
 }
 
 impl fmt::Display for OpError {

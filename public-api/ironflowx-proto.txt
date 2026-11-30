@@ -628,6 +628,7 @@ pub struct ironflowx_proto::OpError
 pub ironflowx_proto::OpError::hint: core::option::Option<alloc::string::String>
 pub ironflowx_proto::OpError::kind: ironflowx_core::error::ErrorKind
 pub ironflowx_proto::OpError::message: alloc::string::String
+pub ironflowx_proto::OpError::reason: core::option::Option<alloc::string::String>
 impl core::clone::Clone for ironflowx_proto::OpError
 pub fn ironflowx_proto::OpError::clone(&self) -> Self
 impl core::cmp::Eq for ironflowx_proto::OpError
