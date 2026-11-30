@@ -193,6 +193,7 @@ fn is_engine_code(code: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RetryTarget {
     Body,
+    /// Step positions start at 1.
     Step(u32),
 }
 
