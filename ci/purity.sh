@@ -455,12 +455,14 @@ $(row 58 AND 'AND b = ?2 -> ') survives |
 $(row 58 MIN "MIN('a,b', x) -> ('a,b')") survives |
 survivors: 7 survived, 8 killed, 1 unviable (16 mutants)"
 }
-# ci/survivors.sh exits <code> printing exactly <output>, or with <output> in a line if <code> is 2.
+# ci/survivors.sh exits <code> printing exactly <output>, or with <output> in a line and no
+# survivor's row if <code> is 2.
 survivors_exits() {
   local code=$1 expected=$2 output got=0
   shift 2
   output=$("$@" 2>&1) || got=$?
-  if [ "$got" != "$code" ] || { [ "$code" = 2 ] && ! grep -qF -- "$expected" <<<"$output"; } ||
+  if [ "$got" != "$code" ] || { [ "$code" = 2 ] && { ! grep -qF -- "$expected" <<<"$output" ||
+    grep -q ' survives |$' <<<"$output"; }; } ||
     { [ "$code" != 2 ] && [ "$output" != "$expected" ]; }; then
     echo "$output"
     echo "purity: '$*' exits $got, not $code with:"
@@ -469,8 +471,47 @@ survivors_exits() {
   fi
 }
 survivors_exits 0 "$mutants" ci/survivors.sh --list "$fixture"
-# The module lib.rs declares `#[cfg(test)] mod tests;` is a test item whole.
+# The module lib.rs declares `#[cfg(test)] mod tests;` is a test item whole, named from inside src
+# too.
+survivors=$PWD/ci/survivors.sh
 survivors_exits 0 "" ci/survivors.sh --list ci/fixtures/survivors/src/tests.rs
+(cd ci/fixtures/survivors/src && survivors_exits 0 "" "$survivors" --list tests.rs)
+lexed=$(mktemp -d)
+mkdir "$lexed/src"
+# A declaration in a comment or a string is not one.
+printf '%s\n' '// #[cfg(test)] mod live;' '/* #[cfg(test)] mod live; */' \
+  'const S: &str = "#[cfg(test)] mod live;";' 'pub mod live;' >"$lexed/src/lib.rs"
+printf '%s\n' 'pub fn a() -> Option<u8> {' '    Some(b()?)' '}' >"$lexed/src/live.rs"
+# shellcheck disable=SC2016 # the backticks are the row's
+survivors_exits 0 "| \`$lexed/src/live.rs:2\` | \`?\` | \`b()? -> b().unwrap_or_default()\` |" \
+  ci/survivors.sh --list "$lexed/src/live.rs"
+# A test parameter or tuple field ends at its closing `)`; a method named like an item is no item.
+printf '%s\n' 'fn real(a: u8, #[cfg(test)] _h: u8) -> Option<u8> {' '    f()?;' '    Some(a)' '}' \
+  'struct S(u8, #[cfg(test)] u8);' 'fn after() -> Option<u8> { g()?; Some(0) }' \
+  'fn arms(x: u8) -> Option<u8> {' '    match x {' '        #[cfg(test)]' \
+  '        0 => a.union(b),' '        _ => h()?,' '    }' '}' >"$lexed/cfg.rs"
+# shellcheck disable=SC2016 # the backticks are the rows'
+survivors_exits 0 "| \`$lexed/cfg.rs:2\` | \`?\` | \`f()? -> f().unwrap_or_default()\` |
+| \`$lexed/cfg.rs:6\` | \`?\` | \`g()? -> g().unwrap_or_default()\` |
+| \`$lexed/cfg.rs:11\` | \`?\` | \`h()? -> h().unwrap_or_default()\` |" \
+  ci/survivors.sh --list "$lexed/cfg.rs"
+# A conjunct holds a whole `CASE .. END`, and ends before a JOIN's modifier, `DO UPDATE` and a `\`
+# continuation.
+# shellcheck disable=SC1003 # each `\` ends a line of the literal
+printf '%s\n' \
+  'f("SELECT 1 WHERE 1 AND CASE WHEN a = 1 AND b = 2 THEN 1 ELSE 0 END ORDER BY id");' \
+  'f("SELECT 1 FROM a JOIN b ON a.id = b.id AND u.k = ?1 LEFT JOIN v ON v.id = a.id");' \
+  'f("INSERT INTO t VALUES (1) ON CONFLICT(id) WHERE a = 1 AND b = 2 DO UPDATE SET a = 2");' \
+  'f("SELECT 1 WHERE a = 1 \' '  AND b = 2 \' '  AND c = 3");' >"$lexed/sql.rs"
+# shellcheck disable=SC2016 # the backticks are the rows'
+survivors_exits 0 "| \`$lexed/sql.rs:1\` | \`AND\` | \`AND CASE WHEN a = 1 AND b = 2 THEN 1 ELSE 0 END -> \` |
+| \`$lexed/sql.rs:1\` | \`AND\` | \`AND b = 2 -> \` |
+| \`$lexed/sql.rs:1\` | \`ORDER BY\` | \`ORDER BY id -> \` |
+| \`$lexed/sql.rs:2\` | \`AND\` | \`AND u.k = ?1 -> \` |
+| \`$lexed/sql.rs:3\` | \`AND\` | \`AND b = 2 -> \` |
+| \`$lexed/sql.rs:5\` | \`AND\` | \`AND b = 2 -> \` |
+| \`$lexed/sql.rs:6\` | \`AND\` | \`AND c = 3 -> \` |" ci/survivors.sh --list "$lexed/sql.rs"
+rm -rf "$lexed"
 pristine=$(mktemp)
 cp "$fixture" "$pristine"
 tmp=$(mktemp -d)
@@ -490,15 +531,24 @@ survivors_exits 0 "survivors: 0 survived, 16 killed, 0 unviable (16 mutants)" \
 # with one file mutated at a time: the command passes only while at most one line is. A path git
 # would quote but for core.quotePath, zé.rs, is read; one it quotes even so, m"q.rs, is skipped,
 # its lines never read as the file's before it.
+# Each multi-line SQL mutant one of whose lines changed is mutated; diff.interHunkContext fuses no
+# hunks, so unchanged lines between them are not.
 repo=$(mktemp -d)
-survivors=$PWD/ci/survivors.sh
 (
   cd "$repo"
   git() { command git -c user.name=purity -c user.email=purity@example.invalid \
     -c commit.gpgsign=false "$@"; }
   git init -q
+  git config diff.interHunkContext 3
   mkdir -p crates/x/src crates/x/tests crates/y/src
   printf '%s\n' 'fn a() -> Option<u8> {' '    let b = c()?;' '    Some(b)' '}' >crates/x/src/lib.rs
+  sql() {
+    printf '%s\n' 'fn q() -> Option<u8> {' '    let a = "SELECT MAX(x,' "      $1) FROM t\";" \
+      '    let b = "SELECT 1 WHERE a = 1 AND' "      b = $2\";" \
+      '    let c = "SELECT 1 ORDER BY a,' "      $3\";" "    let d = $4()?;" '    let e = e()?;' \
+      '    let f = f()?;' '    let g = g()?;' "    let h = $5()?;" '    Some(0)' '}' >crates/x/src/sql.rs
+  }
+  sql y 2 b d h
   git add .
   git commit -qm base --no-verify
   git branch base
@@ -508,6 +558,7 @@ survivors=$PWD/ci/survivors.sh
   cp crates/y/src/lib.rs crates/x/tests/t.rs
   cp crates/y/src/lib.rs crates/x/src/zé.rs
   cp crates/y/src/lib.rs 'crates/x/src/m"q.rs'
+  sql z 3 c dd hh
   git add .
   git commit -qm change --no-verify
   printf '%s\n' 'fn a() -> Option<u8> {' '    let b = c()?;' '    let d = e()?;' '    let f = g()?;' \
@@ -517,6 +568,12 @@ survivors=$PWD/ci/survivors.sh
 # shellcheck disable=SC2016 # the backticks are the rows'
 changed='| `crates/x/src/lib.rs:3` | `?` | `e()? -> e().unwrap_or_default()` |
 | `crates/x/src/lib.rs:4` | `?` | `g()? -> g().unwrap_or_default()` |
+| `crates/x/src/sql.rs:2` | `MAX` | `MAX(x, z) -> (x)` |
+| `crates/x/src/sql.rs:2` | `MAX` | `MAX(x, z) -> (z)` |
+| `crates/x/src/sql.rs:4` | `AND` | `AND b = 3 -> ` |
+| `crates/x/src/sql.rs:6` | `ORDER BY` | `ORDER BY a, c -> ` |
+| `crates/x/src/sql.rs:8` | `?` | `dd()? -> dd().unwrap_or_default()` |
+| `crates/x/src/sql.rs:12` | `?` | `hh()? -> hh().unwrap_or_default()` |
 | `crates/x/src/zé.rs:2` | `?` | `i()? -> i().unwrap_or_default()` |
 | `crates/y/src/lib.rs:2` | `?` | `i()? -> i().unwrap_or_default()` |'
 survivors_exits 0 "$changed" sh -c "cd '$repo/crates/x' && BASE=base '$survivors' --list"
@@ -524,9 +581,15 @@ cp -R "$repo/crates" "$tmp/crates"
 # shellcheck disable=SC2016 # the backticks are the rows'
 survivors_exits 1 '| `crates/x/src/lib.rs:3` | `?` | `e()? -> e().unwrap_or_default()` | survives |
 | `crates/x/src/lib.rs:4` | `?` | `g()? -> g().unwrap_or_default()` | survives |
+| `crates/x/src/sql.rs:2` | `MAX` | `MAX(x, z) -> (x)` | survives |
+| `crates/x/src/sql.rs:2` | `MAX` | `MAX(x, z) -> (z)` | survives |
+| `crates/x/src/sql.rs:4` | `AND` | `AND b = 3 -> ` | survives |
+| `crates/x/src/sql.rs:6` | `ORDER BY` | `ORDER BY a, c -> ` | survives |
+| `crates/x/src/sql.rs:8` | `?` | `dd()? -> dd().unwrap_or_default()` | survives |
+| `crates/x/src/sql.rs:12` | `?` | `hh()? -> hh().unwrap_or_default()` | survives |
 | `crates/x/src/zé.rs:2` | `?` | `i()? -> i().unwrap_or_default()` | survives |
 | `crates/y/src/lib.rs:2` | `?` | `i()? -> i().unwrap_or_default()` | survives |
-survivors: 4 survived, 0 killed, 0 unviable (4 mutants)' \
+survivors: 10 survived, 0 killed, 0 unviable (10 mutants)' \
   sh -c "cd '$repo' && BASE=base '$survivors' -- \
     sh -c 'test \"\$(cat crates/*/src/*.rs | grep -c unwrap_or_default)\" -le 1'"
 diff -r "$repo/crates" "$tmp/crates" || {
@@ -556,13 +619,39 @@ grep -qx '// edited' "$dir/none.rs" || {
   exit 1
 }
 rm -rf "$dir"
-# A HUP or a TERM at the first mutant stops it, the file restored and no copy left. Its own process
-# group, so the command's kill reaches it and nothing above.
-for signal in HUP TERM; do
+dir=$(mktemp -d)
+cp "$fixture" "$dir/target.rs"
+cp "$fixture" "$dir/lib.rs"
+ln -s target.rs "$dir/link.rs"
+printf '%s\n' 'pub fn a() -> Option<u8> {' '    f()?;' '    Some(0)' '}' >"$dir/edit.rs"
+cp "$dir/edit.rs" "$dir/first.rs"
+# A link is refused, as is a file the baseline replaces with one, to the same bytes too, or edits,
+# before the mutants of any file: a mutant would land in the file it names, or be of other text. A
+# command that puts the file back over its mutant tested none. Each leaves no copy.
+survivors_exits 2 "$dir/link.rs is a symbolic link" ci/survivors.sh "$dir/link.rs" -- true
+# shellcheck disable=SC2016 # $0 is the inner shell's
+survivors_exits 2 "$dir/lib.rs changed during the run" env TMPDIR="$tmp" ci/survivors.sh \
+  "$dir/lib.rs" -- sh -c '[ -L "$0" ] || { rm "$0" && ln -s target.rs "$0"; }' "$dir/lib.rs"
+cmp -s "$dir/target.rs" "$fixture" || { echo "purity: ci/survivors.sh wrote through $dir/lib.rs"; exit 1; }
+# shellcheck disable=SC2016 # $0 is the inner shell's
+survivors_exits 2 "$dir/edit.rs changed during the run" env TMPDIR="$tmp" ci/survivors.sh \
+  "$dir/first.rs" "$dir/edit.rs" -- sh -c 'sed "s/f()/g()/" "$0" >"$0.new" && mv "$0.new" "$0"' "$dir/edit.rs"
+rm "$dir/lib.rs"
+cp "$fixture" "$dir/lib.rs"
+survivors_exits 2 "$dir/lib.rs changed during the run" env TMPDIR="$tmp" ci/survivors.sh \
+  "$dir/lib.rs" -- cp "$fixture" "$dir/lib.rs"
+cmp -s "$dir/lib.rs" "$fixture" || { echo "purity: ci/survivors.sh changed $dir/lib.rs"; exit 1; }
+[ -z "$(ls -A "$tmp")" ] || { echo "purity: ci/survivors.sh left $tmp full"; exit 1; }
+rm -rf "$dir"
+# A HUP, an INT or a TERM at the first mutant stops it, the file restored and no copy left. Its own
+# process group, so the command's kill reaches it and nothing above; each signal's default action,
+# so one ignored by the shell running this, as INT is in the background, is not ignored here.
+for signal in HUP INT TERM; do
   dir=$(mktemp -d)
   cp "$fixture" "$dir/lib.rs"
   # shellcheck disable=SC2016 # $0 and $1 are the inner shell's
-  survivors_exits 2 "" env TMPDIR="$tmp" perl -e 'setpgrp; exec @ARGV' ci/survivors.sh \
+  survivors_exits 2 "" env TMPDIR="$tmp" perl -e \
+    '$SIG{$_} = "DEFAULT" for qw(HUP INT TERM); setpgrp; exec @ARGV' ci/survivors.sh \
     "$dir/lib.rs" -- sh -c 'grep -q "s).unwrap_or_default" "$0" && kill "-$1" 0; exit 0' \
     "$dir/lib.rs" "$signal"
   cmp -s "$dir/lib.rs" "$fixture" || {

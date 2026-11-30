@@ -70,7 +70,7 @@ pub fn arm(s: &str) -> Result<u32, ParseIntError> {
     }
 }
 
-/// Its test field ends at its `,`: the impl after it is no test item.
+/// A test field inside a struct; the impl after the struct is no test item.
 pub struct Holder {
     #[cfg(test)]
     pub probe: u8,

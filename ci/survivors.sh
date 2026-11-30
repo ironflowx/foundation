@@ -13,11 +13,13 @@
 # A mutant survives when <command> passes; it is unviable when it fails to compile (Cargo's
 # `error[E` or `error: could not compile` in its output), and killed when it fails otherwise.
 # Prints each survivor's row for the PR, then the counts. Exits 0 with no survivor, 1 with one, 2
-# when it cannot check: bad usage, a bad BASE or file, <command> failing with no mutant (0 mutants
-# too), a file changed by another hand during the run, or a file it cannot restore, whose copy it
-# then keeps and names. The file holding a mutant is restored from a copy after each mutant and at
-# any exit, a HUP's, INT's or TERM's too, only while it still holds that mutant, so other edits
-# survive; with a fresh mtime, so cargo rebuilds.
+# when it cannot check: bad usage, a bad BASE or file, a symbolic link, <command> failing with no
+# mutant (0 mutants too), a file with a mutant that <command> or another hand changes or replaces
+# (before the mutants, or by putting a mutant's file back itself), or a file it cannot restore,
+# whose copy it then keeps and names. Each file is copied before its mutants are read from the
+# copy. The file holding a mutant is restored from a copy after each mutant and at any exit, a
+# HUP's, INT's or TERM's too, only while it still holds that mutant, so other edits survive; with
+# a fresh mtime, so cargo rebuilds.
 # shortcut: a lexer, not a parser, with these limits; upgrade if one hides a survivor a reviewer
 # finds by hand:
 # - a `?` counts only right after a name, `)`, `]`, `}` or `?` on its line; a `.map_err(` whose
@@ -29,8 +31,10 @@
 #   of 3 or more arguments and `MIN (` with a space are not mutated, so are checked by hand; SQL
 #   split across literals is mutated a literal at a time.
 # - a test item is the one after `#[cfg(test)]`, not `cfg(all(test, ..))` or `#![cfg(test)]`, up
-#   to its closing brace, or a `;`, `,` or `}` before any brace; an out-of-line test module is
-#   found by its declaration's text in the parent's file, so a `#[path]` one is mutated.
+#   to its closing brace, or a `;`, `,`, `}` or closing `)` before any brace, so a test `static`
+#   or `let` holding a closure `|a, b|` ends at its `,` and the rest is mutated; an out-of-line
+#   test module is found by its declaration's code in the parent's file, so a `#[path]` one is
+#   mutated.
 # - unviable is read from the output, so a test that prints `error[E` is unviable, not killed.
 # - the diff sees no untracked file nor a path git quotes even with core.quotePath off (a `"`,
 #   `\` or control character in it); with --no-renames, a renamed file is mutated whole.
@@ -48,6 +52,7 @@ usage() {
 IFS= read -r -d '' program <<'PERL'
 use strict;
 use warnings;
+use Cwd qw(abs_path);
 
 my $mode = shift @ARGV;
 if ($mode eq "diff") {
@@ -67,36 +72,14 @@ if ($mode eq "diff") {
   exit 0;
 }
 
-my ($file, $filter, $pick) = @ARGV;
+# $source is read; $file, the path it stands for, is shown and checked for a test module.
+my ($source, $file, $filter, $pick) = @ARGV;
 binmode STDOUT, ":encoding(UTF-8)";
-# Whether the module in $path is declared `#[cfg(test)] mod <name>;` by its parent, or by one of
-# its parents', inside src.
-sub test_only {
-  my ($path) = @_;
-  return 0 unless $path =~ m{\A((?:.*/)?src)/(.+)\.rs\z};
-  my ($src, @parts) = ($1, split m{/}, $2);
-  pop @parts if $parts[-1] eq "mod";
-  while (@parts) {
-    my $name = pop @parts;
-    my $dir = join "/", $src, @parts;
-    for my $parent (@parts ? ("$dir.rs", "$dir/mod.rs") : ("$src/lib.rs", "$src/main.rs")) {
-      open(my $in, "<", $parent) or next;
-      my $text = do { local $/; <$in> };
-      return 1 if $text =~ /\#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\](?:\s*\#\s*\[[^\]]*\])*\s*
-        (?:pub(?:\s*\([^)]*\))?\s+)?mod\s+\Q$name\E\s*;/x;
-    }
-  }
-  return 0;
-}
-exit 0 if $mode eq "list" && test_only($file);
-open(my $in, "<:encoding(UTF-8)", $file) or die "survivors: cannot read $file: $!\n";
-my @lines = <$in>;
-close $in;
 my %want = map { $_ => 1 } split /,/, $filter;
 my $unwrap = ".unwrap_or_default()";
 
 # The lexer's state at a line's end: code, a string, a raw string of $hashes, or $nested comments.
-my ($state, $hashes, $nested) = ("code", 0, 0);
+my ($state, $hashes, $nested);
 
 # A line as code alone, the same length: comments blanked, the insides of strings and characters
 # made `_`; and where each string's text lies in it.
@@ -162,20 +145,35 @@ sub opener {
   return undef;
 }
 
-# Where a dropped SQL clause from $from ends: before a top-level $stop or `)`, or at the literal's
-# end, less trailing space.
+# Where a dropped SQL clause from $from ends: before a $stop outside parentheses and `CASE .. END`,
+# or a `)` closing one it is in, or at the literal's end; less trailing space and `\` continuations.
 sub clause_end {
   my ($sql, $from, $stop) = @_;
-  my ($depth, $end) = (0, length $sql);
+  my ($depth, $cases, $end) = (0, 0, length $sql);
   pos($sql) = $from;
-  while ($sql =~ /\G(?:($stop)|(\()|(\))|.)/gcs) {
-    if ((defined $1 && $depth == 0) || (defined $3 && $depth-- == 0)) {
-      $end = $-[0];
+  while ($sql =~ /\G(?:\b(CASE|END)\b|($stop)|(\()|(\))|.)/gcs) {
+    my $at = $-[0];
+    if (defined $1 && $1 eq "CASE") {
+      $cases++;
+    } elsif (defined $1 && $cases > 0) {
+      $cases--;
+    } elsif ((defined $4 && $depth-- == 0) || ($depth == 0 && $cases == 0
+      && (defined $2 || (defined $1 && $1 =~ /\A(?:$stop)\z/)))) {
+      $end = $at;
       last;
     }
-    $depth++ if defined $2;
+    $depth++ if defined $3;
   }
-  $end-- while $end > $from && substr($sql, $end - 1, 1) =~ /\s/;
+  while ($end > $from) {
+    if (substr($sql, $end - 1, 1) =~ /\s/) {
+      $end--;
+    } elsif (substr($sql, $end) =~ /\A\r?\n/
+      && substr($sql, 0, $end) =~ /(?<!\\)(?:\\\\)*\\\z/) {
+      $end--;
+    } else {
+      last;
+    }
+  }
   return $end;
 }
 
@@ -226,7 +224,8 @@ sub mutate_sql {
   while ($plain =~ /[ \t]*\b(AND)\b/g) {
     $drop->("AND", $-[0], $-[1], clause_end($plain, $+[0], qr/\b(?:AND|OR|ORDER\s+BY|GROUP\s+BY
       |HAVING|LIMIT|OFFSET|RETURNING|UNION|INTERSECT|EXCEPT|WHERE|THEN|ELSE|END|ON\s+CONFLICT|SET
-      |VALUES|FROM|JOIN)\b|;/x));
+      |VALUES|FROM|(?:(?:(?:NATURAL\s+)?(?:(?:LEFT|RIGHT|FULL)(?:\s+OUTER)?|INNER)|CROSS|NATURAL)
+      \s+)?JOIN|DO\s+(?:NOTHING|UPDATE))\b|;/x));
   }
   while ($plain =~ /[ \t]*\b(ORDER\s+BY)\b/g) {
     $drop->("ORDER BY", $-[0], $-[1], clause_end($plain, $+[0], qr/\b(?:LIMIT|OFFSET)\b|;/));
@@ -253,6 +252,32 @@ sub mutate_sql {
   }
   return @out;
 }
+
+# Whether the module in $path is declared `#[cfg(test)] mod <name>;` by its parent, or by one of
+# its parents', inside src: read as code, so a comment or string declaring it does not count.
+sub test_only {
+  my ($path) = @_;
+  return 0 unless (abs_path($path) // $path) =~ m{\A((?:.*/)?src)/(.+)\.rs\z};
+  my ($src, @parts) = ($1, split m{/}, $2);
+  pop @parts if $parts[-1] eq "mod";
+  while (@parts) {
+    my $name = pop @parts;
+    my $dir = join "/", $src, @parts;
+    for my $parent (@parts ? ("$dir.rs", "$dir/mod.rs") : ("$src/lib.rs", "$src/main.rs")) {
+      open(my $in, "<:encoding(UTF-8)", $parent) or next;
+      ($state, $hashes, $nested) = ("code", 0, 0);
+      my $code = join "\n", map { (lex($_))[0] } map { s/\r?\n\z//r } <$in>;
+      return 1 if $code =~ /\#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\](?:\s*\#\s*\[[^\]]*\])*\s*
+        (?:pub(?:\s*\([^)]*\))?\s+)?mod\s+\Q$name\E\s*;/x;
+    }
+  }
+  return 0;
+}
+exit 0 if $mode eq "list" && test_only($file);
+open(my $in, "<:encoding(UTF-8)", $source) or die "survivors: cannot read $source: $!\n";
+my @lines = <$in>;
+close $in;
+($state, $hashes, $nested) = ("code", 0, 0);
 
 # Each line lexed, its line ending apart; and each string literal, its pieces on each line.
 my (@text, @eol, @masks, @literals, $open);
@@ -281,8 +306,8 @@ my (@test, @starts);
     }
   };
   $test[0] = 0;
-  while ($all =~ /(\#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\])|\b(fn|impl|mod|struct|enum|trait|union)\b
-    |([{}])|([(\[])|([)\]])|([;,])/gx) {
+  while ($all =~ /(\#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\])
+    |(?<!\.)\b(fn|impl|mod|struct|enum|trait|union)\b|([{}])|([(\[])|([)\]])|([;,])/gx) {
     $reach->($-[0]);
     if (defined $1) {
       $test[$line] = $pending = 1;
@@ -302,7 +327,8 @@ my (@test, @starts);
     } elsif (defined $4) {
       $parens++;
     } elsif (defined $5) {
-      $parens--;
+      # Closing the parentheses its attribute is in ends it: a parameter's or a tuple field's.
+      $pending = 0 if --$parens < $at;
     } elsif ($parens == $at && ($6 eq ";" || !$item)) {
       # A field's or a match arm's `,`, or an item's `;`, ends it braceless; an item's own
       # parameters and where clause do not.
@@ -343,7 +369,7 @@ my $count = 0;
 utf8::decode(my $shown = $file);
 for (@mutants[sort { $mutants[$a][0] <=> $mutants[$b][0] || $a <=> $b } 0 .. $#mutants]) {
   my ($i, $op, $before, $after, $from, $at, $to, $end, $replacement) = @$_;
-  next if $test[$i] || !($filter eq "all" || $want{$i + 1});
+  next if $test[$i] || !($filter eq "all" || grep { $want{$_ + 1} } $from .. $to);
   $count++;
   if ($mode eq "list") {
     my @cells = ($shown, $before, $after);
@@ -392,9 +418,11 @@ if [ ${#files[@]} -eq 0 ]; then
     echo "survivors: BASE '$base' shares no commit with HEAD"
     exit 2
   }
-  # Captured first, so a failing git cannot pass as no change; a path not quoted, so read.
-  diff=$(git -c core.quotePath=false diff --unified=0 --no-renames --no-color --no-ext-diff \
-    --src-prefix=a/ --dst-prefix=b/ "$merge" -- ':(glob)crates/*/src/**/*.rs') || exit 2
+  # Captured first, so a failing git cannot pass as no change; a path not quoted, so read; no
+  # unchanged lines between hunks, whatever diff.interHunkContext says.
+  diff=$(git -c core.quotePath=false diff --unified=0 --inter-hunk-context=0 --no-renames \
+    --no-color --no-ext-diff --src-prefix=a/ --dst-prefix=b/ "$merge" -- \
+    ':(glob)crates/*/src/**/*.rs') || exit 2
   changed=$(perl -e "$program" diff <<<"$diff") || exit 2
   while IFS=$'\t' read -r file lines; do
     [ -n "$file" ] || continue
@@ -403,18 +431,67 @@ if [ ${#files[@]} -eq 0 ]; then
   done <<<"$changed"
 else
   for file in "${files[@]}"; do
-    [ -f "$file" ] && [ -r "$file" ] || {
-      echo "survivors: $file is not a readable file"
-      exit 2
-    }
     filters+=(all)
   done
 fi
+# A link is refused: a mutant copied onto it would land in the file it names.
+for file in ${files[@]+"${files[@]}"}; do
+  [ ! -L "$file" ] || {
+    echo "survivors: $file is a symbolic link"
+    exit 2
+  }
+  [ -f "$file" ] && [ -r "$file" ] || {
+    echo "survivors: $file is not a readable file"
+    exit 2
+  }
+done
 
-# Each mutant's row, its file's index and its number in that file.
-rows=() owners=() picks=()
+# Whether $1 is still a plain file holding the bytes of $2.
+same() { [ -f "$1" ] && [ ! -L "$1" ] && cmp -s -- "$1" "$2"; }
+changed() {
+  echo "survivors: $1 changed during the run, so it cannot check"
+  exit 2
+}
+if [ "$list" -eq 0 ]; then
+  # A template, since macOS ignores TMPDIR without one.
+  dir=$(mktemp -d "${TMPDIR:-/tmp}/survivors.XXXXXX") || exit 2
+  # The one file holding a mutant, its copy and the mutant; and whether a copy is kept.
+  active_file='' active_backup='' active_mutant=$dir/mutant kept=''
+  # Puts back the file holding a mutant, only while it holds that mutant: a directory, a link or
+  # another hand's edit there is not this run's to overwrite. Without -p: a fresh mtime, so cargo
+  # rebuilds instead of keeping a mutant's build.
+  restore() {
+    [ -n "$active_file" ] || return 0
+    if same "$active_file" "$active_backup" ||
+      { same "$active_file" "$active_mutant" && cp -- "$active_backup" "$active_file" &&
+        same "$active_file" "$active_backup"; }; then
+      active_file=''
+      return 0
+    fi
+    echo "survivors: cannot restore $active_file; its copy is $active_backup"
+    active_file='' kept=1
+    return 1
+  }
+  finish() {
+    trap '' HUP INT TERM
+    restore
+    [ -z "$kept" ] || exit 2
+    rm -rf -- "$dir"
+  }
+  trap finish EXIT
+  trap 'exit 2' HUP INT TERM
+  # Copied before the mutants are read, so each mutant is of the copy the run restores.
+  for ((i = 0; i < ${#files[@]}; i++)); do
+    cp -p -- "${files[$i]}" "$dir/$i" || exit 2
+  done
+fi
+
+# Each mutant's row, its file's index and its number in that file; and the files holding one.
+rows=() owners=() picks=() used=()
 for ((i = 0; i < ${#files[@]}; i++)); do
-  listed=$(perl -e "$program" list "${files[$i]}" "${filters[$i]}") || exit 2
+  source=${files[$i]}
+  [ "$list" -eq 1 ] || source=$dir/$i
+  listed=$(perl -e "$program" list "$source" "${files[$i]}" "${filters[$i]}") || exit 2
   n=0
   while IFS= read -r row; do
     [ -n "$row" ] || continue
@@ -422,6 +499,7 @@ for ((i = 0; i < ${#files[@]}; i++)); do
     rows+=("$row")
     owners+=("$i")
     picks+=("$n")
+    used[i]=1
   done <<<"$listed"
 done
 total=${#rows[@]}
@@ -440,47 +518,17 @@ if [ "$total" -eq 0 ]; then
   echo "survivors: 0 survived, 0 killed, 0 unviable (0 mutants)"
   exit 0
 fi
-# A template, since macOS ignores TMPDIR without one.
-dir=$(mktemp -d "${TMPDIR:-/tmp}/survivors.XXXXXX") || exit 2
-# The one file holding a mutant, its copy and the mutant; and whether a copy is kept.
-active_file='' active_backup='' active_mutant=$dir/mutant kept=''
-# Puts back the file holding a mutant, only while it holds that mutant: a directory, a link or
-# another hand's edit there is not this run's to overwrite. Without -p: a fresh mtime, so cargo
-# rebuilds instead of keeping a mutant's build.
-restore() {
-  [ -n "$active_file" ] || return 0
-  if [ -f "$active_file" ] && [ ! -L "$active_file" ] &&
-    { cmp -s -- "$active_file" "$active_backup" ||
-      { cmp -s -- "$active_file" "$active_mutant" && cp -- "$active_backup" "$active_file" &&
-        [ -f "$active_file" ] && cmp -s -- "$active_backup" "$active_file"; }; }; then
-    active_file=''
-    return 0
-  fi
-  echo "survivors: cannot restore $active_file; its copy is $active_backup"
-  active_file='' kept=1
-  return 1
-}
-finish() {
-  trap '' HUP INT TERM
-  restore
-  [ -z "$kept" ] || exit 2
-  rm -rf -- "$dir"
-}
-trap finish EXIT
-trap 'exit 2' HUP INT TERM
+# A file the command edits, unless it holds no mutant, would make each mutant a different file's.
 for ((i = 0; i < ${#files[@]}; i++)); do
-  cp -p -- "${files[$i]}" "$dir/$i" || exit 2
+  [ -z "${used[i]:-}" ] || same "${files[$i]}" "$dir/$i" || changed "${files[$i]}"
 done
 
 survived=0 killed=0 unviable=0
 for ((k = 0; k < total; k++)); do
   i=${owners[$k]}
   file=${files[$i]}
-  cmp -s -- "$file" "$dir/$i" || {
-    echo "survivors: $file changed during the run, so it cannot check"
-    exit 2
-  }
-  perl -e "$program" apply "$dir/$i" "${filters[$i]}" "${picks[$k]}" >"$active_mutant" || {
+  same "$file" "$dir/$i" || changed "$file"
+  perl -e "$program" apply "$dir/$i" "$file" "${filters[$i]}" "${picks[$k]}" >"$active_mutant" || {
     echo "survivors: cannot write mutant ${picks[$k]} of $file"
     exit 2
   }
@@ -488,6 +536,11 @@ for ((k = 0; k < total; k++)); do
   cp -- "$active_mutant" "$file" || exit 2
   output=$("${command[@]}" 2>&1)
   code=$?
+  # A command that puts the file back itself tested no mutant; any other change, restore refuses.
+  if ! same "$file" "$active_mutant" && same "$file" "$active_backup"; then
+    active_file=''
+    changed "$file"
+  fi
   restore || exit 2
   if [ "$code" -eq 0 ]; then
     survived=$((survived + 1))
