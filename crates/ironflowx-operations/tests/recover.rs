@@ -87,7 +87,7 @@ fn keys(root: &Path) -> Vec<(String, KeyOrigin)> {
         panic!("not bootstrapped");
     };
     let cp = ControlPlane::open(&control(root)).unwrap();
-    let rows = cp.list_keys(&env, None, 10).unwrap();
+    let rows = cp.list_keys(&env, None, 10, None).unwrap();
     let rows = rows.into_iter().rev();
     rows.map(|r| (r.record.id.to_string(), r.origin)).collect()
 }

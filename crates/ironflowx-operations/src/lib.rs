@@ -376,7 +376,9 @@ impl Operations for Engine {
     /// # Errors
     ///
     /// As [`Engine::whoami`]; `PermissionDenied` without `admin`; `Invalid` for a request
-    /// beyond the caller, an expiry not after now, or a bad label; `ResourceExhausted` while
+    /// beyond the caller, an expiry not after now, or a bad or missing required label;
+    /// `Conflict` if a guarded label is held by an unrevoked key without a recorded expiry;
+    /// `ResourceExhausted` while
     /// 1,000 created keys hold a slot: not revoked, and no expiry recorded; `Unauthenticated` if
     /// the caller was revoked or expired before the key was stored. An `Unavailable` of the store
     /// itself says in its hint to list the keys before a retry, and again after a reopen: the key
@@ -402,6 +404,7 @@ impl Operations for Engine {
             scopes,
             label: req.label,
             expires_at: req.expires_at,
+            if_label_absent: req.if_label_absent,
         };
         let (keys, env, clock) = (self.keys(&a), self.env, self.clock.clone());
         let row = self
@@ -424,6 +427,7 @@ impl Operations for Engine {
     }
 
     /// A page of the calling key's environment's keys, newest first, never a secret.
+    /// If a label is supplied, only exact matches are paged.
     ///
     /// # Errors
     ///
@@ -447,7 +451,7 @@ impl Operations for Engine {
         let (keys, env) = (self.keys(&a), self.env);
         // One more than the page, so a full last page carries no cursor.
         let mut rows = self
-            .blocking(move || keys.list_keys(&env, before, limit + 1))
+            .blocking(move || keys.list_keys(&env, before, limit + 1, req.label.as_deref()))
             .await?;
         let limit = limit as usize;
         let next = (rows.len() > limit).then(|| {
@@ -858,6 +862,18 @@ impl Engine {
                     kind: ErrorKind::Invalid,
                     message: why.to_string(),
                     hint: None,
+                },
+                KeyChangeError::LabelRequired => OpError {
+                    reason: None,
+                    kind: ErrorKind::Invalid,
+                    message: e.to_string(),
+                    hint: None,
+                },
+                KeyChangeError::LabelHeld => OpError {
+                    reason: None,
+                    kind: ErrorKind::Conflict,
+                    message: e.to_string(),
+                    hint: Some("list keys by label and revoke any key whose secret is lost".into()),
                 },
                 KeyChangeError::Full => OpError {
                     reason: None,

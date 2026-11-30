@@ -167,6 +167,7 @@ fn new_key(n: u8, scopes: &[Scope], expires_at: Option<i64>, label: Option<&str>
         digest: mint(id, [n; 32]).1,
         scopes: scopes.iter().copied().collect(),
         label: label.map(str::to_owned),
+        if_label_absent: false,
         expires_at: expires_at.map(Timestamp::from_millis),
     }
 }
@@ -241,7 +242,7 @@ fn an_embedder_changes_keys_with_no_record() {
         .unwrap();
     drop(cp);
     let cp = ControlPlane::open(&path(dir.path())).unwrap();
-    let rows = cp.list_keys(&env(1), None, 10).unwrap();
+    let rows = cp.list_keys(&env(1), None, 10, None).unwrap();
     assert_eq!(
         (rows[0].record.id, rows[0].created_by.as_ref()),
         (made_id, Some(&admin_by))
@@ -265,7 +266,7 @@ fn an_embedder_changes_keys_with_no_record() {
             [bad, &id.to_string()],
         )
         .unwrap();
-        assert!(cp.list_keys(&env(1), None, 10).is_err(), "{bad}");
+        assert!(cp.list_keys(&env(1), None, 10, None).is_err(), "{bad}");
     }
 }
 
@@ -339,6 +340,65 @@ fn the_creator_is_checked_inside_the_transaction() {
     .expect("within the creator");
 }
 
+/// D135 checks the current incarnation and prefers validation, then collision, then capacity.
+#[test]
+fn guarded_labels_are_local_and_checked_before_capacity() {
+    let dir = tempfile::tempdir().unwrap();
+    let cp = ControlPlane::open(&path(dir.path())).unwrap();
+    let (b, admin) = bootstrap(env(1), 0);
+    cp.ensure_bootstrap(&b, &Fixed(T)).unwrap();
+    let by = Emitter::from(admin.id);
+    let db = rusqlite::Connection::open(path(dir.path())).unwrap();
+    db.pragma_update(None, "foreign_keys", false).unwrap();
+    for (n, elsewhere) in [(50, env(2)), (51, other_token())] {
+        let legacy = new_key(n, &[Scope::Read], None, Some("viewer"));
+        let id = legacy.id;
+        cp.insert_key(&env(1), legacy, &by, &Fixed(T), CAP).unwrap();
+        db.execute(
+            "UPDATE keys SET environment_id = ?1, environment_token = ?2 WHERE id = ?3",
+            [
+                elsewhere.id().to_string(),
+                elsewhere.token().to_string(),
+                id.to_string(),
+            ],
+        )
+        .unwrap();
+    }
+    let guarded = |n, label| NewKey {
+        if_label_absent: true,
+        ..new_key(n, &[Scope::Read], None, Some(label))
+    };
+    let created = cp
+        .insert_key(&env(1), guarded(52, "viewer"), &by, &Fixed(T), 1)
+        .expect("foreign labels do not hold this label");
+    assert_eq!(created.record.id.to_string(), uuid(52));
+    let found = cp.list_keys(&env(1), None, 10, Some("viewer")).unwrap();
+    assert_eq!(
+        found.iter().map(|r| r.record.id).collect::<Vec<_>>(),
+        [created.record.id]
+    );
+
+    let at_cap = cp.insert_key(&env(1), guarded(53, "viewer"), &by, &Fixed(T), 1);
+    assert!(
+        matches!(at_cap, Err(KeyChangeError::LabelHeld)),
+        "{at_cap:?}"
+    );
+    let invalid = NewKey {
+        expires_at: Some(Timestamp::from_millis(T)),
+        ..guarded(54, "viewer")
+    };
+    let refused = cp.insert_key(&env(1), invalid, &by, &Fixed(T), 1);
+    assert!(
+        matches!(refused, Err(KeyChangeError::Refused(_))),
+        "{refused:?}"
+    );
+    let different = cp.insert_key(&env(1), guarded(55, "writer"), &by, &Fixed(T), 1);
+    assert!(
+        matches!(different, Err(KeyChangeError::Full)),
+        "{different:?}"
+    );
+}
+
 /// Keys list newest first by `seq`, so keys made in the same millisecond keep their order;
 /// `before_seq` and `limit` page them (D35).
 #[test]
@@ -355,7 +415,7 @@ fn keys_list_newest_first_even_within_one_millisecond() {
             .unwrap();
     }
     made.reverse();
-    let all = cp.list_keys(&env(1), None, 10).unwrap();
+    let all = cp.list_keys(&env(1), None, 10, None).unwrap();
     let ids: Vec<KeyId> = all.iter().map(|r| r.record.id).collect();
     assert_eq!(ids, made);
     let bootstrap = all.last().unwrap();
@@ -369,18 +429,18 @@ fn keys_list_newest_first_even_within_one_millisecond() {
     );
     assert_eq!(all[0].label.as_deref(), Some("same ms"));
 
-    let first = cp.list_keys(&env(1), None, 2).unwrap();
+    let first = cp.list_keys(&env(1), None, 2, None).unwrap();
     assert_eq!(
         first.iter().map(|r| r.record.id).collect::<Vec<_>>(),
         made[..2]
     );
-    let rest = cp.list_keys(&env(1), Some(first[1].seq), 10).unwrap();
+    let rest = cp.list_keys(&env(1), Some(first[1].seq), 10, None).unwrap();
     assert_eq!(
         rest.iter().map(|r| r.record.id).collect::<Vec<_>>(),
         made[2..]
     );
     assert!(
-        cp.list_keys(&env(2), None, 10).unwrap().is_empty(),
+        cp.list_keys(&env(2), None, 10, None).unwrap().is_empty(),
         "another environment"
     );
 }
@@ -461,7 +521,7 @@ fn a_revoke_keeps_the_row_and_checks_the_revoker_inside_the_transaction() {
 
 /// Every key's recorded expiry and revoke, by ID.
 fn marks(cp: &ControlPlane) -> BTreeMap<String, (bool, Option<Timestamp>)> {
-    let rows = cp.list_keys(&env(1), None, 2_000).unwrap();
+    let rows = cp.list_keys(&env(1), None, 2_000, None).unwrap();
     rows.into_iter()
         .map(|r| {
             (
@@ -686,7 +746,7 @@ fn seed_row(seed: &KeyParts, seq: i64, now: i64) -> BTreeMap<String, Value> {
 
 /// Every unrevoked seed's ID.
 fn current_seeds(cp: &ControlPlane) -> Vec<KeyId> {
-    let rows = cp.list_keys(&env(1), None, 2_000).unwrap();
+    let rows = cp.list_keys(&env(1), None, 2_000, None).unwrap();
     rows.into_iter()
         .filter(|r| r.origin == KeyOrigin::Seed && r.record.revoked_at.is_none())
         .map(|r| r.record.id)
@@ -704,7 +764,7 @@ fn a_seeded_bootstrap_holds_the_seed_as_its_one_admin_key() {
         ..bootstrap(env(1), 0).0
     };
     cp.ensure_bootstrap(&b, &Fixed(T)).unwrap();
-    let rows = cp.list_keys(&env(1), None, 10).unwrap();
+    let rows = cp.list_keys(&env(1), None, 10, None).unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(
         (
@@ -946,11 +1006,21 @@ fn under_a_held_lock<R: Send>(
     }
     let db = rusqlite::Connection::open(path(dir.path())).unwrap();
     db.execute_batch("BEGIN IMMEDIATE").unwrap();
-    let begun = || writes::begun(&path(dir.path()));
+    after_writer_commits(&cp, &path(dir.path()), &db, change)
+}
+
+/// The waiting writer has begun its transaction before the fixture's write becomes visible.
+fn after_writer_commits<R: Send>(
+    cp: &ControlPlane,
+    db_path: &Path,
+    db: &rusqlite::Connection,
+    change: impl FnOnce(&ControlPlane, Told) -> R + Send,
+) -> R {
+    let begun = || writes::begun(db_path);
     let before = begun();
     let (tell, told) = channel();
     std::thread::scope(|s| {
-        let changing = s.spawn(|| change(&cp, Told(tell)));
+        let changing = s.spawn(|| change(cp, Told(tell)));
         let until = Instant::now() + Duration::from_secs(3);
         while begun() == before && Instant::now() < until {
             std::thread::yield_now();
@@ -963,6 +1033,35 @@ fn under_a_held_lock<R: Send>(
         told.recv().expect("read once the lock is free");
         ended
     })
+}
+
+#[test]
+fn a_guarded_create_sees_the_label_held_by_the_committing_writer() {
+    writes::trace();
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = path(dir.path());
+    let cp = ControlPlane::open(&db_path).unwrap();
+    let (b, admin) = bootstrap(env(1), 0);
+    cp.ensure_bootstrap(&b, &Fixed(T)).unwrap();
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE; UPDATE keys SET label = 'viewer'")
+        .unwrap();
+    let refused = after_writer_commits(&cp, &db_path, &db, |cp, told| {
+        let new = NewKey {
+            if_label_absent: true,
+            ..new_key(56, &[Scope::Read], None, Some("viewer"))
+        };
+        cp.insert_key(&env(1), new, &Emitter::from(admin.id), &told, CAP)
+    });
+    assert!(
+        matches!(refused, Err(KeyChangeError::LabelHeld)),
+        "{refused:?}"
+    );
+    let listed = cp.list_keys(&env(1), None, 10, Some("viewer")).unwrap();
+    assert_eq!(
+        listed.iter().map(|r| r.record.id).collect::<Vec<_>>(),
+        [admin.id]
+    );
 }
 
 /// The seed's transaction takes the write lock before it reads the clock (TEN-11): while another

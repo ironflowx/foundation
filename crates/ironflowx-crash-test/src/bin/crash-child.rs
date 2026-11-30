@@ -299,6 +299,7 @@ fn main() {
                             ]),
                             expires_at: expiry.map(Timestamp::from_millis),
                             label: None,
+                            if_label_absent: false,
                         };
                         let step = step.parse().expect("a step in milliseconds");
                         STEP.store(step, Ordering::SeqCst);

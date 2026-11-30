@@ -38,6 +38,7 @@ async fn create(engine: &Engine, by: &str, scopes: &[Scope], expires_at: i64) ->
         scopes: scopes.iter().copied().collect(),
         expires_at: Some(at(expires_at)),
         label: None,
+        if_label_absent: false,
     };
     let created = engine.create_key(&call(by), req).await.unwrap();
     created.key.expose().to_owned()

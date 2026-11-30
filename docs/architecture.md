@@ -158,12 +158,12 @@ pub use ironflowx_core::limits;   // the size limits of what a request sends (D1
 //                    environment: Address, expires_at: Option<Timestamp> }
 // Environment      { env: EnvRef, name, address: Address, project_id: ProjectId, created_at: Timestamp }
 // WhoamiRequest {} · ListEnvironmentsRequest {}   // no request takes an environment (LED-7)
-// CreateKeyRequest { scopes: BTreeSet<Scope> /* empty: {read} */, expires_at: Option<Timestamp>, label: Option<String> }
+// CreateKeyRequest { scopes: BTreeSet<Scope> /* empty: {read} */, expires_at: Option<Timestamp>, label: Option<String>, if_label_absent: bool }
 // CreatedKey       { key: Secret /* returned once */, info: KeyInfo }   // no Clone or PartialEq; Debug prints no key
 // KeyInfo          { key_id, label, scopes, origin: KeyOrigin /* core: Minted | Seed | Recovered | Created */,
 //                    created_by: Option<Emitter> /* key:<key-id> or embedder:<name> */, created_at, expires_at,
 //                    status: Active | Expired | Revoked }
-// ListKeysRequest  { limit: Option<NonZeroU32> /* None 100, above 1,000 clamps */, cursor: Option<String> }
+// ListKeysRequest  { limit: Option<NonZeroU32> /* None 100, above 1,000 clamps */, cursor: Option<String>, label: Option<String> }
 // KeyPage          { keys: Vec<KeyInfo> /* newest first, by seq */, next: Option<String> /* <token>.<seq> */ }
 // RevokeKeyRequest { key_id: String }   // an ID that does not parse is NotFound
 
@@ -282,8 +282,8 @@ impl ControlPlane {
     fn lookup_key(&self, id: KeyId, env: &EnvRef, clock: &dyn Clock) -> Result<(Option<KeyRecord>, Timestamp), StoreError>;
     fn record_expiry(&self, env: &EnvRef, id: KeyId) -> Result<(), StoreError>;             // sets expiry_recorded, once
     // One transaction: reads a creating key's record again and checks it (recheck), then the request (may_create;
-    // may_create_as_embedder for an embedder, which no record backs), then that fewer than `cap` created keys hold
-    // a slot. A key's creator is stored by its bare ID, an embedder as embedder:<name>
+    // may_create_as_embedder for an embedder, which no record backs), then the label guard (if requested) and that fewer than
+    // `cap` created keys hold a slot. A key's creator is stored by its bare ID, an embedder as embedder:<name>
     fn insert_key(&self, env: &EnvRef, new: NewKey, creator: &Emitter, clock: &dyn Clock, cap: u32)
         -> Result<KeyRow, KeyChangeError>;
     // One transaction: refuses unless the bootstrap is marked, then inserts an admin key of origin `Recovered`
@@ -292,10 +292,10 @@ impl ControlPlane {
     // One transaction: reads `by`'s record again and checks it (recheck), then sets revoked_at once; the row stays
     // A revoking key is read again and checked; an embedder is not. Stores no revoker
     fn revoke_key(&self, env: &EnvRef, id: KeyId, by: &Emitter, clock: &dyn Clock) -> Result<(), KeyChangeError>;
-    fn list_keys(&self, env: &EnvRef, before_seq: Option<u64>, limit: u32) -> Result<Vec<KeyRow>, StoreError>; // newest first
-    // NewKey { id, digest, scopes, label, expires_at }
+    fn list_keys(&self, env: &EnvRef, before_seq: Option<u64>, limit: u32, label: Option<&str>) -> Result<Vec<KeyRow>, StoreError>; // newest first
+    // NewKey { id, digest, scopes, label, expires_at, if_label_absent }
     // KeyRow { seq, record: KeyRecord, origin: KeyOrigin, created_by: Option<Emitter>, label, created_at }
-    // KeyChangeError Caller | Refused(CreateRefusal) | Full | NotFound | Store(StoreError)
+    // KeyChangeError Caller | Refused(CreateRefusal) | LabelRequired | LabelHeld | Full | NotFound | Store(StoreError)
     fn environment(&self, env: &EnvRef) -> Result<EnvironmentRecord, StoreError>;
 }
 
@@ -583,6 +583,22 @@ rebuilding `read.db`. An operations test exercises the fence with admitted execu
 | Revoked | `revoked_at` is set; the row stays, so every `key:` emitter names a row (D35). Revoking a revoked key succeeds and keeps the first time |
 | Order | Keys list newest first by `seq`, a counter assigned under the write lock, so keys made in the same millisecond never tie. A page holds 100 keys unless asked otherwise, 1,000 at most; its cursor is `<incarnation token>.<seq>`, as event cursors are |
 
+**Guarded creation and recovery (D135).** Set `if_label_absent` and provide a label to
+create a key only when that exact, case-sensitive label is free in the environment incarnation.
+The write transaction validates the caller and request, checks for a label match, then checks
+capacity and inserts. An unrevoked key of any origin with a matching label and no recorded expiry
+causes `Conflict`, even at capacity, regardless of its scopes, creator or expiry time. Competing guarded creates
+cannot both insert while the label is held. Revocation or recorded expiry releases that key’s hold
+permanently. A key with an elapsed but unrecorded expiry still holds it, since a clock step
+back could make the key usable again. Ordinary creates permit repeated labels.
+
+The successful insert delivers the secret once. If the caller loses it, use `list_keys` with
+the same `label` to find the key and revoke it before creating a replacement. Filtering uses
+exact labels before pagination and includes revoked and expired keys. Keep the filter when
+following a cursor. For remote calls, use a server that supports D135 before sending these
+fields. Older Protobuf servers can ignore them and perform an ordinary create or return an
+unfiltered page.
+
 **Admission.** Every call that carries no grant runs, in order: no key, or an empty one → `Unauthenticated`; `parse`; `lookup_key(id, env)`, a read-only lookup with no cache (D45) that then reads now, both under the control plane's lock, so no recorded expiry falls between them; `verify` at that now, and `record_expiry` when `Refused::newly_expired()` is true; `admit` against `required_scope(op)` (D37). Only then does the handler run, and it reaches the ledger only through `ledger(&Authorized)` and the key records only through `keys(&Authorized)`. `Authorized`, the proof of admission, is private to the engine, and its field private to the admission module (TEN-1). Admission's one write is that flag. Of an open `Engine`'s methods, besides `close`, only the host's `health` and `faulted` reach either without a key, and they reach no event and no key record; an embedder's call is admitted without one, as below.
 
 **The embedder's call.** `Engine::embedder_call(name)` gives the embedding process a `Call` that carries a grant in place of a key: a value of a type private to `ironflowx-operations`, holding `SubmitAs::embedder(name)` and the engine's `EnvRef`, so no other crate can build one (a `compile_fail` proof), and a door, which builds a `Call` only from the key a request presents, cannot carry one. Admission checks it first: an engine of its environment and incarnation (a copy of its directory included, as for a key) admits it as a caller with every scope and no expiry, with no key, no lookup and no write; another engine's, or a grant of any other type, is `Unauthenticated` "invalid grant". What its call writes is attributed `embedder:<name>`: its events' `emitted_by`, and a key it creates, whose `created_by` names it. A revoke stores no revoker, for a key or an embedder. `whoami` answers it with every scope, no expiry and no `key_id`. It is never revoked and never expires: any engine of the same environment and incarnation admits it, so an embedder keeps no secret on disk to stay in across restarts, as a seed does ([Engine open](#engine-open)). Only the embedding process holds one, and dropping it ends it (D121). A name `SubmitAs::embedder` refuses is an error from `embedder_call` itself.
@@ -607,7 +623,7 @@ The kind is contract. Nine messages are contract too: `event name is required`, 
 
 | Kind | When | Retry |
 |---|---|---|
-| `Invalid` | A rule refused the request, or one batch item; or `create_key` with more scopes than the creator, an expiry not after now or later than the creator's, or a bad label; or `list_keys`, `list_functions` or `list_runs` with a cursor that does not decode or names another incarnation | No: the same request is refused the same way, unless it names an expiry that a clock set back makes valid |
+| `Invalid` | A rule refused the request, or one batch item; or `create_key` with more scopes than the creator, an expiry not after now or later than the creator's, or a bad label or no label with `if_label_absent`; or `list_keys`, `list_functions` or `list_runs` with a cursor that does not decode or names another incarnation | No: the same request is refused the same way, unless it names an expiry that a clock set back makes valid |
 | `Invalid` | Through a door, before the key is read and whether or not the engine is open: a request the wire cannot carry ([Proto](#proto)). From the proto client, before it sends anything: the same, an expiry outside years 0001–9999, or data or metadata that is not UTF-8, on any item of a batch | No |
 | `Invalid` | Event data or metadata whose JSON object repeats a key, at any depth or after unescaping: `event data is invalid: repeated key at line L column C`, or `event metadata is invalid: …` | No |
 | `NotFound` | No event has that ID or idempotency key, or the ID does not parse: `event not found` | No |
@@ -631,6 +647,7 @@ The kind is contract. Nine messages are contract too: `event name is required`, 
 | `ResourceExhausted` | From the proto client: a request over 16 MiB, which it does not send; or `resource_exhausted` without the engine's own error ([Wire](#wire), rule 4). No hint | No: a request too large stays so |
 | `Invalid` | From the proto client: `invalid_argument` or `out_of_range` without the engine's own error ([Wire](#wire), rule 4) | No |
 | `Internal` | From the proto client: `unimplemented` without the engine's own error ([Wire](#wire), rule 4), with the hint `the engine is older than this client` | No |
+| `Conflict` | A guarded `create_key` finds an exact label on an unrevoked key without recorded expiry in this environment incarnation (D135) | No, until revocation or recorded expiry releases the matching label |
 | `Conflict` | The state a call relies on no longer holds (D106). Of a call that names a lease, an executor must stop: a lease that is not its run's current execution, one another key holds, or a call of an execution that is over, its run ended, was released or was queued for a retry, that has nothing to answer ([Execution rules](#execution-rules)). Of `start_run`, the idempotency key started a run of another function: start this one with another key ([Starting a run](#starting-a-run), D102). The hint says which | No |
 
 | Kind | `retryable` | Exit | Connect code |

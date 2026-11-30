@@ -511,6 +511,7 @@ fn drive<O: Operations>(ops: &O) {
             scopes: BTreeSet::new(),
             expires_at: None,
             label: Some("agent-7".into()),
+            if_label_absent: false,
         },
     )))
     .unwrap();
@@ -521,6 +522,7 @@ fn drive<O: Operations>(ops: &O) {
         ListKeysRequest {
             limit: NonZeroU32::new(100),
             cursor: None,
+            label: None,
         },
     )))
     .unwrap();
@@ -776,6 +778,7 @@ fn a_created_key_prints_no_key() {
             scopes: BTreeSet::new(),
             expires_at: None,
             label: None,
+            if_label_absent: false,
         })
     );
     assert!(!shown.contains(&KEY[41..]), "{shown}");

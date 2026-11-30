@@ -109,6 +109,7 @@ async fn ask_one(client: &Client, cx: &Call, op: Operation) -> Result<String, Op
                 scopes: [Scope::Write].into(),
                 expires_at: Some(Timestamp::from_millis(1_800_000_000_001)),
                 label: Some("clé".into()),
+                if_label_absent: true,
             };
             let answer = client.create_key(cx, request).await;
             answer.map(|a| format!("{} {:?}", a.key.expose(), a.info))
@@ -117,6 +118,7 @@ async fn ask_one(client: &Client, cx: &Call, op: Operation) -> Result<String, Op
             let request = ListKeysRequest {
                 limit: NonZeroU32::new(7),
                 cursor: Some("c".into()),
+                label: Some("clé".into()),
             };
             let answer = client.list_keys(cx, request).await;
             answer.map(|a| format!("{a:?}"))
@@ -326,8 +328,8 @@ async fn each_operation_crosses_to_the_engine_and_back() {
         r#"ListEventsRequest { limit: Some(7), cursor: Some("c"), name: Some("order.placed") }"#.to_owned(),
         "WhoamiRequest".to_owned(),
         "ListEnvironmentsRequest".to_owned(),
-        r#"CreateKeyRequest { scopes: {Write}, expires_at: Some(Timestamp { millis: 1800000000001 }), label: Some("clé") }"#.to_owned(),
-        r#"ListKeysRequest { limit: Some(7), cursor: Some("c") }"#.to_owned(),
+        r#"CreateKeyRequest { scopes: {Write}, expires_at: Some(Timestamp { millis: 1800000000001 }), label: Some("clé"), if_label_absent: true }"#.to_owned(),
+        r#"ListKeysRequest { limit: Some(7), cursor: Some("c"), label: Some("clé") }"#.to_owned(),
         r#"RevokeKeyRequest { key_id: "no ID" }"#.to_owned(),
         r#"PutFunctionRequest { name: "charge", code: "v1", triggers: ["a", "b"], max_attempts: Some(0), first_delay_seconds: Some(4294967295), max_delay_seconds: None }"#.to_owned(),
         r#"GetFunctionRequest { name: "f" }"#.to_owned(),
@@ -611,6 +613,7 @@ async fn a_request_over_16_mib_is_not_sent() {
     let keys = |size: usize| ListKeysRequest {
         limit: None,
         cursor: Some(text(size)),
+        label: None,
     };
     let most = 16 * 1024 * 1024;
     let cx = call(KEY);

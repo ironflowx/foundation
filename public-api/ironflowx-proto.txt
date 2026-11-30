@@ -267,6 +267,7 @@ pub fn ironflowx_proto::CompleteStepRequest::fmt(&self, &mut core::fmt::Formatte
 impl core::marker::StructuralPartialEq for ironflowx_proto::CompleteStepRequest
 pub struct ironflowx_proto::CreateKeyRequest
 pub ironflowx_proto::CreateKeyRequest::expires_at: core::option::Option<ironflowx_core::time::Timestamp>
+pub ironflowx_proto::CreateKeyRequest::if_label_absent: bool
 pub ironflowx_proto::CreateKeyRequest::label: core::option::Option<alloc::string::String>
 pub ironflowx_proto::CreateKeyRequest::scopes: alloc::collections::btree::set::BTreeSet<ironflowx_core::tenancy::Scope>
 impl core::clone::Clone for ironflowx_proto::CreateKeyRequest
@@ -583,6 +584,7 @@ pub fn ironflowx_proto::ListFunctionsRequest::fmt(&self, &mut core::fmt::Formatt
 impl core::marker::StructuralPartialEq for ironflowx_proto::ListFunctionsRequest
 pub struct ironflowx_proto::ListKeysRequest
 pub ironflowx_proto::ListKeysRequest::cursor: core::option::Option<alloc::string::String>
+pub ironflowx_proto::ListKeysRequest::label: core::option::Option<alloc::string::String>
 pub ironflowx_proto::ListKeysRequest::limit: core::option::Option<core::num::nonzero::NonZeroU32>
 impl core::clone::Clone for ironflowx_proto::ListKeysRequest
 pub fn ironflowx_proto::ListKeysRequest::clone(&self) -> Self

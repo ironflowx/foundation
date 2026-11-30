@@ -84,7 +84,7 @@ fn unmarked(root: &Path) -> EnvRef {
 /// Every key as its ID, origin, and whether it is revoked, oldest first.
 fn keys(root: &Path, env: EnvRef) -> Vec<(String, KeyOrigin, bool)> {
     let cp = ControlPlane::open(&control(root)).unwrap();
-    let rows = cp.list_keys(&env, None, 10).unwrap();
+    let rows = cp.list_keys(&env, None, 10, None).unwrap();
     rows.into_iter()
         .rev()
         .map(|r| {

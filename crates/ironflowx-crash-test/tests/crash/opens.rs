@@ -336,7 +336,7 @@ impl Root {
         assert_eq!(count("keys").expect("counts"), keys, "{when}: keys");
         if let Some(boot) = &self.boot {
             let control = ControlPlane::open(&path).expect("the copy opens");
-            let rows = control.list_keys(&boot.env, None, 100);
+            let rows = control.list_keys(&boot.env, None, 100, None);
             let mut rows = rows.expect("the keys list");
             rows.reverse();
             let seen: Vec<(KeyId, KeyOrigin, bool)> = rows
