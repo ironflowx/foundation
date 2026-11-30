@@ -968,6 +968,27 @@ fn summary(event: bool) -> ironflowx_proto::RunSummary {
     }
 }
 
+#[test]
+fn a_listed_run_with_a_failed_step_can_have_no_open_step() {
+    let page = ironflowx_proto::RunPage {
+        runs: vec![ironflowx_proto::RunSummary {
+            step: None,
+            error: Some(ironflowx_proto::ListedError {
+                code: None,
+                step: Some(ironflowx_proto::StepRef {
+                    position: 2,
+                    name: "pay".into(),
+                }),
+            }),
+            ..summary(false)
+        }],
+        next: None,
+    };
+    let sent = wire::ListRunsResponse::from(page.clone()).encode_to_vec();
+    let received = wire::ListRunsResponse::decode_from_slice(&sent).unwrap();
+    assert_eq!(ironflowx_proto::RunPage::try_from(received), Ok(page));
+}
+
 /// A change that spoils a listed run on the wire.
 type Spoil = fn(&mut wire::RunSummary);
 
@@ -1057,6 +1078,42 @@ fn a_list_of_runs_request_crosses_whole() {
             "{why}"
         );
     }
+}
+
+#[test]
+fn a_run_with_a_failed_step_can_have_no_open_step() {
+    use ironflowx_proto::{Run, RunError, RunStatus, StepRef};
+
+    let run = Run {
+        run_id: ID.parse().unwrap(),
+        function: "charge".into(),
+        code: "v1".into(),
+        status: RunStatus::Running,
+        input: Some(b"null".to_vec()),
+        created_at: Timestamp::from_millis(0),
+        created_by: format!("key:{ID}").parse().unwrap(),
+        due_at: None,
+        execution: 1,
+        lease_until: Some(Timestamp::from_millis(60_000)),
+        steps: 1,
+        step: None,
+        output: None,
+        ended_at: None,
+        lost_leases: 0,
+        body_failures: 0,
+        error: Some(RunError {
+            code: None,
+            message: "payment refused".into(),
+            step: Some(StepRef {
+                position: 1,
+                name: "pay".into(),
+            }),
+        }),
+        event_id: None,
+    };
+    let sent = wire::Run::from(run.clone()).encode_to_vec();
+    let received = wire::Run::decode_from_slice(&sent).unwrap();
+    assert_eq!(Run::try_from(received), Ok(run));
 }
 
 /// A run's event ID, and a claim's event, cross whole; one that does not decode spoils the
