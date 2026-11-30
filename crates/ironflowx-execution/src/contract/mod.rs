@@ -398,24 +398,24 @@ fn step_outcomes(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Err
         "outcome only changes its own run's step"
     );
 
-    let engine_step = step(3);
-    let engine_error = step_error(&engine_step, None);
-    t.begin_step(id, &engine_step).unwrap();
-    t.fail_step(id, 3, &engine_error, false).unwrap();
-    let engine_failed = Step {
-        error: Some(engine_error),
-        ..engine_step
+    let uncounted_step = step(3);
+    let uncounted_error = step_error(&uncounted_step, None);
+    t.begin_step(id, &uncounted_step).unwrap();
+    t.fail_step(id, 3, &uncounted_error, false).unwrap();
+    let uncounted_failure = Step {
+        error: Some(uncounted_error),
+        ..uncounted_step
     };
     assert_eq!(
         t.step(id, 3).unwrap(),
-        engine_failed,
+        uncounted_failure,
         "step failure adds nothing when counts is false"
     );
 
     // Keep a different step open so a refused outcome cannot silently clear the run's open step.
     t.begin_step(id, &step(4)).unwrap();
     let before = read_run(t, id);
-    for resolved in [first, failed, engine_failed] {
+    for resolved in [first, failed, uncounted_failure] {
         let position = resolved.position;
         let error = step_error(&resolved, Some("other.error"));
         let again = Step {
@@ -561,18 +561,6 @@ fn retries(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: De
         retried,
         "begin again keeps the failure count"
     );
-    let final_error = step_error(&retried, Some("worker.error"));
-    t.fail_step(id, 2, &final_error, true).unwrap();
-    let retried = Step {
-        failures: 2,
-        error: Some(final_error),
-        ..retried
-    };
-    assert_eq!(
-        t.step(id, 2).unwrap(),
-        retried,
-        "worker-coded failure adds to the retry count"
-    );
     t.lose_lease(id, 2).unwrap();
     let mut run = read_run(t, id);
     t.retry(id, &error, at(900), RetryTarget::Body).unwrap();
@@ -592,6 +580,20 @@ fn retries(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: De
         t.step(id, 2).unwrap(),
         retried,
         "body retry leaves steps alone"
+    );
+
+    t.claim(id, 3, at(20_900), 20, &by(3)).unwrap();
+    let final_error = step_error(&retried, Some("worker.error"));
+    t.fail_step(id, 2, &final_error, true).unwrap();
+    let retried = Step {
+        failures: 2,
+        error: Some(final_error),
+        ..retried
+    };
+    assert_eq!(
+        t.step(id, 2).unwrap(),
+        retried,
+        "worker-coded failure adds to the retry count"
     );
 
     assert_eq!(
