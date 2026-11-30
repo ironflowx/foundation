@@ -1,0 +1,877 @@
+//! Internal and unstable execution-table test helpers for this repository.
+
+mod memory;
+
+pub use memory::{MemoryTables, summary};
+
+use std::fmt::Debug;
+
+use ironflowx_core::{Emitter, RunId, Timestamp};
+
+use crate::{
+    Definition, ExecutionTables, ExecutionView, Function, Origin, RetryTarget, Run, RunError,
+    Status, Step, StepRef,
+};
+
+/// Checks the same setters and reads on each implementation. `make` opens empty tables.
+pub fn run<T>(make: impl Fn() -> T)
+where
+    T: ExecutionTables<Error: Debug> + ExecutionView<Error: Debug>,
+{
+    functions(&mut make());
+    run_creation(&mut make());
+    leases(&mut make());
+    step_outcomes(&mut make());
+    missing_steps(&mut make());
+    retries(&mut make());
+    ended_runs(&mut make());
+    start_keys(&mut make());
+    claims(&mut make());
+}
+
+fn at(millis: i64) -> Timestamp {
+    Timestamp::from_millis(millis)
+}
+
+fn by(n: u32) -> Emitter {
+    format!("key:0190b5f0-0000-7000-8000-{n:012}")
+        .parse()
+        .unwrap()
+}
+
+fn queued(n: u32, due: i64) -> Run {
+    Run {
+        id: format!("0190b5f0-0000-7000-8000-{n:012}").parse().unwrap(),
+        sequence: n.into(),
+        function: "charge".into(),
+        code: "v1".into(),
+        status: Status::Queued,
+        origin: Origin::Input(br#"{"amount":  1}"#.to_vec()),
+        created_at: at(due - 1),
+        created_by: by(1),
+        due_at: Some(at(due)),
+        execution: 0,
+        lease_until: None,
+        lease_seconds: 0,
+        claimed_by: None,
+        lost_leases: 0,
+        body_failures: 0,
+        retry: None,
+        steps: 0,
+        step: None,
+        output: None,
+        error: None,
+        ended_at: None,
+    }
+}
+
+fn read_run(t: &impl ExecutionView<Error: Debug>, id: RunId) -> Run {
+    t.run(id).expect("read run").expect("run exists")
+}
+
+fn running(t: &mut impl ExecutionTables<Error: Debug>, n: u32) -> RunId {
+    let run = queued(n, 100);
+    t.create_run(&run).unwrap();
+    t.claim(run.id, 1, at(10_100), 10, &by(2)).unwrap();
+    run.id
+}
+
+fn step(position: u32) -> Step {
+    Step {
+        position,
+        name: format!("step-{position}"),
+        once: true,
+        input: Some(b"[ 1 ]".to_vec()),
+        execution: 1,
+        failures: 0,
+        output: None,
+        error: None,
+    }
+}
+
+fn step_error(step: &Step, code: Option<&str>) -> RunError {
+    RunError {
+        code: code.map(str::to_owned),
+        message: "step failed".into(),
+        step: Some(StepRef {
+            position: step.position,
+            name: step.name.clone(),
+        }),
+    }
+}
+
+fn body_error() -> RunError {
+    RunError {
+        code: Some("body.failure".into()),
+        message: "body failed".into(),
+        step: None,
+    }
+}
+
+fn functions(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: Debug>)) {
+    let mut function = Function {
+        definition: Definition {
+            name: "charge".into(),
+            code: "v1".into(),
+            triggers: vec!["order.retried".into(), "order.placed".into()],
+            max_attempts: Some(3),
+            first_delay_seconds: Some(4),
+            max_delay_seconds: Some(60),
+        },
+        put_at: at(100),
+        put_by: by(1),
+    };
+    t.put_function(&function).unwrap();
+    function.definition.triggers.reverse();
+    assert_eq!(
+        t.function("charge").unwrap(),
+        Some(function.clone()),
+        "function inserted"
+    );
+    let mut other = function.clone();
+    other.definition.name = "refund".into();
+    t.put_function(&other).unwrap();
+    assert_eq!(
+        t.triggered("order.placed").unwrap(),
+        [
+            ("charge".into(), "v1".into()),
+            ("refund".into(), "v1".into())
+        ],
+        "triggered functions read in name order"
+    );
+
+    let mut duplicate = function.clone();
+    duplicate.definition.triggers.push("order.placed".into());
+    assert!(
+        t.put_function(&duplicate).is_err(),
+        "duplicate triggers refuse the put"
+    );
+    assert_eq!(
+        t.function("charge").unwrap(),
+        Some(function.clone()),
+        "failed put preserves its function"
+    );
+
+    function.definition.code = "v2".into();
+    function.definition.triggers = vec!["order.refunded".into()];
+    function.definition.max_attempts = None;
+    function.put_at = at(200);
+    function.put_by = by(2);
+    t.put_function(&function).unwrap();
+    assert_eq!(
+        t.function("charge").unwrap(),
+        Some(function),
+        "function replaced"
+    );
+    assert_eq!(
+        t.function("refund").unwrap(),
+        Some(other),
+        "other function kept"
+    );
+    assert_eq!(
+        t.triggered("order.placed").unwrap(),
+        [("refund".into(), "v1".into())],
+        "old triggers removed only for the replaced function"
+    );
+    assert_eq!(
+        t.triggered("order.refunded").unwrap(),
+        [("charge".into(), "v2".into())],
+        "replacement trigger installed"
+    );
+}
+
+fn run_creation(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: Debug>)) {
+    let run = queued(1, 100);
+    t.create_run(&run).unwrap();
+    assert_eq!(read_run(t, run.id), run, "run created");
+    let duplicate_id = Run {
+        sequence: 2,
+        ..run.clone()
+    };
+    let duplicate_sequence = Run {
+        sequence: 1,
+        ..queued(2, 200)
+    };
+    assert!(
+        t.create_run(&duplicate_id).is_err(),
+        "cannot reuse a run ID"
+    );
+    assert!(
+        t.create_run(&duplicate_sequence).is_err(),
+        "cannot reuse a run sequence"
+    );
+    assert_eq!(
+        read_run(t, run.id),
+        run,
+        "duplicate run refusals preserve the original"
+    );
+    assert_eq!(
+        t.run(duplicate_sequence.id).unwrap(),
+        None,
+        "duplicate sequence did not create a run"
+    );
+}
+
+fn leases(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: Debug>)) {
+    let mut run = queued(1, 100);
+    t.create_run(&run).unwrap();
+    let other = running(t, 2);
+    let other_run = read_run(t, other);
+    let id = run.id;
+
+    t.claim(id, 1, at(10_100), 10, &by(2))
+        .expect("claim touches its own run");
+    run.status = Status::Running;
+    run.execution = 1;
+    run.lease_until = Some(at(10_100));
+    run.lease_seconds = 10;
+    run.claimed_by = Some(by(2));
+    run.due_at = None;
+    assert_eq!(read_run(t, id), run, "claim installed lease");
+
+    t.renew(id, at(10_500)).expect("renew touches its own run");
+    run.lease_until = Some(at(10_500));
+    assert_eq!(read_run(t, id), run, "lease renewed");
+
+    t.lose_lease(id, 3).unwrap();
+    run.lost_leases = 3;
+    assert_eq!(read_run(t, id), run, "consecutive lost leases set");
+
+    t.claim(id, 2, at(20_500), 10, &by(3))
+        .expect("a lapsed running run may be claimed");
+    run.execution = 2;
+    run.lease_until = Some(at(20_500));
+    run.claimed_by = Some(by(3));
+    assert_eq!(
+        read_run(t, id),
+        run,
+        "reclaim replaces the lease and keeps lost leases"
+    );
+
+    t.release(id, at(10_600)).unwrap();
+    run.status = Status::Queued;
+    run.due_at = Some(at(10_600));
+    run.lease_until = None;
+    assert_eq!(
+        read_run(t, id),
+        run,
+        "release clears the lease and requeues"
+    );
+    assert_eq!(
+        read_run(t, other),
+        other_run,
+        "other run untouched by lease changes"
+    );
+
+    assert!(
+        t.renew(id, at(10_600)).is_err(),
+        "cannot renew a queued run"
+    );
+    assert!(
+        t.lose_lease(id, 4).is_err(),
+        "cannot lose a queued run's lease"
+    );
+    assert!(
+        t.release(id, at(800)).is_err(),
+        "cannot release a queued run"
+    );
+    assert_eq!(
+        read_run(t, id),
+        run,
+        "refused lease changes leave the run alone"
+    );
+
+    let missing = queued(3, 300).id;
+    assert!(
+        t.claim(missing, 1, at(10_500), 10, &by(2)).is_err(),
+        "cannot claim a missing run"
+    );
+    assert_eq!(
+        t.run(missing).unwrap(),
+        None,
+        "refused claim did not create a run"
+    );
+}
+
+fn step_outcomes(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: Debug>)) {
+    let id = running(t, 1);
+    let other = running(t, 2);
+    let first = step(1);
+    let next = step(2);
+    t.begin_step(other, &first).unwrap();
+    let mut run = read_run(t, id);
+
+    let proposed = Step {
+        failures: 2,
+        output: Some(b"0".to_vec()),
+        error: Some(step_error(&first, None)),
+        ..first.clone()
+    };
+    t.begin_step(id, &proposed).unwrap();
+    run.steps = 1;
+    run.step = Some(first.name.clone());
+    assert_eq!(
+        t.step(id, 1).unwrap(),
+        first,
+        "first begin records the step"
+    );
+    assert_eq!(
+        read_run(t, id),
+        run,
+        "first begin records the open step on the run"
+    );
+
+    t.release(id, at(200)).unwrap();
+    t.claim(id, 2, at(10_200), 10, &by(3)).unwrap();
+    let begun_again = Step {
+        once: false,
+        input: Some(b"99".to_vec()),
+        execution: 2,
+        ..first.clone()
+    };
+    t.begin_step(id, &begun_again).unwrap();
+    let mut first = Step {
+        execution: 2,
+        ..first
+    };
+    assert_eq!(
+        t.step(id, 1).unwrap(),
+        first,
+        "begin again keeps the first begin's input and once"
+    );
+    let mut run = read_run(t, id);
+    let renamed = Step {
+        name: "new-name".into(),
+        ..begun_again
+    };
+    assert!(
+        t.begin_step(id, &renamed).is_err(),
+        "an open step cannot be renamed"
+    );
+    assert_eq!(read_run(t, id), run, "rename leaves the run alone");
+    assert_eq!(
+        t.step(id, 1).unwrap(),
+        first,
+        "rename leaves the step alone"
+    );
+
+    t.lose_lease(id, 4).unwrap();
+    t.complete_step(id, 1, b"[ 2 ]").unwrap();
+    first.output = Some(b"[ 2 ]".to_vec());
+    run.step = None;
+    run.lost_leases = 0;
+    assert_eq!(
+        t.step(id, 1).unwrap(),
+        first,
+        "step completion stores the output"
+    );
+    assert_eq!(
+        read_run(t, id),
+        run,
+        "step completion clears the open step and lost leases"
+    );
+
+    t.begin_step(id, &next).unwrap();
+    t.lose_lease(id, 3).unwrap();
+    let error = step_error(&next, None);
+    t.fail_step(id, 2, &error).unwrap();
+    let failed = Step {
+        failures: 1,
+        error: Some(error.clone()),
+        ..next
+    };
+    run.steps = 2;
+    run.error = Some(error);
+    assert_eq!(
+        t.step(id, 2).unwrap(),
+        failed,
+        "reported final step failure counts"
+    );
+    assert_eq!(
+        read_run(t, id),
+        run,
+        "step failure clears the open step and lost leases"
+    );
+    assert_eq!(
+        t.step(other, 1).unwrap(),
+        step(1),
+        "outcome only changes its own run's step"
+    );
+
+    let engine_step = step(3);
+    let engine_error = step_error(&engine_step, Some("ironflowx.unknown_outcome"));
+    t.begin_step(id, &engine_step).unwrap();
+    t.fail_step(id, 3, &engine_error).unwrap();
+    let engine_failed = Step {
+        error: Some(engine_error),
+        ..engine_step
+    };
+    assert_eq!(
+        t.step(id, 3).unwrap(),
+        engine_failed,
+        "engine step failure does not count"
+    );
+
+    // Keep a different step open so a refused outcome cannot silently clear the run's open step.
+    t.begin_step(id, &step(4)).unwrap();
+    let before = read_run(t, id);
+    for resolved in [first, failed, engine_failed] {
+        let position = resolved.position;
+        let error = step_error(&resolved, Some("other.error"));
+        let again = Step {
+            execution: 3,
+            ..resolved.clone()
+        };
+        assert!(
+            t.begin_step(id, &again).is_err(),
+            "cannot re-begin resolved step {position}"
+        );
+        assert!(
+            t.complete_step(id, position, b"3").is_err(),
+            "cannot complete resolved step {position}"
+        );
+        assert!(
+            t.fail_step(id, position, &error).is_err(),
+            "cannot fail resolved step {position}"
+        );
+        assert!(
+            t.retry(id, &error, at(800)).is_err(),
+            "cannot retry resolved step {position}"
+        );
+        assert_eq!(
+            t.step(id, position).unwrap(),
+            resolved,
+            "refusal preserves step {position}"
+        );
+        assert_eq!(
+            read_run(t, id),
+            before,
+            "resolved step refusal leaves the run alone"
+        );
+    }
+}
+
+fn missing_steps(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: Debug>)) {
+    let id = running(t, 1);
+    let missing_run = queued(2, 200).id;
+    let step = step(1);
+    let error = step_error(&step, None);
+    let run = read_run(t, id);
+    assert!(
+        t.begin_step(missing_run, &step).is_err(),
+        "cannot begin a step without its run"
+    );
+    assert!(
+        t.step(missing_run, 1).is_err(),
+        "refused begin leaves no orphan step"
+    );
+    assert!(
+        t.complete_step(id, 1, b"1").is_err(),
+        "cannot complete a missing step"
+    );
+    assert!(
+        t.fail_step(id, 1, &error).is_err(),
+        "cannot fail a missing step"
+    );
+    assert!(
+        t.retry(id, &error, at(400)).is_err(),
+        "cannot retry a missing step"
+    );
+    assert_eq!(
+        read_run(t, id),
+        run,
+        "missing step refusals leave the run alone"
+    );
+}
+
+fn retries(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: Debug>)) {
+    let id = running(t, 1);
+    let other = running(t, 2);
+    let open = step(1);
+    t.begin_step(id, &open).unwrap();
+    t.begin_step(other, &open).unwrap();
+    t.lose_lease(id, 3).unwrap();
+    let mut run = read_run(t, id);
+    let other_run = read_run(t, other);
+    let error = step_error(&open, Some("try.again"));
+    t.retry(id, &error, at(500)).unwrap();
+    run.status = Status::Queued;
+    run.lease_until = None;
+    run.due_at = Some(at(500));
+    run.error = Some(error.clone());
+    run.lost_leases = 0;
+    run.retry = Some(RetryTarget::Step(1));
+    let retried = Step {
+        failures: 1,
+        ..open.clone()
+    };
+    assert_eq!(
+        t.step(id, 1).unwrap(),
+        retried,
+        "step retry counts but leaves the step open"
+    );
+    assert_eq!(
+        read_run(t, id),
+        run,
+        "step retry queues with its target and resets lost leases"
+    );
+    assert!(
+        t.retry(id, &error, at(600)).is_err(),
+        "cannot retry a queued run's step"
+    );
+    assert_eq!(
+        t.step(id, 1).unwrap(),
+        retried,
+        "refused retry leaves its step alone"
+    );
+
+    let error = body_error();
+    assert!(
+        t.retry(id, &error, at(700)).is_err(),
+        "cannot retry a queued run's body"
+    );
+    assert_eq!(read_run(t, id), run, "refused retries leave the run alone");
+
+    t.claim(id, 2, at(20_500), 20, &by(3)).unwrap();
+    run.status = Status::Running;
+    run.execution = 2;
+    run.lease_until = Some(at(20_500));
+    run.lease_seconds = 20;
+    run.claimed_by = Some(by(3));
+    run.due_at = None;
+    run.retry = None;
+    assert_eq!(read_run(t, id), run, "claim clears the retry target");
+
+    let begun_again = Step {
+        execution: 2,
+        ..open.clone()
+    };
+    t.begin_step(id, &begun_again).unwrap();
+    let retried = Step {
+        execution: 2,
+        ..retried
+    };
+    assert_eq!(
+        t.step(id, 1).unwrap(),
+        retried,
+        "begin again keeps the failure count"
+    );
+    let final_error = step_error(&retried, Some("worker.error"));
+    t.fail_step(id, 1, &final_error).unwrap();
+    let retried = Step {
+        failures: 2,
+        error: Some(final_error),
+        ..retried
+    };
+    assert_eq!(
+        t.step(id, 1).unwrap(),
+        retried,
+        "worker-coded failure adds to the retry count"
+    );
+    t.lose_lease(id, 2).unwrap();
+    let mut run = read_run(t, id);
+    t.retry(id, &error, at(900)).unwrap();
+    run.status = Status::Queued;
+    run.due_at = Some(at(900));
+    run.lease_until = None;
+    run.error = Some(error);
+    run.retry = Some(RetryTarget::Body);
+    run.lost_leases = 0;
+    run.body_failures = 1;
+    assert_eq!(
+        read_run(t, id),
+        run,
+        "body retry counts just the body failure"
+    );
+    assert_eq!(
+        t.step(id, 1).unwrap(),
+        retried,
+        "body retry leaves steps alone"
+    );
+
+    assert_eq!(
+        read_run(t, other),
+        other_run,
+        "other run untouched by retries"
+    );
+    assert_eq!(
+        t.step(other, 1).unwrap(),
+        open,
+        "other run's step untouched by retries"
+    );
+}
+
+fn ended_runs(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: Debug>)) {
+    let failed = running(t, 1);
+    let completed = running(t, 2);
+    let mut run = read_run(t, failed);
+    t.lose_lease(failed, 3).unwrap();
+    t.terminal_failure_reported(failed, false).unwrap();
+    assert_eq!(
+        read_run(t, failed),
+        run,
+        "terminal step report resets lost leases"
+    );
+
+    t.lose_lease(failed, 2).unwrap();
+    t.terminal_failure_reported(failed, true).unwrap();
+    run.body_failures = 1;
+    assert_eq!(
+        read_run(t, failed),
+        run,
+        "terminal body report also counts a failure"
+    );
+
+    let error = step_error(&step(1), Some("engine.failure"));
+    t.fail_run(failed, &error, at(300)).unwrap();
+    run.status = Status::Failed;
+    run.error = Some(error);
+    run.ended_at = Some(at(300));
+    run.lease_until = None;
+    assert_eq!(
+        read_run(t, failed),
+        run,
+        "failure ends the run and clears the lease"
+    );
+    assert!(
+        t.terminal_failure_reported(failed, true).is_err(),
+        "cannot report on an ended run"
+    );
+    assert_eq!(
+        read_run(t, failed),
+        run,
+        "refused report leaves the run alone"
+    );
+
+    let mut run = read_run(t, completed);
+    t.complete_run(completed, b"[ 3 ]", at(350)).unwrap();
+    run.status = Status::Completed;
+    run.output = Some(b"[ 3 ]".to_vec());
+    run.ended_at = Some(at(350));
+    run.lease_until = None;
+    assert_eq!(
+        read_run(t, completed),
+        run,
+        "completion ends the run and clears the lease"
+    );
+    assert!(
+        t.fail_run(completed, &body_error(), at(400)).is_err(),
+        "cannot fail a completed run"
+    );
+    assert_eq!(
+        read_run(t, completed),
+        run,
+        "refused failure leaves the run alone"
+    );
+}
+
+fn start_keys(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: Debug>)) {
+    let run = queued(1, 100);
+    let mut other = queued(2, 200);
+    other.function = "refund".into();
+    t.create_run(&run).unwrap();
+    t.create_run(&other).unwrap();
+    assert_eq!(t.started("start").unwrap(), None, "missing start key");
+    t.start_key("start", run.id).unwrap();
+    t.start_key("other", other.id).unwrap();
+    assert!(
+        t.start_key("start", other.id).is_err(),
+        "a start key can be taken only once"
+    );
+    assert_eq!(
+        t.started("start").unwrap(),
+        Some((run.id, run.function)),
+        "start key preserves its run and function"
+    );
+    assert_eq!(
+        t.started("other").unwrap(),
+        Some((other.id, other.function)),
+        "other start key"
+    );
+    // A key can outlive its run in a damaged store; reads report the missing run as an error.
+    t.start_key("dangling", queued(3, 300).id).unwrap();
+    assert!(
+        t.started("dangling").is_err(),
+        "start key whose run is missing"
+    );
+}
+
+fn claims(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: Debug>)) {
+    let mut runs = [
+        queued(1, 100),
+        queued(2, 100),
+        queued(3, 200),
+        queued(4, 50),
+        queued(5, 50),
+        queued(6, 50),
+        queued(7, 50),
+        queued(8, 50),
+        queued(9, 50),
+        queued(10, 50),
+        queued(11, 50),
+        queued(12, 50),
+    ];
+    // The effective due times of these runs are in the reverse order of their deadlines.
+    // A stale due time exercises that a running run uses its lease alone.
+    for (index, deadline, length) in [
+        (3, 10_100, 20),
+        (4, 10_200, 10),
+        (9, 10_100, 20),
+        (10, 10_300, 20),
+        (11, 10_200, 10),
+    ] {
+        runs[index].status = Status::Running;
+        runs[index].lease_until = Some(at(deadline));
+        runs[index].lease_seconds = length;
+    }
+    // Ended rows have neither due time in use. Give them both to probe the status predicates.
+    runs[5].status = Status::Completed;
+    runs[5].lease_until = Some(at(70));
+    runs[6].status = Status::Failed;
+    runs[6].lease_until = Some(at(80));
+    runs[7].code = "v2".into();
+    runs[8].function = "refund".into();
+    runs[9].code = "near".into();
+    runs[10].code = "near".into();
+    runs[11].code = "near".into();
+    for run in &runs {
+        t.create_run(run).unwrap();
+    }
+
+    let charge = ("charge".into(), "v1".into());
+    let refund = ("refund".into(), "v1".into());
+    let check = |pairs: &[_], now, opened, want: &[usize], case| {
+        for (skip, expected) in want
+            .iter()
+            .map(|i| Some(&runs[*i - 1]))
+            .chain([None])
+            .enumerate()
+        {
+            let actual = t
+                .claimable(pairs, at(now), at(opened), u32::try_from(skip).unwrap())
+                .unwrap();
+            assert_eq!(actual.as_ref(), expected, "{case}, skip {skip}");
+        }
+    };
+    check(&[], 100, 0, &[], "no claim pairs");
+    // decide refuses duplicate pairs. A direct call still follows the SQL adapter's cursor.
+    check(
+        &[charge.clone(), charge.clone()],
+        100,
+        0,
+        &[1, 1, 2, 2],
+        "repeated pairs follow the SQL cursor",
+    );
+    check(
+        std::slice::from_ref(&charge),
+        99,
+        0,
+        &[],
+        "no early queued or running claim",
+    );
+    check(
+        &[charge.clone(), refund],
+        100,
+        0,
+        &[9, 1, 2],
+        "claim pair, queue boundary and sequence order",
+    );
+    check(
+        std::slice::from_ref(&charge),
+        200,
+        0,
+        &[1, 2, 3],
+        "third queued run due",
+    );
+    check(
+        std::slice::from_ref(&charge),
+        10_200,
+        -20_000,
+        &[1, 2, 3, 4, 5],
+        "lease deadline decides",
+    );
+    check(
+        std::slice::from_ref(&charge),
+        10_199,
+        200,
+        &[1, 2, 3],
+        "later open protects both leases",
+    );
+    check(
+        std::slice::from_ref(&charge),
+        10_200,
+        200,
+        &[1, 2, 3, 5],
+        "short open protection reached",
+    );
+    check(
+        std::slice::from_ref(&charge),
+        20_199,
+        200,
+        &[1, 2, 3, 5],
+        "long open protection still in effect",
+    );
+    check(
+        std::slice::from_ref(&charge),
+        20_200,
+        200,
+        &[1, 2, 3, 5, 4],
+        "open protection orders lapsed claims",
+    );
+
+    // The first result must win within the running branch even when its LIMIT is one.
+    let near = [("charge".into(), "near".into())];
+    check(
+        &near,
+        20_200,
+        200,
+        &[12, 10, 11],
+        "first claim within the protected branch",
+    );
+
+    // The same lease at and one millisecond below the cutoff appears once in either range.
+    let longest_lease = i64::from(crate::MAX_LEASE_SECONDS) * 1_000;
+    check(
+        &near,
+        10_300,
+        10_100 - longest_lease,
+        &[10, 12, 11],
+        "order within the indexed lease branch",
+    );
+    for opened in [10_100 - longest_lease, 10_101 - longest_lease] {
+        check(
+            std::slice::from_ref(&charge),
+            10_100,
+            opened,
+            &[1, 2, 3, 4],
+            "claim at the query cutoff",
+        );
+        check(
+            std::slice::from_ref(&charge),
+            10_099,
+            opened,
+            &[1, 2, 3],
+            "lease one millisecond early",
+        );
+    }
+    check(
+        std::slice::from_ref(&charge),
+        i64::MAX - 1,
+        i64::MAX - 1,
+        &[1, 2, 3],
+        "saturating open protection before the limit",
+    );
+    check(
+        &[charge],
+        i64::MAX,
+        i64::MAX - 1,
+        &[1, 2, 3, 4, 5],
+        "saturating open protection at the limit",
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn memory_tables_follow_the_contract() {
+    run(MemoryTables::default);
+}

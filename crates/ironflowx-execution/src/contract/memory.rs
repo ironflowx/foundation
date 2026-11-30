@@ -1,0 +1,372 @@
+use std::cell::Cell;
+use std::collections::BTreeMap;
+
+use ironflowx_core::{Emitter, EventId, RunId, Timestamp};
+
+use crate::{
+    Event, ExecutionTables, ExecutionView, Function, ListedError, Origin, RetryTarget, Run,
+    RunError, RunSummary, Status, Step,
+};
+
+/// In-memory execution tables for this repository's tests.
+#[derive(Default)]
+pub struct MemoryTables {
+    pub events: BTreeMap<String, Event>,
+    pub functions: BTreeMap<String, Function>,
+    pub runs: BTreeMap<String, Run>,
+    pub steps: BTreeMap<(String, u32), Step>,
+    pub start_keys: BTreeMap<String, RunId>,
+    pub run_reads: Cell<usize>,
+    pub step_reads: Cell<usize>,
+}
+
+/// A run as a list shows it.
+pub fn summary(r: &Run) -> RunSummary {
+    RunSummary {
+        id: r.id,
+        sequence: r.sequence,
+        function: r.function.clone(),
+        code: r.code.clone(),
+        status: r.status,
+        event: match r.origin {
+            Origin::Event(id) => Some(id),
+            Origin::Input(_) => None,
+        },
+        created_at: r.created_at,
+        created_by: r.created_by.clone(),
+        due_at: r.due_at,
+        execution: r.execution,
+        lease_until: r.lease_until,
+        lost_leases: r.lost_leases,
+        steps: r.steps,
+        step: r.step.clone(),
+        error: r.error.as_ref().map(|e| ListedError {
+            code: e.code.clone(),
+            step: e.step.clone(),
+        }),
+        ended_at: r.ended_at,
+        body_failures: r.body_failures,
+    }
+}
+
+impl ExecutionView for MemoryTables {
+    type Error = String;
+
+    fn function(&self, name: &str) -> Result<Option<Function>, String> {
+        Ok(self.functions.get(name).cloned())
+    }
+
+    fn triggered_by(&self, event: &str, other_than: &str) -> Result<u64, String> {
+        let triggered = self.functions.values().filter(|f| {
+            f.definition.name != other_than && f.definition.triggers.iter().any(|t| t == event)
+        });
+        Ok(triggered.count() as u64)
+    }
+
+    fn function_count(&self) -> Result<u64, String> {
+        Ok(self.functions.len() as u64)
+    }
+
+    fn functions_after(&self, after: Option<&str>, limit: u32) -> Result<Vec<Function>, String> {
+        let after = after.map_or(std::ops::Bound::Unbounded, |a| {
+            std::ops::Bound::Excluded(a.to_owned())
+        });
+        let page = self.functions.range((after, std::ops::Bound::Unbounded));
+        Ok(page.take(limit as usize).map(|(_, f)| f.clone()).collect())
+    }
+
+    fn run(&self, id: RunId) -> Result<Option<Run>, String> {
+        self.run_reads.set(self.run_reads.get() + 1);
+        Ok(self.runs.get(&id.to_string()).cloned())
+    }
+
+    fn started(&self, key: &str) -> Result<Option<(RunId, String)>, String> {
+        let Some(run) = self.start_keys.get(key) else {
+            return Ok(None);
+        };
+        let run = self.runs.get(&run.to_string());
+        let run = run.ok_or_else(|| format!("the run of start key {key:?} is lost"))?;
+        Ok(Some((run.id, run.function.clone())))
+    }
+
+    fn runs_before(
+        &self,
+        function: Option<&str>,
+        status: Option<Status>,
+        event: Option<EventId>,
+        before: Option<u64>,
+        limit: u32,
+    ) -> Result<Vec<RunSummary>, String> {
+        let mut runs: Vec<_> = self
+            .runs
+            .values()
+            .filter(|r| before.is_none_or(|b| r.sequence < b))
+            .filter(|r| function.is_none_or(|f| r.function == f))
+            .filter(|r| status.is_none_or(|s| r.status == s))
+            .filter(|r| event.is_none_or(|e| r.origin == Origin::Event(e)))
+            .collect();
+        runs.sort_by_key(|r| std::cmp::Reverse(r.sequence));
+        Ok(runs.into_iter().take(limit as usize).map(summary).collect())
+    }
+
+    fn step(&self, run: RunId, position: u32) -> Result<Step, String> {
+        self.step_reads.set(self.step_reads.get() + 1);
+        let step = self.steps.get(&(run.to_string(), position)).cloned();
+        step.ok_or_else(|| format!("step {position} of {run} is lost"))
+    }
+
+    fn triggered(&self, event: &str) -> Result<Vec<(String, String)>, String> {
+        let triggered = self
+            .functions
+            .values()
+            .filter(|f| f.definition.triggers.iter().any(|t| t == event));
+        let pair = |f: &Function| (f.definition.name.clone(), f.definition.code.clone());
+        Ok(triggered.map(pair).collect())
+    }
+
+    fn run_event(&self, id: EventId) -> Result<Event, String> {
+        let event = self.events.get(&id.to_string()).cloned();
+        event.ok_or_else(|| format!("event {id} is lost"))
+    }
+
+    fn last_run_sequence(&self) -> Result<u64, String> {
+        Ok(self.runs.values().map(|r| r.sequence).max().unwrap_or(0))
+    }
+
+    fn claimable(
+        &self,
+        pairs: &[(String, String)],
+        now: Timestamp,
+        opened: Timestamp,
+        skip: u32,
+    ) -> Result<Option<Run>, String> {
+        let protected = |r: &Run| {
+            let length = i64::from(r.lease_seconds) * 1_000;
+            Timestamp::from_millis(opened.as_millis().saturating_add(length))
+        };
+        let due_at = |r: &Run| match r.status {
+            Status::Queued => r.due_at,
+            Status::Running => r.lease_until.map(|d| d.max(protected(r))),
+            Status::Completed | Status::Failed => None,
+        };
+        let mut due: Vec<_> = pairs
+            .iter()
+            .flat_map(|(name, code)| {
+                self.runs
+                    .values()
+                    .filter(move |r| &r.function == name && &r.code == code)
+            })
+            .filter(|r| due_at(r).is_some_and(|d| d <= now))
+            .collect();
+        due.sort_by_key(|r| (due_at(r), r.sequence));
+        Ok(due.into_iter().nth(skip as usize).cloned())
+    }
+}
+
+fn stored_run(runs: &mut BTreeMap<String, Run>, id: RunId) -> Result<&mut Run, String> {
+    runs.get_mut(&id.to_string())
+        .ok_or_else(|| format!("run {id} is lost"))
+}
+
+fn running_run(runs: &mut BTreeMap<String, Run>, id: RunId) -> Result<&mut Run, String> {
+    let run = stored_run(runs, id)?;
+    if run.status != Status::Running {
+        return Err(format!("run {id} is not running"));
+    }
+    Ok(run)
+}
+
+fn open_step(
+    steps: &mut BTreeMap<(String, u32), Step>,
+    run: RunId,
+    position: u32,
+) -> Result<&mut Step, String> {
+    let step = steps
+        .get_mut(&(run.to_string(), position))
+        .ok_or_else(|| format!("step {position} of {run} is lost"))?;
+    if step.resolved() {
+        return Err(format!("step {position} has an outcome"));
+    }
+    Ok(step)
+}
+
+impl ExecutionTables for MemoryTables {
+    type Error = String;
+
+    fn put_function(&mut self, f: &Function) -> Result<(), String> {
+        let mut function = f.clone();
+        let triggers = &mut function.definition.triggers;
+        triggers.sort_unstable();
+        if triggers.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(format!(
+                "function {:?} repeats a trigger",
+                f.definition.name
+            ));
+        }
+        self.functions.insert(f.definition.name.clone(), function);
+        Ok(())
+    }
+
+    fn create_run(&mut self, run: &Run) -> Result<(), String> {
+        let id = run.id.to_string();
+        if self.runs.contains_key(&id) || self.runs.values().any(|r| r.sequence == run.sequence) {
+            return Err(format!(
+                "run {id} or sequence {} is already stored",
+                run.sequence
+            ));
+        }
+        self.runs.insert(id, run.clone());
+        Ok(())
+    }
+
+    fn claim(
+        &mut self,
+        run: RunId,
+        execution: u32,
+        lease_until: Timestamp,
+        lease_seconds: u32,
+        by: &Emitter,
+    ) -> Result<(), String> {
+        let r = stored_run(&mut self.runs, run)?;
+        r.status = Status::Running;
+        r.execution = execution;
+        r.lease_until = Some(lease_until);
+        r.lease_seconds = lease_seconds;
+        r.claimed_by = Some(by.clone());
+        r.due_at = None;
+        r.retry = None;
+        Ok(())
+    }
+
+    fn renew(&mut self, run: RunId, lease_until: Timestamp) -> Result<(), String> {
+        let r = running_run(&mut self.runs, run)?;
+        r.lease_until = Some(lease_until);
+        Ok(())
+    }
+
+    fn lose_lease(&mut self, run: RunId, lost_leases: u32) -> Result<(), String> {
+        let r = running_run(&mut self.runs, run)?;
+        r.lost_leases = lost_leases;
+        Ok(())
+    }
+
+    fn release(&mut self, run: RunId, at: Timestamp) -> Result<(), String> {
+        let r = running_run(&mut self.runs, run)?;
+        r.status = Status::Queued;
+        r.due_at = Some(at);
+        r.lease_until = None;
+        Ok(())
+    }
+
+    fn fail_run(&mut self, run: RunId, error: &RunError, at: Timestamp) -> Result<(), String> {
+        let r = running_run(&mut self.runs, run)?;
+        r.status = Status::Failed;
+        r.error = Some(error.clone());
+        r.ended_at = Some(at);
+        r.lease_until = None;
+        Ok(())
+    }
+
+    fn begin_step(&mut self, run: RunId, step: &Step) -> Result<(), String> {
+        let r = stored_run(&mut self.runs, run)?;
+        let key = (run.to_string(), step.position);
+        if let Some(begun) = self.steps.get_mut(&key) {
+            // Begun again: open, and only its execution changes.
+            if begun.resolved() || begun.name != step.name {
+                return Err(format!(
+                    "step {} has an outcome or another name",
+                    step.position
+                ));
+            }
+            begun.execution = step.execution;
+        } else {
+            self.steps.insert(
+                key,
+                Step {
+                    failures: 0,
+                    output: None,
+                    error: None,
+                    ..step.clone()
+                },
+            );
+        }
+        r.steps = step.position;
+        r.step = Some(step.name.clone());
+        Ok(())
+    }
+
+    fn complete_step(&mut self, run: RunId, position: u32, output: &[u8]) -> Result<(), String> {
+        let r = stored_run(&mut self.runs, run)?;
+        let step = open_step(&mut self.steps, run, position)?;
+        step.output = Some(output.to_vec());
+        r.step = None;
+        r.lost_leases = 0;
+        Ok(())
+    }
+
+    fn fail_step(&mut self, run: RunId, position: u32, error: &RunError) -> Result<(), String> {
+        let r = stored_run(&mut self.runs, run)?;
+        let step = open_step(&mut self.steps, run, position)?;
+        step.error = Some(error.clone());
+        if !error
+            .code
+            .as_deref()
+            .is_some_and(|code| code.starts_with("ironflowx."))
+        {
+            step.failures += 1;
+        }
+        r.step = None;
+        r.lost_leases = 0;
+        r.error = Some(error.clone());
+        Ok(())
+    }
+
+    fn retry(&mut self, run: RunId, error: &RunError, due_at: Timestamp) -> Result<(), String> {
+        let r = running_run(&mut self.runs, run)?;
+        let target = match &error.step {
+            Some(step) => {
+                open_step(&mut self.steps, run, step.position)?.failures += 1;
+                RetryTarget::Step(step.position)
+            }
+            None => {
+                r.body_failures += 1;
+                RetryTarget::Body
+            }
+        };
+        r.status = Status::Queued;
+        r.lease_until = None;
+        r.due_at = Some(due_at);
+        r.error = Some(error.clone());
+        r.lost_leases = 0;
+        r.retry = Some(target);
+        Ok(())
+    }
+
+    fn terminal_failure_reported(&mut self, run: RunId, body: bool) -> Result<(), String> {
+        let r = running_run(&mut self.runs, run)?;
+        r.body_failures += u32::from(body);
+        r.lost_leases = 0;
+        Ok(())
+    }
+
+    fn complete_run(&mut self, run: RunId, output: &[u8], at: Timestamp) -> Result<(), String> {
+        let r = stored_run(&mut self.runs, run)?;
+        r.status = Status::Completed;
+        r.output = Some(output.to_vec());
+        r.ended_at = Some(at);
+        r.lease_until = None;
+        Ok(())
+    }
+
+    fn start_key(&mut self, key: &str, run: RunId) -> Result<(), String> {
+        match self.start_keys.entry(key.to_owned()) {
+            std::collections::btree_map::Entry::Occupied(_) => {
+                Err(format!("start key {key:?} is already taken"))
+            }
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(run);
+                Ok(())
+            }
+        }
+    }
+}
