@@ -24,6 +24,7 @@ const fn first_page() -> ListEventsRequest {
     ListEventsRequest {
         limit: None,
         cursor: None,
+        name: None,
     }
 }
 
@@ -58,21 +59,14 @@ async fn the_bootstrap_key_emits_and_reads_its_own_events() {
         .unwrap();
     assert!(batch.items.iter().all(Result::is_ok), "{batch:?}");
 
-    let get = || GetEventRequest {
-        event_id: one.event_id.to_string(),
-    };
+    let get = || GetEventRequest::EventId(one.event_id.to_string());
     let mut ids = vec![one.event_id.to_string()];
     ids.extend(batch.items.iter().flatten().map(|e| e.event_id.to_string()));
     let names = ["order.placed", "a.one", "a.two", "a.three"];
     assert_eq!(ids.len(), names.len());
     for (event_id, name) in ids.into_iter().zip(names) {
         let read = engine
-            .get_event(
-                &cx,
-                GetEventRequest {
-                    event_id: event_id.clone(),
-                },
-            )
+            .get_event(&cx, GetEventRequest::EventId(event_id.clone()))
             .await
             .unwrap();
         assert_eq!(
@@ -135,4 +129,96 @@ async fn two_engines_in_one_process_each_attribute_to_their_own_key() {
     }
     a.close().await;
     b.close().await;
+}
+
+#[tokio::test]
+async fn an_idempotency_key_reads_the_original_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, cx, _) = open(dir.path()).await;
+    let key = "order-1:request";
+    let get = |key: &str| GetEventRequest::IdempotencyKey(key.into());
+    let mut request = emit("order.placed");
+    request.idempotency_key = Some(key.into());
+    let original = engine.emit(&cx, request.clone()).await.unwrap();
+    request.name = "order.repeated".into();
+    let repeated = engine.emit(&cx, request).await.unwrap();
+    assert!(repeated.duplicate);
+    let expected = engine
+        .get_event(&cx, GetEventRequest::EventId(original.event_id.to_string()))
+        .await
+        .unwrap();
+    assert_eq!(engine.get_event(&cx, get(key)).await, Ok(expected));
+
+    let missing = engine
+        .get_event(&cx, get("order-1:response"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (missing.kind, missing.message.as_str()),
+        (ErrorKind::NotFound, "event not found")
+    );
+    let anonymous = engine
+        .get_event(&Call::anonymous(), get(key))
+        .await
+        .unwrap_err();
+    assert_eq!(anonymous.kind, ErrorKind::Unauthenticated);
+    engine.close().await;
+}
+
+#[tokio::test]
+async fn an_exact_name_pages_only_matching_events() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, cx, _) = open(dir.path()).await;
+    let name = "order.placed";
+    let a = engine.emit(&cx, emit(name)).await.unwrap().event_id;
+    let unrelated = EmitRequest {
+        data: Some(
+            format!(
+                "\"{}\"",
+                "x".repeat(ironflowx_proto::limits::MAX_DATA_BYTES - 2)
+            )
+            .into_bytes(),
+        ),
+        ..emit("order.placed.extra")
+    };
+    for _ in 0..7 {
+        engine.emit(&cx, unrelated.clone()).await.unwrap();
+    }
+    let b = engine.emit(&cx, emit(name)).await.unwrap().event_id;
+    engine.emit(&cx, emit("Order.placed")).await.unwrap();
+    let request = |limit, cursor, name: &str| ListEventsRequest {
+        limit: std::num::NonZeroU32::new(limit),
+        cursor,
+        name: Some(name.into()),
+    };
+    let ids = |page: &ironflowx_proto::EventPage| {
+        page.events
+            .iter()
+            .map(|event| event.event_id)
+            .collect::<Vec<_>>()
+    };
+    let page = engine
+        .list_events(&cx, request(20, None, name))
+        .await
+        .unwrap();
+    assert_eq!((ids(&page), page.next), (vec![b, a], None));
+
+    let page = engine
+        .list_events(&cx, request(1, None, name))
+        .await
+        .unwrap();
+    assert_eq!(ids(&page), [b]);
+    let next = page.next.expect("one older match");
+    let page = engine
+        .list_events(&cx, request(1, Some(next), name))
+        .await
+        .unwrap();
+    assert_eq!((ids(&page), page.next), (vec![a], None));
+
+    let page = engine
+        .list_events(&cx, request(1, None, "order"))
+        .await
+        .unwrap();
+    assert_eq!((ids(&page), page.next), (vec![], None));
+    engine.close().await;
 }

@@ -81,15 +81,14 @@ async fn call(engine: &Engine, op: Operation, cx: &Call, t: &Targets) -> Result<
             engine.emit_batch(cx, req).await.map(drop)
         }
         Operation::GetEvent => {
-            let req = GetEventRequest {
-                event_id: t.event_id.clone(),
-            };
+            let req = GetEventRequest::EventId(t.event_id.clone());
             engine.get_event(cx, req).await.map(drop)
         }
         Operation::ListEvents => {
             let req = ListEventsRequest {
                 limit: None,
                 cursor: None,
+                name: None,
             };
             engine.list_events(cx, req).await.map(drop)
         }

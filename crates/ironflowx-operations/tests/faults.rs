@@ -199,6 +199,7 @@ async fn key_operations_work_while_the_ledger_is_unavailable() {
     let page = ListEventsRequest {
         limit: None,
         cursor: None,
+        name: None,
     };
     assert_eq!(
         engine.list_events(&k, page).await.unwrap_err().kind,

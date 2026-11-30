@@ -685,7 +685,7 @@ impl Model {
         if !ids.is_empty() {
             let page = self
                 .ledger
-                .list_events(200.try_into().ok(), None)
+                .list_events(200.try_into().ok(), None, None)
                 .await
                 .unwrap();
             assert_eq!(page.next, None, "end events fit one page");

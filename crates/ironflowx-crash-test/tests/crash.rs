@@ -610,12 +610,7 @@ async fn check(engine: &Engine, cx: &Call, seen: &Seen) -> Result<Vec<Event>, St
     for item in &seen.items {
         let Some(id) = &item.acked else { continue };
         let event = engine
-            .get_event(
-                cx,
-                GetEventRequest {
-                    event_id: id.clone(),
-                },
-            )
+            .get_event(cx, GetEventRequest::EventId(id.clone()))
             .await
             .map_err(|e| {
                 format!(
@@ -640,6 +635,7 @@ async fn check(engine: &Engine, cx: &Call, seen: &Seen) -> Result<Vec<Event>, St
             ListEventsRequest {
                 limit: NonZeroU32::new(200),
                 cursor: None,
+                name: None,
             },
         )
         .await
@@ -752,6 +748,7 @@ async fn check(engine: &Engine, cx: &Call, seen: &Seen) -> Result<Vec<Event>, St
                 ListEventsRequest {
                     limit: NonZeroU32::new(*limit),
                     cursor: Some(cursor.clone()),
+                    name: None,
                 },
             )
             .await
@@ -1135,12 +1132,7 @@ fn kill_working(rng: &mut Rng) {
         };
         let id = engine.emit(&cx, emit).await.expect("emits").event_id;
         let event = engine
-            .get_event(
-                &cx,
-                GetEventRequest {
-                    event_id: id.to_string(),
-                },
-            )
+            .get_event(&cx, GetEventRequest::EventId(id.to_string()))
             .await
             .expect("reads back");
         engine.close().await;

@@ -131,9 +131,7 @@ async fn ask_one(client: &Client, cx: &Call, op: Operation) -> Result<String, Op
             answer.map(|a| format!("{a:?}"))
         }
         Operation::GetEvent => {
-            let request = GetEventRequest {
-                event_id: "no ID".into(),
-            };
+            let request = GetEventRequest::EventId("no ID".into());
             let answer = client.get_event(cx, request).await;
             answer.map(|a| format!("{a:?}"))
         }
@@ -141,6 +139,7 @@ async fn ask_one(client: &Client, cx: &Call, op: Operation) -> Result<String, Op
             let request = ListEventsRequest {
                 limit: NonZeroU32::new(7),
                 cursor: Some("c".into()),
+                name: Some("order.placed".into()),
             };
             let answer = client.list_events(cx, request).await;
             answer.map(|a| format!("{a:?}"))
@@ -318,8 +317,8 @@ async fn each_operation_crosses_to_the_engine_and_back() {
     let sent = [
         format!("{:?}", item("a")),
         format!("{:?}", EmitBatchRequest { items }),
-        r#"GetEventRequest { event_id: "no ID" }"#.to_owned(),
-        r#"ListEventsRequest { limit: Some(7), cursor: Some("c") }"#.to_owned(),
+        r#"EventId("no ID")"#.to_owned(),
+        r#"ListEventsRequest { limit: Some(7), cursor: Some("c"), name: Some("order.placed") }"#.to_owned(),
         "WhoamiRequest".to_owned(),
         "ListEnvironmentsRequest".to_owned(),
         r#"CreateKeyRequest { scopes: {Write}, expires_at: Some(Timestamp { millis: 1800000000001 }), label: Some("clé") }"#.to_owned(),
@@ -586,9 +585,7 @@ async fn a_request_over_16_mib_is_not_sent() {
         idempotency_key: None,
     };
     let text = |size: usize| "x".repeat(size - 5);
-    let get = |size: usize| GetEventRequest {
-        event_id: text(size),
-    };
+    let get = |size: usize| GetEventRequest::EventId(text(size));
     let revoke = |size: usize| RevokeKeyRequest { key_id: text(size) };
     let create = |size: usize| CreateKeyRequest {
         label: Some(text(size)),
@@ -597,6 +594,7 @@ async fn a_request_over_16_mib_is_not_sent() {
     let events = |size: usize| ListEventsRequest {
         limit: None,
         cursor: Some(text(size)),
+        name: None,
     };
     let keys = |size: usize| ListKeysRequest {
         limit: None,

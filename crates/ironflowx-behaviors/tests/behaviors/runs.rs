@@ -432,6 +432,7 @@ impl Runs {
                 ListEventsRequest {
                     limit: None,
                     cursor: None,
+                    name: None,
                 },
             )
             .await
@@ -2099,6 +2100,7 @@ async fn no_events(w: &mut Runs) {
     let req = ListEventsRequest {
         limit: None,
         cursor: None,
+        name: None,
     };
     let page = w.ops().list_events(&builder, req).await.unwrap();
     assert_eq!((page.events.len(), page.next), (0, None));

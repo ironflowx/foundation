@@ -190,9 +190,13 @@ impl TryFrom<GetEventRequest> for crate::GetEventRequest {
     type Error = OpError;
 
     fn try_from(r: GetEventRequest) -> Result<Self, OpError> {
-        Ok(Self {
-            event_id: r.event_id,
-        })
+        match (r.event_id, r.idempotency_key) {
+            (Some(id), None) => Ok(Self::EventId(id)),
+            (None, Some(key)) => Ok(Self::IdempotencyKey(key)),
+            _ => Err(invalid(
+                "supply exactly one of event_id and idempotency_key",
+            )),
+        }
     }
 }
 
@@ -200,10 +204,12 @@ impl TryFrom<crate::GetEventRequest> for GetEventRequest {
     type Error = OpError;
 
     fn try_from(r: crate::GetEventRequest) -> Result<Self, OpError> {
-        Ok(Self {
-            event_id: r.event_id,
-            ..Self::default()
-        })
+        let mut wire = Self::default();
+        match r {
+            crate::GetEventRequest::EventId(id) => wire.event_id = Some(id),
+            crate::GetEventRequest::IdempotencyKey(key) => wire.idempotency_key = Some(key),
+        }
+        Ok(wire)
     }
 }
 
@@ -252,6 +258,7 @@ impl TryFrom<ListEventsRequest> for crate::ListEventsRequest {
         Ok(Self {
             limit: read_limit(r.limit)?,
             cursor: r.cursor,
+            name: r.name,
         })
     }
 }
@@ -263,6 +270,7 @@ impl TryFrom<crate::ListEventsRequest> for ListEventsRequest {
         Ok(Self {
             limit: r.limit.map(NonZeroU32::get),
             cursor: r.cursor,
+            name: r.name,
             ..Self::default()
         })
     }

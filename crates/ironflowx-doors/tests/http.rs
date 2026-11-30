@@ -109,6 +109,7 @@ async fn send(
 }
 
 const WHOAMI: &str = "POST /ironflowx.v1.IdentityService/Whoami";
+const GET_EVENT_JSON: &[u8] = br#"{"event_id":""}"#;
 
 /// SRV-2: what is served, at the name its operation has.
 #[tokio::test]
@@ -118,8 +119,8 @@ async fn an_operation_is_served_at_its_rpc() {
     let requests = [
         format!("{NOTHING:?}"),
         "EmitBatchRequest { items: [] }".to_owned(),
-        r#"GetEventRequest { event_id: "" }"#.to_owned(),
-        "ListEventsRequest { limit: None, cursor: None }".to_owned(),
+        r#"EventId("")"#.to_owned(),
+        "ListEventsRequest { limit: None, cursor: None, name: None }".to_owned(),
         "WhoamiRequest".to_owned(),
         "ListEnvironmentsRequest".to_owned(),
         "CreateKeyRequest { scopes: {}, expires_at: None, label: None }".to_owned(),
@@ -145,7 +146,12 @@ async fn an_operation_is_served_at_its_rpc() {
     assert_eq!(requests.len(), Operation::ALL.len());
     for (op, request) in Operation::ALL.iter().zip(requests) {
         let line = format!("POST /{}", op.rpc());
-        let (head, _) = send(addr, &line, &[JSON], b"{}").await;
+        let body: &[u8] = if *op == Operation::GetEvent {
+            GET_EVENT_JSON
+        } else {
+            b"{}"
+        };
+        let (head, _) = send(addr, &line, &[JSON], body).await;
         assert!(head.starts_with("HTTP/1.0 200 "), "{line}: {head}");
         assert_eq!(operations.take_requests(), [request], "{line}");
     }
@@ -288,7 +294,7 @@ async fn call_and_answer(protocol: &str) {
     assert_eq!(answer, batch(), "{protocol}");
 
     let request = wire::GetEventRequest {
-        event_id: "no ID".into(),
+        event_id: Some("no ID".into()),
         ..Default::default()
     };
     let answer = events
@@ -362,15 +368,14 @@ async fn call_and_answer(protocol: &str) {
         ),
         format!(
             "{:?}",
-            ironflowx_proto::GetEventRequest {
-                event_id: "no ID".into()
-            }
+            ironflowx_proto::GetEventRequest::EventId("no ID".into())
         ),
         format!(
             "{:?}",
             ironflowx_proto::ListEventsRequest {
                 limit: NonZeroU32::new(u32::MAX),
                 cursor: Some(String::new()),
+                name: None,
             }
         ),
     ];
@@ -788,7 +793,8 @@ async fn an_empty_request_asks_for_the_defaults() {
                 "{:?}",
                 ironflowx_proto::ListEventsRequest {
                     limit: None,
-                    cursor: None
+                    cursor: None,
+                    name: None,
                 }
             ),
         ),
@@ -978,7 +984,15 @@ fn invalid(message: &str) -> OpError {
 async fn only_a_read_is_called_with_get() {
     let (addr, operations) = serving(Ok(whoami())).await;
     for op in Operation::ALL {
-        let line = format!("GET /{}?connect=v1&encoding=json&message=%7B%7D", op.rpc());
+        let message = if *op == Operation::GetEvent {
+            "%7B%22event_id%22%3A%22%22%7D"
+        } else {
+            "%7B%7D"
+        };
+        let line = format!(
+            "GET /{}?connect=v1&encoding=json&message={message}",
+            op.rpc()
+        );
         let (head, _) = send(addr, &line, &[], b"").await;
         let status = if op.changes_state() { "405" } else { "200" };
         assert!(
@@ -1049,7 +1063,12 @@ async fn the_json_names_are_the_protos() {
         ),
     ] {
         let line = format!("POST /ironflowx.v1.{method}");
-        let (head, body) = send(addr, &line, &[JSON], b"{}").await;
+        let request = if method == "EventService/GetEvent" {
+            GET_EVENT_JSON
+        } else {
+            b"{}"
+        };
+        let (head, body) = send(addr, &line, &[JSON], request).await;
         assert!(head.starts_with("HTTP/1.0 200 "), "{head}");
         assert_eq!(body, answer, "{method}");
     }
@@ -1533,4 +1552,50 @@ async fn a_held_readiness_probe_refuses_after_drain() {
         .unwrap();
     assert!(head.starts_with("HTTP/1.0 503 "), "{head}");
     assert_eq!(body, r#"{"ready":false,"waiting_on":"open"}"#);
+}
+
+#[tokio::test]
+async fn event_read_selectors_reach_the_operations() {
+    let (addr, operations) = serving(Ok(whoami())).await;
+    for (line, body, request) in [
+        (
+            "POST /ironflowx.v1.EventService/GetEvent",
+            &br#"{"idempotency_key":"order-1:request"}"#[..],
+            r#"IdempotencyKey("order-1:request")"#,
+        ),
+        (
+            "POST /ironflowx.v1.EventService/ListEvents",
+            &br#"{"name":"order.placed"}"#[..],
+            r#"ListEventsRequest { limit: None, cursor: None, name: Some("order.placed") }"#,
+        ),
+    ] {
+        let (head, body) = send(addr, line, &[JSON], body).await;
+        assert!(head.starts_with("HTTP/1.0 200 "), "{head}\n{body}");
+        assert_eq!(operations.take_requests(), [request], "{line}");
+    }
+}
+
+#[tokio::test]
+async fn get_event_refuses_both_selectors_or_neither() {
+    let (addr, operations) = serving(Ok(whoami())).await;
+    let both = wire::GetEventRequest {
+        event_id: Some(String::new()),
+        idempotency_key: Some("order-1:request".into()),
+        ..Default::default()
+    };
+    for protocol in PROTOCOLS {
+        let client = events_of(protocol, addr);
+        for request in [wire::GetEventRequest::default(), both.clone()] {
+            let err = client.get_event(request).await.err().unwrap();
+            assert_eq!(err.code, ErrorCode::InvalidArgument, "{protocol}");
+            assert_eq!(
+                wire::op_error(&err),
+                Some(invalid(
+                    "supply exactly one of event_id and idempotency_key"
+                )),
+                "{protocol}",
+            );
+        }
+    }
+    assert!(operations.take_requests().is_empty());
 }

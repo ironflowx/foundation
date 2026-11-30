@@ -48,6 +48,7 @@ const fn first_page() -> ListEventsRequest {
     ListEventsRequest {
         limit: None,
         cursor: None,
+        name: None,
     }
 }
 
@@ -91,9 +92,7 @@ async fn an_unknown_emit_is_settled_by_a_keyed_retry_after_reopening_the_engine(
         let batch = EmitBatchRequest {
             items: vec![emit()],
         };
-        let get = GetEventRequest {
-            event_id: "019a8f3c-7e21-7b4a-9c3d-5e6f7a8b9c0d".into(),
-        };
+        let get = GetEventRequest::EventId("019a8f3c-7e21-7b4a-9c3d-5e6f7a8b9c0d".into());
         assert_eq!(told(engine.emit(&cx, emit()).await), unavailable);
         assert_eq!(told(engine.emit_batch(&cx, batch).await), unavailable);
         assert_eq!(told(engine.get_event(&cx, get).await), unavailable);

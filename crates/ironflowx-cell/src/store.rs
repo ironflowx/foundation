@@ -161,7 +161,7 @@ pub(crate) fn open(
 ) -> std::io::Result<Connection> {
     let path = dir.join("read.db");
     if !rebuild && let Some(conn) = existing(&path, env, watermark) {
-        return Ok(conn);
+        return with_event_name_index(conn).map_err(std::io::Error::other);
     }
     for suffix in ["", "-wal", "-shm"] {
         let mut p = path.clone().into_os_string();
@@ -171,7 +171,17 @@ pub(crate) fn open(
             _ => {}
         }
     }
-    create(&path, env).map_err(std::io::Error::other)
+    create(&path, env)
+        .and_then(with_event_name_index)
+        .map_err(std::io::Error::other)
+}
+
+fn with_event_name_index(conn: Connection) -> rusqlite::Result<Connection> {
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS events_by_name ON events (name, sequence)",
+        [],
+    )?;
+    Ok(conn)
 }
 
 fn create(path: &Path, env: EnvRef) -> rusqlite::Result<Connection> {
@@ -353,6 +363,7 @@ impl EventsView for ReadStore<'_> {
     fn events_before(
         &self,
         before: Option<u64>,
+        name: Option<&str>,
         budget: &mut PageBudget,
     ) -> Result<Vec<Event>, StoreError> {
         // A cursor past every sequence lists from the newest.
@@ -360,15 +371,20 @@ impl EventsView for ReadStore<'_> {
         store_err((|| {
             // SQLite takes a blob's length from its row's header, so of the event that ends the
             // page it reads none of the overflow pages.
-            let mut sizes = self.0.prepare(
+            let only_name = if name.is_some() { " AND name = ?2" } else { "" };
+            let sql = format!(
                 "SELECT sequence, length(data) + ifnull(length(metadata), 0) FROM events
-                 WHERE sequence < ?1 ORDER BY sequence DESC",
-            )?;
+                 WHERE sequence < ?1{only_name} ORDER BY sequence DESC"
+            );
+            let mut sizes = self.0.prepare(&sql)?;
             let sql = format!("SELECT {EVENT_COLUMNS} WHERE sequence = ?1");
             let mut event = self.0.prepare(&sql)?;
             let mut events = Vec::new();
             // Both statements read one snapshot, the open query's.
-            let mut rows = sizes.query([before])?;
+            let mut rows = match name {
+                Some(name) => sizes.query(params![before, name])?,
+                None => sizes.query([before])?,
+            };
             while let Some(row) = rows.next()? {
                 if !budget.take(row.get(1)?) {
                     break;
@@ -1136,6 +1152,23 @@ impl ReadStore<'_> {
             r.get::<_, Option<Millis>>(0)
         });
         store_err(due).map(|due| due.map(|m| m.0))
+    }
+}
+
+#[cfg(test)]
+mod event_index {
+    use super::*;
+
+    #[test]
+    fn creating_the_index_reports_a_write_refusal() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.pragma_update(None, "query_only", true).unwrap();
+
+        let Err(err) = with_event_name_index(conn) else {
+            panic!("index creation reported success on a query-only connection");
+        };
+        assert_eq!(err.sqlite_error_code(), Some(rusqlite::ErrorCode::ReadOnly));
     }
 }
 

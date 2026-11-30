@@ -381,6 +381,7 @@ async fn a_seed_conflict_on_a_later_open_writes_nothing_to_the_control_plane() {
     let req = ListEventsRequest {
         limit: None,
         cursor: None,
+        name: None,
     };
     let page = opened.engine.list_events(&cx, req).await.unwrap();
     assert_eq!(page.events.len(), 1, "the ledger is the one it was");

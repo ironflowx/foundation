@@ -333,6 +333,14 @@ fn object(message: &MessageDescriptor, shape: Shape) -> Result<Value, CodegenErr
     if !required.is_empty() {
         schema["required"] = json!(required);
     }
+    // The GetEvent request consists of optional selectors. Its wire conversion needs one.
+    if shape == Shape::Input && message.full_name() == "ironflowx.v1.GetEventRequest" {
+        let selectors: Vec<_> = message
+            .fields()
+            .map(|field| json!({"required": [field.json_name()]}))
+            .collect();
+        schema["oneOf"] = json!(selectors);
+    }
     // An answer of several shapes holds exactly one of them. `optional` makes a oneof of its own,
     // a synthetic one, which says nothing of the kind.
     if shape == Shape::Output {

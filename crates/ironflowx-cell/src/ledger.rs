@@ -383,9 +383,25 @@ impl Ledger {
             .await
     }
 
-    /// A page of events, newest first, once the read store holds every write acknowledged
-    /// before this call. `limit` is 20 when `None` and at most 200; `cursor` is a page's `next`
-    /// from this ledger.
+    /// The event with this idempotency key, once the read store holds every write acknowledged
+    /// before this call.
+    ///
+    /// # Errors
+    ///
+    /// `Refused` with `NotFound` for an unknown key; `Unavailable` if the ledger failed.
+    ///
+    /// # Panics
+    ///
+    /// Outside a tokio runtime.
+    pub async fn get_event_by_key(&self, key: &str) -> Result<Event, ReadError> {
+        let key = key.to_owned();
+        self.read(move |v| ironflowx_events::get_event_by_key(v, &key))
+            .await
+    }
+
+    /// A page of events, newest first, optionally by exact name, once the read store holds every
+    /// write acknowledged before this call. `limit` is 20 when `None` and at most 200; `cursor`
+    /// is a page's `next` from this ledger. Repeat `name` to continue the same filtered list.
     ///
     /// # Errors
     ///
@@ -400,10 +416,14 @@ impl Ledger {
         &self,
         limit: Option<NonZeroU32>,
         cursor: Option<&str>,
+        name: Option<&str>,
     ) -> Result<EventPage, ReadError> {
         let (token, cursor) = (self.env.token(), cursor.map(str::to_owned));
-        self.read(move |v| ironflowx_events::list_events(v, token, limit, cursor.as_deref()))
-            .await
+        let name = name.map(str::to_owned);
+        self.read(move |v| {
+            ironflowx_events::list_events(v, token, limit, cursor.as_deref(), name.as_deref())
+        })
+        .await
     }
 
     /// The function of this name, once the read store holds every write acknowledged before this

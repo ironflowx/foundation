@@ -136,10 +136,10 @@ pub use ironflowx_core::limits;   // the size limits of what a request sends (D1
 // EmitResponse     { event_id: EventId, duplicate: bool }
 // EmitBatchRequest { items: Vec<EmitRequest> }
 // EmitBatchResponse{ items: Vec<Result<EmitResponse, OpError>> }  // one per input, in input order
-// GetEventRequest  { event_id: String }                            // an ID that does not parse is NotFound
+// GetEventRequest  EventId(String) | IdempotencyKey(String)         // unknown selector value or malformed ID: NotFound
 // Event            { event_id, name, data: Vec<u8> /* the bytes as sent */, metadata: Option<Vec<u8>>, version: i64,
 //                    idempotency_key: Option<String>, time: Timestamp, emitted_by: Emitter }
-// ListEventsRequest{ limit: Option<NonZeroU32> /* None 20, above 200 clamps to 200 */, cursor: Option<String> }
+// ListEventsRequest{ limit: Option<NonZeroU32> /* None 20, above 200 clamps to 200 */, cursor: Option<String>, name: Option<String> }
 // EventPage        { events: Vec<Event> /* newest first; data and metadata within 3 MiB, or one event (D73) */,
 //                    next: Option<String> /* None on the last page, else continues after the last event */ }
 // Call             Call::anonymous() | Call::with_key(Secret)   // the key as presented (D45); not Clone
@@ -296,7 +296,8 @@ impl Ledger {
     async fn submit(&self, sub: Submission, by: SubmitAs) -> Result<Committed, SubmitError>;   // trusts `by` (D36)
     // Each runs its rule module's query of the same name once the read store holds every acknowledged write; a query that panics fails the ledger
     async fn get_event(&self, id: &str) -> Result<Event, ReadError>;   // Refused(NotFound) for an unknown or malformed ID
-    async fn list_events(&self, limit: Option<NonZeroU32>, cursor: Option<&str>) -> Result<EventPage, ReadError>;   // this ledger's token checks the cursor
+    async fn get_event_by_key(&self, key: &str) -> Result<Event, ReadError>;  // Refused(NotFound) for an unknown key
+    async fn list_events(&self, limit: Option<NonZeroU32>, cursor: Option<&str>, name: Option<&str>) -> Result<EventPage, ReadError>;   // this ledger's token checks the cursor
     async fn get_function(&self, name: &str) -> Result<Function, ReadError>;   // Refused(NotFound) for an unknown name
     async fn list_functions(&self, limit: Option<NonZeroU32>, cursor: Option<&str>) -> Result<FunctionPage, ReadError>;   // as list_events
     async fn get_run(&self, id: &str) -> Result<Run, ReadError>;   // Refused(NotFound) for an unknown or malformed ID
@@ -337,11 +338,12 @@ fn check_value(what: &str, value: &[u8], max: usize) -> Result<(), Refusal>;   /
 fn check_key(what: &str, key: &str) -> Result<(), Refusal>;   // an idempotency key's rules, an event's or a start's
 fn fold<T: EventTables>(tx: &mut T, record: &Record, emitted_by: &Emitter) -> Result<(), T::Error>;
 fn get_event<V: EventsView>(view: &V, id: &str) -> Result<Event, Error<V::Error>>;
+fn get_event_by_key<V: EventsView>(view: &V, key: &str) -> Result<Event, Error<V::Error>>;
 fn list_events<V: EventsView>(view: &V, token: IncarnationToken, limit: Option<NonZeroU32>,
-          cursor: Option<&str>) -> Result<EventPage, Error<V::Error>>;
+          cursor: Option<&str>, name: Option<&str>) -> Result<EventPage, Error<V::Error>>;
 // EventsView also has event_by_key, last_sequence and event.
-// The budget is asked about each event in turn, before it is loaded; the first it refuses ends the read
-fn EventsView::events_before(&self, before: Option<u64>, budget: &mut PageBudget) -> Result<Vec<Event>, Self::Error>;
+// The budget is asked about each match in turn, before it is loaded; the first it refuses ends the read
+fn EventsView::events_before(&self, before: Option<u64>, name: Option<&str>, budget: &mut PageBudget) -> Result<Vec<Event>, Self::Error>;
 fn PageBudget::take(&mut self, bytes: usize) -> bool;   // only list_events makes a PageBudget
 // Error<E> Refused(Refusal) | Store(E)   // E: the view's own read error
 
@@ -426,6 +428,10 @@ The engine appends two events of its own, whose names are owned, so `decide` ref
 An engine event has version 1, no metadata and no idempotency key. Its data begins with `run_id`, `function` and `code` in that order. These values and the values inside the failure event's error object are JSON strings escaped by `serde_json`. A failed run's event has an error object with `message` and, when present, `code`. It holds no output. Error codes that begin with `ironflowx.` are the engine's own (D111). `sequence` gives engine events the next event sequences after every stored event, in order, one ID from `fresh` each, the sequences a client's events take. Their data meets event data's rules (no NUL, at most 524,288 bytes), or all of them are refused as an emit of that data would be, before anything is read or drawn. Execution rules check the values they put in one: a function name and a code label are `[A-Za-z0-9._-]`, so hold no NUL (LED-3, LED-4, LED-5 extended); this holds whatever they check. For none it reads nothing and draws no ID, and past the last sequence it refuses, as `decide` does. The record's time and attribution are the ledger's, as for an emit. `CompleteRun` appends `ironflowx.run.completed` in the record that completes the run, attributed as that record ([Execution rules](#execution-rules)); A run failure appends `ironflowx.run.failed`, with the run's error and attribution from the record that failed it.
 
 A refusal may carry a hint (`Refusal::hint`; `with_hint` adds one), which the engine copies into `OpError::hint`, and the wire carries as any other ([Errors](#errors)). No event rule gives one yet; execution rules give one with each `Conflict`. A rule builds a refusal with `Refusal::invalid`, `not_found` or `conflict`, and travels as `SubmitError::Refused` or `ReadError::Refused` to the engine's one mapping to `OpError`, which copies the hint.
+
+`GetEvent` reads by event ID or by the exact idempotency key in the calling key's environment. The wire requires exactly one of `event_id` and `idempotency_key`. Both or neither returns `Invalid`. An unknown key and an unknown or malformed ID return `NotFound`. The ledger resolves the idempotency key and reads its event under the same read-store lock.
+
+`ListEvents` can match an exact case-sensitive `name`. A missing name lists all events. The read store indexes name and sequence and considers only matches for the page's count, byte budget and continuation. Reopening a read store creates the index if needed. A cursor records a position independent of the filter, so a caller repeats the same name with `next` to continue the same filtered list.
 
 A list query, not `decide`, checks the cursor: a token that does not decode, or names another incarnation, is `Invalid` (EVT-045, EVT-055). A cursor encodes the incarnation token and the last event sequence returned, and stays valid across reopen. A page lists the events older than the cursor's sequence, whether or not an event has that sequence, so a cursor past every sequence lists from the newest. It is an encoding, not a signature: a forged one is not detected.
 
@@ -586,7 +592,7 @@ The kind is contract. Nine messages are contract too: `event name is required`, 
 | `Invalid` | A rule refused the request, or one batch item; or `create_key` with more scopes than the creator, an expiry not after now or later than the creator's, or a bad label; or `list_keys`, `list_functions` or `list_runs` with a cursor that does not decode or names another incarnation | No: the same request is refused the same way, unless it names an expiry that a clock set back makes valid |
 | `Invalid` | Through a door, before the key is read and whether or not the engine is open: a request the wire cannot carry ([Proto](#proto)). From the proto client, before it sends anything: the same, an expiry outside years 0001–9999, or data or metadata that is not UTF-8, on any item of a batch | No |
 | `Invalid` | Event data or metadata whose JSON object repeats a key, at any depth or after unescaping: `event data is invalid: repeated key at line L column C`, or `event metadata is invalid: …` | No |
-| `NotFound` | No event has that ID, or the ID does not parse | No |
+| `NotFound` | No event has that ID or idempotency key, or the ID does not parse: `event not found` | No |
 | `NotFound` | `revoke_key` with an ID that does not parse or names no key in the environment: `key not found` | No |
 | `NotFound` | `get_function` or `start_run` naming no function: `function not found`; `get_run`, or a call whose lease names no run, or does not parse: `run not found` | No |
 | `Unknown` | The append's outcome is unknown; the ledger is now `Unavailable` | After reopen, only if it has an idempotency key, or every item of its batch has one. On the retry, a valid item whose key is already stored returns its original event, a new key stores one event, and a refused item is refused again. An item without a key may store a second event, so check first. The hint says which: of an `emit` by whether it has a key, of an `emit_batch` both |
@@ -826,7 +832,7 @@ Package `ironflowx.v1`, in `crates/ironflowx-proto/proto/ironflowx/v1/`, so the 
 **Generator.** A CLI's `build.rs` gives `generate` the descriptor set, so a proto it refuses is a build that fails (D52). It refuses:
 
 - a method without a `cli`, a `summary` or an `example` (a blank one is none), a `cli` that is not kebab-case words, a `summary` of more than one line, and a command that is another's, or the group another is in;
-- an example that is not JSON, that its request's schema does not allow, or that does not decode as the request (SRV-12). The decoder also checks the cardinality of a `oneof`. The schema is JSON Schema 2020-12, with `additionalProperties: false`: no field the request does not have, at any depth. It requires none, a time is in whole milliseconds, and of a `json_text` field it asks only a string, whose text it does not read;
+- an example that is not JSON, that its request's schema does not allow, or that does not decode as the request (SRV-12). The decoder also checks the cardinality of a `oneof`. The schema is JSON Schema 2020-12, with `additionalProperties: false`: no field the request does not have, at any depth. The `GetEvent` request schema requires exactly one selector. A time is in whole milliseconds, and of a `json_text` field the schema asks only a string, whose text it does not read;
 - a field, in any message of ours, whose `json_name` is not its own snake_case name (D78);
 - `json_text` on a field that is not a `string`, and a type it has no schema for: today bytes, floats, enums, maps and Google's messages other than `Timestamp`.
 
@@ -843,7 +849,7 @@ It writes `cli.rs`: each command with its RPC name, summary, input and output sc
 | Unknown JSON fields | The door ignores them, as protobuf does (D79) |
 | A JSON array for a message | Read as the message's fields in the proto's order (`[["read"]]` is `{"scopes":["read"]}`), by the library; then checked as any |
 | Event data and metadata | `optional string` fields with `json_text`: the JSON text itself, so bytes, key order and large integers survive every codec (D54, SRV-5). A client sends `"data": "{\"id\": 1}"`; a JSON value that is neither a string nor `null` does not decode. An event's `data` is always there |
-| Presence | A field whose absence means something (`data`, `metadata`, `version`, `idempotency_key`, `expires_at`, `label`, `created_by`, `key_id` of `WhoamiResponse`, `limit`, `cursor`, `next`, `hint`) is `optional`; absent, and in JSON `null`, is `None` |
+| Presence | A field whose absence means something (`data`, `metadata`, `version`, `idempotency_key`, `event_id` of `GetEventRequest`, `name` of `ListEventsRequest`, `expires_at`, `label`, `created_by`, `key_id` of `WhoamiResponse`, `limit`, `cursor`, `next`, `hint`) is `optional`; absent, and in JSON `null`, is `None` |
 | 64-bit integers | Strings in JSON, as protobuf prints them: `"version":"1"`. A number is read too |
 | A batch item's result | `oneof result { EmitResponse ok; ErrorInfo error; }`: one per item, in their order. `Client` takes no other number of them. A heartbeat's result is the same form, `oneof result { Renewed renewed; ErrorInfo error; }`, one per lease |
 | An answer of several shapes | A `oneof`: in JSON, an object with the one field that is set (`{"run":{"attempt":1}}`), and in its schema a `oneOf` of each member required. `BeginStep` answers `run`, `completed`, `failed` or `ended`. `CompleteStep` answers `completed` or `failed`. `FailStep` answers `retry`, `failed` or `completed`. `FailRun` answers `retry` or `ended`. An `optional` field is no such shape |
@@ -856,7 +862,7 @@ It writes `cli.rs`: each command with its RPC name, summary, input and output sc
 | Scopes | `repeated string`: `read`, `write`, `admin`, `execute`; none asked for is `{read}` (D71) |
 | A key's origin and status | Strings: `minted`, `seed`, `recovered`, `created`; `active`, `expired`, `revoked` |
 | A created key | `CreateKeyResponse.key`, the one field of any message that holds a key, marked `debug_redact`: built only to send, or to print as the answer of `keys create`, and read once, into a `Secret`, with its ID the answer's `key_id`; its `Debug`, and its view's, print none of it (TEN-3) |
-| What the wire cannot carry | `Invalid` before the key is read (D74): a `limit` of 0, a scope that is none of the four, a run status that is none of the four (`list_runs`), a time with a fraction finer than a millisecond or outside years 0001–9999. A text that is not UTF-8, in any field, and a JSON text that is no such time (year 10000, ten fraction digits), do not decode, so they are the library's `invalid_argument`, with no `ErrorInfo`, whose message can repeat the text to its sender. `Client` sends no data or metadata that is not UTF-8, and no batch that holds one |
+| What the wire cannot carry | `Invalid` before the key is read (D74): both or neither of `GetEvent`'s selectors, a `limit` of 0, a scope that is none of the four, a run status that is none of the four (`list_runs`), a time with a fraction finer than a millisecond or outside years 0001–9999. A text that is not UTF-8, in any field, and a JSON text that is no such time (year 10000, ten fraction digits), do not decode, so they are the library's `invalid_argument`, with no `ErrorInfo`, whose message can repeat the text to its sender. `Client` sends no data or metadata that is not UTF-8, and no batch that holds one |
 | Errors | `ErrorInfo`'s `kind` is the kind's name in snake_case (`permission_denied`). An `ErrorInfo` of a kind its reader does not know is no such error: what the client makes of its answer is [Wire](#wire)'s rule 2 |
 
 ## Wire

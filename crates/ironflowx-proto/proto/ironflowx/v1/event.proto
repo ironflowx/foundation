@@ -33,7 +33,7 @@ service EventService {
   rpc GetEvent(GetEventRequest) returns (Event) {
     option idempotency_level = NO_SIDE_EFFECTS;
     option (ironflowx.v1.cli) = "events get";
-    option (ironflowx.v1.summary) = "Read one event by its ID";
+    option (ironflowx.v1.summary) = "Read one event by either its ID or its idempotency key";
     option (ironflowx.v1.example) = "{\"event_id\": \"0190b5f0-0000-7000-8000-000000000001\"}";
   }
   // Lists a page of events, newest first.
@@ -41,8 +41,8 @@ service EventService {
     option idempotency_level = NO_SIDE_EFFECTS;
     option (ironflowx.v1.cli) = "events list";
     option (ironflowx.v1.summary) =
-      "List a page of events, newest first. A page shorter than its limit is not necessarily the "
-      "last: only one without next is";
+      "List a page of events, newest first, optionally by exact name. Repeat the filter with "
+      "the next cursor. Only a page without next is the last";
     option (ironflowx.v1.example) = "{\"limit\": 20}";
   }
 }
@@ -82,8 +82,10 @@ message EmitBatchItem {
   }
 }
 
+// Supply exactly one selector.
 message GetEventRequest {
-  string event_id = 1 [json_name = "event_id"];
+  optional string event_id = 1 [json_name = "event_id"];
+  optional string idempotency_key = 2 [json_name = "idempotency_key"];
 }
 
 // A stored event.
@@ -106,6 +108,8 @@ message ListEventsRequest {
   optional uint32 limit = 1;
   // The `next` of the previous page. Absent: from the newest event.
   optional string cursor = 2;
+  // Absent: all names. Otherwise match this name exactly, including case.
+  optional string name = 3;
 }
 
 message ListEventsResponse {

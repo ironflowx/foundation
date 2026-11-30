@@ -562,6 +562,7 @@ async fn a_ledger_at_its_final_name_is_opened_or_refused_and_never_deleted() {
     let req = ListEventsRequest {
         limit: None,
         cursor: None,
+        name: None,
     };
     let page = opened.engine.list_events(&cx, req).await.unwrap();
     let names: Vec<_> = page.events.iter().map(|e| &*e.name).collect();
