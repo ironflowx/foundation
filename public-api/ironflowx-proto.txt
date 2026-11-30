@@ -1,5 +1,6 @@
 pub mod ironflowx_proto
 pub use ironflowx_proto::limits
+pub macro ironflowx_proto::for_each_operation!
 pub enum ironflowx_proto::BeginStepResponse
 pub ironflowx_proto::BeginStepResponse::Completed
 pub ironflowx_proto::BeginStepResponse::Completed::output: alloc::vec::Vec<u8>

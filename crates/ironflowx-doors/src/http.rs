@@ -16,21 +16,10 @@ use http::header::{AUTHORIZATION, CONTENT_TYPE};
 use http::{HeaderMap, HeaderName, StatusCode};
 use ironflowx_core::{ErrorKind, Secret};
 use ironflowx_proto::wire::{
-    self, BeginStepRequest, BeginStepResponse, ClaimRunRequest, ClaimRunResponse,
-    CompleteRunRequest, CompleteRunResponse, CompleteStepRequest, CompleteStepResponse,
-    CreateKeyRequest, CreateKeyResponse, EmitBatchRequest, EmitBatchResponse, EmitRequest,
-    EmitResponse, EnvironmentService, EnvironmentServiceServer, Event, EventService,
-    EventServiceServer, ExecutionService, ExecutionServiceServer, FailRunRequest, FailRunResponse,
-    FailStepRequest, FailStepResponse, Function, FunctionService, FunctionServiceServer,
-    GetEventRequest, GetFunctionRequest, GetRunRequest, HeartbeatRequest, HeartbeatResponse,
-    IdentityService, IdentityServiceServer, KeyService, KeyServiceServer, ListEnvironmentsRequest,
-    ListEnvironmentsResponse, ListEventsRequest, ListEventsResponse, ListFunctionsRequest,
-    ListFunctionsResponse, ListKeysRequest, ListKeysResponse, ListRunsRequest, ListRunsResponse,
-    PutFunctionRequest, PutFunctionResponse, ReleaseRunRequest, ReleaseRunResponse,
-    RevokeKeyRequest, RevokeKeyResponse, Run, RunService, RunServiceServer, StartRunRequest,
-    StartRunResponse, WhoamiRequest, WhoamiResponse,
+    self, EnvironmentServiceServer, EventServiceServer, ExecutionServiceServer,
+    FunctionServiceServer, IdentityServiceServer, KeyServiceServer, RunServiceServer,
 };
-use ironflowx_proto::{Call, OpError, Operation, Operations};
+use ironflowx_proto::{Call, OpError, Operation, Operations, for_each_operation};
 
 use crate::{Readiness, Slot, State, WaitingOn};
 
@@ -224,145 +213,35 @@ impl<O: Operations, R: Readiness> Door<O, R> {
     }
 }
 
-impl<O: Operations + 'static, R: Readiness + 'static> EventService for Door<O, R> {
-    async fn emit<'a>(
-        &'a self,
-        ctx: RequestContext,
-        request: ServiceRequest<'_, EmitRequest>,
-    ) -> ServiceResult<impl Encodable<EmitResponse> + Send + use<'a, O, R>> {
-        let (operations, request) = self.admit(&ctx, request.to_owned_message())?;
-        let answer = operations.emit(&call(ctx.headers()), request).await;
-        Response::ok(EmitResponse::from(answer.map_err(refused)?))
-    }
-
-    async fn emit_batch<'a>(
-        &'a self,
-        ctx: RequestContext,
-        request: ServiceRequest<'_, EmitBatchRequest>,
-    ) -> ServiceResult<impl Encodable<EmitBatchResponse> + Send + use<'a, O, R>> {
-        let (operations, request) = self.admit(&ctx, request.to_owned_message())?;
-        let answer = operations.emit_batch(&call(ctx.headers()), request).await;
-        Response::ok(EmitBatchResponse::from(answer.map_err(refused)?))
-    }
-
-    async fn get_event<'a>(
-        &'a self,
-        ctx: RequestContext,
-        request: ServiceRequest<'_, GetEventRequest>,
-    ) -> ServiceResult<impl Encodable<Event> + Send + use<'a, O, R>> {
-        let (operations, request) = self.admit(&ctx, request.to_owned_message())?;
-        let answer = operations.get_event(&call(ctx.headers()), request).await;
-        Response::ok(Event::from(answer.map_err(refused)?))
-    }
-
-    async fn list_events<'a>(
-        &'a self,
-        ctx: RequestContext,
-        request: ServiceRequest<'_, ListEventsRequest>,
-    ) -> ServiceResult<impl Encodable<ListEventsResponse> + Send + use<'a, O, R>> {
-        let (operations, request) = self.admit(&ctx, request.to_owned_message())?;
-        let answer = operations.list_events(&call(ctx.headers()), request).await;
-        Response::ok(ListEventsResponse::from(answer.map_err(refused)?))
-    }
-}
-
-impl<O: Operations + 'static, R: Readiness + 'static> IdentityService for Door<O, R> {
-    async fn whoami<'a>(
-        &'a self,
-        ctx: RequestContext,
-        request: ServiceRequest<'_, WhoamiRequest>,
-    ) -> ServiceResult<impl Encodable<WhoamiResponse> + Send + use<'a, O, R>> {
-        let (operations, request) = self.admit(&ctx, request.to_owned_message())?;
-        let answer = operations.whoami(&call(ctx.headers()), request).await;
-        Response::ok(WhoamiResponse::from(answer.map_err(refused)?))
-    }
-}
-
-impl<O: Operations + 'static, R: Readiness + 'static> EnvironmentService for Door<O, R> {
-    async fn list_environments<'a>(
-        &'a self,
-        ctx: RequestContext,
-        request: ServiceRequest<'_, ListEnvironmentsRequest>,
-    ) -> ServiceResult<impl Encodable<ListEnvironmentsResponse> + Send + use<'a, O, R>> {
-        let (operations, request) = self.admit(&ctx, request.to_owned_message())?;
-        let answer = operations
-            .list_environments(&call(ctx.headers()), request)
-            .await;
-        Response::ok(ListEnvironmentsResponse::from(answer.map_err(refused)?))
-    }
-}
-
-impl<O: Operations + 'static, R: Readiness + 'static> KeyService for Door<O, R> {
-    async fn create_key<'a>(
-        &'a self,
-        ctx: RequestContext,
-        request: ServiceRequest<'_, CreateKeyRequest>,
-    ) -> ServiceResult<impl Encodable<CreateKeyResponse> + Send + use<'a, O, R>> {
-        let (operations, request) = self.admit(&ctx, request.to_owned_message())?;
-        let answer = operations.create_key(&call(ctx.headers()), request).await;
-        Response::ok(CreateKeyResponse::from(answer.map_err(refused)?))
-    }
-
-    async fn list_keys<'a>(
-        &'a self,
-        ctx: RequestContext,
-        request: ServiceRequest<'_, ListKeysRequest>,
-    ) -> ServiceResult<impl Encodable<ListKeysResponse> + Send + use<'a, O, R>> {
-        let (operations, request) = self.admit(&ctx, request.to_owned_message())?;
-        let answer = operations.list_keys(&call(ctx.headers()), request).await;
-        Response::ok(ListKeysResponse::from(answer.map_err(refused)?))
-    }
-
-    async fn revoke_key<'a>(
-        &'a self,
-        ctx: RequestContext,
-        request: ServiceRequest<'_, RevokeKeyRequest>,
-    ) -> ServiceResult<impl Encodable<RevokeKeyResponse> + Send + use<'a, O, R>> {
-        let (operations, request) = self.admit(&ctx, request.to_owned_message())?;
-        let answer = operations.revoke_key(&call(ctx.headers()), request).await;
-        Response::ok(RevokeKeyResponse::from(answer.map_err(refused)?))
-    }
-}
-
-/// A handler: admits the request, calls the operation once, answers what it answered.
+/// A handler admits the request, calls the operation once and returns its answer.
 macro_rules! handlers {
-    ($service:ident { $($name:ident($request:ty) -> $answer:ty;)* }) => {
-        impl<O: Operations + 'static, R: Readiness + 'static> $service for Door<O, R> {
-            $(async fn $name<'a>(
-                &'a self,
-                ctx: RequestContext,
-                request: ServiceRequest<'_, $request>,
-            ) -> ServiceResult<impl Encodable<$answer> + Send + use<'a, O, R>> {
-                let (operations, request) = self.admit(&ctx, request.to_owned_message())?;
-                let answer = operations.$name(&call(ctx.headers()), request).await;
-                Response::ok(<$answer>::from(answer.map_err(refused)?))
-            })*
+    ($(
+        $service:ident {
+            $($method:ident $operation:ident: $request:ty => $response:ty | $wire_response:ident,
+                scope $scope:ident, $effect:ident;)*
+        }
+    )*) => {
+        pastey::paste! {
+            $(
+                impl<O: Operations + 'static, R: Readiness + 'static> wire::$service for Door<O, R> {
+                    $(
+                        async fn $method<'a>(
+                            &'a self,
+                            ctx: RequestContext,
+                            request: ServiceRequest<'_, wire::[<$operation Request>]>,
+                        ) -> ServiceResult<impl Encodable<wire::$wire_response> + Send + use<'a, O, R>> {
+                            let (operations, request) = self.admit(&ctx, request.to_owned_message())?;
+                            let answer = operations.$method(&call(ctx.headers()), request).await;
+                            Response::ok(wire::$wire_response::from(answer.map_err(refused)?))
+                        }
+                    )*
+                }
+            )*
         }
     };
 }
 
-handlers!(FunctionService {
-    put_function(PutFunctionRequest) -> PutFunctionResponse;
-    get_function(GetFunctionRequest) -> Function;
-    list_functions(ListFunctionsRequest) -> ListFunctionsResponse;
-});
-
-handlers!(RunService {
-    start_run(StartRunRequest) -> StartRunResponse;
-    get_run(GetRunRequest) -> Run;
-    list_runs(ListRunsRequest) -> ListRunsResponse;
-});
-
-handlers!(ExecutionService {
-    claim_run(ClaimRunRequest) -> ClaimRunResponse;
-    begin_step(BeginStepRequest) -> BeginStepResponse;
-    complete_step(CompleteStepRequest) -> CompleteStepResponse;
-    complete_run(CompleteRunRequest) -> CompleteRunResponse;
-    fail_step(FailStepRequest) -> FailStepResponse;
-    fail_run(FailRunRequest) -> FailRunResponse;
-    heartbeat(HeartbeatRequest) -> HeartbeatResponse;
-    release_run(ReleaseRunRequest) -> ReleaseRunResponse;
-});
+for_each_operation!(handlers);
 
 /// The call a request makes: with the key of its one `Authorization` header, or with none. No
 /// value but a Bearer key is passed on (architecture.md, Wire).

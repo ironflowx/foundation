@@ -9,17 +9,7 @@ use ironflowx_cell::HostClock;
 use ironflowx_core::{Clock, Timestamp};
 use ironflowx_doors::{Readiness, Slot, WaitingOn, router};
 use ironflowx_operations::Engine;
-use ironflowx_proto::{
-    BeginStepRequest, BeginStepResponse, Call, Claim, ClaimRunRequest, Client, CompleteRunRequest,
-    CompleteStepRequest, CompleteStepResponse, CreateKeyRequest, CreatedKey, EmitBatchRequest,
-    EmitBatchResponse, EmitRequest, EmitResponse, Environment, Event, EventPage, FailRunRequest,
-    FailRunResponse, FailStepRequest, FailStepResponse, Function, FunctionPage, GetEventRequest,
-    GetFunctionRequest, GetRunRequest, HeartbeatRequest, HeartbeatResponse, KeyPage,
-    ListEnvironmentsRequest, ListEventsRequest, ListFunctionsRequest, ListKeysRequest,
-    ListRunsRequest, OpError, Operations, PutFunctionRequest, PutFunctionResponse,
-    ReleaseRunRequest, RevokeKeyRequest, Run, RunEnd, RunPage, StartRunRequest, StartRunResponse,
-    Whoami, WhoamiRequest,
-};
+use ironflowx_proto::*;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
@@ -117,40 +107,23 @@ impl Adapter {
 }
 
 macro_rules! either {
-    ($($name:ident($request:ty) -> $answer:ty;)*) => {
+    ($(
+        $service:ident {
+            $($method:ident $operation:ident: $request:ty => $response:ty | $wire_response:ident,
+                scope $scope:ident, $effect:ident;)*
+        }
+    )*) => {
         impl Operations for Adapter {
-            $(async fn $name(&self, cx: &Call, req: $request) -> Result<$answer, OpError> {
-                match self {
-                    Self::Engine(engine) => engine.$name(cx, req).await,
-                    Self::Door(remote) => remote.client.$name(cx, req).await,
+            $($(
+                async fn $method(&self, cx: &Call, req: $request) -> Result<$response, OpError> {
+                    match self {
+                        Self::Engine(engine) => engine.$method(cx, req).await,
+                        Self::Door(remote) => remote.client.$method(cx, req).await,
+                    }
                 }
-            })*
+            )*)*
         }
     };
 }
 
-either! {
-    emit(EmitRequest) -> EmitResponse;
-    emit_batch(EmitBatchRequest) -> EmitBatchResponse;
-    get_event(GetEventRequest) -> Event;
-    list_events(ListEventsRequest) -> EventPage;
-    whoami(WhoamiRequest) -> Whoami;
-    list_environments(ListEnvironmentsRequest) -> Vec<Environment>;
-    create_key(CreateKeyRequest) -> CreatedKey;
-    list_keys(ListKeysRequest) -> KeyPage;
-    revoke_key(RevokeKeyRequest) -> ();
-    put_function(PutFunctionRequest) -> PutFunctionResponse;
-    get_function(GetFunctionRequest) -> Function;
-    list_functions(ListFunctionsRequest) -> FunctionPage;
-    start_run(StartRunRequest) -> StartRunResponse;
-    get_run(GetRunRequest) -> Run;
-    list_runs(ListRunsRequest) -> RunPage;
-    claim_run(ClaimRunRequest) -> Option<Claim>;
-    begin_step(BeginStepRequest) -> BeginStepResponse;
-    complete_step(CompleteStepRequest) -> CompleteStepResponse;
-    fail_step(FailStepRequest) -> FailStepResponse;
-    complete_run(CompleteRunRequest) -> RunEnd;
-    fail_run(FailRunRequest) -> FailRunResponse;
-    heartbeat(HeartbeatRequest) -> HeartbeatResponse;
-    release_run(ReleaseRunRequest) -> Timestamp;
-}
+for_each_operation!(either);

@@ -94,6 +94,17 @@ Separate invocations keep the rest of the workspace from switching the proto cli
 packages used by the proto client. The facade with `client-tls` enabled supplies its rejecting
 fixture.
 
+## Adding an operation
+
+1. Add the RPC and messages to the wire proto. Update the wire exports and domain conversions.
+   Mark reads with `idempotency_level = NO_SIDE_EFFECTS`.
+2. Define the domain request and answer and the `Operations` method. Implement the method
+   on the engine and the proto client.
+3. Add one row to the service in `for_each_operation!` (D136). The row supplies the RPC name,
+   scope, effect and the metadata and signatures the adapters use.
+4. Extend the independent scope expectations and operation-specific test fixtures. Review
+   and bless the public API snapshot, and follow the app-pair steps below.
+
 ## A change the app must follow
 
 A foundation PR fails `conformance` against the app's `main`, and the app cannot change first,

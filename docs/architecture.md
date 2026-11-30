@@ -117,6 +117,10 @@ The segment log has a storage seam of its own, private to `segment-log-core`; fo
 
 Shapes, abridged. Each crate's full public API is its snapshot in [`public-api/`](../public-api/), which CI checks (D21).
 
+The public `for_each_operation!` macro passes the operation table to a callback (D136).
+`Operation`, its metadata and the foundation adapters expand from that table. The
+`Operations` trait and domain types are hand-written (D53).
+
 ```rust
 // ironflowx-proto. No dyn use; callers are generic over the trait.
 trait Operations: Send + Sync {
@@ -133,10 +137,10 @@ trait Operations: Send + Sync {
 enum Operation { Emit, EmitBatch, GetEvent, ListEvents, Whoami, ListEnvironments, CreateKey, ListKeys, RevokeKey }
 impl Operation {
     const ALL: &'static [Operation];               // one per method of the trait, in its order
-    const fn rpc(self) -> &'static str;            // "ironflowx.v1.EventService/Emit": an exhaustive match
-    const fn changes_state(self) -> bool;          // Emit, EmitBatch, CreateKey, RevokeKey: an exhaustive match
+    const fn rpc(self) -> &'static str;            // "ironflowx.v1.EventService/Emit"
+    const fn changes_state(self) -> bool;          // e.g., Emit, EmitBatch, CreateKey, RevokeKey
 }
-const fn required_scope(op: Operation) -> Option<Scope>;   // an exhaustive match (D37); None: any valid key
+const fn required_scope(op: Operation) -> Option<Scope>;   // D37; None: any valid key
 pub use ironflowx_core::limits;   // the size limits of what a request sends (D120)
 // EmitRequest      { name: String, data: Option<Vec<u8>> /* one JSON value (D22); None stores null */,
 //                    metadata: Option<Vec<u8>> /* one JSON object */, version: Option<i64> /* None stores 1 */,
