@@ -78,8 +78,8 @@ fn check_emit_never_clones_the_request() {
     assert_eq!(allocated(|| check_emit(&accepted)), (0, Ok(())));
 
     // Each refusal carries both payloads, so a copy of either counts.
-    for (req, message) in [
-        (req, "event data exceeds maximum size"),
+    for (req, message, reason) in [
+        (req, "event data exceeds maximum size", "data_too_large"),
         (
             request(
                 "a.b",
@@ -87,6 +87,7 @@ fn check_emit_never_clones_the_request() {
                 Some(vec![b' '; MAX_METADATA_BYTES + 1]),
             ),
             "event metadata exceeds maximum size",
+            "metadata_too_large",
         ),
         // Payloads at their limits, beside a field that is refused.
         (
@@ -96,11 +97,14 @@ fn check_emit_never_clones_the_request() {
                 Some(padded("{}", MAX_METADATA_BYTES)),
             ),
             "event name is required",
+            "name_required",
         ),
     ] {
         let (bytes, checked) = allocated(|| check_emit(&req));
-        assert_eq!(checked.expect_err(message).message, message);
-        // The refusal's message, and the error's copy of it: nothing else.
-        assert_eq!(bytes, 2 * message.len(), "{message}");
+        let refused = checked.expect_err(message);
+        assert_eq!(refused.message, message);
+        assert_eq!(refused.reason.as_deref(), Some(reason));
+        // The refusal's message, the error's copy of it, and the owned reason.
+        assert_eq!(bytes, 2 * message.len() + reason.len(), "{message}");
     }
 }

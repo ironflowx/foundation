@@ -152,6 +152,7 @@ async fn an_unknown_emits_hint_fits_its_keys() {
             Err(one) => engine.emit(&cx, one).await.map(drop),
         };
         let unknown = OpError {
+            reason: None,
             kind: ErrorKind::Unknown,
             message: "the outcome is unknown".into(),
             hint: Some(hint.into()),
@@ -283,6 +284,7 @@ async fn an_unknown_execution_calls_hint_says_what_a_retry_does() {
             }
         };
         let unknown = OpError {
+            reason: None,
             kind: ErrorKind::Unknown,
             message: "the outcome is unknown".into(),
             hint: Some(hint.into()),

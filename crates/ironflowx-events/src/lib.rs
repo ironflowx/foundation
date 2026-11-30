@@ -108,6 +108,7 @@ pub struct Refusal {
     kind: ErrorKind,
     message: String,
     hint: Option<String>,
+    reason: Option<&'static str>,
 }
 
 /// A rule's refusal is of one of the kinds a rule answers. No constructor takes an
@@ -119,6 +120,7 @@ impl Refusal {
             kind,
             message,
             hint: None,
+            reason: None,
         }
     }
 
@@ -153,6 +155,18 @@ impl Refusal {
     /// What the caller can do about it, if a rule says.
     pub fn hint(&self) -> Option<&str> {
         self.hint.as_deref()
+    }
+
+    /// The stable code for the rule that refused the request, when one is defined.
+    pub const fn reason(&self) -> Option<&'static str> {
+        self.reason
+    }
+
+    fn with_reason(self, reason: &'static str) -> Self {
+        Self {
+            reason: Some(reason),
+            ..self
+        }
     }
 
     /// The same refusal, with a hint for the caller in place of any it had.
@@ -244,10 +258,13 @@ pub fn decide<V: EventsView>(
     };
     // 1. Batch count.
     if items.len() > MAX_BATCH_EVENTS {
-        return Err(Error::Refused(Refusal::invalid(format!(
-            "batch size {} exceeds maximum of {MAX_BATCH_EVENTS}",
-            items.len()
-        ))));
+        return Err(Error::Refused(
+            Refusal::invalid(format!(
+                "batch size {} exceeds maximum of {MAX_BATCH_EVENTS}",
+                items.len()
+            ))
+            .with_reason("batch_too_many_items"),
+        ));
     }
     // 2. Item rules.
     let checked: Vec<_> = items.iter().map(|e| check_emit(e).map(|()| e)).collect();
@@ -261,10 +278,13 @@ pub fn decide<V: EventsView>(
         .map(|e| e.data.as_ref().map_or(0, Vec::len) + e.metadata.as_ref().map_or(0, Vec::len))
         .sum();
     if bytes > MAX_BATCH_BYTES {
-        return Err(Error::Refused(Refusal::invalid(format!(
-            "batch data and metadata exceed {} MiB",
-            MAX_BATCH_BYTES >> 20
-        ))));
+        return Err(Error::Refused(
+            Refusal::invalid(format!(
+                "batch data and metadata exceed {} MiB",
+                MAX_BATCH_BYTES >> 20
+            ))
+            .with_reason("batch_too_large"),
+        ));
     }
     // 4. Every idempotency lookup, in input order, before anything is read or drawn for a new
     // event: `Ok(Ok(emit))` may be new, `Ok(Err(id))` repeats a stored key.
@@ -382,20 +402,22 @@ pub fn check_emit_ref(emit: EmitRef<'_>) -> Result<(), Refusal> {
     }
     if let Some(metadata) = emit.metadata {
         if metadata.len() > MAX_METADATA_BYTES {
-            return Err(Refusal::invalid("event metadata exceeds maximum size"));
+            return Err(Refusal::invalid("event metadata exceeds maximum size")
+                .with_reason("metadata_too_large"));
         }
-        json::check(metadata, json::Checked::Metadata)
-            .map_err(|e| Refusal::invalid(format!("event metadata is invalid: {e}")))?;
+        check_json("event metadata", metadata, json::Checked::Metadata)?;
         // Valid JSON, so its first non-whitespace byte says whether it is an object.
         if !metadata.trim_ascii_start().starts_with(b"{") {
-            return Err(Refusal::invalid("event metadata is not a JSON object"));
+            return Err(Refusal::invalid("event metadata is not a JSON object")
+                .with_reason("metadata_not_object"));
         }
     }
     if emit
         .version
         .is_some_and(|v| !(1..=i64::from(i32::MAX)).contains(&v))
     {
-        return Err(Refusal::invalid("event version is outside 1 to 2147483647"));
+        return Err(Refusal::invalid("event version is outside 1 to 2147483647")
+            .with_reason("version_out_of_range"));
     }
     if let Some(key) = emit.idempotency_key {
         check_key("idempotency key", key)?;
@@ -414,7 +436,8 @@ pub fn check_key(what: &str, key: &str) -> Result<(), Refusal> {
     if key.is_empty() || key.len() > MAX_IDEMPOTENCY_KEY_BYTES || key.contains('\0') {
         return Err(Refusal::invalid(format!(
             "{what} must be 1 to {MAX_IDEMPOTENCY_KEY_BYTES} bytes with no NUL"
-        )));
+        ))
+        .with_reason("invalid_idempotency_key"));
     }
     Ok(())
 }
@@ -428,18 +451,26 @@ pub fn check_key(what: &str, key: &str) -> Result<(), Refusal> {
 /// `Invalid`, saying which rule the value breaks.
 pub fn check_value(what: &str, value: &[u8], max: usize) -> Result<(), Refusal> {
     if value.len() > max {
-        return Err(Refusal::invalid(format!("{what} exceeds {max} bytes")));
+        return Err(
+            Refusal::invalid(format!("{what} exceeds {max} bytes")).with_reason("value_too_large")
+        );
     }
-    json::check(value, json::Checked::Data)
-        .map_err(|e| Refusal::invalid(format!("{what} is invalid: {e}")))
+    check_json(what, value, json::Checked::Data)
 }
 
 fn check_data(data: &[u8]) -> Result<(), Refusal> {
     if data.len() > MAX_DATA_BYTES {
-        return Err(Refusal::invalid("event data exceeds maximum size"));
+        return Err(
+            Refusal::invalid("event data exceeds maximum size").with_reason("data_too_large")
+        );
     }
-    json::check(data, json::Checked::Data)
-        .map_err(|e| Refusal::invalid(format!("event data is invalid: {e}")))
+    check_json("event data", data, json::Checked::Data)
+}
+
+fn check_json(what: &str, value: &[u8], field: json::Checked) -> Result<(), Refusal> {
+    json::check(value, field).map_err(|(error, reason)| {
+        Refusal::invalid(format!("{what} is invalid: {error}")).with_reason(reason)
+    })
 }
 
 /// An event name's rules, as [`decide`] checks one, and execution rules a trigger: 1 to
@@ -451,25 +482,31 @@ fn check_data(data: &[u8]) -> Result<(), Refusal> {
 /// `Invalid`, saying which rule the name breaks.
 pub fn check_name(name: &str) -> Result<(), Refusal> {
     if name.is_empty() {
-        return Err(Refusal::invalid("event name is required"));
+        return Err(Refusal::invalid("event name is required").with_reason("name_required"));
     }
     if name.len() > MAX_EVENT_NAME_BYTES {
-        return Err(Refusal::invalid(format!(
-            "event name exceeds {MAX_EVENT_NAME_BYTES} bytes"
-        )));
+        return Err(
+            Refusal::invalid(format!("event name exceeds {MAX_EVENT_NAME_BYTES} bytes"))
+                .with_reason("name_too_long"),
+        );
     }
     if name.split('.').any(str::is_empty) {
-        return Err(Refusal::invalid("event name has an empty segment"));
+        return Err(
+            Refusal::invalid("event name has an empty segment").with_reason("name_empty_segment")
+        );
     }
     if name.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err(Refusal::invalid(
-            "event name contains whitespace or a control character",
-        ));
+        return Err(
+            Refusal::invalid("event name contains whitespace or a control character")
+                .with_reason("name_invalid_character"),
+        );
     }
     let owned =
         |root: &str| name == root || name.strip_prefix(root).is_some_and(|r| r.starts_with('.'));
     if owned("ironflowx") || owned("$system") {
-        return Err(Refusal::invalid("event name is owned by the engine"));
+        return Err(
+            Refusal::invalid("event name is owned by the engine").with_reason("name_reserved")
+        );
     }
     Ok(())
 }

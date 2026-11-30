@@ -267,6 +267,7 @@ fn a_batchs_results_cross_whole() {
         duplicate,
     };
     let e = OpError {
+        reason: Some("future_code".into()),
         kind: ErrorKind::ResourceExhausted,
         message: String::new(),
         hint: Some(String::new()),
@@ -354,6 +355,7 @@ fn an_emit_crosses_byte_for_byte_or_is_invalid() {
             (metadata, "event metadata is not UTF-8"),
         ] {
             let refused = OpError {
+                reason: None,
                 kind: ErrorKind::Invalid,
                 message: message.into(),
                 hint: None,
@@ -642,6 +644,7 @@ fn a_request_crosses_whole_or_is_invalid() {
             ..Default::default()
         };
         let refused = OpError {
+            reason: None,
             kind: ErrorKind::Invalid,
             message: "a time is in whole milliseconds and in years 0001 to 9999".into(),
             hint: None,
@@ -710,6 +713,7 @@ fn an_error_info_names_a_kind_by_its_text() {
         (ErrorKind::Conflict, "conflict"),
     ] {
         let e = OpError {
+            reason: None,
             kind,
             message: "m".into(),
             hint: Some("h".into()),
@@ -732,6 +736,7 @@ fn an_error_info_names_a_kind_by_its_text() {
 #[test]
 fn an_answer_without_an_error_info_holds_no_error() {
     let e = OpError {
+        reason: None,
         kind: ErrorKind::NotFound,
         message: "m".into(),
         hint: None,
@@ -1278,4 +1283,17 @@ fn failure_retries_require_a_due_time() {
     };
     retry.due_at = None.into();
     assert_eq!(FailRunResponse::try_from(reply), Err(Undecodable));
+}
+
+// These bytes model an older sender and one that knows an additional reason.
+#[test]
+fn a_reason_is_optional_and_open_ended() {
+    let old = ErrorInfo::decode_from_slice(b"\x0a\x07invalid").unwrap();
+    let future = ErrorInfo::decode_from_slice(b"\x0a\x07invalid\x22\x0bfuture_code").unwrap();
+    for (info, reason) in [(old, None), (future, Some("future_code"))] {
+        let refused = OpError::try_from(info).unwrap();
+        assert_eq!(refused.kind, ErrorKind::Invalid);
+        assert_eq!(refused.reason.as_deref(), reason);
+        assert_eq!(ErrorInfo::from(&refused).reason.as_deref(), reason);
+    }
 }

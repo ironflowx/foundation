@@ -733,6 +733,7 @@ fn every_execution_json_field_uses_the_event_data_rules() {
                 event_refusal.message(),
                 "{field} JSON diagnostic"
             );
+            assert_eq!(refused.reason(), event_refusal.reason(), "{field} reason");
         }
     }
     // Escapes, paired surrogates and the marker below the top level are all legitimate.
@@ -787,22 +788,32 @@ fn an_output_follows_the_event_data_rules() {
     s.outcome(begin(&lease, 1, "a"), &key(1)).unwrap();
     let largest = format!("\"{}\"", "x".repeat(MAX_DATA_BYTES - 2)).into_bytes();
     let over = format!("\"{}\"", "x".repeat(MAX_DATA_BYTES - 1)).into_bytes();
-    for (output, refused) in [
-        (over.as_slice(), "step output exceeds 524288 bytes"),
+    for (output, refused, reason) in [
+        (
+            over.as_slice(),
+            "step output exceeds 524288 bytes",
+            "value_too_large",
+        ),
         (
             br#"{"a": 1, "a": 2}"#.as_slice(),
             "step output is invalid: ",
+            "json_duplicate_key",
         ),
         (
             br#"{"$redacted": true}"#.as_slice(),
             "step output is invalid: ",
+            "data_reserved_key",
         ),
-        (b"not json".as_slice(), "step output is invalid: "),
+        (
+            b"not json".as_slice(),
+            "step output is invalid: ",
+            "invalid_json",
+        ),
     ] {
         let r = s
             .outcome(complete_step(&lease, 1, output), &key(1))
             .unwrap_err();
-        assert_eq!(r.kind(), ErrorKind::Invalid);
+        assert_eq!((r.kind(), r.reason()), (ErrorKind::Invalid, Some(reason)));
         assert!(r.message().starts_with(refused), "{}", r.message());
     }
     let done = s
@@ -825,6 +836,7 @@ fn an_output_follows_the_event_data_rules() {
         )
         .unwrap_err();
     assert_eq!(r.message(), "run output exceeds 524288 bytes");
+    assert_eq!(r.reason(), Some("value_too_large"));
     let ended = s.outcome(
         Command::Complete {
             lease,
@@ -971,17 +983,30 @@ fn a_put_checks_its_names_and_triggers() {
             triggers: vec!["a".into(), "a".into()],
             ..definition()
         },
-        Definition {
-            triggers: vec!["order..placed".into()],
-            ..definition()
-        },
-        Definition {
-            triggers: vec!["ironflowx.run.completed".into()],
-            ..definition()
-        },
     ] {
         let refused = put(&mut s, bad.clone()).unwrap_err();
         assert_eq!(refused.kind(), ErrorKind::Invalid, "{bad:?}");
+        assert_eq!(refused.reason(), None, "{bad:?}");
+    }
+    for (trigger, reason) in [
+        ("", "name_required"),
+        ("order..placed", "name_empty_segment"),
+        ("order placed", "name_invalid_character"),
+        ("ironflowx.run.completed", "name_reserved"),
+        (
+            &"x".repeat(ironflowx_core::limits::MAX_EVENT_NAME_BYTES + 1),
+            "name_too_long",
+        ),
+    ] {
+        let bad = Definition {
+            triggers: vec![trigger.into()],
+            ..definition()
+        };
+        let refused = put(&mut s, bad).unwrap_err();
+        assert_eq!(
+            (refused.kind(), refused.reason()),
+            (ErrorKind::Invalid, Some(reason))
+        );
     }
     let longest = Definition {
         name: "x".repeat(128),
@@ -1871,8 +1896,12 @@ fn the_edges_of_a_put_a_claim_and_a_step_input() {
         .outcome(input(MAX_STEP_INPUT_BYTES + 1), &key(2))
         .unwrap_err();
     assert_eq!(
-        (refused.kind(), refused.message()),
-        (ErrorKind::Invalid, "step input exceeds 65536 bytes"),
+        (refused.kind(), refused.message(), refused.reason()),
+        (
+            ErrorKind::Invalid,
+            "step input exceeds 65536 bytes",
+            Some("value_too_large")
+        ),
         "before the fence, which would answer another key"
     );
     let begun = s.outcome(input(MAX_STEP_INPUT_BYTES), &key(1)).unwrap();
@@ -3280,16 +3309,23 @@ fn the_edges_of_a_run_input_and_a_start_key() {
         (
             start_with("charge", Some(&json(MAX_DATA_BYTES + 1)), None),
             "run input exceeds 524288 bytes",
+            "value_too_large",
         ),
         (
             start_with("charge", Some(br#"{"a": 1, "a": 2}"#), None),
             "run input is invalid: ",
+            "json_duplicate_key",
         ),
         (
             start_with("charge", Some(b""), None),
             "run input is invalid: ",
+            "invalid_json",
         ),
-        (start_with("charge", None, Some("")), key_rule),
+        (
+            start_with("charge", None, Some("")),
+            key_rule,
+            "invalid_idempotency_key",
+        ),
         (
             start_with(
                 "charge",
@@ -3297,16 +3333,26 @@ fn the_edges_of_a_run_input_and_a_start_key() {
                 Some(&"k".repeat(MAX_IDEMPOTENCY_KEY_BYTES + 1)),
             ),
             key_rule,
+            "invalid_idempotency_key",
         ),
-        (start_with("charge", None, Some("k\0")), key_rule),
+        (
+            start_with("charge", None, Some("k\0")),
+            key_rule,
+            "invalid_idempotency_key",
+        ),
         (
             start_with("charge", None, Some(&format!("{}x", "é".repeat(128)))),
             key_rule,
+            "invalid_idempotency_key",
         ),
     ];
-    for (cmd, message) in refused {
+    for (cmd, message, reason) in refused {
         let r = s.outcome(cmd.clone(), &key(1)).unwrap_err();
-        assert_eq!(r.kind(), ErrorKind::Invalid, "{cmd:?}");
+        assert_eq!(
+            (r.kind(), r.reason()),
+            (ErrorKind::Invalid, Some(reason)),
+            "{cmd:?}"
+        );
         // A JSON refusal goes on with what the value breaks; every other message is exact.
         if message.ends_with(": ") {
             assert!(

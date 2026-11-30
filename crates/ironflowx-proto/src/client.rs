@@ -381,6 +381,7 @@ fn fits<M: Message>(request: M) -> Result<M, OpError> {
         return Ok(request);
     }
     Err(OpError {
+        reason: None,
         kind: ErrorKind::ResourceExhausted,
         message: format!("the request is over {} MiB", wire::MAX_MESSAGE >> 20),
         hint: None,
@@ -416,6 +417,7 @@ where
     A: TryFrom<W, Error = wire::Undecodable>,
 {
     let may_have_run = |message: String| OpError {
+        reason: None,
         kind: if op.changes_state() {
             ErrorKind::Unknown
         } else {
@@ -443,6 +445,7 @@ where
         _ => e.code.as_str().to_owned(),
     };
     let refused = |kind, hint: Option<&str>| OpError {
+        reason: None,
         kind,
         message: format!("the call was refused: {why}"),
         hint: hint.map(str::to_owned),
@@ -467,6 +470,7 @@ where
     let transport = source.and_then(|s| s.downcast_ref::<legacy::Error>());
     if transport.is_some_and(legacy::Error::is_connect) {
         return Err(OpError {
+            reason: None,
             kind: ErrorKind::Unavailable,
             message,
             hint: None,
@@ -572,6 +576,7 @@ impl Operations for Client {
         // Only an embedder's call has no key ID, and no door carries one (D121).
         if me.key_id.is_none() {
             return Err(OpError {
+                reason: None,
                 kind: ErrorKind::Unavailable,
                 message: wire::Undecodable.to_string(),
                 hint: None,

@@ -1041,6 +1041,7 @@ async fn a_request_the_wire_cannot_carry_is_invalid_before_its_key_is_read() {
 
 fn invalid(message: &str) -> OpError {
     OpError {
+        reason: None,
         kind: ErrorKind::Invalid,
         message: message.into(),
         hint: None,
@@ -1089,9 +1090,13 @@ async fn the_json_names_are_the_protos() {
         r#"{"ok":{"event_id":"0190b5f0-0000-7000-8000-000000000005","duplicate":true}}"#.to_owned(),
     ];
     for kind in replies::KINDS {
-        for hint in ["", r#","hint":"""#, r#","hint":"do\nthis""#] {
+        for detail in [
+            r#","reason":"future_code""#,
+            r#","hint":"""#,
+            r#","hint":"do\nthis""#,
+        ] {
             items.push(format!(
-                r#"{{"error":{{"kind":"{kind}","message":"réfusé % \"x\""{hint}}}}}"#
+                r#"{{"error":{{"kind":"{kind}","message":"réfusé % \"x\""{detail}}}}}"#
             ));
         }
     }
@@ -1174,10 +1179,11 @@ const RUNS: &str = concat!(
 
 const INFO: &str = r#"{"key_id":"0190b5f0-0000-7000-8000-000000000002","label":"agent é","scopes":["read","write"],"origin":"created","created_by":"0190b5f0-0000-7000-8000-000000000001","created_at":"2023-11-14T22:13:20.001Z","expires_at":"2027-01-15T08:00:00.120Z","status":"active"}"#;
 
-/// SRV-3: kind, message and hint, on every protocol, under the kind's Connect code.
+/// SRV-3: kind, message, hint and reason, on every protocol, under the kind's Connect code.
 #[tokio::test(flavor = "multi_thread")]
 async fn every_error_crosses_every_protocol() {
     let (addr, operations) = serving(Ok(whoami())).await;
+    let clients = PROTOCOLS.map(|protocol| (protocol, client_of(protocol, addr)));
     for (kind, code) in [
         (ErrorKind::Invalid, ErrorCode::InvalidArgument),
         (ErrorKind::Unauthenticated, ErrorCode::Unauthenticated),
@@ -1189,22 +1195,27 @@ async fn every_error_crosses_every_protocol() {
         (ErrorKind::Internal, ErrorCode::Internal),
         (ErrorKind::Conflict, ErrorCode::FailedPrecondition),
     ] {
-        for (message, hint) in [
-            ("missing scope: réad % \"x\"".to_owned(), None),
-            ("m".repeat(4_096), None),
+        for (message, hint, reason) in [
+            (
+                "missing scope: réad % \"x\"".to_owned(),
+                None,
+                Some("future_code"),
+            ),
+            ("m".repeat(4_096), None, None),
             (
                 String::new(),
                 Some("créez une clé\nwith scope read".to_owned()),
+                Some("future_code"),
             ),
         ] {
             let sent = OpError {
+                reason: reason.map(str::to_owned),
                 kind,
                 message,
                 hint,
             };
             *operations.answer.lock().unwrap() = Err(sent.clone());
-            for protocol in PROTOCOLS {
-                let client = client_of(protocol, addr);
+            for (protocol, client) in &clients {
                 let e = client.whoami(WhoamiRequest::default()).await.err().unwrap();
                 assert_eq!(e.code, code, "{protocol}");
                 assert_eq!(e.message.as_ref(), Some(&sent.message), "{protocol}");
@@ -1298,6 +1309,7 @@ async fn a_slot_answers_for_its_engine_until_it_is_open() {
     let slot = Arc::new(Slot::starting());
     let addr = serve(slot.clone()).await;
     let starting = OpError {
+        reason: None,
         kind: ErrorKind::Unavailable,
         message: "the engine is unavailable".into(),
         hint: Some("the engine is starting".into()),
@@ -1557,6 +1569,7 @@ fn a_slot_opens_once() {
 #[tokio::test]
 async fn draining_and_closed_slots_refuse_on_every_protocol() {
     let stopping = OpError {
+        reason: None,
         kind: ErrorKind::Unavailable,
         message: "the engine is unavailable".into(),
         hint: Some("the engine is stopping".into()),

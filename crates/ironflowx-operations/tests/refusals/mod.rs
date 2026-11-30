@@ -68,6 +68,7 @@ pub async fn five<O: Operations>(reach: impl AsyncFnOnce(&Arc<Engine>) -> Arc<O>
         ids.map(Result::unwrap).collect()
     };
     let expected = OpError {
+        reason: None,
         kind: ErrorKind::Unauthenticated,
         message: "invalid API key".into(),
         hint: None,

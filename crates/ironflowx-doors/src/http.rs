@@ -176,6 +176,7 @@ impl<O: Operations, R: Readiness> Slot<O, R> {
             State::Draining | State::Closed => "the engine is stopping",
         };
         Err(OpError {
+            reason: None,
             kind: ErrorKind::Unavailable,
             message: "the engine is unavailable".into(),
             hint: Some(hint.into()),

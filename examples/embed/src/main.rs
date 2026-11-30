@@ -122,6 +122,7 @@ fn main() {
                 kind: ErrorKind::PermissionDenied,
                 message: "missing scope: write".to_owned(),
                 hint: Some("create a key with scope write, or use one that has it".to_owned()),
+                reason: None,
             }
         );
         engine.close().await;

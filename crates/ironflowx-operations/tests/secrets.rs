@@ -197,6 +197,7 @@ async fn every_call(engine: &Engine, key: &str, works: bool) {
     let error = |kind, message: &str, hint: Option<&str>| {
         let (message, hint) = (message.to_owned(), hint.map(str::to_owned));
         Some(OpError {
+            reason: None,
             kind,
             message,
             hint,

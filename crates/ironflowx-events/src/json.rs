@@ -5,6 +5,7 @@
 //! correctly rounded (`float_roundtrip`), and nesting past 127: its recursion limit is 128, and
 //! the tests pin 127 accepted, 128 refused.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::LazyLock;
@@ -40,14 +41,20 @@ static NUMBERS_ARE_MAPS: LazyLock<bool> = LazyLock::new(|| {
 });
 
 /// Checks the bytes of one JSON value, as event data or metadata.
-pub(crate) fn check(bytes: &[u8], field: Checked) -> Result<(), serde_json::Error> {
+pub(crate) fn check(bytes: &[u8], field: Checked) -> Result<(), (serde_json::Error, &'static str)> {
     let mut de = serde_json::Deserializer::from_slice(bytes);
-    field.deserialize(&mut de)?;
-    de.end()
+    let reason = Cell::new("invalid_json");
+    let checker = Checker {
+        field,
+        reason: &reason,
+    };
+    checker
+        .deserialize(&mut de)
+        .and_then(|()| de.end())
+        .map_err(|error| (error, reason.get()))
 }
 
-/// The checker for one JSON value: where it sits decides whether `$redacted` is refused, which
-/// it is only as a top-level key of data.
+/// Where a value sits decides whether `$redacted` is refused as a key.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Checked {
     Data,
@@ -55,21 +62,42 @@ pub(crate) enum Checked {
     Inside,
 }
 
-fn no_nul<E: de::Error>(s: &str) -> Result<(), E> {
-    if s.contains('\0') {
-        return Err(E::custom("NUL in a key or string"));
-    }
-    Ok(())
+#[derive(Clone, Copy)]
+struct Checker<'a> {
+    field: Checked,
+    // Serde owns the diagnostic. Carry the rule's code separately through nested visitors.
+    reason: &'a Cell<&'static str>,
 }
 
-impl<'de> DeserializeSeed<'de> for Checked {
+impl Checker<'_> {
+    fn inside(self) -> Self {
+        Self {
+            field: Checked::Inside,
+            ..self
+        }
+    }
+
+    fn refuse<E: de::Error>(self, reason: &'static str, message: &str) -> E {
+        self.reason.set(reason);
+        E::custom(message)
+    }
+
+    fn no_nul<E: de::Error>(self, s: &str) -> Result<(), E> {
+        if s.contains('\0') {
+            return Err(self.refuse("json_nul", "NUL in a key or string"));
+        }
+        Ok(())
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for Checker<'_> {
     type Value = ();
     fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
         d.deserialize_any(self)
     }
 }
 
-impl<'de> Visitor<'de> for Checked {
+impl<'de> Visitor<'de> for Checker<'_> {
     type Value = ();
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -97,11 +125,11 @@ impl<'de> Visitor<'de> for Checked {
     }
 
     fn visit_str<E: de::Error>(self, s: &str) -> Result<(), E> {
-        no_nul(s)
+        self.no_nul(s)
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-        while seq.next_element_seed(Checked::Inside)?.is_some() {}
+        while seq.next_element_seed(self.inside())?.is_some() {}
         Ok(())
     }
 
@@ -116,14 +144,14 @@ impl<'de> Visitor<'de> for Checked {
                     _ => Err(de::Error::custom("number out of range")),
                 };
             }
-            no_nul(&key)?;
-            if self == Self::Data && key == "$redacted" {
-                return Err(de::Error::custom("top-level $redacted key"));
+            self.no_nul(&key)?;
+            if self.field == Checked::Data && key == "$redacted" {
+                return Err(self.refuse("data_reserved_key", "top-level $redacted key"));
             }
             if !keys.insert(key) {
-                return Err(de::Error::custom("repeated key"));
+                return Err(self.refuse("json_duplicate_key", "repeated key"));
             }
-            map.next_value_seed(Checked::Inside)?;
+            map.next_value_seed(self.inside())?;
         }
         Ok(())
     }

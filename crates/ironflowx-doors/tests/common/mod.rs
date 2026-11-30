@@ -57,7 +57,7 @@ pub fn emitted() -> EmitResponse {
 }
 
 /// What a batch of any items answers: a new event, a duplicate, and each kind of error, with a hint
-/// and without.
+/// and without, and with an additional reason when the hint is absent.
 pub fn batch() -> EmitBatchResponse {
     let duplicate = EmitResponse {
         duplicate: true,
@@ -67,6 +67,7 @@ pub fn batch() -> EmitBatchResponse {
     for kind in KINDS {
         for hint in [None, Some(String::new()), Some("do\nthis".to_owned())] {
             items.push(Err(OpError {
+                reason: hint.is_none().then(|| "future_code".into()),
                 kind,
                 message: "réfusé % \"x\"".into(),
                 hint,
@@ -293,6 +294,7 @@ pub fn renewed() -> HeartbeatResponse {
         results: vec![
             Ok(Timestamp::from_millis(1_700_000_000_007)),
             Err(OpError {
+                reason: None,
                 kind: ErrorKind::Conflict,
                 message: "the execution is over".into(),
                 hint: Some("this execution is over".into()),

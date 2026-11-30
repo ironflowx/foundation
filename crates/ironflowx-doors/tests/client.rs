@@ -69,11 +69,16 @@ async fn every_error_crosses_to_the_client() {
     let (addr, operations) = serving(Ok(whoami())).await;
     let client = Client::new(&format!("http://{addr}")).unwrap();
     for kind in KINDS {
-        for hint in [None, Some(String::new()), Some("do this".to_owned())] {
+        for (hint, reason) in [
+            (None, Some("future_code")),
+            (Some(""), None),
+            (Some("do this"), Some("future_code")),
+        ] {
             let sent = OpError {
+                reason: reason.map(str::to_owned),
                 kind,
                 message: "réfusé".into(),
-                hint,
+                hint: hint.map(str::to_owned),
             };
             *operations.answer.lock().unwrap() = Err(sent.clone());
             assert_eq!(ask(&client, &call(KEY)).await, Err(sent));
@@ -342,6 +347,7 @@ async fn each_operation_crosses_to_the_engine_and_back() {
     assert_eq!(asked, sent);
 
     let e = OpError {
+        reason: None,
         kind: ErrorKind::NotFound,
         message: "m".into(),
         hint: Some("h".into()),
@@ -361,6 +367,7 @@ async fn each_operation_answers_that_the_engine_is_starting() {
     let client = Client::new(&format!("http://{addr}")).unwrap();
     for op in Operation::ALL {
         let starting = OpError {
+            reason: None,
             kind: ErrorKind::Unavailable,
             message: "the engine is unavailable".into(),
             hint: Some("the engine is starting".into()),
@@ -389,6 +396,7 @@ async fn data_that_is_not_utf8_is_not_sent() {
         (metadata, "event metadata is not UTF-8"),
     ] {
         let refused = OpError {
+            reason: None,
             kind: ErrorKind::Invalid,
             message: message.into(),
             hint: None,
@@ -421,6 +429,7 @@ async fn a_start_s_input_and_hint() {
     };
     let e = client.start_run(&call(KEY), bad).await.unwrap_err();
     let refused = OpError {
+        reason: None,
         kind: ErrorKind::Invalid,
         message: "a run input is not UTF-8".into(),
         hint: None,
@@ -476,6 +485,7 @@ async fn a_batch_answered_with_another_number_of_results_is_unknown() {
         let batch = EmitBatchRequest { items };
         let e = client.emit_batch(&call(KEY), batch).await.unwrap_err();
         let unknown = OpError {
+            reason: None,
             kind: ErrorKind::Unknown,
             message: "the engine did not answer: unknown".into(),
             hint: unanswered(Operation::EmitBatch).1.map(str::to_owned),
@@ -496,6 +506,7 @@ async fn an_expiry_outside_the_wires_years_is_not_sent() {
         };
         let e = client.create_key(&call(KEY), request).await.unwrap_err();
         let refused = OpError {
+            reason: None,
             kind: ErrorKind::Invalid,
             message: "a time is in whole milliseconds and in years 0001 to 9999".into(),
             hint: None,
@@ -520,6 +531,7 @@ async fn a_whoami_without_a_key_id_does_not_decode() {
     assert_eq!(
         err,
         OpError {
+            reason: None,
             kind: ErrorKind::Unavailable,
             message: "the answer does not decode".into(),
             hint: None,
@@ -620,6 +632,7 @@ async fn a_request_over_16_mib_is_not_sent() {
 
     let over = most + 1;
     let too_large = || OpError {
+        reason: None,
         kind: ErrorKind::ResourceExhausted,
         message: "the request is over 16 MiB".into(),
         hint: None,
@@ -1162,6 +1175,7 @@ async fn an_answer_over_16_mib_is_no_refusal() {
     let client = stub.answering(error(most));
     let e = client.emit(&call(KEY), item("a")).await.unwrap_err();
     let refused = OpError {
+        reason: None,
         kind: ErrorKind::ResourceExhausted,
         message: "the call was refused: resource_exhausted".into(),
         hint: None,
@@ -1289,6 +1303,7 @@ async fn the_engines_own_error_is_first() {
                 let client = stub.answering(answer.clone().into_bytes());
                 let e = ask_one(&client, &call(KEY), op).await.unwrap_err();
                 let own = OpError {
+                    reason: None,
                     kind: ErrorKind::NotFound,
                     message: "m".into(),
                     hint: None,
@@ -1432,6 +1447,7 @@ async fn a_request_copied_into_an_answer_is_no_engines_error() {
             None => "check first what landed: a retry may store a second event",
         };
         let unknown = OpError {
+            reason: None,
             kind: ErrorKind::Unknown,
             message: format!(
                 "the engine did not answer: an HTTP {} that is not Connect's",
@@ -1454,6 +1470,7 @@ async fn an_answer_as_a_connect_server_sends_is_taken_for_one() {
     let empty = CreateKeyRequest::default();
     let e = client.create_key(&call(KEY), empty).await.unwrap_err();
     let refused = OpError {
+        reason: None,
         kind: ErrorKind::Invalid,
         message: "the call was refused: invalid_argument".into(),
         hint: None,
