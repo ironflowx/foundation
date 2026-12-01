@@ -298,3 +298,28 @@ async fn durable_runs_and_events_survive_restart() {
 
     reopened.shutdown().await.expect("second shutdown");
 }
+
+#[tokio::test]
+async fn wildcard_listen_binds_lan_and_uses_loopback_for_client() {
+    let dir = TempDir::new().expect("temp dir");
+    let mut cfg = test_config(&dir);
+    cfg.listen_addr = SocketAddr::from(([0, 0, 0, 0], 0));
+    let shop = CoffeeShop::start(cfg)
+        .await
+        .expect("start coffee shop on 0.0.0.0");
+
+    assert!(shop.addr().ip().is_unspecified());
+    assert_eq!(
+        shop.url(),
+        format!("http://127.0.0.1:{}", shop.addr().port())
+    );
+
+    emit_order(&shop, "Sam", "Espresso", "Small", None).await;
+    let state = wait_for_state(&shop, Duration::from_secs(5), |s| {
+        s.runs.len() == 1 && s.runs[0].status == "completed"
+    })
+    .await;
+    assert_eq!(only_run(&state).status, "completed");
+
+    shop.shutdown().await.expect("clean shutdown");
+}

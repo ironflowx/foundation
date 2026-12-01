@@ -11,11 +11,13 @@ cd examples/coffee-shop
 cargo run
 ```
 
-Then open [http://127.0.0.1:3000](http://127.0.0.1:3000).
+Then open [http://127.0.0.1:3000](http://127.0.0.1:3000) locally, or the printed `Network:` URL
+from another machine on your LAN.
 
 Options:
 
-- `--listen 127.0.0.1:3000` — address to bind the Web UI and Ironflow X HTTP door
+- `--listen 0.0.0.0:3000` — address to bind the Web UI and Ironflow X HTTP door (pass
+  `127.0.0.1:3000` for localhost-only)
 - `--data-dir <path>` — override the persistent data directory (defaults to `$TMPDIR/ironflowx-coffee-shop`)
 - `--reset` — wipe the data directory before starting
 

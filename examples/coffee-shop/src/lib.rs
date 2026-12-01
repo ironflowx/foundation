@@ -11,7 +11,7 @@ pub mod workflow;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind as IoErrorKind, Write};
-use std::net::{SocketAddr, TcpListener};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -36,15 +36,38 @@ pub struct Config {
 }
 
 impl Config {
-    /// Default interactive configuration persisted under the system temp directory.
+    /// Default interactive configuration listening on all interfaces, persisted under temp dir.
     pub fn interactive() -> Self {
         Self {
             data_dir: default_data_dir(),
-            listen_addr: SocketAddr::from(([127, 0, 0, 1], 3000)),
+            listen_addr: SocketAddr::from((Ipv4Addr::UNSPECIFIED, 3000)),
             retry_policy: RetryPolicy::demo(),
             delays: StepDelays::demo(),
             start_worker: true,
         }
+    }
+}
+
+/// Best-effort local LAN IPv4 address from the OS routing table (sends no packets).
+pub fn lan_ipv4() -> Option<Ipv4Addr> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect((Ipv4Addr::new(1, 1, 1, 1), 80)).ok()?;
+    match socket.local_addr().ok()?.ip() {
+        IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() => Some(ip),
+        _ => None,
+    }
+}
+
+/// Converts a bound socket address into a connectable local HTTP address.
+fn local_connect_addr(bound: SocketAddr) -> SocketAddr {
+    match bound.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => {
+            SocketAddr::from((Ipv4Addr::LOCALHOST, bound.port()))
+        }
+        IpAddr::V6(ip) if ip.is_unspecified() => {
+            SocketAddr::from((Ipv6Addr::LOCALHOST, bound.port()))
+        }
+        _ => bound,
     }
 }
 
@@ -80,7 +103,8 @@ impl CoffeeShop {
 
         let listener = TcpListener::bind(config.listen_addr)?;
         let addr = listener.local_addr()?;
-        let base_url = format!("http://{addr}");
+        let local_addr = local_connect_addr(addr);
+        let base_url = format!("http://{local_addr}");
 
         let client = Arc::new(Client::new(&base_url)?);
         let call = Arc::new(Call::with_key(key));
@@ -122,9 +146,18 @@ impl CoffeeShop {
         self.addr
     }
 
-    /// Base HTTP URL of the running app and mounted Ironflow X door.
+    /// Connectable local HTTP URL of the running app and mounted Ironflow X door.
     pub fn url(&self) -> String {
-        format!("http://{}", self.addr)
+        format!("http://{}", local_connect_addr(self.addr))
+    }
+
+    /// LAN HTTP URL when bound to an unspecified address (`0.0.0.0` / `::`) and a LAN IP exists.
+    pub fn network_url(&self) -> Option<String> {
+        if !self.addr.ip().is_unspecified() {
+            return None;
+        }
+        let ip = lan_ipv4()?;
+        Some(format!("http://{ip}:{}", self.addr.port()))
     }
 
     /// Direct handle to the worker controller and fault toggles.

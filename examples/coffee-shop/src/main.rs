@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 
 use coffee_shop::{CoffeeShop, Config, default_data_dir};
@@ -25,7 +25,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let shop = CoffeeShop::start(config).await?;
     println!();
     println!("  Ironflow X Coffee Shop is open!");
-    println!("  Web UI:     {}", shop.url());
+    println!("  Local:      {}", shop.url());
+    if let Some(network_url) = shop.network_url() {
+        println!("  Network:    {network_url}");
+    } else if shop.addr().ip().is_unspecified() {
+        println!("  Network:    http://{} (no LAN IP detected)", shop.addr());
+    }
     println!(
         "  Health:     {}/health  |  {}/ready",
         shop.url(),
@@ -57,7 +62,7 @@ struct CliArgs {
 fn parse_args(
     mut args: impl Iterator<Item = String>,
 ) -> Result<CliArgs, Box<dyn std::error::Error + Send + Sync>> {
-    let mut listen_addr = SocketAddr::from(([127, 0, 0, 1], 3000));
+    let mut listen_addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 3000));
     let mut data_dir = default_data_dir();
     let mut reset = false;
 
@@ -75,7 +80,7 @@ fn parse_args(
             "-h" | "--help" => {
                 println!(
                     "Usage: coffee-shop [--listen ADDR] [--data-dir PATH] [--reset]\n\n\
-                     Defaults:\n  --listen   127.0.0.1:3000\n  --data-dir {}",
+                     Defaults:\n  --listen   0.0.0.0:3000\n  --data-dir {}",
                     default_data_dir().display()
                 );
                 std::process::exit(0);
