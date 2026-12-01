@@ -2,7 +2,7 @@
 # segment-log's Makefile has the same shape and shared targets; keep the two alike.
 .DEFAULT_GOAL := help
 KILLS ?= 10000
-.PHONY: help check fmt lint test doc clean release release-dry-run embed soak deny public-api bless install-tools
+.PHONY: help check fmt lint test doc clean release release-dry-run embed coffee-shop soak deny public-api bless install-tools
 
 help: ## Show the available targets and how to use them
 	@echo 'Usage: make [target] [VERSION=x.y.z] [KILLS=n]'
@@ -12,9 +12,10 @@ help: ## Show the available targets and how to use them
 check: ## Run every CI job locally (ci/check.sh); run it before you push
 	ci/check.sh
 
-fmt: ## Format all crates in place, the embed example too
+fmt: ## Format all crates in place, the standalone examples too
 	cargo fmt --all
 	cd examples/embed && cargo fmt
+	cd examples/coffee-shop && cargo fmt
 
 lint: ## Check formatting and run clippy with warnings as errors
 	cargo fmt --all --check
@@ -26,9 +27,10 @@ test: ## Run the workspace tests, with CI's crash-test budget
 doc: ## Build the API docs and open them
 	cargo doc --workspace --no-deps --open
 
-clean: ## Remove build output, the embed example's too
+clean: ## Remove build output, the standalone examples' too
 	cargo clean
 	cd examples/embed && cargo clean
+	cd examples/coffee-shop && cargo clean
 
 release: ## Publish the crates to crates.io and push the tag (no archives): make release VERSION=0.1.0
 	ci/release.sh $(VERSION)
@@ -38,6 +40,9 @@ release-dry-run: ## Verify the crates a release would publish, publishing nothin
 
 embed: ## Run examples/embed against this checkout
 	cd examples/embed && cargo run --locked
+
+coffee-shop: ## Run the Coffee Shop visual runs example on http://127.0.0.1:3000
+	cd examples/coffee-shop && cargo run --locked
 
 soak: ## Crash-test soak on this machine: make soak KILLS=10000
 	env -u CRASH_SEED CRASH_KILLS=$(KILLS) cargo test -p ironflowx-crash-test --locked --test crash seeded_random_kills

@@ -1,0 +1,1038 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Ironflow X · Coffee Shop Runs</title>
+  <style>
+    :root {
+      --bg: #f6f2eb;
+      --surface: #fffdf9;
+      --surface-alt: #f0e9dd;
+      --ink: #231914;
+      --muted: #6d5c52;
+      --border: #dfd4c5;
+      --accent: #b85d19;
+      --accent-dark: #8c430e;
+      --green: #1f7a4c;
+      --green-bg: #e5f5ec;
+      --amber: #9a5b00;
+      --amber-bg: #fff2d6;
+      --blue: #1e5fa8;
+      --blue-bg: #e6f0fc;
+      --red: #b42318;
+      --red-bg: #fdebe9;
+      --purple: #6938ef;
+      --purple-bg: #f2ecff;
+      --shadow: 0 1px 2px rgba(35, 25, 20, 0.06), 0 6px 16px rgba(35, 25, 20, 0.04);
+      --radius: 12px;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background: var(--bg);
+      color: var(--ink);
+      line-height: 1.45;
+    }
+
+    header {
+      background: #231914;
+      color: #fdf8f2;
+      padding: 16px 24px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      border-bottom: 3px solid var(--accent);
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .brand-icon {
+      width: 38px;
+      height: 38px;
+      border-radius: 10px;
+      background: var(--accent);
+      display: grid;
+      place-items: center;
+      font-size: 20px;
+      flex-shrink: 0;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+    .brand-sub {
+      font-size: 12px;
+      color: #d6c7ba;
+      font-family: var(--mono);
+    }
+
+    .worker-bar {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .worker-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      font-size: 13px;
+      font-weight: 600;
+      background: rgba(255,255,255,0.1);
+    }
+    .dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: #5eead4;
+    }
+    .dot.online { background: #34d399; box-shadow: 0 0 0 4px rgba(52, 211, 153, 0.25); }
+    .dot.offline { background: #f87171; box-shadow: 0 0 0 4px rgba(248, 113, 113, 0.25); }
+
+    button {
+      font-family: inherit;
+      cursor: pointer;
+      border: 1px solid transparent;
+      border-radius: 8px;
+      font-weight: 600;
+      font-size: 13px;
+      padding: 7px 13px;
+      transition: transform 0.06s ease, background 0.12s ease, border-color 0.12s ease;
+    }
+    button:active { transform: translateY(1px); }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
+
+    .btn-danger { background: #dc2626; color: #fff; }
+    .btn-danger:hover { background: #b91c1c; }
+    .btn-success { background: #16a34a; color: #fff; }
+    .btn-success:hover { background: #15803d; }
+    .btn-primary { background: var(--accent); color: #fff; }
+    .btn-primary:hover { background: var(--accent-dark); }
+    .btn-ghost {
+      background: var(--surface);
+      color: var(--ink);
+      border-color: var(--border);
+    }
+    .btn-ghost:hover { background: var(--surface-alt); }
+
+    main {
+      max-width: 1320px;
+      margin: 0 auto;
+      padding: 20px 24px 40px;
+      display: grid;
+      gap: 18px;
+    }
+
+    .notice {
+      background: #fff8eb;
+      border: 1px solid #f0c987;
+      color: #6b3f00;
+      padding: 10px 14px;
+      border-radius: 10px;
+      font-size: 13px;
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .notice.show { display: flex; }
+
+    .controls-grid {
+      display: grid;
+      grid-template-columns: 1.2fr 1fr;
+      gap: 18px;
+    }
+    @media (max-width: 920px) {
+      .controls-grid { grid-template-columns: 1fr; }
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px 18px;
+      box-shadow: var(--shadow);
+    }
+    .card h2 {
+      margin: 0 0 10px;
+      font-size: 15px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .card-hint {
+      font-size: 12px;
+      color: var(--muted);
+      font-weight: 400;
+      font-family: var(--mono);
+    }
+
+    .order-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+      margin-bottom: 12px;
+    }
+    input[type="text"] {
+      font-family: inherit;
+      font-size: 13px;
+      padding: 7px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #fff;
+      color: var(--ink);
+    }
+    input[type="text"]:focus {
+      outline: 2px solid rgba(184, 93, 25, 0.25);
+      border-color: var(--accent);
+    }
+
+    .segmented {
+      display: inline-flex;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 2px;
+      gap: 2px;
+    }
+    .segmented button {
+      background: transparent;
+      color: var(--muted);
+      padding: 5px 10px;
+      font-size: 12px;
+      border-radius: 6px;
+    }
+    .segmented button.active {
+      background: var(--surface);
+      color: var(--ink);
+      box-shadow: 0 1px 2px rgba(0,0,0,0.08);
+    }
+
+    .drink-buttons {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .drink-btn {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      color: var(--ink);
+      padding: 8px 13px;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .drink-btn:hover {
+      border-color: var(--accent);
+      background: #faefe1;
+    }
+    .drink-price {
+      font-size: 11px;
+      color: var(--muted);
+      font-family: var(--mono);
+    }
+
+    .fault-block {
+      display: grid;
+      gap: 12px;
+    }
+    .fault-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding-bottom: 10px;
+      border-bottom: 1px dashed var(--border);
+    }
+    .fault-row:last-child {
+      border-bottom: none;
+      padding-bottom: 0;
+    }
+    .fault-label strong {
+      display: block;
+      font-size: 13px;
+    }
+    .fault-label span {
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      user-select: none;
+    }
+    .toggle input {
+      width: 16px;
+      height: 16px;
+      accent-color: var(--red);
+      cursor: pointer;
+    }
+
+    .workspace-grid {
+      display: grid;
+      grid-template-columns: 1.7fr 1fr;
+      gap: 18px;
+      align-items: start;
+    }
+    @media (max-width: 1020px) {
+      .workspace-grid { grid-template-columns: 1fr; }
+    }
+
+    .board-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+
+    .runs-list {
+      display: grid;
+      gap: 12px;
+    }
+
+    .empty {
+      text-align: center;
+      color: var(--muted);
+      padding: 32px 16px;
+      border: 1px dashed var(--border);
+      border-radius: 10px;
+      font-size: 13px;
+    }
+
+    .run-card {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 13px 14px;
+      background: #fff;
+      display: grid;
+      gap: 10px;
+    }
+    .run-card.running { border-left: 4px solid var(--blue); }
+    .run-card.queued { border-left: 4px solid var(--amber); }
+    .run-card.completed { border-left: 4px solid var(--green); }
+    .run-card.failed { border-left: 4px solid var(--red); }
+
+    .run-top {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .run-title {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .run-drink {
+      font-weight: 700;
+      font-size: 15px;
+    }
+    .run-customer {
+      font-size: 13px;
+      color: var(--muted);
+    }
+
+    .badges {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+    }
+    .badge {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-family: var(--mono);
+      text-transform: uppercase;
+      letter-spacing: 0.02em;
+    }
+    .badge.queued { background: var(--amber-bg); color: var(--amber); }
+    .badge.running { background: var(--blue-bg); color: var(--blue); }
+    .badge.completed { background: var(--green-bg); color: var(--green); }
+    .badge.failed { background: var(--red-bg); color: var(--red); }
+    .badge.meta { background: var(--surface-alt); color: var(--muted); text-transform: none; }
+    .badge.replay { background: var(--purple-bg); color: var(--purple); }
+    .badge.warn { background: var(--red-bg); color: var(--red); text-transform: none; }
+
+    .pipeline {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 6px;
+    }
+    @media (max-width: 640px) {
+      .pipeline { grid-template-columns: repeat(2, 1fr); }
+    }
+    .step-pill {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 8px;
+      background: var(--surface);
+      font-size: 12px;
+      display: grid;
+      gap: 3px;
+    }
+    .step-pill.done {
+      background: var(--green-bg);
+      border-color: #a9dec0;
+    }
+    .step-pill.replayed {
+      background: var(--purple-bg);
+      border-color: #c8b6ff;
+    }
+    .step-pill.open {
+      background: var(--blue-bg);
+      border-color: #93c5fd;
+    }
+    .step-pill.retrying {
+      background: var(--amber-bg);
+      border-color: #f3c677;
+    }
+    .step-pill.failed {
+      background: var(--red-bg);
+      border-color: #f4aba5;
+    }
+    .step-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 4px;
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 700;
+    }
+    .once-tag {
+      font-size: 9px;
+      padding: 1px 4px;
+      border-radius: 4px;
+      background: rgba(35,25,20,0.09);
+      color: var(--ink);
+    }
+    .step-sub {
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    .receipt-box {
+      background: #f6fbf8;
+      border: 1px solid #c5e8d5;
+      color: #175736;
+      border-radius: 8px;
+      padding: 7px 10px;
+      font-size: 12px;
+      font-family: var(--mono);
+    }
+    .error-box {
+      background: var(--red-bg);
+      border: 1px solid #f4aba5;
+      color: #8a1c14;
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 12px;
+      font-family: var(--mono);
+    }
+
+    details.trace-box {
+      font-size: 12px;
+      color: var(--muted);
+    }
+    details.trace-box summary {
+      cursor: pointer;
+      user-select: none;
+      font-weight: 600;
+    }
+    .trace-list {
+      margin: 6px 0 0;
+      padding: 0;
+      list-style: none;
+      display: grid;
+      gap: 4px;
+      font-family: var(--mono);
+      font-size: 11px;
+    }
+    .trace-item {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: baseline;
+      padding: 4px 6px;
+      background: var(--surface);
+      border-radius: 6px;
+    }
+
+    .events-list {
+      display: grid;
+      gap: 8px;
+      max-height: 760px;
+      overflow-y: auto;
+    }
+    .event-item {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 9px 10px;
+      background: #fff;
+      font-size: 12px;
+      display: grid;
+      gap: 4px;
+    }
+    .event-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .event-name {
+      font-family: var(--mono);
+      font-weight: 700;
+      font-size: 11px;
+      padding: 2px 6px;
+      border-radius: 5px;
+    }
+    .event-name.order { background: var(--amber-bg); color: var(--amber); }
+    .event-name.completed { background: var(--green-bg); color: var(--green); }
+    .event-name.failed { background: var(--red-bg); color: var(--red); }
+    .event-meta {
+      font-family: var(--mono);
+      font-size: 10px;
+      color: var(--muted);
+    }
+    .event-data {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--ink);
+      background: var(--surface);
+      padding: 5px 7px;
+      border-radius: 6px;
+      overflow-x: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    footer {
+      max-width: 1320px;
+      margin: 0 auto;
+      padding: 0 24px 28px;
+      font-size: 12px;
+      color: var(--muted);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 8px;
+      font-family: var(--mono);
+    }
+    footer a { color: var(--accent-dark); text-decoration: none; }
+    footer a:hover { text-decoration: underline; }
+
+    .toast {
+      position: fixed;
+      bottom: 20px;
+      right: 20px;
+      background: #231914;
+      color: #fff;
+      padding: 10px 14px;
+      border-radius: 10px;
+      font-size: 13px;
+      box-shadow: 0 10px 30px rgba(0,0,0,0.22);
+      opacity: 0;
+      pointer-events: none;
+      transform: translateY(8px);
+      transition: opacity 0.16s ease, transform 0.16s ease;
+    }
+    .toast.show { opacity: 1; transform: translateY(0); }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <div class="brand-icon" aria-hidden="true">&#9749;</div>
+      <div>
+        <h1>Ironflow X · Coffee Shop</h1>
+        <div class="brand-sub" id="fn-meta">loading function…</div>
+      </div>
+    </div>
+    <div class="worker-bar">
+      <div class="worker-pill">
+        <span class="dot offline" id="worker-dot"></span>
+        <span id="worker-label">Worker starting…</span>
+      </div>
+      <button id="worker-toggle-btn" class="btn-danger" onclick="toggleWorker()">Kill Worker</button>
+    </div>
+  </header>
+
+  <main>
+    <div id="notice-banner" class="notice">
+      <span id="notice-text"></span>
+      <button class="btn-ghost" onclick="dismissNotice()">Dismiss</button>
+    </div>
+
+    <section class="controls-grid">
+      <div class="card">
+        <h2>
+          Place an Order
+          <span class="card-hint">emit("order.placed")</span>
+        </h2>
+        <div class="order-row">
+          <input id="customer-input" type="text" value="Ada" placeholder="Customer name" style="width: 140px;" />
+          <div class="segmented" id="size-group">
+            <button data-size="Small" onclick="selectSize('Small')">Small</button>
+            <button data-size="Medium" class="active" onclick="selectSize('Medium')">Medium</button>
+            <button data-size="Large" onclick="selectSize('Large')">Large</button>
+          </div>
+          <input id="idem-input" type="text" placeholder="Optional idempotency key" style="flex: 1; min-width: 155px;" />
+        </div>
+        <div class="drink-buttons">
+          <button class="drink-btn" onclick="placeOrder('Espresso')">Espresso <span class="drink-price">$3.50+</span></button>
+          <button class="drink-btn" onclick="placeOrder('Latte')">Latte <span class="drink-price">$5.25+</span></button>
+          <button class="drink-btn" onclick="placeOrder('Cappuccino')">Cappuccino <span class="drink-price">$4.75+</span></button>
+          <button class="drink-btn" onclick="placeOrder('Matcha')">Matcha <span class="drink-price">$5.75+</span></button>
+          <button class="drink-btn" onclick="placeOrder('Cold Brew')">Cold Brew <span class="drink-price">$4.50+</span></button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>
+          Fault Lab
+          <span class="card-hint">retries · leases · replay · once</span>
+        </h2>
+        <div class="fault-block">
+          <div class="fault-row">
+            <div class="fault-label">
+              <strong>Espresso Machine</strong>
+              <span>Fail <code>brew_drink</code> to watch retries &amp; replay skip completed steps</span>
+            </div>
+            <div class="segmented" id="espresso-group">
+              <button data-mode="healthy" class="active" onclick="setEspressoMode('healthy')">Healthy</button>
+              <button data-mode="flaky" onclick="setEspressoMode('flaky')">Flaky (1st)</button>
+              <button data-mode="broken" onclick="setEspressoMode('broken')">Broken</button>
+            </div>
+          </div>
+          <div class="fault-row">
+            <div class="fault-label">
+              <strong>Crash mid-charge (<code>once: true</code>)</strong>
+              <span>One-shot crash after opening <code>charge_payment</code>; restart worker to see <code>ironflowx.unknown_outcome</code></span>
+            </div>
+            <label class="toggle">
+              <input type="checkbox" id="crash-once-checkbox" onchange="toggleCrashOnce(this.checked)" />
+              Arm crash
+            </label>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="workspace-grid">
+      <div class="card">
+        <div class="board-header">
+          <h2 style="margin: 0;">Order Runs</h2>
+          <div class="segmented" id="filter-group">
+            <button data-filter="all" class="active" onclick="setFilter('all')">All (0)</button>
+            <button data-filter="active" onclick="setFilter('active')">Active (0)</button>
+            <button data-filter="completed" onclick="setFilter('completed')">Completed (0)</button>
+            <button data-filter="failed" onclick="setFilter('failed')">Failed (0)</button>
+          </div>
+        </div>
+        <div id="runs-list" class="runs-list">
+          <div class="empty">No orders yet. Click a drink above to emit <code>order.placed</code>.</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>
+          Ledger Events
+          <span class="card-hint">list_events</span>
+        </h2>
+        <div id="events-list" class="events-list">
+          <div class="empty">Waiting for events…</div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <span id="footer-data">data: …</span>
+    <span>
+      <a href="/health" target="_blank">/health</a> ·
+      <a href="/ready" target="_blank">/ready</a> ·
+      Ctrl-C &amp; restart to test durable recovery
+    </span>
+  </footer>
+
+  <div id="toast" class="toast"></div>
+
+  <script>
+    const NAMES = ['Ada', 'Grace', 'Alan', 'Lin', 'Maya', 'Ken', 'Nora', 'Sam'];
+    let nameIdx = 0;
+    let selectedSize = 'Medium';
+    let activeFilter = 'all';
+    let lastState = null;
+    let dismissedNotice = null;
+    let openTraces = new Set();
+
+    function showToast(text) {
+      const el = document.getElementById('toast');
+      el.textContent = text;
+      el.classList.add('show');
+      clearTimeout(el._timer);
+      el._timer = setTimeout(() => el.classList.remove('show'), 2600);
+    }
+
+    function selectSize(size) {
+      selectedSize = size;
+      document.querySelectorAll('#size-group button').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.size === size);
+      });
+    }
+
+    function setFilter(filter) {
+      activeFilter = filter;
+      document.querySelectorAll('#filter-group button').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.filter === filter);
+      });
+      if (lastState) renderRuns(lastState);
+    }
+
+    function dismissNotice() {
+      if (lastState && lastState.worker.last_notice) {
+        dismissedNotice = lastState.worker.last_notice;
+      }
+      document.getElementById('notice-banner').classList.remove('show');
+    }
+
+    async function placeOrder(drink) {
+      const customerInput = document.getElementById('customer-input');
+      const idemInput = document.getElementById('idem-input');
+      const customer = customerInput.value.trim() || 'Guest';
+      const idempotency_key = idemInput.value.trim() || null;
+
+      try {
+        const res = await fetch('/api/orders', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ customer, drink, size: selectedSize, idempotency_key })
+        });
+        const body = await res.json();
+        if (!res.ok) {
+          showToast(body.error || 'Failed to place order');
+          return;
+        }
+        if (body.duplicate) {
+          showToast('Duplicate idempotency key — reused existing event, no second run');
+        } else {
+          showToast(`Ordered ${selectedSize} ${drink} for ${customer}`);
+          nameIdx = (nameIdx + 1) % NAMES.length;
+          if (!idempotency_key) {
+            customerInput.value = NAMES[nameIdx];
+          }
+        }
+        await refresh();
+      } catch (err) {
+        showToast('Network error placing order');
+      }
+    }
+
+    async function setEspressoMode(mode) {
+      const crash = document.getElementById('crash-once-checkbox').checked;
+      await postFaults({ espresso_mode: mode, crash_on_charge_once: crash });
+    }
+
+    async function toggleCrashOnce(checked) {
+      const mode = lastState ? lastState.faults.espresso_mode : 'healthy';
+      await postFaults({ espresso_mode: mode, crash_on_charge_once: checked });
+    }
+
+    async function postFaults(faults) {
+      try {
+        await fetch('/api/faults', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(faults)
+        });
+        await refresh();
+      } catch (_) {}
+    }
+
+    async function toggleWorker() {
+      const running = lastState && lastState.worker.running;
+      const url = running ? '/api/worker/kill' : '/api/worker/start';
+      try {
+        await fetch(url, { method: 'POST' });
+        dismissedNotice = null;
+        await refresh();
+      } catch (_) {}
+    }
+
+    function shortId(id) {
+      return id ? id.slice(-8) : '';
+    }
+
+    function fmtCents(c) {
+      return '$' + (c / 100).toFixed(2);
+    }
+
+    function fmtRel(targetMs, nowMs) {
+      const diff = (targetMs - nowMs) / 1000;
+      if (diff <= 0) return 'due now';
+      return `${diff.toFixed(1)}s`;
+    }
+
+    function fmtTime(ms) {
+      return new Date(ms).toLocaleTimeString([], { hour12: false });
+    }
+
+    function esc(str) {
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    function renderHeader(state) {
+      const fn = state.function;
+      const meta = fn
+        ? `${fn.name}@${fn.code} · trigger: ${fn.triggers.join(', ')} · retries: ${fn.max_attempts ?? 1} (${fn.first_delay_seconds ?? 1}s–${fn.max_delay_seconds ?? 10}s)`
+        : 'function not registered';
+      document.getElementById('fn-meta').textContent = meta;
+
+      const dot = document.getElementById('worker-dot');
+      const label = document.getElementById('worker-label');
+      const btn = document.getElementById('worker-toggle-btn');
+
+      if (state.worker.running) {
+        dot.className = 'dot online';
+        const busy = state.worker.current_step
+          ? ` · ${state.worker.current_step}`
+          : ' · waiting (claim_run)';
+        label.textContent = `Barista #${state.worker.worker_id} Online${busy}`;
+        btn.textContent = 'Kill Worker';
+        btn.className = 'btn-danger';
+      } else {
+        dot.className = 'dot offline';
+        label.textContent = state.worker.worker_id > 0
+          ? `Barista #${state.worker.worker_id} Stopped`
+          : 'Worker Stopped';
+        btn.textContent = 'Restart Worker';
+        btn.className = 'btn-success';
+      }
+
+      const notice = state.worker.last_notice;
+      const banner = document.getElementById('notice-banner');
+      if (notice && notice !== dismissedNotice) {
+        document.getElementById('notice-text').textContent = notice;
+        banner.classList.add('show');
+      } else {
+        banner.classList.remove('show');
+      }
+
+      document.querySelectorAll('#espresso-group button').forEach(b => {
+        b.classList.toggle('active', b.dataset.mode === state.faults.espresso_mode);
+      });
+      document.getElementById('crash-once-checkbox').checked = !!state.faults.crash_on_charge_once;
+      document.getElementById('footer-data').textContent = `data: ${state.data_dir}`;
+    }
+
+    function stepStatus(run, pos, name) {
+      const latest = [...run.traces].reverse().find(t => t.position === pos);
+      const isFailedStep = run.error && run.error.step_position === pos;
+      if (run.status === 'failed' && isFailedStep) {
+        return { cls: 'failed', sub: run.error.code || 'failed' };
+      }
+      if (run.open_step === name && run.status === 'running') {
+        if (latest && latest.kind === 'crashed') {
+          return { cls: 'failed', sub: 'crashed (lease held)' };
+        }
+        return { cls: 'open', sub: 'in progress…' };
+      }
+      if (run.status === 'queued' && run.steps >= pos && latest && latest.kind === 'retrying') {
+        return { cls: 'retrying', sub: 'waiting retry' };
+      }
+      if (latest && latest.kind === 'replayed') {
+        return { cls: 'replayed', sub: 'replayed' };
+      }
+      if (run.status === 'completed' || (run.steps >= pos && run.open_step !== name)) {
+        if (run.status === 'queued' && run.steps === pos && run.error && run.error.step_position === pos) {
+          return { cls: 'retrying', sub: 'waiting retry' };
+        }
+        return { cls: 'done', sub: 'saved in ledger' };
+      }
+      return { cls: '', sub: 'pending' };
+    }
+
+    function renderRuns(state) {
+      const runs = state.runs;
+      const counts = {
+        all: runs.length,
+        active: runs.filter(r => r.status === 'queued' || r.status === 'running').length,
+        completed: runs.filter(r => r.status === 'completed').length,
+        failed: runs.filter(r => r.status === 'failed').length,
+      };
+      document.querySelectorAll('#filter-group button').forEach(btn => {
+        const f = btn.dataset.filter;
+        const cap = f[0].toUpperCase() + f.slice(1);
+        btn.textContent = `${cap} (${counts[f]})`;
+      });
+
+      const filtered = runs.filter(r => {
+        if (activeFilter === 'active') return r.status === 'queued' || r.status === 'running';
+        if (activeFilter === 'completed') return r.status === 'completed';
+        if (activeFilter === 'failed') return r.status === 'failed';
+        return true;
+      });
+
+      const container = document.getElementById('runs-list');
+      if (!filtered.length) {
+        container.innerHTML = '<div class="empty">No matching orders. Place a drink order above!</div>';
+        return;
+      }
+
+      const now = state.now_ms;
+      container.innerHTML = filtered.map(run => {
+        const drink = run.order ? `${run.order.size} ${run.order.drink}` : run.function;
+        const customer = run.order ? `for ${run.order.customer}` : '';
+        const badges = [];
+        badges.push(`<span class="badge ${esc(run.status)}">${esc(run.status)}</span>`);
+        badges.push(`<span class="badge meta">exec #${run.execution}</span>`);
+        if (run.lost_leases > 0) {
+          badges.push(`<span class="badge warn">lost leases: ${run.lost_leases}</span>`);
+        }
+        if (run.status === 'queued' && run.due_at_ms != null) {
+          const rel = fmtRel(run.due_at_ms, now);
+          badges.push(`<span class="badge queued">${rel === 'due now' ? 'ready to claim' : 'retry in ' + rel}</span>`);
+        }
+        if (run.status === 'running' && run.lease_until_ms != null) {
+          const rel = fmtRel(run.lease_until_ms, now);
+          const cls = rel === 'due now' ? 'warn' : 'meta';
+          badges.push(`<span class="badge ${cls}">${rel === 'due now' ? 'lease expired' : 'lease ' + rel}</span>`);
+        }
+        if (run.traces.some(t => t.kind === 'replayed')) {
+          badges.push('<span class="badge replay">replayed</span>');
+        }
+        badges.push(`<span class="badge meta">#${esc(shortId(run.run_id))}</span>`);
+
+        const stepsHtml = state.step_names.map((name, idx) => {
+          const pos = idx + 1;
+          const st = stepStatus(run, pos, name);
+          const once = pos === 2 ? '<span class="once-tag">once</span>' : '';
+          return `
+            <div class="step-pill ${st.cls}">
+              <div class="step-head"><span>${pos}. ${esc(name)}</span>${once}</div>
+              <div class="step-sub">${esc(st.sub)}</div>
+            </div>
+          `;
+        }).join('');
+
+        let detailBox = '';
+        if (run.status === 'completed' && run.output) {
+          const total = typeof run.output.total_cents === 'number' ? fmtCents(run.output.total_cents) : '';
+          detailBox = `<div class="receipt-box">Served ${esc(run.output.size || '')} ${esc(run.output.drink || '')} to ${esc(run.output.customer || '')} · ${total} · ${esc(run.output.receipt_id || '')} · worker #${esc(run.output.served_by_worker || '')}</div>`;
+        } else if (run.error) {
+          const code = run.error.code ? `[${run.error.code}] ` : '';
+          const step = run.error.step_name ? ` (step ${run.error.step_position}: ${run.error.step_name})` : '';
+          detailBox = `<div class="error-box">${esc(code)}${esc(run.error.message)}${esc(step)}</div>`;
+        }
+
+        let traceHtml = '';
+        if (run.traces.length) {
+          const isOpen = openTraces.has(run.run_id) ? ' open' : '';
+          const rows = run.traces.map(t => {
+            const att = t.attempt ? ` att#${t.attempt}` : '';
+            return `<li class="trace-item"><strong>exec#${t.execution}</strong><span>[${esc(t.kind.toUpperCase())}]</span><span>${t.position}.${esc(t.name)}${att}</span><span>— ${esc(t.detail)}</span></li>`;
+          }).join('');
+          traceHtml = `
+            <details class="trace-box"${isOpen} ontoggle="onTraceToggle('${esc(run.run_id)}', this.open)">
+              <summary>Live worker trace (${run.traces.length} events)</summary>
+              <ul class="trace-list">${rows}</ul>
+            </details>
+          `;
+        }
+
+        return `
+          <article class="run-card ${esc(run.status)}">
+            <div class="run-top">
+              <div class="run-title">
+                <span class="run-drink">${esc(drink)}</span>
+                <span class="run-customer">${esc(customer)}</span>
+              </div>
+              <div class="badges">${badges.join('')}</div>
+            </div>
+            <div class="pipeline">${stepsHtml}</div>
+            ${detailBox}
+            ${traceHtml}
+          </article>
+        `;
+      }).join('');
+    }
+
+    function onTraceToggle(runId, isOpen) {
+      if (isOpen) openTraces.add(runId);
+      else openTraces.delete(runId);
+    }
+
+    function renderEvents(state) {
+      const container = document.getElementById('events-list');
+      if (!state.events.length) {
+        container.innerHTML = '<div class="empty">No events in the ledger yet.</div>';
+        return;
+      }
+      container.innerHTML = state.events.map(ev => {
+        let cls = 'order';
+        if (ev.name === 'ironflowx.run.completed') cls = 'completed';
+        else if (ev.name === 'ironflowx.run.failed') cls = 'failed';
+        const idem = ev.idempotency_key ? ` · key=${esc(ev.idempotency_key)}` : '';
+        return `
+          <div class="event-item">
+            <div class="event-head">
+              <span class="event-name ${cls}">${esc(ev.name)}</span>
+              <span class="event-meta">${fmtTime(ev.time_ms)}</span>
+            </div>
+            <div class="event-meta">#${esc(shortId(ev.event_id))} · ${esc(ev.emitted_by)}${idem}</div>
+            <div class="event-data">${esc(JSON.stringify(ev.data))}</div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    async function refresh() {
+      try {
+        const res = await fetch('/api/state');
+        if (!res.ok) return;
+        const state = await res.json();
+        lastState = state;
+        renderHeader(state);
+        renderRuns(state);
+        renderEvents(state);
+      } catch (_) {}
+    }
+
+    refresh();
+    setInterval(refresh, 450);
+  </script>
+</body>
+</html>
