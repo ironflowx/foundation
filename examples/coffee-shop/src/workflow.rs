@@ -6,7 +6,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use ironflowx::core::ErrorKind;
+use ironflowx::core::{ErrorKind, limits};
 use ironflowx::proto::{
     BeginStepRequest, BeginStepResponse, Call, Claim, ClaimRunRequest, Client, CompleteRunRequest,
     CompleteStepRequest, CompleteStepResponse, FailRunRequest, FailStepRequest, FailStepResponse,
@@ -107,6 +107,35 @@ pub fn function_definition(policy: RetryPolicy) -> PutFunctionRequest {
     }
 }
 
+/// Maximum UTF-8 byte length for each order field (`customer`, `drink`, `size`).
+/// Keeps serialized order inputs well below `limits::MAX_STEP_INPUT_BYTES`.
+pub const MAX_ORDER_FIELD_BYTES: usize = 256;
+/// Maximum UTF-8 byte length for worker-generated error messages sent to `fail_run`.
+const MAX_ERROR_MESSAGE_BYTES: usize = 256;
+
+/// Validates and trims an order payload at both HTTP admission and worker claim handling.
+pub fn validate_order_payload(order: OrderPayload) -> Result<OrderPayload, String> {
+    let customer = order.customer.trim();
+    let drink = order.drink.trim();
+    let size = order.size.trim();
+    if customer.is_empty() || drink.is_empty() || size.is_empty() {
+        return Err("customer, drink, and size must be non-empty".to_owned());
+    }
+    if customer.len() > MAX_ORDER_FIELD_BYTES
+        || drink.len() > MAX_ORDER_FIELD_BYTES
+        || size.len() > MAX_ORDER_FIELD_BYTES
+    {
+        return Err(format!(
+            "customer, drink, and size must each be at most {MAX_ORDER_FIELD_BYTES} bytes"
+        ));
+    }
+    Ok(OrderPayload {
+        customer: customer.to_owned(),
+        drink: drink.to_owned(),
+        size: size.to_owned(),
+    })
+}
+
 /// JSON payload carried in each `order.placed` event.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OrderPayload {
@@ -167,6 +196,13 @@ pub struct FaultState {
     pub crash_on_charge_once: bool,
 }
 
+/// Partial update for [`FaultState`] so changing one toggle never overwrites another.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FaultPatch {
+    pub espresso_mode: Option<EspressoMode>,
+    pub crash_on_charge_once: Option<bool>,
+}
+
 /// Kind of observation recorded by the in-process worker for a run's step timeline.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -210,9 +246,17 @@ struct ActiveWorker {
 
 #[derive(Default)]
 struct LiveActivity {
+    active_worker_id: Option<u32>,
     current_run_id: Option<String>,
     current_step: Option<String>,
     last_notice: Option<String>,
+}
+
+#[derive(Default)]
+struct WorkerLifecycle {
+    active: Option<ActiveWorker>,
+    next_worker_id: u32,
+    shutting_down: bool,
 }
 
 const MAX_TRACED_RUNS: usize = 64;
@@ -255,8 +299,7 @@ pub struct WorkerManager {
     faults: Arc<Mutex<FaultState>>,
     traces: Arc<Mutex<TraceStore>>,
     live: Arc<Mutex<LiveActivity>>,
-    active: Arc<Mutex<Option<ActiveWorker>>>,
-    next_worker_id: Arc<Mutex<u32>>,
+    lifecycle: Arc<Mutex<WorkerLifecycle>>,
 }
 
 impl WorkerManager {
@@ -269,8 +312,7 @@ impl WorkerManager {
             faults: Arc::new(Mutex::new(FaultState::default())),
             traces: Arc::new(Mutex::new(TraceStore::default())),
             live: Arc::new(Mutex::new(LiveActivity::default())),
-            active: Arc::new(Mutex::new(None)),
-            next_worker_id: Arc::new(Mutex::new(0)),
+            lifecycle: Arc::new(Mutex::new(WorkerLifecycle::default())),
         }
     }
 
@@ -279,10 +321,22 @@ impl WorkerManager {
         *self.faults.lock().await
     }
 
-    /// Updates fault toggles.
+    /// Replaces the full fault state (convenience helper for tests).
     pub async fn set_faults(&self, state: FaultState) -> FaultState {
         let mut guard = self.faults.lock().await;
         *guard = state;
+        *guard
+    }
+
+    /// Applies a partial fault update so changing one control never overwrites another.
+    pub async fn patch_faults(&self, patch: FaultPatch) -> FaultState {
+        let mut guard = self.faults.lock().await;
+        if let Some(mode) = patch.espresso_mode {
+            guard.espresso_mode = mode;
+        }
+        if let Some(crash) = patch.crash_on_charge_once {
+            guard.crash_on_charge_once = crash;
+        }
         *guard
     }
 
@@ -293,16 +347,16 @@ impl WorkerManager {
 
     /// Returns the worker's live status.
     pub async fn status(&self) -> WorkerSnapshot {
-        let mut active = self.active.lock().await;
-        if active.as_ref().is_some_and(|w| w.handle.is_finished()) {
-            *active = None;
+        let mut lc = self.lifecycle.lock().await;
+        if lc.active.as_ref().is_some_and(|w| w.handle.is_finished()) {
+            lc.active = None;
         }
-        let running = active.is_some();
-        let worker_id = match active.as_ref() {
+        let running = lc.active.is_some();
+        let worker_id = match lc.active.as_ref() {
             Some(w) => w.id,
-            None => *self.next_worker_id.lock().await,
+            None => lc.next_worker_id,
         };
-        drop(active);
+        drop(lc);
 
         let live = self.live.lock().await;
         WorkerSnapshot {
@@ -322,21 +376,24 @@ impl WorkerManager {
         }
     }
 
-    /// Starts the in-process barista worker if it is not already running.
+    /// Starts the in-process barista worker if not running and not shutting down.
     pub async fn start(&self) -> WorkerSnapshot {
-        let mut active = self.active.lock().await;
-        if active.as_ref().is_some_and(|w| !w.handle.is_finished()) {
-            drop(active);
+        let mut lc = self.lifecycle.lock().await;
+        if lc.shutting_down {
+            drop(lc);
+            return self.status().await;
+        }
+        if lc.active.as_ref().is_some_and(|w| !w.handle.is_finished()) {
+            drop(lc);
             return self.status().await;
         }
 
-        let mut next_id = self.next_worker_id.lock().await;
-        *next_id += 1;
-        let worker_id = *next_id;
-        drop(next_id);
+        lc.next_worker_id += 1;
+        let worker_id = lc.next_worker_id;
 
         {
             let mut live = self.live.lock().await;
+            live.active_worker_id = Some(worker_id);
             live.current_run_id = None;
             live.current_step = None;
             live.last_notice = Some(format!("Barista worker #{worker_id} is online."));
@@ -354,19 +411,20 @@ impl WorkerManager {
             stop: stop.clone(),
         };
         let handle = tokio::spawn(run_worker_loop(ctx));
-        *active = Some(ActiveWorker {
+        lc.active = Some(ActiveWorker {
             id: worker_id,
             stop,
             handle,
         });
-        drop(active);
+        drop(lc);
         self.status().await
     }
 
     /// Aborts the worker immediately without releasing any held lease, simulating a hard crash.
+    /// Holds the lifecycle lock across the join so concurrent starts serialize cleanly.
     pub async fn kill(&self) -> WorkerSnapshot {
-        let killed = self.active.lock().await.take();
-        if let Some(worker) = killed {
+        let mut lc = self.lifecycle.lock().await;
+        if let Some(worker) = lc.active.take() {
             worker.handle.abort();
             let _ = worker.handle.await;
             let mut live = self.live.lock().await;
@@ -382,19 +440,26 @@ impl WorkerManager {
                     worker.id
                 ),
             };
+            live.active_worker_id = None;
             live.current_run_id = None;
             live.current_step = None;
             live.last_notice = Some(notice);
         }
+        drop(lc);
         self.status().await
     }
 
-    /// Stops the worker cleanly during server shutdown.
+    /// Stops the worker cleanly during server shutdown and rejects any subsequent starts.
     pub async fn graceful_stop(&self) {
-        let active = self.active.lock().await.take();
-        if let Some(worker) = active {
+        let mut lc = self.lifecycle.lock().await;
+        lc.shutting_down = true;
+        if let Some(worker) = lc.active.take() {
             worker.stop.cancel();
             let _ = worker.handle.await;
+            let mut live = self.live.lock().await;
+            live.active_worker_id = None;
+            live.current_run_id = None;
+            live.current_step = None;
         }
     }
 }
@@ -413,8 +478,10 @@ struct WorkerCtx {
 impl WorkerCtx {
     async fn set_active(&self, run_id: Option<String>, step: Option<String>) {
         let mut live = self.live.lock().await;
-        live.current_run_id = run_id;
-        live.current_step = step;
+        if live.active_worker_id == Some(self.worker_id) {
+            live.current_run_id = run_id;
+            live.current_step = step;
+        }
     }
 
     async fn set_notice(&self, notice: String) {
@@ -1114,19 +1181,30 @@ fn parse_order(claim: &Claim) -> Result<OrderPayload, String> {
         .map(|ev| ev.data.as_slice())
         .or(claim.input.as_deref())
         .ok_or_else(|| "order payload is missing".to_owned())?;
-    let order: OrderPayload =
-        serde_json::from_slice(raw).map_err(|err| format!("invalid order payload JSON: {err}"))?;
-    if order.customer.trim().is_empty()
-        || order.drink.trim().is_empty()
-        || order.size.trim().is_empty()
-    {
-        return Err("order customer, drink, and size must be non-empty".to_owned());
+    if raw.len() > limits::MAX_STEP_INPUT_BYTES {
+        return Err(format!(
+            "order payload exceeds {} byte step input limit",
+            limits::MAX_STEP_INPUT_BYTES
+        ));
     }
-    Ok(OrderPayload {
-        customer: order.customer.trim().to_owned(),
-        drink: order.drink.trim().to_owned(),
-        size: order.size.trim().to_owned(),
-    })
+    let order: OrderPayload = serde_json::from_slice(raw).map_err(|err| {
+        truncate_utf8(
+            &format!("invalid order payload JSON: {err}"),
+            MAX_ERROR_MESSAGE_BYTES,
+        )
+    })?;
+    validate_order_payload(order)
+}
+
+fn truncate_utf8(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut end = max_bytes.saturating_sub(3);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &text[..end])
 }
 
 fn drink_price_cents(drink: &str, size: &str) -> u32 {

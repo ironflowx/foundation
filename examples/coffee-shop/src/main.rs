@@ -2,17 +2,18 @@
 
 #![forbid(unsafe_code)]
 
-use std::fs;
+use std::net::SocketAddr;
+use std::path::PathBuf;
 
-use coffee_shop::{CoffeeShop, Config};
+use coffee_shop::{CoffeeShop, Config, default_data_dir, reset_data_dir};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tracing_subscriber::fmt().with_target(false).init();
 
     let (config, reset) = parse_args(std::env::args().skip(1))?;
-    if reset && config.data_dir.exists() {
-        fs::remove_dir_all(&config.data_dir)?;
+    if reset {
+        reset_data_dir(&config.data_dir)?;
         println!("Cleared data directory: {}", config.data_dir.display());
     }
 
@@ -48,32 +49,44 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 fn parse_args(
     mut args: impl Iterator<Item = String>,
 ) -> Result<(Config, bool), Box<dyn std::error::Error + Send + Sync>> {
-    let mut config = Config::interactive();
+    let mut listen_addr: Option<SocketAddr> = None;
+    let mut data_dir: Option<PathBuf> = None;
     let mut reset = false;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--listen" => {
                 let value = args.next().ok_or("--listen requires an address")?;
-                config.listen_addr = value.parse()?;
+                listen_addr = Some(value.parse()?);
             }
             "--data-dir" => {
                 let value = args.next().ok_or("--data-dir requires a path")?;
-                config.data_dir = value.into();
+                data_dir = Some(value.into());
             }
             "--reset" => reset = true,
             "-h" | "--help" => {
-                let defaults = Config::interactive();
+                let default_dir = default_data_dir()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|_| {
+                        "<requires XDG_STATE_HOME, HOME, or --data-dir>".to_owned()
+                    });
                 println!(
                     "Usage: coffee-shop [--listen ADDR] [--data-dir PATH] [--reset]\n\n\
-                     Defaults:\n  --listen   {}\n  --data-dir {}",
-                    defaults.listen_addr,
-                    defaults.data_dir.display()
+                     Defaults:\n  --listen   {}\n  --data-dir {default_dir}",
+                    Config::DEFAULT_LISTEN_ADDR,
                 );
                 std::process::exit(0);
             }
             other => return Err(format!("unknown argument: {other}").into()),
         }
+    }
+
+    let mut config = match data_dir {
+        Some(dir) => Config::with_data_dir(dir),
+        None => Config::interactive()?,
+    };
+    if let Some(addr) = listen_addr {
+        config.listen_addr = addr;
     }
 
     Ok((config, reset))

@@ -7,9 +7,10 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::extract::State;
+use axum::extract::{Request, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::{Html, IntoResponse};
+use axum::middleware::{self, Next};
+use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use ironflowx::core::ErrorKind;
@@ -22,8 +23,8 @@ use serde_json::Value;
 use tokio::sync::Mutex;
 
 use crate::workflow::{
-    FUNCTION_NAME, FaultState, ORDER_PLACED_EVENT, OrderPayload, STEP_NAMES, StepTrace,
-    WorkerManager, WorkerSnapshot,
+    FUNCTION_NAME, FaultPatch, FaultState, ORDER_PLACED_EVENT, OrderPayload, STEP_NAMES, StepTrace,
+    WorkerManager, WorkerSnapshot, validate_order_payload,
 };
 
 const INDEX_HTML: &str = include_str!("ui.html");
@@ -87,15 +88,34 @@ pub struct WebState {
 }
 
 /// Builds the application router merged with the Ironflow X HTTP door.
+/// LAN session-token auth runs as a router layer on `/api/*` before any body extraction.
 pub fn router(state: WebState) -> Router {
+    let api = Router::new()
+        .route("/state", get(get_state))
+        .route("/orders", post(place_order))
+        .route("/faults", post(update_faults))
+        .route("/worker/kill", post(kill_worker))
+        .route("/worker/start", post(start_worker))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_api_token,
+        ));
+
     Router::new()
         .route("/", get(index))
-        .route("/api/state", get(get_state))
-        .route("/api/orders", post(place_order))
-        .route("/api/faults", post(update_faults))
-        .route("/api/worker/kill", post(kill_worker))
-        .route("/api/worker/start", post(start_worker))
+        .nest("/api", api)
         .with_state(state)
+}
+
+async fn require_api_token(
+    State(state): State<WebState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if let Err(resp) = check_api_token(&state, request.headers()) {
+        return resp.into_response();
+    }
+    next.run(request).await
 }
 
 async fn index() -> Html<&'static str> {
@@ -181,6 +201,8 @@ pub struct PlaceOrderResponse {
 
 #[derive(Debug, Serialize)]
 struct ApiError {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<&'static str>,
     error: String,
 }
 
@@ -201,6 +223,7 @@ fn check_api_token(
         Err((
             StatusCode::UNAUTHORIZED,
             Json(ApiError {
+                code: Some("session_token_required"),
                 error: "missing or invalid session token".to_owned(),
             }),
         ))
@@ -219,27 +242,25 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn op_err_response(err: OpError) -> (StatusCode, Json<ApiError>) {
-    let status = match err.kind {
-        ErrorKind::Invalid => StatusCode::BAD_REQUEST,
-        ErrorKind::Unauthenticated => StatusCode::UNAUTHORIZED,
-        ErrorKind::PermissionDenied => StatusCode::FORBIDDEN,
-        ErrorKind::NotFound => StatusCode::NOT_FOUND,
-        ErrorKind::Conflict => StatusCode::CONFLICT,
-        ErrorKind::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
-        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    let (status, code) = match err.kind {
+        ErrorKind::Invalid => (StatusCode::BAD_REQUEST, None),
+        ErrorKind::Unauthenticated => (StatusCode::UNAUTHORIZED, Some("engine_auth_error")),
+        ErrorKind::PermissionDenied => (StatusCode::FORBIDDEN, Some("engine_auth_error")),
+        ErrorKind::NotFound => (StatusCode::NOT_FOUND, None),
+        ErrorKind::Conflict => (StatusCode::CONFLICT, None),
+        ErrorKind::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, None),
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, None),
     };
     (
         status,
         Json(ApiError {
+            code,
             error: err.to_string(),
         }),
     )
 }
 
-async fn get_state(State(state): State<WebState>, headers: HeaderMap) -> impl IntoResponse {
-    if let Err(resp) = check_api_token(&state, &headers) {
-        return resp.into_response();
-    }
+async fn get_state(State(state): State<WebState>) -> impl IntoResponse {
     match collect_state(&state).await {
         Ok(snapshot) => (StatusCode::OK, Json(snapshot)).into_response(),
         Err(err) => op_err_response(err).into_response(),
@@ -248,29 +269,24 @@ async fn get_state(State(state): State<WebState>, headers: HeaderMap) -> impl In
 
 async fn place_order(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Json(body): Json<PlaceOrderRequest>,
 ) -> impl IntoResponse {
-    if let Err(resp) = check_api_token(&state, &headers) {
-        return resp.into_response();
-    }
-    let customer = body.customer.trim();
-    let drink = body.drink.trim();
-    let size = body.size.trim();
-    if customer.is_empty() || drink.is_empty() || size.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(ApiError {
-                error: "customer, drink, and size must be non-empty".to_owned(),
-            }),
-        )
-            .into_response();
-    }
-
-    let payload = OrderPayload {
-        customer: customer.to_owned(),
-        drink: drink.to_owned(),
-        size: size.to_owned(),
+    let payload = match validate_order_payload(OrderPayload {
+        customer: body.customer,
+        drink: body.drink,
+        size: body.size,
+    }) {
+        Ok(valid) => valid,
+        Err(message) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiError {
+                    code: None,
+                    error: message,
+                }),
+            )
+                .into_response();
+        }
     };
     let data = match serde_json::to_vec(&payload) {
         Ok(bytes) => bytes,
@@ -278,6 +294,7 @@ async fn place_order(
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(ApiError {
+                    code: None,
                     error: format!("failed to serialize order: {err}"),
                 }),
             )
@@ -311,27 +328,17 @@ async fn place_order(
 
 async fn update_faults(
     State(state): State<WebState>,
-    headers: HeaderMap,
-    Json(body): Json<FaultState>,
-) -> impl IntoResponse {
-    if let Err(resp) = check_api_token(&state, &headers) {
-        return resp.into_response();
-    }
-    Json(state.worker.set_faults(body).await).into_response()
+    Json(patch): Json<FaultPatch>,
+) -> Json<FaultState> {
+    Json(state.worker.patch_faults(patch).await)
 }
 
-async fn kill_worker(State(state): State<WebState>, headers: HeaderMap) -> impl IntoResponse {
-    if let Err(resp) = check_api_token(&state, &headers) {
-        return resp.into_response();
-    }
-    Json(state.worker.kill().await).into_response()
+async fn kill_worker(State(state): State<WebState>) -> Json<WorkerSnapshot> {
+    Json(state.worker.kill().await)
 }
 
-async fn start_worker(State(state): State<WebState>, headers: HeaderMap) -> impl IntoResponse {
-    if let Err(resp) = check_api_token(&state, &headers) {
-        return resp.into_response();
-    }
-    Json(state.worker.start().await).into_response()
+async fn start_worker(State(state): State<WebState>) -> Json<WorkerSnapshot> {
+    Json(state.worker.start().await)
 }
 
 /// Reads the live shop state by querying Ironflow X through `Client`.
@@ -370,14 +377,12 @@ pub async fn collect_state(state: &WebState) -> Result<ShopState, OpError> {
         )
         .await?;
 
-    let traces = state.worker.traces().await;
-
-    // Fetch any uncached run details before `list_events` so any terminal run observed here
-    // is guaranteed to have its atomic `ironflowx.run.*` event visible in `event_page`.
+    // Hydrate uncached runs before `list_events` and before snapshotting worker traces so any
+    // terminal run observed here already has its traces recorded and its atomic `ironflowx.run.*`
+    // event committed prior to the 30-event page query.
     let mut hydrated = Vec::with_capacity(run_page.runs.len());
     for summary in run_page.runs {
         let run_id_str = summary.run_id.to_string();
-        let run_traces = traces.get(&run_id_str).cloned().unwrap_or_default();
         let is_terminal = matches!(summary.status, RunStatus::Completed | RunStatus::Failed);
 
         let cached_run = if is_terminal {
@@ -425,7 +430,7 @@ pub async fn collect_state(state: &WebState) -> Result<ShopState, OpError> {
             }
         };
 
-        hydrated.push((summary, full, run_traces));
+        hydrated.push((summary, full));
     }
 
     let event_page = state
@@ -438,6 +443,10 @@ pub async fn collect_state(state: &WebState) -> Result<ShopState, OpError> {
             },
         )
         .await?;
+
+    // Snapshot traces after hydrating runs so a run observed as completed never carries stale
+    // traces from an earlier execution.
+    let traces = state.worker.traces().await;
 
     // Seed the immutable order payload cache from the events page we just fetched.
     {
@@ -452,7 +461,9 @@ pub async fn collect_state(state: &WebState) -> Result<ShopState, OpError> {
     }
 
     let mut runs = Vec::with_capacity(hydrated.len());
-    for (summary, full, run_traces) in hydrated {
+    for (summary, full) in hydrated {
+        let run_id_str = summary.run_id.to_string();
+        let run_traces = traces.get(&run_id_str).cloned().unwrap_or_default();
         let order = resolve_order_payload(
             state,
             summary.event_id.map(|id| id.to_string()),
@@ -621,6 +632,7 @@ mod tests {
             reason: None,
         });
         assert_eq!(unauth.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(unauth.1.code, Some("engine_auth_error"));
 
         let denied = op_err_response(OpError {
             kind: ErrorKind::PermissionDenied,
@@ -629,6 +641,7 @@ mod tests {
             reason: None,
         });
         assert_eq!(denied.0, StatusCode::FORBIDDEN);
+        assert_eq!(denied.1.code, Some("engine_auth_error"));
     }
 
     #[test]

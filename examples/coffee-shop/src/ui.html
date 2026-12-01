@@ -797,13 +797,11 @@
     }
 
     async function setEspressoMode(mode) {
-      const crash = document.getElementById('crash-once-checkbox').checked;
-      await postFaults({ espresso_mode: mode, crash_on_charge_once: crash });
+      await postFaults({ espresso_mode: mode });
     }
 
     async function toggleCrashOnce(checked) {
-      const mode = lastState ? lastState.faults.espresso_mode : 'healthy';
-      await postFaults({ espresso_mode: mode, crash_on_charge_once: checked });
+      await postFaults({ crash_on_charge_once: checked });
     }
 
     async function postFaults(faults) {
@@ -1065,7 +1063,16 @@
         const res = await fetch('/api/state', { headers: apiHeaders() });
         const authBanner = document.getElementById('auth-banner');
         if (res.status === 401) {
-          authBanner.classList.add('show');
+          let body = {};
+          try { body = await res.json(); } catch (_) {}
+          if (body.code === 'session_token_required') {
+            authBanner.classList.add('show');
+          } else {
+            authBanner.classList.remove('show');
+            document.getElementById('notice-text').textContent =
+              body.error || 'Engine authentication failed; check your persisted seed key.';
+            document.getElementById('notice-banner').classList.add('show');
+          }
           return;
         }
         if (!res.ok) return;
