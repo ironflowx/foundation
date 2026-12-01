@@ -21,7 +21,7 @@ use cucumber::gherkin::{Feature, GherkinEnv};
 use cucumber::writer::Stats as _;
 use cucumber::{World, given, then, when};
 use ironflowx_cell::{EventSubmission, Ledger, ManualClock, Submission, new_env_ref};
-use ironflowx_core::{EnvRef, ErrorKind, EventId, Scope, Secret, SubmitAs, Timestamp};
+use ironflowx_core::{ContentType, EnvRef, ErrorKind, EventId, Scope, Secret, SubmitAs, Timestamp};
 use ironflowx_events::Emit;
 use ironflowx_operations::Engine;
 use ironflowx_proto::{
@@ -72,6 +72,7 @@ impl fmt::Debug for Env {
 
 fn request(name: impl Into<String>) -> EmitRequest {
     EmitRequest {
+        content_type: None,
         name: name.into(),
         data: None,
         metadata: None,
@@ -261,6 +262,7 @@ fn data(cell: &str) -> Vec<u8> {
     }
     match built {
         "a string holding the byte 0xFF" => b"\"\xff\"".to_vec(),
+        "the byte 0xFF" => b"\xff".to_vec(),
         r#"an object whose "t" is a string holding the byte 0xFF"# => b"{\"t\": \"\xff\"}".to_vec(),
         _ => panic!("unknown built data: {cell}"),
     }
@@ -321,6 +323,13 @@ fn emit_phrase(phrase: &str) -> (EmitRequest, usize) {
             template,
             bytes_count(size.trim_end_matches(" bytes")),
         ));
+    } else if let Some(v) = rest.strip_prefix(" with event-stream data ") {
+        req.content_type = Some(ContentType::EventStream);
+        req.data = Some(if v.starts_with('"') {
+            text(v).into_bytes()
+        } else {
+            data(v)
+        });
     } else if let Some(r) = rest.strip_prefix(" with data ") {
         req.data = Some(
             if let Some((template, size)) = r.split_once(" sent as exactly ") {
@@ -508,6 +517,24 @@ fn its_data(w: &mut Env, value: String) {
         v => data(v),
     };
     assert_eq!(read(w).data, expected);
+}
+
+#[then(regex = r"^its content type is (.*)$")]
+fn its_content_type(w: &mut Env, content_type: String) {
+    assert_eq!(read(w).content_type, Some(content_type.parse().unwrap()));
+}
+
+#[then("it has no content type")]
+fn no_content_type(w: &mut Env) {
+    assert_eq!(read(w).content_type, None);
+}
+
+#[then(regex = r"^listing events returns it with content type (.*)$")]
+async fn listed_with_content_type(w: &mut Env, content_type: String) {
+    let id = w.last_id();
+    let listed = w.stored().await.into_iter().find(|e| e.event_id == id);
+    let listed = listed.expect("listed");
+    assert_eq!(listed.content_type, Some(content_type.parse().unwrap()));
 }
 
 #[then(regex = r#"^the read is refused as not found with (".*")$"#)]
@@ -832,12 +859,12 @@ fn cells(line: &str) -> String {
 
 /// How many scenarios of `events.feature` run on the engine, and through the door, an outline
 /// once per example, so no example goes unnoticed.
-const EVENT_RUNS: usize = 95;
-const EVENT_REMOTE_RUNS: usize = 93;
+const EVENT_RUNS: usize = 99;
+const EVENT_REMOTE_RUNS: usize = 97;
 
 /// Every feature file in `docs/behaviors/` and its scenario declarations.
 const SCENARIOS: &[(&str, usize)] = &[
-    ("events.feature", 41),
+    ("events.feature", 44),
     ("tenancy.feature", 40),
     ("functions.feature", 19),
     ("execution.feature", 50),

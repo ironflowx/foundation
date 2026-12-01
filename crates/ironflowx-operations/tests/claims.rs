@@ -797,6 +797,7 @@ async fn a_waiting_claim_takes_the_run_an_emit_creates() {
     receive(&readings, 2);
     let sent = Instant::now();
     let emit = EmitRequest {
+        content_type: None,
         name: "order.placed".into(),
         data: None,
         metadata: None,

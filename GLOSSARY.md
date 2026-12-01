@@ -132,6 +132,9 @@ An event's place in commit order, counted from 1. Each event has one, so a recor
 **Event clock**:
 What a ledger's writer stamps records with: the clock the ledger was opened with, held from going back. It stamps every record after the genesis record.
 
+**Content type**:
+What an event's data is. Absent means JSON; otherwise the data is stored and returned as sent, and nothing reads inside it.
+
 **Idempotency key**:
 An optional client value on an emit. A second emit with a key already used in the environment returns the original event's ID, marked a duplicate, instead of storing another. The same key can read the original event in that environment.
 

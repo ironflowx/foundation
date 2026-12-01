@@ -6,12 +6,13 @@ use ironflowx_core::limits::{
     MAX_BATCH_BYTES, MAX_BATCH_EVENTS, MAX_DATA_BYTES, MAX_EVENT_NAME_BYTES,
     MAX_IDEMPOTENCY_KEY_BYTES, MAX_METADATA_BYTES,
 };
-use ironflowx_core::{ErrorKind, Timestamp};
+use ironflowx_core::{ContentType, ErrorKind, Timestamp};
 use ironflowx_operations::{Engine, check_emit};
 use ironflowx_proto::{Call, EmitBatchRequest, EmitRequest, Operations};
 
 fn named(name: &str) -> EmitRequest {
     EmitRequest {
+        content_type: None,
         name: name.into(),
         data: None,
         metadata: None,
@@ -24,6 +25,13 @@ fn with_data(data: &[u8]) -> EmitRequest {
     EmitRequest {
         data: Some(data.to_vec()),
         ..named("a.b")
+    }
+}
+
+fn event_stream(data: &[u8]) -> EmitRequest {
+    EmitRequest {
+        content_type: Some(ContentType::EventStream),
+        ..with_data(data)
     }
 }
 
@@ -179,6 +187,23 @@ fn cases() -> Vec<(EmitRequest, Expect)> {
             is("invalid_idempotency_key", &key_bytes),
         ),
         (with_key("k\0"), is("invalid_idempotency_key", &key_bytes)),
+        (
+            event_stream(br#"{"$redacted": 1, "$redacted": 2"#),
+            Accepted,
+        ),
+        (event_stream(&[b'a'; MAX_DATA_BYTES]), Accepted),
+        (
+            event_stream(&[b'a'; MAX_DATA_BYTES + 1]),
+            is("data_too_large", "event data exceeds maximum size"),
+        ),
+        (
+            event_stream(b"data: \xff"),
+            is("data_not_utf8", "event data is not UTF-8"),
+        ),
+        (
+            event_stream(b"data: \0"),
+            is("data_nul", "event data contains NUL"),
+        ),
     ]
 }
 

@@ -23,6 +23,9 @@ const ENTRIES: u8 = 1;
 
 /// An entry's kind: an event. Execution rules number their own kinds from 1 (D112).
 const EVENT: u8 = 0;
+/// An event with a content type: kind 0's fields, then the content type (D138). An event without
+/// one is still kind 0, so a log that holds none reads as before.
+const TYPED_EVENT: u8 = 20;
 
 /// A decoded record.
 #[derive(Debug, PartialEq, Eq)]
@@ -63,7 +66,11 @@ pub(crate) fn entries(
     let count = record.events.len() + entries.execution.len();
     out.extend_from_slice(&len(count).to_le_bytes());
     for e in &record.events {
-        out.push(EVENT);
+        out.push(if e.content_type.is_some() {
+            TYPED_EVENT
+        } else {
+            EVENT
+        });
         out.extend_from_slice(&e.sequence.to_le_bytes());
         put(&mut out, e.id.to_string().as_bytes());
         put(&mut out, e.name.as_bytes());
@@ -71,6 +78,9 @@ pub(crate) fn entries(
         put_opt(&mut out, e.idempotency_key.as_ref().map(String::as_bytes));
         put_opt(&mut out, e.metadata.as_deref());
         put(&mut out, &e.data);
+        if let Some(content_type) = e.content_type {
+            put(&mut out, content_type.as_str().as_bytes());
+        }
     }
     for entry in &entries.execution {
         ironflowx_execution::encode(entry, &mut out);
@@ -118,12 +128,17 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<Decoded> {
             let count = u32::from_le_bytes(d.take()?);
             let (mut events, mut execution) = (Vec::new(), Vec::new());
             for _ in 0..count {
-                if d.0.first()? != &EVENT {
-                    execution.push(ironflowx_execution::decode(&mut d.0)?);
-                    continue;
-                }
+                let typed = match *d.0.first()? {
+                    EVENT => false,
+                    TYPED_EVENT => true,
+                    _ => {
+                        execution.push(ironflowx_execution::decode(&mut d.0)?);
+                        continue;
+                    }
+                };
                 d.take::<1>()?;
-                events.push(NewEvent {
+                let mut event = NewEvent {
+                    content_type: None,
                     sequence: u64::from_le_bytes(d.take()?),
                     id: d.text()?.parse().ok()?,
                     name: d.text()?.to_owned(),
@@ -135,7 +150,11 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<Decoded> {
                         .ok()?,
                     metadata: d.opt()?.map(<[u8]>::to_vec),
                     data: d.bytes()?.to_vec(),
-                });
+                };
+                if typed {
+                    event.content_type = Some(d.text()?.parse().ok()?);
+                }
+                events.push(event);
             }
             Decoded::Entries {
                 format,

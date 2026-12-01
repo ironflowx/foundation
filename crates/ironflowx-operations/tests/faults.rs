@@ -206,6 +206,7 @@ async fn key_operations_work_while_the_ledger_is_unavailable() {
         ErrorKind::Unavailable
     );
     let emit = EmitRequest {
+        content_type: None,
         name: "order.placed".into(),
         data: None,
         metadata: None,

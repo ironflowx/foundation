@@ -1,6 +1,7 @@
 //! An entry's encoding in a record: its kind byte, then its fields, binary and length-prefixed, as
-//! the ledger encodes an event. Kind 0 is the ledger's own, an event (D112). A kind's fields never
-//! change once a log may hold it: a new field is a new kind, and the old one still decodes.
+//! the ledger encodes an event. Kinds 0 and 20 are the ledger's own, an event and an event with a
+//! content type (D112, D138). A kind's fields never change once a log may hold it: a new field is
+//! a new kind, and the old one still decodes.
 
 use ironflowx_core::{RunId, Timestamp};
 

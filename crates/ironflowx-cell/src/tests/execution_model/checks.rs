@@ -270,6 +270,7 @@ impl Model {
                     .events
                     .into_iter()
                     .map(|event| Event {
+                        content_type: None,
                         sequence: event.sequence,
                         id: event.id,
                         name: event.name,

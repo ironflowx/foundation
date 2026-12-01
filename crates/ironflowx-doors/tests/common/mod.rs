@@ -74,6 +74,7 @@ pub const METADATA: &str = "{\"z\":\"\u{7f}\u{2028}😀\\ud83d\\ude00\\/\" , \"a
 
 pub fn event() -> Event {
     Event {
+        content_type: None,
         event_id: EVENT_ID.parse().unwrap(),
         name: "commande.passée".into(),
         data: DATA.into(),

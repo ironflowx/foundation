@@ -49,6 +49,7 @@ impl Fixed {
 
     fn get_event(_req: GetEventRequest) -> Event {
         Event {
+            content_type: None,
             event_id: ID.parse().unwrap(),
             name: "a".into(),
             data: b"null".to_vec(),
@@ -290,6 +291,7 @@ fn assert_send<T: Send>(t: T) -> T {
 fn drive<O: Operations>(ops: &O) {
     let cx = Call::anonymous();
     let req = EmitRequest {
+        content_type: None,
         name: "a".into(),
         data: Some(b"{}".to_vec()),
         metadata: None,

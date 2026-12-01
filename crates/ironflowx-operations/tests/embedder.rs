@@ -73,6 +73,7 @@ fn app() -> Emitter {
 
 fn emit(name: &str) -> EmitRequest {
     EmitRequest {
+        content_type: None,
         name: name.into(),
         data: None,
         metadata: None,

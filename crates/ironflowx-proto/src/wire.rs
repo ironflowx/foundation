@@ -13,7 +13,8 @@ use connectrpc::ConnectError;
 #[cfg(feature = "server")]
 use connectrpc::{ErrorCode, ErrorDetail};
 use ironflowx_core::{
-    Address, Emitter, ErrorKind, KeyId, KeyOrigin, ParseError, Scope, Secret, Timestamp,
+    Address, ContentType, Emitter, ErrorKind, KeyId, KeyOrigin, ParseError, Scope, Secret,
+    Timestamp,
 };
 
 use crate::{KeyStatus, OpError, RunStatus};
@@ -81,9 +82,13 @@ impl TryFrom<EmitRequest> for crate::EmitRequest {
     type Error = OpError;
 
     fn try_from(r: EmitRequest) -> Result<Self, OpError> {
+        let content_type = r
+            .content_type
+            .map(|t| t.parse().map_err(|_| unknown_content_type()));
         Ok(Self {
             name: r.name,
             data: r.data.map(String::into_bytes),
+            content_type: content_type.transpose()?,
             metadata: r.metadata.map(String::into_bytes),
             version: r.version,
             idempotency_key: r.idempotency_key,
@@ -105,6 +110,7 @@ impl TryFrom<crate::EmitRequest> for EmitRequest {
             metadata: text(r.metadata, "event metadata is not UTF-8")?,
             version: r.version,
             idempotency_key: r.idempotency_key,
+            content_type: r.content_type.map(|t| t.as_str().to_owned()),
             ..Self::default()
         })
     }
@@ -229,6 +235,7 @@ impl From<crate::Event> for Event {
             idempotency_key: e.idempotency_key,
             time: Some(sent_time(e.time)).into(),
             emitted_by: e.emitted_by.to_string(),
+            content_type: e.content_type.map(|t| t.as_str().to_owned()),
             ..Self::default()
         }
     }
@@ -242,6 +249,10 @@ impl TryFrom<Event> for crate::Event {
             event_id: e.event_id.parse().map_err(|_| Undecodable)?,
             name: e.name,
             data: e.data.ok_or(Undecodable)?.into_bytes(),
+            content_type: e
+                .content_type
+                .map(|t| t.parse().map_err(|_| Undecodable))
+                .transpose()?,
             metadata: e.metadata.map(String::into_bytes),
             version: e.version,
             idempotency_key: e.idempotency_key,
@@ -1600,6 +1611,18 @@ fn invalid(message: &str) -> OpError {
         kind: ErrorKind::Invalid,
         message: message.to_owned(),
         hint: None,
+    }
+}
+
+/// A content type that is not one listed (D138): not echoed, since nothing bounds its length.
+fn unknown_content_type() -> OpError {
+    OpError {
+        reason: Some("content_type_unknown".to_owned()),
+        hint: Some(format!(
+            "omit content_type for JSON data, or send {}",
+            ContentType::EventStream
+        )),
+        ..invalid("unknown content type")
     }
 }
 

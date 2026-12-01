@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Duration;
 
-use ironflowx_core::{Emitter, EnvRef, ErrorKind, EventId, SubmitAs, Timestamp};
+use ironflowx_core::{ContentType, Emitter, EnvRef, ErrorKind, EventId, SubmitAs, Timestamp};
 use ironflowx_events::{Emit, Event, ItemOutcome, Submission as Events};
 use segment_log_core::{ExpectedRevision, NewRecord, Options, SegmentLog, Submit};
 
@@ -183,6 +183,7 @@ async fn replaying_folds_each_record_exactly_once() {
         for offset in 0..applied {
             // An event no row holds: folding it would add one.
             record.events = vec![ironflowx_events::NewEvent {
+                content_type: None,
                 sequence: 100 + offset,
                 id: uuid::Uuid::now_v7().to_string().parse().unwrap(),
                 name: "again".into(),
@@ -361,6 +362,56 @@ async fn a_read_store_with_damaged_tables_is_rebuilt() {
         assert_eq!(names(&ledger).await, ["a"], "{damage}");
         let retry = outcome(&ledger, keyed("b", "k")).await.unwrap();
         assert_eq!(retry, ItemOutcome::Duplicate(id), "{damage}");
+    }
+}
+
+/// An event's content type reads back as folded, from a store rebuilt from the log, and from a
+/// store of the schema before content types, which is rebuilt rather than read without it.
+#[tokio::test]
+async fn a_content_type_survives_the_log_and_every_rebuild() {
+    let streamed = Emit {
+        data: Some(b"data: hi\n\n".to_vec()),
+        content_type: Some(ContentType::EventStream),
+        ..named("llm.streamed")
+    };
+    let json = Emit {
+        data: Some(b"{}".to_vec()),
+        ..named("order.placed")
+    };
+    for damage in [
+        None,
+        Some("DELETE"),
+        Some("ALTER TABLE events DROP COLUMN content_type"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let env = new_env_ref();
+        let ledger = open(dir.path(), env).await;
+        let streamed_id = emit(&ledger, streamed.clone()).await.unwrap();
+        let json_id = emit(&ledger, json.clone()).await.unwrap();
+        ledger.close().await;
+        let db = dir.path().join("read.db");
+        match damage {
+            None => {}
+            Some("DELETE") => std::fs::remove_file(&db).unwrap(),
+            Some(sql) => rusqlite::Connection::open(&db)
+                .unwrap()
+                .execute_batch(sql)
+                .unwrap(),
+        }
+        let ledger = open(dir.path(), env).await;
+        let event = get(&ledger, streamed_id).await.unwrap();
+        assert_eq!(
+            event.content_type,
+            Some(ContentType::EventStream),
+            "{damage:?}"
+        );
+        assert_eq!(event.data, b"data: hi\n\n", "{damage:?}");
+        assert_eq!(
+            get(&ledger, json_id).await.unwrap().content_type,
+            None,
+            "{damage:?}"
+        );
+        ledger.close().await;
     }
 }
 
@@ -579,19 +630,29 @@ fn a_page_fails_when_the_read_store_cannot_read_an_event_on_it() {
         ),
         (
             "CREATE VIEW events AS SELECT -1 AS sequence, 'x' AS id, 'x' AS name, x'' AS data,
-             NULL AS metadata, 1 AS version, NULL AS idempotency_key, 0 AS time, '' AS emitted_by",
+             NULL AS metadata, 1 AS version, NULL AS idempotency_key, 0 AS time, '' AS emitted_by,
+             NULL AS content_type",
             "Integer -1 out of range at index 0",
+        ),
+        // A content type this build does not know is not read as JSON.
+        (
+            "CREATE VIEW events AS SELECT 1 AS sequence, '019a8f3c-7e21-7b4a-9c3d-000000000001' AS id,
+             'x' AS name, x'' AS data, NULL AS metadata, 1 AS version, NULL AS idempotency_key,
+             0 AS time, 'embedder:x' AS emitted_by, 'text/html' AS content_type",
+            "Conversion error from type Text at index: 9, invalid content type",
         ),
         // The size cannot be read: no integer, then an error from SQLite itself.
         (
             "CREATE VIEW events AS SELECT 1 AS sequence, 'x' AS id, 'x' AS name, NULL AS data,
-             NULL AS metadata, 1 AS version, NULL AS idempotency_key, 0 AS time, '' AS emitted_by",
+             NULL AS metadata, 1 AS version, NULL AS idempotency_key, 0 AS time, '' AS emitted_by,
+             NULL AS content_type",
             "Invalid column type Null at index: 1",
         ),
         (
             "CREATE VIEW events AS SELECT 1 AS sequence, 'x' AS id, 'x' AS name,
              abs(-9223372036854775808) AS data, NULL AS metadata, 1 AS version,
-             NULL AS idempotency_key, 0 AS time, '' AS emitted_by",
+             NULL AS idempotency_key, 0 AS time, '' AS emitted_by,
+             NULL AS content_type",
             "integer overflow",
         ),
     ] {
@@ -613,9 +674,9 @@ fn a_page_looks_at_no_event_older_than_the_one_that_ends_it() {
     // Event 1 has no size.
     conn.execute_batch(
         "CREATE TABLE events (sequence INTEGER PRIMARY KEY, id, name, data, metadata, version,
-                              idempotency_key, time, emitted_by);
+                              idempotency_key, time, emitted_by, content_type);
          INSERT INTO events SELECT column1, '019a8f3c-7e21-7b4a-9c3d-00000000000' || column1,
-             'x', column2, NULL, 1, NULL, 0, 'embedder:x'
+             'x', column2, NULL, 1, NULL, 0, 'embedder:x', NULL
              FROM (VALUES (1, NULL), (2, x'31'), (3, x'31'));",
     )
     .unwrap();
@@ -833,6 +894,7 @@ fn records_round_trip() {
     let record = ironflowx_events::Record {
         time: Timestamp::from_millis(-5),
         events: vec![ironflowx_events::NewEvent {
+            content_type: None,
             sequence: 7,
             id: "019a8f3c-7e21-7b4a-9c3d-5e6f7a8b9c0d".parse().unwrap(),
             name: "订单.placed".into(),

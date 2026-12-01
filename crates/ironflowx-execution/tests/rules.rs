@@ -2227,6 +2227,7 @@ fn event_id(n: u16) -> EventId {
 /// An event of `name`, stored, as event rules would have stored it.
 fn stored_event(s: &mut Store, n: u16, name: &str) -> ironflowx_execution::NewEvent {
     let new = ironflowx_execution::NewEvent {
+        content_type: None,
         sequence: u64::from(n),
         id: event_id(n),
         name: name.into(),
@@ -2236,6 +2237,7 @@ fn stored_event(s: &mut Store, n: u16, name: &str) -> ironflowx_execution::NewEv
         idempotency_key: Some(format!("k-{n}")),
     };
     let event = Event {
+        content_type: None,
         sequence: new.sequence,
         id: new.id,
         name: new.name.clone(),

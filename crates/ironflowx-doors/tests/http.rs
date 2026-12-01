@@ -392,6 +392,7 @@ async fn call_and_answer(protocol: &str) {
     assert_eq!(answer, event_page(), "{protocol}");
 
     let item = EmitRequest {
+        content_type: None,
         name: "commande.passée".into(),
         data: Some(DATA.into()),
         metadata: Some(METADATA.into()),
@@ -399,6 +400,7 @@ async fn call_and_answer(protocol: &str) {
         idempotency_key: Some("clé\0".into()),
     };
     let empty = EmitRequest {
+        content_type: None,
         name: String::new(),
         data: Some(vec![]),
         metadata: Some(vec![]),
@@ -834,6 +836,7 @@ async fn record_run_operations(protocol: &str, addr: SocketAddr, recording: &Rec
 
 /// An `EmitRequest` with nothing in it.
 const NOTHING: EmitRequest = EmitRequest {
+    content_type: None,
     name: String::new(),
     data: None,
     metadata: None,

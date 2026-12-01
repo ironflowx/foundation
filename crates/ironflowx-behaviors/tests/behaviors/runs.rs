@@ -641,6 +641,7 @@ async fn put_v2(w: &mut Runs) {
 #[when(regex = r#"^a client emits "([^"]+)"$"#)]
 async fn emits(w: &mut Runs, name: String) {
     let req = EmitRequest {
+        content_type: None,
         name,
         data: None,
         metadata: None,
@@ -953,6 +954,7 @@ async fn puts_charge_triggered(w: &mut Runs) {
 
 fn keyed(key: &str) -> EmitRequest {
     EmitRequest {
+        content_type: None,
         name: "order.placed".into(),
         data: None,
         metadata: None,
@@ -2191,6 +2193,7 @@ async fn mixed_runs(w: &mut Runs) {
     // Runs 1 ("charge") and 2 ("refund") of one event, then 3 to 6 started, "charge" and "refund"
     // in turn.
     let req = EmitRequest {
+        content_type: None,
         name: "order.placed".into(),
         data: None,
         metadata: None,
@@ -2316,6 +2319,7 @@ const HOUR: i64 = 3_600_000;
 async fn clock_set_back(w: &mut Runs) {
     w.clock.step(HOUR);
     w.emit(EmitRequest {
+        content_type: None,
         name: "order.placed".into(),
         data: None,
         metadata: None,

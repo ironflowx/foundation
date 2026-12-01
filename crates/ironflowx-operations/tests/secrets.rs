@@ -157,6 +157,7 @@ async fn every_call(engine: &Engine, key: &str, works: bool) {
     let cx = || Call::with_key(Secret::new(key.to_owned()));
     println!("{:?}", cx());
     let emit = || EmitRequest {
+        content_type: None,
         name: "order.placed".into(),
         data: None,
         metadata: None,

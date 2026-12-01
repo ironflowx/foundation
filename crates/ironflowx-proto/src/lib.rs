@@ -29,8 +29,8 @@ use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::collections::BTreeSet;
 
 use ironflowx_core::{
-    Address, Emitter, EnvRef, ErrorKind, EventId, KeyId, KeyOrigin, Lease, ProjectId, RunId, Scope,
-    Secret, Timestamp,
+    Address, ContentType, Emitter, EnvRef, ErrorKind, EventId, KeyId, KeyOrigin, Lease, ProjectId,
+    RunId, Scope, Secret, Timestamp,
 };
 
 #[cfg(feature = "client")]
@@ -439,8 +439,11 @@ impl std::error::Error for OpError {}
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EmitRequest {
     pub name: String,
-    /// The bytes of one JSON value; `None` stores `null` (D22).
+    /// The bytes of one JSON value; `None` stores `null` (D22). Under a content type, that type's
+    /// bytes; `None` stores none.
     pub data: Option<Vec<u8>>,
+    /// `None`: the data is JSON (D138).
+    pub content_type: Option<ContentType>,
     /// The bytes of one JSON object.
     pub metadata: Option<Vec<u8>>,
     /// `None` stores 1.
@@ -490,8 +493,10 @@ impl Default for GetEventRequest {
 pub struct Event {
     pub event_id: EventId,
     pub name: String,
-    /// The bytes as sent; the JSON `null` when none were.
+    /// The bytes as sent; the JSON `null` when none were, or none under a content type.
     pub data: Vec<u8>,
+    /// `None`: the data is JSON (D138).
+    pub content_type: Option<ContentType>,
     pub metadata: Option<Vec<u8>>,
     pub version: i64,
     pub idempotency_key: Option<String>,

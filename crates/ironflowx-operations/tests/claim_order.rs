@@ -51,6 +51,7 @@ async fn a_held_fold_holds_up_neither_the_end_of_a_wait_nor_a_drain() {
         let (stop, acked, go) = Stop::new();
         *AT_ACK.lock().unwrap() = Some(stop);
         let req = EmitRequest {
+            content_type: None,
             name: "order.placed".into(),
             data: None,
             metadata: None,
