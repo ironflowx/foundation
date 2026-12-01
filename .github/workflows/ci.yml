@@ -194,26 +194,32 @@ jobs:
       - if: steps.scope.outputs.run == 'true'
         run: ironflow/ci/conformance.sh "$GITHUB_WORKSPACE"
 
-  # The PRD's last "Done when": a crate outside the workspace, on `ironflowx` and `tokio` only,
-  # bootstraps an engine with a seed, emits, reads with a `read` key and sees its emit refused, then
-  # restarts it and reads with the seed. Its .cargo/config.toml patches `ironflowx` to this checkout.
+  # Standalone examples outside the workspace:
+  # - `examples/embed`: PRD "Done when" embedder check on `ironflowx` and `tokio` only.
+  # - `examples/coffee-shop`: visual runs example over `ironflowx-host` and `Client`.
   embed:
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    defaults:
-      run:
-        working-directory: examples/embed
     steps:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: examples/embed
+          workspaces: |
+            examples/embed
+            examples/coffee-shop
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo fmt --check
-      - run: cargo clippy --locked -- -D warnings
-      - run: cargo run --locked
+      - working-directory: examples/embed
+        run: |
+          cargo fmt --check
+          cargo clippy --locked -- -D warnings
+          cargo run --locked
+      - working-directory: examples/coffee-shop
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo test --locked
 
   # D21, LED-6, LED-9, LED-13: any public API change is a reviewed snapshot change.
   public-api:

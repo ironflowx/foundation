@@ -1,8 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-# An embedder's crate, built on its own (ci/README.md, `embed`).
-exclude = ["examples/embed"]
+# Standalone examples, built on their own (ci/README.md, `embed`).
+exclude = ["examples/embed", "examples/coffee-shop"]
 
 [workspace.package]
 version = "0.4.0"

@@ -1,0 +1,20 @@
+# Standalone visual example of Ironflow X runs, built outside the main workspace.
+[package]
+name = "coffee-shop"
+version = "0.1.0"
+publish = false
+edition = "2024"
+
+[dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
+ironflowx = { path = "../../crates/ironflowx", features = ["client"] }
+ironflowx-host = { path = "../../crates/ironflowx-host" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt"] }
+
+[dev-dependencies]
+tempfile = "3"
