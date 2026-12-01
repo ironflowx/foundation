@@ -428,6 +428,48 @@ fn metadata_beside_event_stream_data_is_still_a_json_object() {
 }
 
 #[test]
+fn a_repeated_key_returns_the_first_event_whatever_either_content_type() {
+    let mut env = Env::new();
+    let keyed = |content_type| Emit {
+        idempotency_key: Some("k-1".into()),
+        content_type,
+        ..event_stream(b"1") // valid both ways, since every check runs before the lookup
+    };
+    assert_eq!(
+        env.emit(keyed(Some(ContentType::EventStream))),
+        Ok(ItemOutcome::New(id(1)))
+    );
+    assert_eq!(env.emit(keyed(None)), Ok(ItemOutcome::Duplicate(id(1))));
+    let types: Vec<_> = env.store.events.values().map(|e| e.content_type).collect();
+    assert_eq!(types, [Some(ContentType::EventStream)]);
+}
+
+#[test]
+fn each_item_of_a_batch_keeps_its_own_content_type() {
+    let mut env = Env::new();
+    env.submit(Submission::Batch(vec![
+        with_data("1"),
+        event_stream(b"data: x\n\n"),
+        with_data("2"),
+    ]))
+    .expect("batch accepted");
+    let stored: Vec<_> = env
+        .store
+        .events
+        .values()
+        .map(|e| (e.data.clone(), e.content_type))
+        .collect();
+    assert_eq!(
+        stored,
+        [
+            (b"1".to_vec(), None),
+            (b"data: x\n\n".to_vec(), Some(ContentType::EventStream)),
+            (b"2".to_vec(), None),
+        ]
+    );
+}
+
+#[test]
 fn serde_jsons_number_key_is_an_ordinary_key() {
     // With `arbitrary_precision` on, numbers print as written, and such a build takes an object
     // whose first key is this one for a number (the shortcut in json.rs), so it is not probed.
