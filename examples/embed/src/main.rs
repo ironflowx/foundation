@@ -108,6 +108,7 @@ fn main() {
                 metadata: Some(br#"{"source":"embed"}"#.to_vec()),
                 version: 1,
                 idempotency_key: Some("order-1".to_owned()),
+                content_type: None,
                 time: event.time,
                 emitted_by: bootstrap,
             }
