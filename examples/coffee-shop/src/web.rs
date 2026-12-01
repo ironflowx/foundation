@@ -2,21 +2,24 @@
 //!
 //! These routes are mounted alongside the Ironflow X HTTP door by `ironflowx_host::serve`.
 
+use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use ironflowx::core::ErrorKind;
 use ironflowx::proto::{
     Call, Client, EmitRequest, GetEventRequest, GetFunctionRequest, GetRunRequest,
-    ListEventsRequest, ListRunsRequest, OpError, Operations, Run, RunError, RunStatus,
+    ListEventsRequest, ListRunsRequest, OpError, Operations, Run, RunError, RunStatus, RunSummary,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::sync::Mutex;
 
 use crate::workflow::{
     FUNCTION_NAME, FaultState, ORDER_PLACED_EVENT, OrderPayload, STEP_NAMES, StepTrace,
@@ -24,6 +27,52 @@ use crate::workflow::{
 };
 
 const INDEX_HTML: &str = include_str!("ui.html");
+const TOKEN_HEADER: &str = "x-coffee-token";
+const MAX_CACHED_RUNS: usize = 64;
+const MAX_CACHED_ORDERS: usize = 128;
+
+/// Bounded cache of immutable terminal runs and event order payloads to keep `/api/state` light.
+#[derive(Default)]
+pub struct StateCache {
+    run_order: VecDeque<String>,
+    terminal_runs: HashMap<String, Run>,
+    event_order: VecDeque<String>,
+    order_payloads: HashMap<String, OrderPayload>,
+}
+
+impl StateCache {
+    fn get_terminal_run(&self, run_id: &str) -> Option<&Run> {
+        self.terminal_runs.get(run_id)
+    }
+
+    fn insert_terminal_run(&mut self, run_id: String, run: Run) {
+        if !self.terminal_runs.contains_key(&run_id) {
+            if self.run_order.len() >= MAX_CACHED_RUNS
+                && let Some(oldest) = self.run_order.pop_front()
+            {
+                self.terminal_runs.remove(&oldest);
+            }
+            self.run_order.push_back(run_id.clone());
+        }
+        self.terminal_runs.insert(run_id, run);
+    }
+
+    fn get_order_payload(&self, event_id: &str) -> Option<&OrderPayload> {
+        self.order_payloads.get(event_id)
+    }
+
+    fn insert_order_payload(&mut self, event_id: String, payload: OrderPayload) {
+        if !self.order_payloads.contains_key(&event_id) {
+            if self.event_order.len() >= MAX_CACHED_ORDERS
+                && let Some(oldest) = self.event_order.pop_front()
+            {
+                self.order_payloads.remove(&oldest);
+            }
+            self.event_order.push_back(event_id.clone());
+        }
+        self.order_payloads.insert(event_id, payload);
+    }
+}
 
 /// Shared state injected into the Axum routes.
 #[derive(Clone)]
@@ -31,6 +80,8 @@ pub struct WebState {
     pub client: Arc<Client>,
     pub call: Arc<Call>,
     pub worker: Arc<WorkerManager>,
+    pub cache: Arc<Mutex<StateCache>>,
+    pub api_token: Option<String>,
     pub data_dir: String,
     pub listen_addr: String,
 }
@@ -133,12 +184,48 @@ struct ApiError {
     error: String,
 }
 
+fn check_api_token(
+    state: &WebState,
+    headers: &HeaderMap,
+) -> Result<(), (StatusCode, Json<ApiError>)> {
+    let Some(expected) = state.api_token.as_deref() else {
+        return Ok(());
+    };
+    let provided = headers
+        .get(TOKEN_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if ct_eq(provided.as_bytes(), expected.as_bytes()) {
+        Ok(())
+    } else {
+        Err((
+            StatusCode::UNAUTHORIZED,
+            Json(ApiError {
+                error: "missing or invalid session token".to_owned(),
+            }),
+        ))
+    }
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 fn op_err_response(err: OpError) -> (StatusCode, Json<ApiError>) {
     let status = match err.kind {
-        ironflowx::core::ErrorKind::Invalid => StatusCode::BAD_REQUEST,
-        ironflowx::core::ErrorKind::NotFound => StatusCode::NOT_FOUND,
-        ironflowx::core::ErrorKind::Conflict => StatusCode::CONFLICT,
-        ironflowx::core::ErrorKind::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+        ErrorKind::Invalid => StatusCode::BAD_REQUEST,
+        ErrorKind::Unauthenticated => StatusCode::UNAUTHORIZED,
+        ErrorKind::PermissionDenied => StatusCode::FORBIDDEN,
+        ErrorKind::NotFound => StatusCode::NOT_FOUND,
+        ErrorKind::Conflict => StatusCode::CONFLICT,
+        ErrorKind::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
     (
@@ -149,7 +236,10 @@ fn op_err_response(err: OpError) -> (StatusCode, Json<ApiError>) {
     )
 }
 
-async fn get_state(State(state): State<WebState>) -> impl IntoResponse {
+async fn get_state(State(state): State<WebState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(resp) = check_api_token(&state, &headers) {
+        return resp.into_response();
+    }
     match collect_state(&state).await {
         Ok(snapshot) => (StatusCode::OK, Json(snapshot)).into_response(),
         Err(err) => op_err_response(err).into_response(),
@@ -158,8 +248,12 @@ async fn get_state(State(state): State<WebState>) -> impl IntoResponse {
 
 async fn place_order(
     State(state): State<WebState>,
+    headers: HeaderMap,
     Json(body): Json<PlaceOrderRequest>,
 ) -> impl IntoResponse {
+    if let Err(resp) = check_api_token(&state, &headers) {
+        return resp.into_response();
+    }
     let customer = body.customer.trim();
     let drink = body.drink.trim();
     let size = body.size.trim();
@@ -217,17 +311,27 @@ async fn place_order(
 
 async fn update_faults(
     State(state): State<WebState>,
+    headers: HeaderMap,
     Json(body): Json<FaultState>,
-) -> Json<FaultState> {
-    Json(state.worker.set_faults(body).await)
+) -> impl IntoResponse {
+    if let Err(resp) = check_api_token(&state, &headers) {
+        return resp.into_response();
+    }
+    Json(state.worker.set_faults(body).await).into_response()
 }
 
-async fn kill_worker(State(state): State<WebState>) -> Json<WorkerSnapshot> {
-    Json(state.worker.kill().await)
+async fn kill_worker(State(state): State<WebState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(resp) = check_api_token(&state, &headers) {
+        return resp.into_response();
+    }
+    Json(state.worker.kill().await).into_response()
 }
 
-async fn start_worker(State(state): State<WebState>) -> Json<WorkerSnapshot> {
-    Json(state.worker.start().await)
+async fn start_worker(State(state): State<WebState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(resp) = check_api_token(&state, &headers) {
+        return resp.into_response();
+    }
+    Json(state.worker.start().await).into_response()
 }
 
 /// Reads the live shop state by querying Ironflow X through `Client`.
@@ -250,7 +354,7 @@ pub async fn collect_state(state: &WebState) -> Result<ShopState, OpError> {
             first_delay_seconds: f.first_delay_seconds,
             max_delay_seconds: f.max_delay_seconds,
         }),
-        Err(err) if err.kind == ironflowx::core::ErrorKind::NotFound => None,
+        Err(err) if err.kind == ErrorKind::NotFound => None,
         Err(err) => return Err(err),
     };
 
@@ -266,6 +370,64 @@ pub async fn collect_state(state: &WebState) -> Result<ShopState, OpError> {
         )
         .await?;
 
+    let traces = state.worker.traces().await;
+
+    // Fetch any uncached run details before `list_events` so any terminal run observed here
+    // is guaranteed to have its atomic `ironflowx.run.*` event visible in `event_page`.
+    let mut hydrated = Vec::with_capacity(run_page.runs.len());
+    for summary in run_page.runs {
+        let run_id_str = summary.run_id.to_string();
+        let run_traces = traces.get(&run_id_str).cloned().unwrap_or_default();
+        let is_terminal = matches!(summary.status, RunStatus::Completed | RunStatus::Failed);
+
+        let cached_run = if is_terminal {
+            state
+                .cache
+                .lock()
+                .await
+                .get_terminal_run(&run_id_str)
+                .cloned()
+        } else {
+            None
+        };
+
+        let full = if let Some(cached) = cached_run {
+            Some(cached)
+        } else {
+            match state
+                .client
+                .get_run(
+                    &state.call,
+                    GetRunRequest {
+                        run_id: run_id_str.clone(),
+                    },
+                )
+                .await
+            {
+                Ok(run) => {
+                    if matches!(run.status, RunStatus::Completed | RunStatus::Failed) {
+                        state
+                            .cache
+                            .lock()
+                            .await
+                            .insert_terminal_run(run_id_str.clone(), run.clone());
+                    }
+                    Some(run)
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        run_id = %run_id_str,
+                        error = %err,
+                        "get_run failed; using summary"
+                    );
+                    None
+                }
+            }
+        };
+
+        hydrated.push((summary, full, run_traces));
+    }
+
     let event_page = state
         .client
         .list_events(
@@ -277,24 +439,32 @@ pub async fn collect_state(state: &WebState) -> Result<ShopState, OpError> {
         )
         .await?;
 
-    let traces = state.worker.traces().await;
+    // Seed the immutable order payload cache from the events page we just fetched.
+    {
+        let mut cache = state.cache.lock().await;
+        for ev in &event_page.events {
+            if ev.name == ORDER_PLACED_EVENT
+                && let Ok(order) = serde_json::from_slice::<OrderPayload>(&ev.data)
+            {
+                cache.insert_order_payload(ev.event_id.to_string(), order);
+            }
+        }
+    }
 
-    let mut runs = Vec::with_capacity(run_page.runs.len());
-    for summary in run_page.runs {
-        let run_id_str = summary.run_id.to_string();
-        let full = state
-            .client
-            .get_run(
-                &state.call,
-                GetRunRequest {
-                    run_id: run_id_str.clone(),
-                },
-            )
-            .await?;
+    let mut runs = Vec::with_capacity(hydrated.len());
+    for (summary, full, run_traces) in hydrated {
+        let order = resolve_order_payload(
+            state,
+            summary.event_id.map(|id| id.to_string()),
+            full.as_ref().and_then(|r| r.input.as_deref()),
+        )
+        .await;
 
-        let order = resolve_order_payload(state, &full).await;
-        let run_traces = traces.get(&run_id_str).cloned().unwrap_or_default();
-        runs.push(to_run_view(full, order, run_traces));
+        let view = match full {
+            Some(run) => to_run_view(run, order, run_traces),
+            None => to_summary_run_view(summary, order, run_traces),
+        };
+        runs.push(view);
     }
 
     let events = event_page
@@ -323,33 +493,53 @@ pub async fn collect_state(state: &WebState) -> Result<ShopState, OpError> {
     })
 }
 
-async fn resolve_order_payload(state: &WebState, run: &Run) -> Option<OrderPayload> {
-    if let Some(event_id) = run.event_id
-        && let Ok(event) = state
-            .client
-            .get_event(&state.call, GetEventRequest::EventId(event_id.to_string()))
+async fn resolve_order_payload(
+    state: &WebState,
+    event_id: Option<String>,
+    run_input: Option<&[u8]>,
+) -> Option<OrderPayload> {
+    if let Some(event_id) = event_id {
+        if let Some(cached) = state
+            .cache
+            .lock()
             .await
-        && let Ok(order) = serde_json::from_slice::<OrderPayload>(&event.data)
-    {
-        return Some(order);
+            .get_order_payload(&event_id)
+            .cloned()
+        {
+            return Some(cached);
+        }
+        if let Ok(event) = state
+            .client
+            .get_event(&state.call, GetEventRequest::EventId(event_id.clone()))
+            .await
+            && let Ok(order) = serde_json::from_slice::<OrderPayload>(&event.data)
+        {
+            state
+                .cache
+                .lock()
+                .await
+                .insert_order_payload(event_id, order.clone());
+            return Some(order);
+        }
     }
-    run.input
-        .as_deref()
-        .and_then(|bytes| serde_json::from_slice::<OrderPayload>(bytes).ok())
+    run_input.and_then(|bytes| serde_json::from_slice::<OrderPayload>(bytes).ok())
 }
 
-fn to_run_view(run: Run, order: Option<OrderPayload>, traces: Vec<StepTrace>) -> RunView {
-    let status = match run.status {
+fn status_str(status: RunStatus) -> &'static str {
+    match status {
         RunStatus::Queued => "queued",
         RunStatus::Running => "running",
         RunStatus::Completed => "completed",
         RunStatus::Failed => "failed",
-    };
+    }
+}
+
+fn to_run_view(run: Run, order: Option<OrderPayload>, traces: Vec<StepTrace>) -> RunView {
     RunView {
         run_id: run.run_id.to_string(),
         function: run.function,
         code: run.code,
-        status: status.to_owned(),
+        status: status_str(run.status).to_owned(),
         event_id: run.event_id.map(|id| id.to_string()),
         order,
         created_at_ms: run.created_at.as_millis(),
@@ -370,6 +560,38 @@ fn to_run_view(run: Run, order: Option<OrderPayload>, traces: Vec<StepTrace>) ->
     }
 }
 
+fn to_summary_run_view(
+    summary: RunSummary,
+    order: Option<OrderPayload>,
+    traces: Vec<StepTrace>,
+) -> RunView {
+    RunView {
+        run_id: summary.run_id.to_string(),
+        function: summary.function,
+        code: summary.code,
+        status: status_str(summary.status).to_owned(),
+        event_id: summary.event_id.map(|id| id.to_string()),
+        order,
+        created_at_ms: summary.created_at.as_millis(),
+        due_at_ms: summary.due_at.map(|t| t.as_millis()),
+        lease_until_ms: summary.lease_until.map(|t| t.as_millis()),
+        ended_at_ms: summary.ended_at.map(|t| t.as_millis()),
+        execution: summary.execution,
+        steps: summary.steps,
+        open_step: summary.step,
+        lost_leases: summary.lost_leases,
+        body_failures: summary.body_failures,
+        output: None,
+        error: summary.error.map(|e| ErrorView {
+            code: e.code,
+            message: String::new(),
+            step_position: e.step.as_ref().map(|s| s.position),
+            step_name: e.step.map(|s| s.name),
+        }),
+        traces,
+    }
+}
+
 fn to_error_view(err: RunError) -> ErrorView {
     ErrorView {
         code: err.code,
@@ -384,4 +606,35 @@ fn now_millis() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn op_err_maps_auth_kinds_to_401_and_403() {
+        let unauth = op_err_response(OpError {
+            kind: ErrorKind::Unauthenticated,
+            message: "bad key".to_owned(),
+            hint: None,
+            reason: None,
+        });
+        assert_eq!(unauth.0, StatusCode::UNAUTHORIZED);
+
+        let denied = op_err_response(OpError {
+            kind: ErrorKind::PermissionDenied,
+            message: "missing scope".to_owned(),
+            hint: None,
+            reason: None,
+        });
+        assert_eq!(denied.0, StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn ct_eq_compares_bytes_accurately() {
+        assert!(ct_eq(b"secret-token", b"secret-token"));
+        assert!(!ct_eq(b"secret-token", b"secret-tokeN"));
+        assert!(!ct_eq(b"secret", b"secret-token"));
+    }
 }

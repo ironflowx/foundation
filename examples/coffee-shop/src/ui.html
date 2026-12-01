@@ -587,6 +587,13 @@
   </header>
 
   <main>
+    <div id="auth-banner" class="notice">
+      <span>Session token required for LAN access. Open the tokenized URL printed in the terminal or paste the token:</span>
+      <span style="display: inline-flex; gap: 6px; align-items: center;">
+        <input id="token-input" type="text" placeholder="Paste session token" style="width: 240px;" />
+        <button class="btn-primary" onclick="saveToken()">Unlock</button>
+      </span>
+    </div>
     <div id="notice-banner" class="notice">
       <span id="notice-text"></span>
       <button class="btn-ghost" onclick="dismissNotice()">Dismiss</button>
@@ -688,12 +695,44 @@
 
   <script>
     const NAMES = ['Ada', 'Grace', 'Alan', 'Lin', 'Maya', 'Ken', 'Nora', 'Sam'];
+    const TOKEN_KEY = 'ironflowx_coffee_token';
     let nameIdx = 0;
     let selectedSize = 'Medium';
     let activeFilter = 'all';
     let lastState = null;
     let dismissedNotice = null;
     let openTraces = new Set();
+    let refreshInFlight = false;
+    let apiToken = initToken();
+
+    function initToken() {
+      const params = new URLSearchParams(window.location.search);
+      const fromUrl = params.get('token');
+      if (fromUrl) {
+        sessionStorage.setItem(TOKEN_KEY, fromUrl);
+        params.delete('token');
+        const next = params.toString();
+        const cleanUrl = window.location.pathname + (next ? '?' + next : '') + window.location.hash;
+        window.history.replaceState({}, '', cleanUrl);
+        return fromUrl;
+      }
+      return sessionStorage.getItem(TOKEN_KEY) || '';
+    }
+
+    function apiHeaders(extra) {
+      const headers = Object.assign({}, extra || {});
+      if (apiToken) headers['x-coffee-token'] = apiToken;
+      return headers;
+    }
+
+    function saveToken() {
+      const val = document.getElementById('token-input').value.trim();
+      if (!val) return;
+      apiToken = val;
+      sessionStorage.setItem(TOKEN_KEY, val);
+      document.getElementById('token-input').value = '';
+      refresh();
+    }
 
     function showToast(text) {
       const el = document.getElementById('toast');
@@ -734,7 +773,7 @@
       try {
         const res = await fetch('/api/orders', {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
+          headers: apiHeaders({ 'content-type': 'application/json' }),
           body: JSON.stringify({ customer, drink, size: selectedSize, idempotency_key })
         });
         const body = await res.json();
@@ -771,7 +810,7 @@
       try {
         await fetch('/api/faults', {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
+          headers: apiHeaders({ 'content-type': 'application/json' }),
           body: JSON.stringify(faults)
         });
         await refresh();
@@ -782,7 +821,7 @@
       const running = lastState && lastState.worker.running;
       const url = running ? '/api/worker/kill' : '/api/worker/start';
       try {
-        await fetch(url, { method: 'POST' });
+        await fetch(url, { method: 'POST', headers: apiHeaders() });
         dismissedNotice = null;
         await refresh();
       } catch (_) {}
@@ -1020,19 +1059,34 @@
     }
 
     async function refresh() {
+      if (refreshInFlight) return;
+      refreshInFlight = true;
       try {
-        const res = await fetch('/api/state');
+        const res = await fetch('/api/state', { headers: apiHeaders() });
+        const authBanner = document.getElementById('auth-banner');
+        if (res.status === 401) {
+          authBanner.classList.add('show');
+          return;
+        }
         if (!res.ok) return;
+        authBanner.classList.remove('show');
         const state = await res.json();
         lastState = state;
         renderHeader(state);
         renderRuns(state);
         renderEvents(state);
-      } catch (_) {}
+      } catch (_) {
+      } finally {
+        refreshInFlight = false;
+      }
     }
 
-    refresh();
-    setInterval(refresh, 450);
+    async function pollLoop() {
+      await refresh();
+      setTimeout(pollLoop, 450);
+    }
+
+    pollLoop();
   </script>
 </body>
 </html>

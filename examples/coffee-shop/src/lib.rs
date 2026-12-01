@@ -9,20 +9,20 @@
 pub mod web;
 pub mod workflow;
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, ErrorKind as IoErrorKind, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ironflowx::cell::HostClock;
+use ironflowx::cell::{HostClock, new_env_ref};
 use ironflowx::core::Secret;
 use ironflowx::operations::{Engine, generate_seed};
 use ironflowx::proto::{Call, Client, Operations};
 use ironflowx_host::{Mounts, ServeHandle, serve};
 
-use crate::web::{ShopState, WebState, collect_state};
+use crate::web::{ShopState, StateCache, WebState, collect_state};
 use crate::workflow::{RetryPolicy, StepDelays, WorkerManager, function_definition};
 
 /// Startup configuration for [`CoffeeShop::start`].
@@ -36,11 +36,11 @@ pub struct Config {
 }
 
 impl Config {
-    /// Default interactive configuration listening on all interfaces, persisted under temp dir.
+    /// Default interactive configuration: loopback-only and persisted under a per-user directory.
     pub fn interactive() -> Self {
         Self {
             data_dir: default_data_dir(),
-            listen_addr: SocketAddr::from((Ipv4Addr::UNSPECIFIED, 3000)),
+            listen_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 3000)),
             retry_policy: RetryPolicy::demo(),
             delays: StepDelays::demo(),
             start_worker: true,
@@ -71,8 +71,17 @@ fn local_connect_addr(bound: SocketAddr) -> SocketAddr {
     }
 }
 
-/// Default persistent data directory outside the git working tree.
+/// Default persistent data directory in a per-user state path outside the git working tree.
 pub fn default_data_dir() -> PathBuf {
+    if let Some(state_home) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(state_home).join("ironflowx-coffee-shop");
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(home)
+            .join(".local")
+            .join("state")
+            .join("ironflowx-coffee-shop");
+    }
     std::env::temp_dir().join("ironflowx-coffee-shop")
 }
 
@@ -87,7 +96,7 @@ impl CoffeeShop {
     /// Opens or bootstraps the engine, registers `fulfill-order`, starts `ironflowx_host::serve`,
     /// and optionally starts the in-process barista worker.
     pub async fn start(config: Config) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        fs::create_dir_all(&config.data_dir)?;
+        create_private_dir(&config.data_dir)?;
         let seed_path = config.data_dir.join("seed");
         let engine_dir = config.data_dir.join("engine");
         let key = load_or_create_seed(&seed_path)?;
@@ -106,6 +115,13 @@ impl CoffeeShop {
         let local_addr = local_connect_addr(addr);
         let base_url = format!("http://{local_addr}");
 
+        // Require a session token on `/api/*` whenever exposed beyond loopback.
+        let api_token = if addr.ip().is_loopback() {
+            None
+        } else {
+            Some(new_env_ref().to_string())
+        };
+
         let client = Arc::new(Client::new(&base_url)?);
         let call = Arc::new(Call::with_key(key));
         let worker = Arc::new(WorkerManager::new(
@@ -118,6 +134,8 @@ impl CoffeeShop {
             client,
             call,
             worker: worker.clone(),
+            cache: Arc::new(tokio::sync::Mutex::new(StateCache::default())),
+            api_token,
             data_dir: config.data_dir.display().to_string(),
             listen_addr: base_url,
         };
@@ -151,13 +169,30 @@ impl CoffeeShop {
         format!("http://{}", local_connect_addr(self.addr))
     }
 
-    /// LAN HTTP URL when bound to an unspecified address (`0.0.0.0` / `::`) and a LAN IP exists.
+    /// Local browser URL, including `?token=...` when LAN auth is active.
+    pub fn ui_url(&self) -> String {
+        match &self.web_state.api_token {
+            Some(token) => format!("{}/?token={token}", self.url()),
+            None => self.url(),
+        }
+    }
+
+    /// Session token required on `X-Coffee-Token` for `/api/*`, present on non-loopback binds.
+    pub fn api_token(&self) -> Option<&str> {
+        self.web_state.api_token.as_deref()
+    }
+
+    /// LAN browser URL when bound to an unspecified address (`0.0.0.0` / `::`) and a LAN IP exists.
     pub fn network_url(&self) -> Option<String> {
         if !self.addr.ip().is_unspecified() {
             return None;
         }
         let ip = lan_ipv4()?;
-        Some(format!("http://{ip}:{}", self.addr.port()))
+        let base = format!("http://{ip}:{}", self.addr.port());
+        Some(match &self.web_state.api_token {
+            Some(token) => format!("{base}/?token={token}"),
+            None => base,
+        })
     }
 
     /// Direct handle to the worker controller and fault toggles.
@@ -187,13 +222,36 @@ impl CoffeeShop {
     }
 }
 
+/// Creates the app's data directory with mode `0700` on Unix and refuses symlinks.
+fn create_private_dir(path: &Path) -> io::Result<()> {
+    let mut builder = DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)?;
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.file_type().is_dir() {
+        return Err(io::Error::new(
+            IoErrorKind::InvalidInput,
+            "data_dir must be a real directory, not a symlink",
+        ));
+    }
+    Ok(())
+}
+
 /// Reads the persisted seed or creates and syncs a new mode-0600 seed before first engine open.
+/// Refuses symlinked or group/world-readable seed files on Unix.
 fn load_or_create_seed(path: &Path) -> io::Result<Secret> {
     let dir = path
         .parent()
         .ok_or_else(|| io::Error::other("seed path has no parent directory"))?;
-    if !path.exists() {
-        let temp = dir.join(format!("seed.{}.tmp", std::process::id()));
+    if fs::symlink_metadata(path).is_err() {
+        // Unique suffix prevents a crashed start from wedging future starts with the same PID.
+        let unique = new_env_ref();
+        let temp = dir.join(format!("seed.{}.{unique}.tmp", std::process::id()));
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -215,5 +273,24 @@ fn load_or_create_seed(path: &Path) -> io::Result<Secret> {
         fs::remove_file(&temp)?;
         File::open(dir)?.sync_all()?;
     }
+
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            IoErrorKind::PermissionDenied,
+            "seed path must be a regular file, not a symlink",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(io::Error::new(
+                IoErrorKind::PermissionDenied,
+                "seed file must not be accessible by group or others (expected mode 0600)",
+            ));
+        }
+    }
+
     Ok(Secret::new(fs::read_to_string(path)?))
 }

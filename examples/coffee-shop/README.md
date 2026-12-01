@@ -6,19 +6,28 @@ steps, retries, replay, leases, `once`, and engine lifecycle events) on top of a
 
 ## Run it
 
+Local-only (defaults to `127.0.0.1:3000`):
+
 ```sh
 cd examples/coffee-shop
-cargo run
+cargo run --locked
 ```
 
-Then open [http://127.0.0.1:3000](http://127.0.0.1:3000) locally, or the printed `Network:` URL
-from another machine on your LAN.
+Accessible from other machines on your LAN (prints tokenized `Local:` and `Network:` URLs):
 
-Options:
+```sh
+make coffee-shop
+# or:
+cd examples/coffee-shop && cargo run --locked -- --listen 0.0.0.0:3000
+```
 
-- `--listen 0.0.0.0:3000` — address to bind the Web UI and Ironflow X HTTP door (pass
-  `127.0.0.1:3000` for localhost-only)
-- `--data-dir <path>` — override the persistent data directory (defaults to `$TMPDIR/ironflowx-coffee-shop`)
+When listening on a non-loopback address, `/api/*` requires the per-start session token printed in
+the startup URLs (`?token=...`).
+
+Options (defaults live in `Config::interactive()`):
+
+- `--listen ADDR` — address to bind the Web UI and Ironflow X HTTP door
+- `--data-dir PATH` — override the per-user persistent data directory
 - `--reset` — wipe the data directory before starting
 
 ## What to try in the UI
@@ -30,11 +39,11 @@ Options:
    `brew_drink` fails attempt #1 and schedules a retry; on attempt #2, `validate_order` and
    `charge_payment` replay straight from the ledger without re-executing.
 3. **Worker crash & lease reclaim:** Place an order and click **Kill Worker** while `brew_drink`
-   is running. Click **Restart Worker** and watch the 10-second lease expire, increment
-   `lost_leases`, replay the completed steps, and finish brewing.
+   is running. Click **Restart Worker** and watch the lease expire (`LEASE_SECONDS`), replay the
+   completed steps, and finish brewing.
 4. **`once` side-effect protection:** Check **Arm crash** under **Crash mid-charge (`once: true`)**
    and place an order. The worker crashes right after opening `charge_payment`. Click
    **Restart Worker** — once the lease expires, Ironflow X refuses to double-charge and returns
    `ironflowx.unknown_outcome`, emitting `ironflowx.run.failed`.
-5. **Durable restarts:** Press `Ctrl-C` and run `cargo run` again — all historical runs, receipts,
-   and ledger events survive intact.
+5. **Durable restarts:** Press `Ctrl-C` and run again — all historical runs, receipts, and ledger
+   events survive intact.

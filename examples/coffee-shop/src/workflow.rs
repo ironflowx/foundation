@@ -2,7 +2,7 @@
 //!
 //! Every engine call goes through [`ironflowx::proto::Client`] over the embedded HTTP door.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -215,13 +215,45 @@ struct LiveActivity {
     last_notice: Option<String>,
 }
 
+const MAX_TRACED_RUNS: usize = 64;
+const MAX_TRACES_PER_RUN: usize = 64;
+
+#[derive(Default)]
+struct TraceStore {
+    order: VecDeque<String>,
+    entries: HashMap<String, Vec<StepTrace>>,
+}
+
+impl TraceStore {
+    fn push(&mut self, run_id: &str, trace: StepTrace) {
+        if !self.entries.contains_key(run_id) {
+            if self.order.len() >= MAX_TRACED_RUNS
+                && let Some(oldest) = self.order.pop_front()
+            {
+                self.entries.remove(&oldest);
+            }
+            self.order.push_back(run_id.to_owned());
+        }
+        let list = self.entries.entry(run_id.to_owned()).or_default();
+        list.push(trace);
+        if list.len() > MAX_TRACES_PER_RUN {
+            let drain_count = list.len() - MAX_TRACES_PER_RUN;
+            list.drain(0..drain_count);
+        }
+    }
+
+    fn snapshot(&self) -> HashMap<String, Vec<StepTrace>> {
+        self.entries.clone()
+    }
+}
+
 /// Shared worker controller, fault toggles, and live per-run trace buffer.
 pub struct WorkerManager {
     client: Arc<Client>,
     call: Arc<Call>,
     delays: StepDelays,
     faults: Arc<Mutex<FaultState>>,
-    traces: Arc<Mutex<HashMap<String, Vec<StepTrace>>>>,
+    traces: Arc<Mutex<TraceStore>>,
     live: Arc<Mutex<LiveActivity>>,
     active: Arc<Mutex<Option<ActiveWorker>>>,
     next_worker_id: Arc<Mutex<u32>>,
@@ -235,7 +267,7 @@ impl WorkerManager {
             call,
             delays,
             faults: Arc::new(Mutex::new(FaultState::default())),
-            traces: Arc::new(Mutex::new(HashMap::new())),
+            traces: Arc::new(Mutex::new(TraceStore::default())),
             live: Arc::new(Mutex::new(LiveActivity::default())),
             active: Arc::new(Mutex::new(None)),
             next_worker_id: Arc::new(Mutex::new(0)),
@@ -256,7 +288,7 @@ impl WorkerManager {
 
     /// Returns a cloned snapshot of all in-memory step traces keyed by run ID.
     pub async fn traces(&self) -> HashMap<String, Vec<StepTrace>> {
-        self.traces.lock().await.clone()
+        self.traces.lock().await.snapshot()
     }
 
     /// Returns the worker's live status.
@@ -373,7 +405,7 @@ struct WorkerCtx {
     call: Arc<Call>,
     delays: StepDelays,
     faults: Arc<Mutex<FaultState>>,
-    traces: Arc<Mutex<HashMap<String, Vec<StepTrace>>>>,
+    traces: Arc<Mutex<TraceStore>>,
     live: Arc<Mutex<LiveActivity>>,
     stop: CancellationToken,
 }
@@ -391,13 +423,7 @@ impl WorkerCtx {
     }
 
     async fn push_trace(&self, run_id: &str, trace: StepTrace) {
-        let mut traces = self.traces.lock().await;
-        let entries = traces.entry(run_id.to_owned()).or_default();
-        entries.push(trace);
-        if entries.len() > 64 {
-            let drain_count = entries.len() - 64;
-            entries.drain(0..drain_count);
-        }
+        self.traces.lock().await.push(run_id, trace);
     }
 }
 
@@ -453,7 +479,28 @@ async fn execute_claim(ctx: &WorkerCtx, claim: Claim) -> ClaimOutcome {
     let execution = claim.lease.execution;
     let lease = claim.lease.to_string();
 
-    let order = parse_order(&claim);
+    let order = match parse_order(&claim) {
+        Ok(order) => order,
+        Err(reason) => {
+            if let Err(err) = ctx
+                .client
+                .fail_run(
+                    &ctx.call,
+                    FailRunRequest {
+                        lease,
+                        code: Some("coffee.invalid_order".to_owned()),
+                        message: Some(reason),
+                        final_failure: Some(true),
+                        ..FailRunRequest::default()
+                    },
+                )
+                .await
+            {
+                log_op_error(ctx.worker_id, "fail_run(invalid_order)", &err);
+            }
+            return ClaimOutcome::Done;
+        }
+    };
 
     // Step 1: validate_order (idempotent)
     let validated: ValidatedOrder =
@@ -489,6 +536,10 @@ async fn execute_claim(ctx: &WorkerCtx, claim: Claim) -> ClaimOutcome {
         StepFlow::Stop => return ClaimOutcome::Done,
         StepFlow::Crash => return ClaimOutcome::SimulatedCrash,
     };
+
+    if ctx.stop.is_cancelled() {
+        return ClaimOutcome::Done;
+    }
 
     // Complete the run; the engine atomically appends `ironflowx.run.completed`.
     let output = serde_json::to_vec(&served).ok();
@@ -543,7 +594,9 @@ async fn run_validate_step(
                 ),
             )
             .await;
-            sleep_or_cancel(ctx.delays.validate, &ctx.stop).await;
+            if !sleep_or_cancel(ctx.delays.validate, &ctx.stop).await {
+                return StepFlow::Stop;
+            }
 
             let validated = ValidatedOrder {
                 customer: order.customer.clone(),
@@ -657,7 +710,9 @@ async fn run_charge_step(
                 return StepFlow::Crash;
             }
 
-            sleep_or_cancel(ctx.delays.charge, &ctx.stop).await;
+            if !sleep_or_cancel(ctx.delays.charge, &ctx.stop).await {
+                return StepFlow::Stop;
+            }
 
             let receipt = PaymentReceipt {
                 receipt_id: format!("pay_{}", short_id(run_id)),
@@ -730,7 +785,9 @@ async fn run_brew_step(
             )
             .await;
 
-            sleep_or_cancel(ctx.delays.brew, &ctx.stop).await;
+            if !sleep_or_cancel(ctx.delays.brew, &ctx.stop).await {
+                return StepFlow::Stop;
+            }
 
             let mode = ctx.faults.lock().await.espresso_mode;
             let should_fail = matches!(mode, EspressoMode::Broken)
@@ -862,7 +919,9 @@ async fn run_serve_step(
                 ),
             )
             .await;
-            sleep_or_cancel(ctx.delays.serve, &ctx.stop).await;
+            if !sleep_or_cancel(ctx.delays.serve, &ctx.stop).await {
+                return StepFlow::Stop;
+            }
 
             let served = ServedReceipt {
                 customer: order.customer.clone(),
@@ -1048,18 +1107,26 @@ async fn fail_run_from_step(
     }
 }
 
-fn parse_order(claim: &Claim) -> OrderPayload {
+fn parse_order(claim: &Claim) -> Result<OrderPayload, String> {
     let raw = claim
         .event
         .as_ref()
         .map(|ev| ev.data.as_slice())
-        .or(claim.input.as_deref());
-    raw.and_then(|bytes| serde_json::from_slice(bytes).ok())
-        .unwrap_or_else(|| OrderPayload {
-            customer: "Guest".to_owned(),
-            drink: "House Coffee".to_owned(),
-            size: "Medium".to_owned(),
-        })
+        .or(claim.input.as_deref())
+        .ok_or_else(|| "order payload is missing".to_owned())?;
+    let order: OrderPayload =
+        serde_json::from_slice(raw).map_err(|err| format!("invalid order payload JSON: {err}"))?;
+    if order.customer.trim().is_empty()
+        || order.drink.trim().is_empty()
+        || order.size.trim().is_empty()
+    {
+        return Err("order customer, drink, and size must be non-empty".to_owned());
+    }
+    Ok(OrderPayload {
+        customer: order.customer.trim().to_owned(),
+        drink: order.drink.trim().to_owned(),
+        size: order.size.trim().to_owned(),
+    })
 }
 
 fn drink_price_cents(drink: &str, size: &str) -> u32 {
@@ -1116,11 +1183,12 @@ fn trace(
     }
 }
 
-async fn sleep_or_cancel(delay: Duration, stop: &CancellationToken) {
+/// Sleeps for `delay`, returning `false` if cancelled before finishing.
+async fn sleep_or_cancel(delay: Duration, stop: &CancellationToken) -> bool {
     tokio::select! {
         biased;
-        () = stop.cancelled() => {}
-        () = tokio::time::sleep(delay) => {}
+        () = stop.cancelled() => false,
+        () = tokio::time::sleep(delay) => true,
     }
 }
 
@@ -1134,5 +1202,36 @@ fn log_op_error(worker_id: u32, op: &str, err: &OpError) {
         );
     } else {
         tracing::warn!(worker = worker_id, op, error = %err, "operation failed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trace_store_evicts_oldest_runs_past_cap() {
+        let mut store = TraceStore::default();
+        for idx in 0..(MAX_TRACED_RUNS + 5) {
+            let id = format!("run-{idx}");
+            store.push(
+                &id,
+                trace(
+                    1,
+                    "validate_order",
+                    false,
+                    1,
+                    Some(1),
+                    StepTraceKind::Executed,
+                    "ok",
+                ),
+            );
+        }
+        let snap = store.snapshot();
+        assert_eq!(snap.len(), MAX_TRACED_RUNS);
+        assert!(!snap.contains_key("run-0"));
+        assert!(!snap.contains_key("run-4"));
+        assert!(snap.contains_key("run-5"));
+        assert!(snap.contains_key(&format!("run-{}", MAX_TRACED_RUNS + 4)));
     }
 }

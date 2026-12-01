@@ -41,8 +41,8 @@ release-dry-run: ## Verify the crates a release would publish, publishing nothin
 embed: ## Run examples/embed against this checkout
 	cd examples/embed && cargo run --locked
 
-coffee-shop: ## Run the Coffee Shop visual runs example on 0.0.0.0:3000 (local + LAN)
-	cd examples/coffee-shop && cargo run --locked
+coffee-shop: ## Run the Coffee Shop visual runs example on 0.0.0.0:3000 with a LAN session token
+	cd examples/coffee-shop && cargo run --locked -- --listen 0.0.0.0:3000
 
 soak: ## Crash-test soak on this machine: make soak KILLS=10000
 	env -u CRASH_SEED CRASH_KILLS=$(KILLS) cargo test -p ironflowx-crash-test --locked --test crash seeded_random_kills

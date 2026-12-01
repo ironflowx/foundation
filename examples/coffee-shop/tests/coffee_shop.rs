@@ -5,12 +5,14 @@ use std::time::{Duration, Instant};
 
 use coffee_shop::web::{RunView, ShopState};
 use coffee_shop::workflow::{
-    EspressoMode, FaultState, ORDER_PLACED_EVENT, OrderPayload, RetryPolicy, StepDelays,
-    StepTraceKind,
+    EspressoMode, FaultState, LEASE_SECONDS, ORDER_PLACED_EVENT, OrderPayload, RetryPolicy,
+    StepDelays, StepTraceKind,
 };
 use coffee_shop::{CoffeeShop, Config};
 use ironflowx::proto::{EmitRequest, Operations};
 use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 
 fn test_config(dir: &TempDir) -> Config {
     Config {
@@ -71,6 +73,36 @@ async fn wait_for_state(
     }
 }
 
+async fn http_get_status(addr: SocketAddr, path: &str, token: Option<&str>) -> u16 {
+    let connect_addr = if addr.ip().is_unspecified() {
+        SocketAddr::from(([127, 0, 0, 1], addr.port()))
+    } else {
+        addr
+    };
+    let mut stream = TcpStream::connect(connect_addr)
+        .await
+        .expect("connect to HTTP server");
+    let mut req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
+    if let Some(t) = token {
+        req.push_str(&format!("x-coffee-token: {t}\r\n"));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).await.expect("write HTTP");
+
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.expect("read HTTP");
+    let first_line = String::from_utf8_lossy(&buf)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_owned();
+    first_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or_else(|| panic!("unexpected HTTP status line: {first_line:?}"))
+}
+
 fn only_run(state: &ShopState) -> &RunView {
     assert_eq!(state.runs.len(), 1, "expected exactly one run");
     &state.runs[0]
@@ -82,6 +114,8 @@ async fn happy_path_completes_order_and_deduplicates_idempotency_key() {
     let shop = CoffeeShop::start(test_config(&dir))
         .await
         .expect("start coffee shop");
+    assert!(shop.api_token().is_none(), "loopback bind needs no token");
+    assert_eq!(http_get_status(shop.addr(), "/api/state", None).await, 200);
 
     let (first_id, first_dup) = emit_order(&shop, "Ada", "Latte", "Large", Some("ord-1")).await;
     assert!(!first_dup);
@@ -210,6 +244,85 @@ async fn broken_brew_exhausts_attempts_and_emits_run_failed() {
 }
 
 #[tokio::test]
+async fn malformed_order_event_fails_without_charging() {
+    let dir = TempDir::new().expect("temp dir");
+    let shop = CoffeeShop::start(test_config(&dir))
+        .await
+        .expect("start coffee shop");
+
+    shop.client()
+        .emit(
+            shop.call(),
+            EmitRequest {
+                name: ORDER_PLACED_EVENT.to_owned(),
+                data: Some(br#"{"unexpected":true}"#.to_vec()),
+                ..EmitRequest::default()
+            },
+        )
+        .await
+        .expect("emit malformed order.placed");
+
+    let state = wait_for_state(&shop, Duration::from_secs(5), |s| {
+        s.runs.len() == 1 && s.runs[0].status == "failed"
+    })
+    .await;
+
+    let run = only_run(&state);
+    assert_eq!(run.execution, 1);
+    assert_eq!(run.steps, 0, "must fail before starting any step or charge");
+    let err = run.error.as_ref().expect("invalid order error");
+    assert_eq!(err.code.as_deref(), Some("coffee.invalid_order"));
+    assert_eq!(err.step_position, None);
+    assert!(
+        state
+            .events
+            .iter()
+            .any(|e| e.name == "ironflowx.run.failed"),
+        "expected engine to emit ironflowx.run.failed"
+    );
+
+    shop.shutdown().await.expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn graceful_stop_mid_step_does_not_complete_step_or_run() {
+    let dir = TempDir::new().expect("temp dir");
+    let mut cfg = test_config(&dir);
+    cfg.delays = StepDelays {
+        validate: Duration::from_millis(10),
+        charge: Duration::from_millis(10),
+        brew: Duration::from_secs(30),
+        serve: Duration::from_millis(10),
+    };
+    let shop = CoffeeShop::start(cfg).await.expect("start coffee shop");
+
+    emit_order(&shop, "Nora", "Latte", "Medium", None).await;
+
+    wait_for_state(&shop, Duration::from_secs(5), |s| {
+        s.runs.len() == 1
+            && s.runs[0].status == "running"
+            && s.runs[0].open_step.as_deref() == Some("brew_drink")
+    })
+    .await;
+
+    shop.worker().graceful_stop().await;
+
+    let after = shop.snapshot().await.expect("snapshot after stop");
+    let run = only_run(&after);
+    assert_eq!(run.status, "running");
+    assert_eq!(run.open_step.as_deref(), Some("brew_drink"));
+    assert_eq!(run.steps, 3);
+    assert!(
+        !run.traces
+            .iter()
+            .any(|t| t.name == "brew_drink" && t.kind == StepTraceKind::Executed),
+        "cancelled brew_drink must not be recorded as executed"
+    );
+
+    shop.shutdown().await.expect("clean shutdown");
+}
+
+#[tokio::test]
 async fn crash_mid_charge_once_fails_with_unknown_outcome_after_lease_expiry() {
     let dir = TempDir::new().expect("temp dir");
     let shop = CoffeeShop::start(test_config(&dir))
@@ -234,20 +347,39 @@ async fn crash_mid_charge_once_fails_with_unknown_outcome_after_lease_expiry() {
     })
     .await;
     assert!(!crashed.faults.crash_on_charge_once);
+    let lease_until_ms = only_run(&crashed)
+        .lease_until_ms
+        .expect("active lease deadline on crashed run");
 
-    // Restart the worker; once the 10-second lease expires it reclaims and hits `unknown_outcome`.
+    // Restart the worker; it must wait for `LEASE_SECONDS` expiry before reclaiming.
     shop.worker().start().await;
 
-    let finished = wait_for_state(&shop, Duration::from_secs(16), |s| {
-        s.runs.len() == 1 && s.runs[0].status == "failed"
-    })
+    let finished = wait_for_state(
+        &shop,
+        Duration::from_secs(u64::from(LEASE_SECONDS) + 6),
+        |s| s.runs.len() == 1 && s.runs[0].status == "failed",
+    )
     .await;
 
     let run = only_run(&finished);
     assert_eq!(run.execution, 2);
-    // Reclaiming after lease expiry incremented `lost_leases`, then the recorded step failure
-    // outcome (`ironflowx.unknown_outcome`) reset the consecutive lost-lease counter to 0.
-    assert_eq!(run.lost_leases, 0);
+    let ended_at_ms = run.ended_at_ms.expect("ended timestamp");
+    assert!(
+        ended_at_ms >= lease_until_ms,
+        "reclaim happened before lease expired: ended_at={ended_at_ms} < lease_until={lease_until_ms}"
+    );
+    assert!(
+        run.traces.iter().any(|t| t.name == "charge_payment"
+            && t.execution == 1
+            && t.kind == StepTraceKind::Crashed),
+        "expected crash trace on exec 1"
+    );
+    assert!(
+        run.traces.iter().any(|t| t.name == "validate_order"
+            && t.execution == 2
+            && t.kind == StepTraceKind::Replayed),
+        "expected validate_order replay on exec 2"
+    );
     let err = run.error.as_ref().expect("unknown_outcome error");
     assert_eq!(err.code.as_deref(), Some("ironflowx.unknown_outcome"));
     assert_eq!(err.step_position, Some(2));
@@ -300,7 +432,7 @@ async fn durable_runs_and_events_survive_restart() {
 }
 
 #[tokio::test]
-async fn wildcard_listen_binds_lan_and_uses_loopback_for_client() {
+async fn wildcard_listen_requires_lan_token_and_uses_loopback_for_client() {
     let dir = TempDir::new().expect("temp dir");
     let mut cfg = test_config(&dir);
     cfg.listen_addr = SocketAddr::from(([0, 0, 0, 0], 0));
@@ -313,6 +445,23 @@ async fn wildcard_listen_binds_lan_and_uses_loopback_for_client() {
         shop.url(),
         format!("http://127.0.0.1:{}", shop.addr().port())
     );
+    let token = shop
+        .api_token()
+        .expect("non-loopback bind must require a session token")
+        .to_owned();
+    assert_eq!(
+        http_get_status(shop.addr(), "/api/state", None).await,
+        401,
+        "unauthenticated LAN request to /api/state must be refused"
+    );
+    assert_eq!(
+        http_get_status(shop.addr(), "/api/state", Some("wrong-token")).await,
+        401
+    );
+    assert_eq!(
+        http_get_status(shop.addr(), "/api/state", Some(&token)).await,
+        200
+    );
 
     emit_order(&shop, "Sam", "Espresso", "Small", None).await;
     let state = wait_for_state(&shop, Duration::from_secs(5), |s| {
@@ -322,4 +471,38 @@ async fn wildcard_listen_binds_lan_and_uses_loopback_for_client() {
     assert_eq!(only_run(&state).status, "completed");
 
     shop.shutdown().await.expect("clean shutdown");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn refuses_world_readable_or_symlinked_seed_file() {
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let dir_perm = TempDir::new().expect("temp dir");
+    let seed_perm = dir_perm.path().join("seed");
+    fs::write(&seed_perm, "not-a-private-seed").expect("write seed");
+    fs::set_permissions(&seed_perm, fs::Permissions::from_mode(0o644)).expect("chmod");
+    let err = CoffeeShop::start(test_config(&dir_perm))
+        .await
+        .err()
+        .expect("world-readable seed must be refused");
+    assert!(
+        err.to_string().contains("0600"),
+        "expected mode 0600 refusal, got: {err}"
+    );
+
+    let dir_link = TempDir::new().expect("temp dir");
+    let target = dir_link.path().join("real-seed");
+    fs::write(&target, "real").expect("write target");
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).expect("chmod");
+    symlink(&target, dir_link.path().join("seed")).expect("symlink seed");
+    let err = CoffeeShop::start(test_config(&dir_link))
+        .await
+        .err()
+        .expect("symlinked seed must be refused");
+    assert!(
+        err.to_string().contains("symlink"),
+        "expected symlink refusal, got: {err}"
+    );
 }

@@ -196,7 +196,7 @@ jobs:
 
   # Standalone examples outside the workspace:
   # - `examples/embed`: PRD "Done when" embedder check on `ironflowx` and `tokio` only.
-  # - `examples/coffee-shop`: visual runs example over `ironflowx-host` and `ironflowx::proto::Client`.
+  # - `examples/coffee-shop`: visual runs example over `ironflowx-host` and `Client`.
   embed:
     strategy:
       matrix:
