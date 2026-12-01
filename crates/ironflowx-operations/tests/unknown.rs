@@ -36,6 +36,7 @@ fn lose_the_append(point: FaultPoint) {
 
 fn emit() -> EmitRequest {
     EmitRequest {
+        content_type: None,
         name: "order.placed".into(),
         data: None,
         metadata: None,

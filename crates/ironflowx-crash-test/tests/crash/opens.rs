@@ -514,6 +514,7 @@ impl Root {
         }
         for key in &keys {
             let emit = EmitRequest {
+                content_type: None,
                 name: "crash.open".into(),
                 data: None,
                 metadata: None,

@@ -3,7 +3,7 @@
 use std::num::NonZeroU32;
 
 use buffa::{HasMessageView, Message as _, OwnedView};
-use ironflowx_core::{Address, ErrorKind, KeyOrigin, Scope, Secret, Timestamp};
+use ironflowx_core::{Address, ContentType, ErrorKind, KeyOrigin, Scope, Secret, Timestamp};
 use ironflowx_proto::wire::{self, ErrorInfo, Undecodable, WhoamiResponse};
 use ironflowx_proto::{
     CreateKeyRequest, CreatedKey, EmitBatchRequest, EmitBatchResponse, EmitRequest, EmitResponse,
@@ -181,6 +181,7 @@ fn every_json_value_is_json_text() {
 
 fn event() -> Event {
     Event {
+        content_type: None,
         event_id: ID.parse().unwrap(),
         name: "a".into(),
         data: b"null".to_vec(),
@@ -226,6 +227,71 @@ fn an_event_crosses_whole_but_for_its_times_bound() {
     };
     let sent = wire::ListEventsResponse::from(page.clone());
     assert_eq!(EventPage::try_from(sent), Ok(page));
+}
+
+/// D138: a content type crosses as its MIME type, both ways; none crosses as none.
+#[test]
+fn a_content_type_crosses_as_its_mime_type() {
+    let sent = Event {
+        data: b"data: x\n\n".to_vec(),
+        content_type: Some(ContentType::EventStream),
+        ..event()
+    };
+    let one = wire::Event::from(sent.clone());
+    assert_eq!(one.content_type.as_deref(), Some("text/event-stream"));
+    assert_eq!(Event::try_from(one), Ok(sent));
+    assert_eq!(wire::Event::from(event()).content_type, None);
+    let emit = EmitRequest {
+        name: "a".into(),
+        data: Some(b"data: x\n\n".to_vec()),
+        content_type: Some(ContentType::EventStream),
+        ..EmitRequest::default()
+    };
+    let one = wire::EmitRequest::try_from(emit.clone()).unwrap();
+    assert_eq!(one.content_type.as_deref(), Some("text/event-stream"));
+    assert_eq!(EmitRequest::try_from(one), Ok(emit));
+}
+
+/// D138: absent is JSON's one spelling, and any text but a listed MIME type is refused, a
+/// batch whole; an event that holds one does not decode.
+#[test]
+fn an_unknown_content_type_is_invalid_and_does_not_decode() {
+    let refused = OpError {
+        reason: Some("content_type_unknown".into()),
+        kind: ErrorKind::Invalid,
+        message: "unknown content type".into(),
+        hint: Some("omit content_type for JSON data, or send text/event-stream".into()),
+    };
+    for text in [
+        "application/json",
+        "text/event-stream; charset=utf-8",
+        "Text/Event-Stream",
+        "application/octet-stream",
+        "",
+    ] {
+        let emit = wire::EmitRequest {
+            name: "a".into(),
+            content_type: Some(text.into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            EmitRequest::try_from(emit.clone()),
+            Err(refused.clone()),
+            "{text}"
+        );
+        let batch = wire::EmitBatchRequest {
+            items: vec![wire::EmitRequest::default(), emit],
+            ..Default::default()
+        };
+        assert_eq!(
+            EmitBatchRequest::try_from(batch),
+            Err(refused.clone()),
+            "{text}"
+        );
+        let mut event = wire::Event::from(event());
+        event.content_type = Some(text.into());
+        assert_eq!(Event::try_from(event), Err(Undecodable), "{text}");
+    }
 }
 
 /// No engine stores one (LED-5); what says so holds none of it.
@@ -324,6 +390,7 @@ fn a_batchs_results_cross_whole() {
 #[test]
 fn an_emit_crosses_byte_for_byte_or_is_invalid() {
     let none = EmitRequest {
+        content_type: None,
         name: String::new(),
         data: None,
         metadata: None,
@@ -331,6 +398,7 @@ fn an_emit_crosses_byte_for_byte_or_is_invalid() {
         idempotency_key: None,
     };
     let full = EmitRequest {
+        content_type: None,
         name: "é\0".into(),
         data: Some(" not\tJSON \0".into()),
         metadata: Some(vec![]),
@@ -1214,6 +1282,7 @@ fn a_runs_event_that_does_not_decode_spoils_the_answer() {
         lease_until: Timestamp::from_millis(0),
         renew_after_seconds: 20,
         event: Some(Event {
+            content_type: None,
             event_id,
             name: "order.placed".into(),
             data: b"null".to_vec(),

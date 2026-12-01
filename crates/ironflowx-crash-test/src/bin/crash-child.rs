@@ -142,6 +142,7 @@ fn item(text: &str) -> EmitRequest {
         "a marker is ASCII letters and digits: {marker:?}"
     );
     EmitRequest {
+        content_type: None,
         name: name.to_owned(),
         data: None,
         metadata: Some(format!(r#"{{"marker":"{marker}"}}"#).into_bytes()),

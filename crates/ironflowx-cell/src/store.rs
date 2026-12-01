@@ -3,7 +3,7 @@
 use std::fmt;
 use std::path::Path;
 
-use ironflowx_core::{Emitter, EnvRef, EventId, RunId, Timestamp};
+use ironflowx_core::{ContentType, Emitter, EnvRef, EventId, RunId, Timestamp};
 use ironflowx_events::{Event, EventTables, EventsView, PageBudget};
 use ironflowx_execution::{
     Definition, ExecutionTables, ExecutionView, Function, ListedError, Origin, RetryTarget, Run,
@@ -50,7 +50,7 @@ impl FromSql for Millis {
     }
 }
 
-/// A value stored as its text form: an event ID or an emitter.
+/// A value stored as its text form: an event ID, an emitter or a content type.
 struct Text<T>(T);
 
 impl<T: std::str::FromStr<Err = ironflowx_core::ParseError>> FromSql for Text<T> {
@@ -73,7 +73,8 @@ CREATE TABLE events (
     version INTEGER NOT NULL,
     idempotency_key TEXT,
     time INTEGER NOT NULL,
-    emitted_by TEXT NOT NULL
+    emitted_by TEXT NOT NULL,
+    content_type TEXT
 );
 CREATE TABLE idempotency (key TEXT PRIMARY KEY, event_id TEXT NOT NULL);
 CREATE TABLE meta (applied INTEGER NOT NULL, env_id TEXT NOT NULL, token TEXT NOT NULL, format INTEGER NOT NULL, record_id TEXT);
@@ -296,7 +297,7 @@ impl EventTables for Tables<'_> {
     fn insert(&mut self, e: Event) -> rusqlite::Result<()> {
         let id = e.id.to_string();
         self.0.execute(
-            "INSERT INTO events VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO events VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 e.sequence,
                 id,
@@ -306,7 +307,8 @@ impl EventTables for Tables<'_> {
                 e.version,
                 e.idempotency_key,
                 Millis(e.time),
-                e.emitted_by.to_string()
+                e.emitted_by.to_string(),
+                e.content_type.map(ContentType::as_str)
             ],
         )?;
         if let Some(key) = &e.idempotency_key {
@@ -317,8 +319,8 @@ impl EventTables for Tables<'_> {
     }
 }
 
-const EVENT_COLUMNS: &str =
-    "sequence, id, name, data, metadata, version, idempotency_key, time, emitted_by FROM events";
+const EVENT_COLUMNS: &str = "sequence, id, name, data, metadata, version, idempotency_key, time, emitted_by, content_type \
+     FROM events";
 
 fn row_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<Event> {
     Ok(Event {
@@ -331,6 +333,7 @@ fn row_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<Event> {
         idempotency_key: r.get(6)?,
         time: r.get::<_, Millis>(7)?.0,
         emitted_by: r.get::<_, Text<Emitter>>(8)?.0,
+        content_type: r.get::<_, Option<Text<ContentType>>>(9)?.map(|t| t.0),
     })
 }
 

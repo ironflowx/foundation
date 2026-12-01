@@ -8,7 +8,9 @@ use std::ops::Bound::{Excluded, Unbounded};
 use std::num::NonZeroU32;
 
 use ironflowx_core::limits::MAX_DATA_BYTES;
-use ironflowx_core::{Emitter, ErrorKind, EventId, IncarnationToken, SequencedTime, Timestamp};
+use ironflowx_core::{
+    ContentType, Emitter, ErrorKind, EventId, IncarnationToken, SequencedTime, Timestamp,
+};
 use ironflowx_events::{
     Decision, Emit, EngineEmit, EngineEvent, Error, Event, EventPage, EventTables, EventsView,
     ItemOutcome, NewEvent, PageBudget, Record, Submission, check_emit, decide, engine_event, fold,
@@ -176,6 +178,7 @@ fn an_event_with_a_valid_name_is_stored_and_reads_back() {
     assert_eq!(
         event,
         Event {
+            content_type: None,
             sequence: 1,
             id: id(1),
             name: "order.placed".into(),
@@ -357,6 +360,71 @@ fn invalid_utf8_in_data_or_metadata_is_refused() {
     // The same shapes with valid UTF-8 are accepted, so the bytes above are what is refused.
     assert_accepted(with_data("\"\u{e9}\""));
     assert_accepted(with_metadata("{\"t\": \"\u{e9}\"}"));
+}
+
+// ---- Content type ----
+
+fn event_stream(data: &[u8]) -> Emit {
+    Emit {
+        data: Some(data.to_vec()),
+        content_type: Some(ContentType::EventStream),
+        ..named("llm.streamed")
+    }
+}
+
+/// The reason `check_emit` refuses the emit with, which `decide` refuses it with too.
+fn reason(emit: Emit) -> &'static str {
+    let reason = check_emit(&emit).expect_err("refused").reason();
+    assert_refused(emit);
+    reason.expect("a reason")
+}
+
+#[test]
+fn event_stream_data_is_stored_as_sent_without_the_json_rules() {
+    for data in [
+        "data: hello\n\n",
+        "event: delta\ndata: {\"a\": 1, \"a\": 2}\n\n",
+        r#"{"$redacted": true}"#,
+        "\u{e9}",
+        "",
+    ] {
+        let event = assert_accepted(event_stream(data.as_bytes()));
+        assert_eq!(event.data, data.as_bytes());
+        assert_eq!(event.content_type, Some(ContentType::EventStream));
+    }
+    let json = assert_accepted(with_data("1"));
+    assert_eq!(json.content_type, None);
+}
+
+#[test]
+fn event_stream_without_data_stores_none_rather_than_null() {
+    let emit = Emit {
+        data: None,
+        ..event_stream(b"")
+    };
+    assert_eq!(assert_accepted(emit).data, b"");
+}
+
+#[test]
+fn event_stream_data_is_utf8_without_nul_of_at_most_524288_bytes() {
+    assert_accepted(event_stream(&vec![b'a'; MAX_DATA_BYTES]));
+    assert_eq!(
+        reason(event_stream(&vec![b'a'; MAX_DATA_BYTES + 1])),
+        "data_too_large"
+    );
+    for bytes in [&b"\xff"[..], b"data: \xc3\n\n", b"\xed\xa0\x80"] {
+        assert_eq!(reason(event_stream(bytes)), "data_not_utf8");
+    }
+    assert_eq!(reason(event_stream(b"data: a\0b\n\n")), "data_nul");
+}
+
+#[test]
+fn metadata_beside_event_stream_data_is_still_a_json_object() {
+    let emit = Emit {
+        metadata: Some(b"[1]".to_vec()),
+        ..event_stream(b"data: x\n\n")
+    };
+    assert_eq!(reason(emit), "metadata_not_object");
 }
 
 #[test]
@@ -909,6 +977,7 @@ fn with_sizes(sizes: &[(usize, Option<usize>)]) -> Env {
     let mut env = Env::new();
     let events = (1u64..).zip(ids()).zip(sizes);
     let events = events.map(|((sequence, id), &(data, metadata))| NewEvent {
+        content_type: None,
         sequence,
         id,
         name: format!("e.{sequence}"),
@@ -1204,6 +1273,7 @@ fn at_sequence(sequence: u64) -> Env {
     let record = Record {
         time: NOW,
         events: vec![NewEvent {
+            content_type: None,
             sequence,
             id: id(1),
             name: "last".into(),
@@ -1318,6 +1388,7 @@ fn engine_events_follow_the_stored_ones_with_version_1_and_nothing_a_client_sets
         r#"{{"run_id":"{RUN}","function":"charge","code":"v1","error":{{"code":"ironflowx.step_order","message":"expected \"pay\""}}}}"#
     );
     let event = |n: u32, name: &str, data: &str| NewEvent {
+        content_type: None,
         sequence: u64::from(n),
         id: id(n),
         name: name.into(),

@@ -195,6 +195,33 @@ Feature: Emitting events and reading them back
       | {"n": 1.10, "big": 123456789012345678901234567890} |
       | {  "spaced" :  true  }     |
 
+  # ---- Content type ----
+
+  @EVT-070 @release-0.5
+  Scenario: Event-stream data reads back as sent, with its content type, and no JSON rule applies
+    When the client emits event "llm.streamed" with event-stream data "data: {\"$redacted\": 1, \"$redacted\": 2}\n\n"
+    And the client reads that event by ID
+    Then its data is exactly the bytes sent
+    And its content type is text/event-stream
+    And listing events returns it with content type text/event-stream
+
+  @EVT-071 @release-0.5
+  Scenario: An event sent without a content type has none
+    When the client emits event "order.placed" with data {"order_id": "o-1"}
+    And the client reads that event by ID
+    Then it has no content type
+
+  @EVT-072 @release-0.5
+  Scenario Outline: Event-stream data that is not UTF-8 or holds NUL is refused
+    When the client emits event "llm.streamed" with event-stream data <data>
+    Then the emit is refused as invalid with <message>
+    And no event is stored
+
+    Examples:
+      | data                 | message                   |
+      | "data: a\u0000b"     | "event data contains NUL" |
+      | built: the byte 0xFF | "event data is not UTF-8" |
+
   # ---- Batch ----
 
   @EVT-020 @release-0.1

@@ -69,6 +69,7 @@ impl core::fmt::Debug for ironflowx_events::Decision
 pub fn ironflowx_events::Decision::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for ironflowx_events::Decision
 pub struct ironflowx_events::Emit
+pub ironflowx_events::Emit::content_type: core::option::Option<ironflowx_core::content_type::ContentType>
 pub ironflowx_events::Emit::data: core::option::Option<alloc::vec::Vec<u8>>
 pub ironflowx_events::Emit::idempotency_key: core::option::Option<alloc::string::String>
 pub ironflowx_events::Emit::metadata: core::option::Option<alloc::vec::Vec<u8>>
@@ -86,6 +87,7 @@ impl core::fmt::Debug for ironflowx_events::Emit
 pub fn ironflowx_events::Emit::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for ironflowx_events::Emit
 pub struct ironflowx_events::EmitRef<'a>
+pub ironflowx_events::EmitRef::content_type: core::option::Option<ironflowx_core::content_type::ContentType>
 pub ironflowx_events::EmitRef::data: core::option::Option<&'a [u8]>
 pub ironflowx_events::EmitRef::idempotency_key: core::option::Option<&'a str>
 pub ironflowx_events::EmitRef::metadata: core::option::Option<&'a [u8]>
@@ -108,6 +110,7 @@ impl core::fmt::Debug for ironflowx_events::EngineEmit
 pub fn ironflowx_events::EngineEmit::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for ironflowx_events::EngineEmit
 pub struct ironflowx_events::Event
+pub ironflowx_events::Event::content_type: core::option::Option<ironflowx_core::content_type::ContentType>
 pub ironflowx_events::Event::data: alloc::vec::Vec<u8>
 pub ironflowx_events::Event::emitted_by: ironflowx_core::who::Emitter
 pub ironflowx_events::Event::id: ironflowx_core::id::EventId
@@ -139,6 +142,7 @@ impl core::fmt::Debug for ironflowx_events::EventPage
 pub fn ironflowx_events::EventPage::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for ironflowx_events::EventPage
 pub struct ironflowx_events::NewEvent
+pub ironflowx_events::NewEvent::content_type: core::option::Option<ironflowx_core::content_type::ContentType>
 pub ironflowx_events::NewEvent::data: alloc::vec::Vec<u8>
 pub ironflowx_events::NewEvent::id: ironflowx_core::id::EventId
 pub ironflowx_events::NewEvent::idempotency_key: core::option::Option<alloc::string::String>

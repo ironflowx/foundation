@@ -88,6 +88,7 @@ async fn every_error_crosses_to_the_client() {
 
 fn item(name: &str) -> EmitRequest {
     EmitRequest {
+        content_type: None,
         name: name.into(),
         data: Some(DATA.into()),
         metadata: Some(METADATA.into()),
@@ -597,6 +598,7 @@ async fn a_request_over_16_mib_is_not_sent() {
     let client = Client::new(&format!("http://{addr}")).unwrap();
     // The fields of each message, their tags and lengths, around what fills it.
     let emit = |size: usize| EmitRequest {
+        content_type: None,
         name: "a".into(),
         data: Some(vec![b'1'; size - 3 - 5]),
         metadata: None,
@@ -1377,6 +1379,7 @@ async fn a_request_copied_into_an_answer_is_no_engines_error() {
         format!("{text}{fill}{end}")
     };
     let unkeyed = |name: String| EmitRequest {
+        content_type: None,
         name,
         data: None,
         metadata: None,

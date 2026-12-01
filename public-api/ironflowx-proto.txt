@@ -312,6 +312,7 @@ impl core::fmt::Debug for ironflowx_proto::EmitBatchResponse
 pub fn ironflowx_proto::EmitBatchResponse::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for ironflowx_proto::EmitBatchResponse
 pub struct ironflowx_proto::EmitRequest
+pub ironflowx_proto::EmitRequest::content_type: core::option::Option<ironflowx_core::content_type::ContentType>
 pub ironflowx_proto::EmitRequest::data: core::option::Option<alloc::vec::Vec<u8>>
 pub ironflowx_proto::EmitRequest::idempotency_key: core::option::Option<alloc::string::String>
 pub ironflowx_proto::EmitRequest::metadata: core::option::Option<alloc::vec::Vec<u8>>
@@ -356,6 +357,7 @@ impl core::fmt::Debug for ironflowx_proto::Environment
 pub fn ironflowx_proto::Environment::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for ironflowx_proto::Environment
 pub struct ironflowx_proto::Event
+pub ironflowx_proto::Event::content_type: core::option::Option<ironflowx_core::content_type::ContentType>
 pub ironflowx_proto::Event::data: alloc::vec::Vec<u8>
 pub ironflowx_proto::Event::emitted_by: ironflowx_core::who::Emitter
 pub ironflowx_proto::Event::event_id: ironflowx_core::id::EventId

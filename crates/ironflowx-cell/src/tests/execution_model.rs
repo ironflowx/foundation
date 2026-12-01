@@ -715,6 +715,7 @@ impl Model {
                 };
                 data.push('}');
                 events.push(Event {
+                    content_type: None,
                     sequence: u64::try_from(self.events.len() + index).unwrap() + 1,
                     id: observed.id,
                     name: name.into(),
@@ -836,6 +837,7 @@ impl Model {
                 "RUN-6 a new event has a fresh ID",
             );
             new_events.push(Event {
+                content_type: None,
                 sequence: u64::try_from(self.events.len() + new_events.len()).unwrap() + 1,
                 id,
                 name: emit.name.clone(),

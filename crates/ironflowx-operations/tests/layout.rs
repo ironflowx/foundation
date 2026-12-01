@@ -74,6 +74,7 @@ fn ledger(root: &Path) -> PathBuf {
 
 fn request() -> EmitRequest {
     EmitRequest {
+        content_type: None,
         name: "order.placed".into(),
         data: None,
         metadata: None,

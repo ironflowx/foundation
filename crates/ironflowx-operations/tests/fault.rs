@@ -74,6 +74,7 @@ async fn a_fault_is_signalled_with_no_call_in_flight_and_shows_in_a_health_under
     let (stop, writer_stopped, kill_writer) = Stop::new();
     *WRITER.lock().unwrap() = Some(stop);
     let event = EmitRequest {
+        content_type: None,
         name: "order.placed".into(),
         data: None,
         metadata: None,

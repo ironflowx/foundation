@@ -42,6 +42,7 @@ async fn readiness_tracks_control_plane_recovery_and_ledger_fault() {
         .emit(
             &call,
             EmitRequest {
+                content_type: None,
                 name: "order.placed".into(),
                 data: None,
                 metadata: None,

@@ -550,6 +550,7 @@ const fn first_page() -> ListEventsRequest {
 
 fn named(name: &str) -> EmitRequest {
     EmitRequest {
+        content_type: None,
         name: name.into(),
         data: None,
         metadata: None,

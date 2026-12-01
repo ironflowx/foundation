@@ -71,6 +71,7 @@ async fn health_reports_each_part_alone() {
     db.execute_batch(sql).unwrap();
     let faulted = engine.faulted();
     let event = EmitRequest {
+        content_type: None,
         name: "order.placed".into(),
         data: None,
         metadata: None,

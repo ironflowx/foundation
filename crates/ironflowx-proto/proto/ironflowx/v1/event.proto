@@ -49,7 +49,8 @@ service EventService {
 
 message EmitRequest {
   string name = 1;
-  // The text of one JSON value, stored and returned byte for byte (D54). Absent: null.
+  // The text of one JSON value, stored and returned byte for byte (D54). Absent: null. Under a
+  // content type, that type's text instead, likewise; absent: none.
   optional string data = 2 [(ironflowx.v1.json_text) = true];
   // The text of one JSON object, likewise. Absent: none.
   optional string metadata = 3 [(ironflowx.v1.json_text) = true];
@@ -57,6 +58,9 @@ message EmitRequest {
   optional int64 version = 4;
   // Absent: none, so this event is stored again each time it is sent.
   optional string idempotency_key = 5 [json_name = "idempotency_key"];
+  // What the data is (D138): "text/event-stream", UTF-8 without NUL, which nothing reads inside.
+  // Absent: JSON, its one spelling. Any other value is refused.
+  optional string content_type = 6 [json_name = "content_type"];
 }
 
 message EmitResponse {
@@ -92,7 +96,8 @@ message GetEventRequest {
 message Event {
   string event_id = 1 [json_name = "event_id"];
   string name = 2;
-  // The JSON text as it was sent, or "null" if none was. Always there.
+  // The JSON text as it was sent, or "null" if none was; under a content type, the text as it
+  // was sent, or "" if none was. Always there.
   optional string data = 3 [(ironflowx.v1.json_text) = true];
   // Absent: none was sent.
   optional string metadata = 4 [(ironflowx.v1.json_text) = true];
@@ -101,6 +106,8 @@ message Event {
   google.protobuf.Timestamp time = 7;
   // "key:<key ID>", or "embedder:<name>".
   string emitted_by = 8 [json_name = "emitted_by"];
+  // What the data is, as it was sent (D138). Absent: JSON.
+  optional string content_type = 9 [json_name = "content_type"];
 }
 
 message ListEventsRequest {

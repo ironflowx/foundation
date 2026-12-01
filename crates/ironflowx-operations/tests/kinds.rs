@@ -412,6 +412,7 @@ async fn a_finishing_open_completes_the_bootstrap_it_finds() {
 
 fn request(name: &str) -> EmitRequest {
     EmitRequest {
+        content_type: None,
         name: name.into(),
         data: None,
         metadata: None,

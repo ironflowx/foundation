@@ -1099,6 +1099,7 @@ async fn a_run_an_event_creates_names_it_and_is_created_by_the_emits_key() {
     };
     f.engine.put_function(&f.admin, put).await.unwrap();
     let emit = EmitRequest {
+        content_type: None,
         name: "order.placed".into(),
         data: Some(br#"{"id":  12345678901234567890}"#.to_vec()),
         metadata: Some(br#"{"trace":"t-1"}"#.to_vec()),

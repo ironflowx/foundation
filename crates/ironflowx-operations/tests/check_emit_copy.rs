@@ -45,6 +45,7 @@ fn allocated<T>(f: impl FnOnce() -> T) -> (usize, T) {
 
 fn request(name: &str, data: Option<Vec<u8>>, metadata: Option<Vec<u8>>) -> EmitRequest {
     EmitRequest {
+        content_type: None,
         name: name.into(),
         data,
         metadata,

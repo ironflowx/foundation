@@ -22,18 +22,22 @@ use ironflowx_core::limits::{
     MAX_IDEMPOTENCY_KEY_BYTES, MAX_METADATA_BYTES,
 };
 use ironflowx_core::{
-    Emitter, ErrorKind, EventId, IncarnationToken, RunId, SequencedTime, Timestamp, cursor,
+    ContentType, Emitter, ErrorKind, EventId, IncarnationToken, RunId, SequencedTime, Timestamp,
+    cursor,
 };
 
 // Not in `limits`: a page's bytes bound an answer, not what a caller sends.
 const MAX_PAGE_BYTES: usize = 3 * 1024 * 1024;
 
-/// One emit as a client sent it. Data and metadata are bytes that must hold JSON (D22).
+/// One emit as a client sent it. Metadata, and data without a content type, are bytes that must
+/// hold JSON (D22).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Emit {
     pub name: String,
-    /// `None` stores `null`.
+    /// `None` stores `null`, or no bytes under a content type.
     pub data: Option<Vec<u8>>,
+    /// `None`: the data is JSON (D138).
+    pub content_type: Option<ContentType>,
     /// A JSON object, or `None`.
     pub metadata: Option<Vec<u8>>,
     /// `None` stores 1.
@@ -55,8 +59,10 @@ pub struct Event {
     pub sequence: u64,
     pub id: EventId,
     pub name: String,
-    /// The bytes as sent; the JSON `null` when none were.
+    /// The bytes as sent; the JSON `null` when none were, or none under a content type.
     pub data: Vec<u8>,
+    /// `None`: the data is JSON (D138).
+    pub content_type: Option<ContentType>,
     pub metadata: Option<Vec<u8>>,
     pub version: i64,
     pub idempotency_key: Option<String>,
@@ -72,6 +78,7 @@ pub struct NewEvent {
     pub id: EventId,
     pub name: String,
     pub data: Vec<u8>,
+    pub content_type: Option<ContentType>,
     pub metadata: Option<Vec<u8>>,
     pub version: i64,
     pub idempotency_key: Option<String>,
@@ -345,7 +352,15 @@ pub fn decide<V: EventsView>(
             sequence,
             id,
             name: emit.name.clone(),
-            data: emit.data.clone().unwrap_or_else(|| b"null".to_vec()),
+            data: emit.data.clone().unwrap_or_else(|| {
+                let none: &[u8] = if emit.content_type.is_some() {
+                    b""
+                } else {
+                    b"null"
+                };
+                none.to_vec()
+            }),
+            content_type: emit.content_type,
             metadata: emit.metadata.clone(),
             version: emit.version.unwrap_or(1),
             idempotency_key: emit.idempotency_key.clone(),
@@ -373,6 +388,7 @@ pub fn check_emit(emit: &Emit) -> Result<(), Refusal> {
     check_emit_ref(EmitRef {
         name: &emit.name,
         data: emit.data.as_deref(),
+        content_type: emit.content_type,
         metadata: emit.metadata.as_deref(),
         version: emit.version,
         idempotency_key: emit.idempotency_key.as_deref(),
@@ -385,6 +401,7 @@ pub fn check_emit(emit: &Emit) -> Result<(), Refusal> {
 pub struct EmitRef<'a> {
     pub name: &'a str,
     pub data: Option<&'a [u8]>,
+    pub content_type: Option<ContentType>,
     pub metadata: Option<&'a [u8]>,
     pub version: Option<i64>,
     pub idempotency_key: Option<&'a str>,
@@ -398,7 +415,13 @@ pub struct EmitRef<'a> {
 pub fn check_emit_ref(emit: EmitRef<'_>) -> Result<(), Refusal> {
     check_name(emit.name)?;
     if let Some(data) = emit.data {
-        check_data(data)?;
+        match emit.content_type {
+            None => check_data(data)?,
+            Some(ContentType::EventStream) => {
+                check_data_size(data)?;
+                check_text_data(data)?;
+            }
+        }
     }
     if let Some(metadata) = emit.metadata {
         if metadata.len() > MAX_METADATA_BYTES {
@@ -459,12 +482,27 @@ pub fn check_value(what: &str, value: &[u8], max: usize) -> Result<(), Refusal> 
 }
 
 fn check_data(data: &[u8]) -> Result<(), Refusal> {
+    check_data_size(data)?;
+    check_json("event data", data, json::Checked::Data)
+}
+
+fn check_data_size(data: &[u8]) -> Result<(), Refusal> {
     if data.len() > MAX_DATA_BYTES {
         return Err(
             Refusal::invalid("event data exceeds maximum size").with_reason("data_too_large")
         );
     }
-    check_json("event data", data, json::Checked::Data)
+    Ok(())
+}
+
+/// Data under a content type: UTF-8 without NUL. Nothing reads inside it (D138).
+fn check_text_data(data: &[u8]) -> Result<(), Refusal> {
+    let text = std::str::from_utf8(data)
+        .map_err(|_| Refusal::invalid("event data is not UTF-8").with_reason("data_not_utf8"))?;
+    if text.contains('\0') {
+        return Err(Refusal::invalid("event data contains NUL").with_reason("data_nul"));
+    }
+    Ok(())
 }
 
 fn check_json(what: &str, value: &[u8], field: json::Checked) -> Result<(), Refusal> {
@@ -626,6 +664,7 @@ pub fn sequence<V: EventsView>(
                 id: fresh.next().expect("fresh yields an ID per engine event"),
                 name: emit.name.to_owned(),
                 data: emit.data,
+                content_type: None,
                 metadata: None,
                 version: 1,
                 idempotency_key: None,
@@ -647,6 +686,7 @@ pub fn fold<T: EventTables>(
             id: e.id,
             name: e.name.clone(),
             data: e.data.clone(),
+            content_type: e.content_type,
             metadata: e.metadata.clone(),
             version: e.version,
             idempotency_key: e.idempotency_key.clone(),

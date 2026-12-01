@@ -764,6 +764,7 @@ async fn check(engine: &Engine, cx: &Call, seen: &Seen) -> Result<Vec<Event>, St
     // Last, after every read: a lost key makes this emit store a new event.
     for (key, (request, id)) in &seen.keys {
         let again = EmitRequest {
+            content_type: None,
             name: "crash.again".into(),
             data: None,
             metadata: None,
@@ -1124,6 +1125,7 @@ fn kill_working(rng: &mut Rng) {
         let engine = home.open(ManualClock::new(at)).await;
         let cx = home.call();
         let emit = EmitRequest {
+            content_type: None,
             name: "crash.after".into(),
             data: None,
             metadata: None,

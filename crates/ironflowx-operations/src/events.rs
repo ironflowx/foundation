@@ -17,6 +17,7 @@ use ironflowx_proto::{EmitRequest, EmitResponse, Event, OpError};
 /// The emit's refusal, as [`Operations::emit`](ironflowx_proto::Operations::emit) answers it.
 pub fn check_emit(req: &EmitRequest) -> Result<(), OpError> {
     ironflowx_events::check_emit_ref(EmitRef {
+        content_type: req.content_type,
         name: &req.name,
         data: req.data.as_deref(),
         metadata: req.metadata.as_deref(),
@@ -28,6 +29,7 @@ pub fn check_emit(req: &EmitRequest) -> Result<(), OpError> {
 
 pub(crate) fn emit(req: EmitRequest) -> Emit {
     Emit {
+        content_type: req.content_type,
         name: req.name,
         data: req.data,
         metadata: req.metadata,
@@ -108,6 +110,7 @@ pub(crate) fn event(e: ironflowx_events::Event) -> Event {
         event_id: e.id,
         name: e.name,
         data: e.data,
+        content_type: e.content_type,
         metadata: e.metadata,
         version: e.version,
         idempotency_key: e.idempotency_key,
