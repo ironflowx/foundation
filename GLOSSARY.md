@@ -160,7 +160,7 @@ The most a caller may send: the bytes of an event's name, data, metadata and ide
 A named definition: a code label, the events that trigger it, and a retry policy. The engine never holds its code.
 
 **Code label**:
-Text the builder chooses to name one version of a function's code (`v1`, a commit hash). A run keeps the label it was created with.
+Text the builder chooses to name one version of a function's code (`v1`, a commit hash). A run keeps the label it was created with. `ListRuns` with `code` lists the runs on a label.
 
 **Trigger**:
 An exact event name a function lists; at most 10 per function, and at most 20 functions per name. A put that leaves a name out frees its place. Each new event an emit stores creates one run of each function its name triggers then, in the event's own record; an idempotent repeat and an engine event create none.

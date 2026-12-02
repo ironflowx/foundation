@@ -737,6 +737,8 @@ pub struct GetRunRequest {
 pub struct ListRunsRequest {
     /// Only runs of this function.
     pub function: Option<String>,
+    /// Only runs on this code label now; one outside a label's rules is `Invalid`.
+    pub code: Option<String>,
     pub status: Option<RunStatus>,
     /// Only runs this event created, as text; one that does not exist or does not parse lists
     /// none.

@@ -196,6 +196,7 @@ async fn ask_one(client: &Client, cx: &Call, op: Operation) -> Result<String, Op
         Operation::ListRuns => {
             let request = ListRunsRequest {
                 function: Some("f".into()),
+                code: Some("v1".into()),
                 status: Some(RunStatus::Failed),
                 event_id: Some("no ID".into()),
                 limit: NonZeroU32::new(2),
@@ -342,7 +343,7 @@ async fn each_operation_crosses_to_the_engine_and_back() {
         r#"ListFunctionsRequest { limit: Some(2), cursor: Some("c") }"#.to_owned(),
         format!(r#"StartRunRequest {{ function: "f", input: Some({:?}), idempotency_key: Some("clé") }}"#, DATA.as_bytes()),
         r#"GetRunRequest { run_id: "no ID" }"#.to_owned(),
-        r#"ListRunsRequest { function: Some("f"), status: Some(Failed), event_id: Some("no ID"), limit: Some(2), cursor: Some("c") }"#.to_owned(),
+        r#"ListRunsRequest { function: Some("f"), code: Some("v1"), status: Some(Failed), event_id: Some("no ID"), limit: Some(2), cursor: Some("c") }"#.to_owned(),
         r#"ClaimRunRequest { functions: ["f@v1"], lease_seconds: Some(10), wait_seconds: Some(0) }"#.to_owned(),
         format!(r#"BeginStepRequest {{ lease: "l", position: 2, name: "s", once: true, input: Some({:?}) }}"#, DATA.as_bytes()),
         format!(r#"CompleteStepRequest {{ lease: "l", position: 2, output: Some({:?}) }}"#, METADATA.as_bytes()),

@@ -50,6 +50,7 @@ pub(crate) fn start(req: StartRunRequest) -> Command {
 pub(crate) fn run_filter(req: &ListRunsRequest) -> RunFilter {
     RunFilter {
         function: req.function.clone(),
+        code: req.code.clone(),
         status: req.status.map(|s| match s {
             RunStatus::Queued => Status::Queued,
             RunStatus::Running => Status::Running,

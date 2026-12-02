@@ -38,6 +38,7 @@ impl Model {
             .map(summary)
             .filter(|run| {
                 filter.function.as_ref().is_none_or(|f| *f == run.function)
+                    && filter.code.as_ref().is_none_or(|c| *c == run.code)
                     && filter.status.is_none_or(|s| s == run.status)
                     && filter
                         .event_id
@@ -143,6 +144,26 @@ impl Model {
                 ..Default::default()
             };
             self.pages(&filter, 2).await;
+        }
+        let codes: std::collections::BTreeSet<_> = self.runs.iter().map(|r| &r.code).collect();
+        for code in codes {
+            let filter = crate::RunFilter {
+                code: Some(code.clone()),
+                ..Default::default()
+            };
+            self.pages(&filter, 2).await;
+            let queued = crate::RunFilter {
+                status: Some(Status::Queued),
+                ..filter.clone()
+            };
+            self.pages(&queued, 2).await;
+            for name in self.functions.keys() {
+                let filter = crate::RunFilter {
+                    function: Some(name.clone()),
+                    ..filter.clone()
+                };
+                self.pages(&filter, 2).await;
+            }
         }
         for event in self.events.iter().filter(|e| e.name == "order.placed") {
             let filter = crate::RunFilter {

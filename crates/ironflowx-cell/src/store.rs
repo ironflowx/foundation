@@ -132,6 +132,8 @@ CREATE INDEX runs_lapse ON runs (function, code, status, lease_until, sequence);
 CREATE INDEX runs_by_event ON runs (event_id, sequence);
 CREATE INDEX runs_by_function ON runs (function, sequence);
 CREATE INDEX runs_by_function_status ON runs (function, status, sequence);
+CREATE INDEX runs_by_code ON runs (code, sequence);
+CREATE INDEX runs_by_code_status ON runs (code, status, sequence);
 CREATE INDEX runs_by_status ON runs (status, sequence);
 -- A start's idempotency key and the run it created, for as long as the run lasts.
 CREATE TABLE start_keys (key TEXT PRIMARY KEY, run_id TEXT NOT NULL);
@@ -772,19 +774,29 @@ const RUN_COLUMNS: &str = "id, sequence, function, code, status, input, event_id
 
 /// A list's query: the runs that match each filter that is set, below `:before` if it is,
 /// newest first, `:limit` of them. It reads through one index, of its most selective filters: an
-/// event ID's; else a function's, with its status if one is set; else a status's. A unary `+` keeps
+/// event ID's; else a function's, with its status if one is set; else a code label's, with its
+/// status if one is set; else a status's. A unary `+` keeps
 /// SQLite from reading through another, which on a status most runs share reads nearly all of
 /// them. No filter: the sequence's own index.
-pub(crate) fn runs_sql(function: bool, status: bool, event: bool, before: bool) -> String {
+pub(crate) fn runs_sql(
+    function: bool,
+    code: bool,
+    status: bool,
+    event: bool,
+    before: bool,
+) -> String {
     let mut sql = format!("SELECT {SUMMARY_COLUMNS} WHERE 1");
-    // Which filters the index takes: an event ID alone, or a function and a status together.
+    // Which filters the index takes: an event ID alone, else a function or else a code label, each
+    // with a status.
     let indexed = |column| match column {
         "event_id" => true,
+        "code" => !event && !function,
         _ => !event,
     };
     for (set, column) in [
         (event, "event_id"),
         (function, "function"),
+        (code, "code"),
         (status, "status"),
     ] {
         if set {
@@ -1056,6 +1068,7 @@ impl ExecutionView for ReadStore<'_> {
     fn runs_before(
         &self,
         function: Option<&str>,
+        code: Option<&str>,
         status: Option<Status>,
         event: Option<EventId>,
         before: Option<u64>,
@@ -1067,6 +1080,7 @@ impl ExecutionView for ReadStore<'_> {
         let status = status.map(Status::as_str);
         let sql = runs_sql(
             function.is_some(),
+            code.is_some(),
             status.is_some(),
             event.is_some(),
             before.is_some(),
@@ -1075,6 +1089,7 @@ impl ExecutionView for ReadStore<'_> {
         let set = [
             (":before", before.as_ref().map(|b| b as &dyn ToSql)),
             (":function", function.as_ref().map(|f| f as &dyn ToSql)),
+            (":code", code.as_ref().map(|c| c as &dyn ToSql)),
             (":status", status.as_ref().map(|s| s as &dyn ToSql)),
             (":event_id", event.as_ref().map(|e| e as &dyn ToSql)),
         ];

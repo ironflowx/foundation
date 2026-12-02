@@ -28,6 +28,7 @@ where
     start_keys(&mut make());
     claims(&mut make());
     run_sequence_bounds(&mut make());
+    runs_by_code(&mut make());
 }
 
 fn at(millis: i64) -> Timestamp {
@@ -957,6 +958,50 @@ fn run_sequence_bounds(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionVi
         let page = list_runs(t, token, &RunFilter::default(), None, cursor.as_deref()).unwrap();
         let ids: Vec<_> = page.runs.into_iter().map(|run| run.id).collect();
         assert_eq!(ids, expected, "run listing with cursor {cursor:?}");
+    }
+}
+
+/// A list by code label holds the runs on that label, alone and beside each other filter, newest
+/// first and below a cursor's sequence.
+fn runs_by_code(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: Debug>)) {
+    let event: ironflowx_core::EventId = "0190b5f0-0000-7000-8000-000000000099".parse().unwrap();
+    let on = |n: u32, function: &str, code: &str| Run {
+        function: function.into(),
+        code: code.into(),
+        ..queued(n, 100)
+    };
+    t.create_run(&on(1, "charge", "v1")).unwrap();
+    t.create_run(&Run {
+        origin: Origin::Event(event),
+        ..on(2, "charge", "v1")
+    })
+    .unwrap();
+    t.create_run(&on(3, "refund", "v1")).unwrap();
+    t.create_run(&on(4, "charge", "v2")).unwrap();
+    let running = on(5, "charge", "v1");
+    t.create_run(&running).unwrap();
+    t.claim(running.id, 1, at(10_100), 10, &by(2)).unwrap();
+    let queued = Some(Status::Queued);
+    for (function, code, status, event, before, expected) in [
+        (None, "v1", None, None, None, vec![5, 3, 2, 1]),
+        (None, "v2", None, None, None, vec![4]),
+        (None, "v3", None, None, None, vec![]),
+        (Some("charge"), "v1", None, None, None, vec![5, 2, 1]),
+        (Some("refund"), "v2", None, None, None, vec![]),
+        (None, "v1", queued, None, None, vec![3, 2, 1]),
+        (Some("charge"), "v1", queued, None, None, vec![2, 1]),
+        (None, "v1", None, Some(event), None, vec![2]),
+        (None, "v2", None, Some(event), None, vec![]),
+        (None, "v1", None, None, Some(3), vec![2, 1]),
+    ] {
+        let runs = t
+            .runs_before(function, Some(code), status, event, before, 20)
+            .unwrap();
+        let sequences: Vec<u64> = runs.iter().map(|r| r.sequence).collect();
+        assert_eq!(
+            sequences, expected,
+            "{function:?} {code} {status:?} {event:?} {before:?}"
+        );
     }
 }
 

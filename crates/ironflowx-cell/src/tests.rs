@@ -3413,6 +3413,7 @@ fn run_filter(
         function: function.map(str::to_owned),
         status,
         event_id: event,
+        ..crate::RunFilter::default()
     }
 }
 
@@ -4481,19 +4482,25 @@ fn the_waiting_claims_query_scans_no_table() {
 }
 
 /// A list reads through the index of its most selective filters (an event ID; else a function,
-/// with its status if one is set; else a status), and the sequence's own index with none, each
-/// newest first with no sort of its own: with a status beside another filter, SQLite would
-/// otherwise read through `runs_by_status`, all of a status most runs share (Fable, review round
-/// 1), and a function's runs of a rare status are found through both (Astra, review round 2).
+/// with its status if one is set; else a code label, with its status if one is set; else a
+/// status), and the sequence's own index with none, each newest first with no sort of its own:
+/// with a status beside another filter, SQLite would otherwise read through `runs_by_status`, all
+/// of a status most runs share (Fable, review round 1), and a function's runs of a rare status are
+/// found through both (Astra, review round 2).
 #[test]
 fn a_list_of_runs_reads_through_its_most_selective_index() {
     let dir = tempfile::tempdir().unwrap();
     let ledger = Ledger::open_blocking(dir.path(), new_env_ref(), clock()).unwrap();
     let conn = ledger.store.lock().unwrap();
-    for bits in 0..16u8 {
-        let (function, status, event, before) =
-            (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0);
-        let sql = crate::store::runs_sql(function, status, event, before);
+    for bits in 0..32u8 {
+        let (function, status, event, before, code) = (
+            bits & 1 != 0,
+            bits & 2 != 0,
+            bits & 4 != 0,
+            bits & 8 != 0,
+            bits & 16 != 0,
+        );
+        let sql = crate::store::runs_sql(function, code, status, event, before);
         let mut plan = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
         let values: Vec<rusqlite::types::Value> =
             (0..plan.parameter_count()).map(|_| 1i64.into()).collect();
@@ -4502,12 +4509,14 @@ fn a_list_of_runs_reads_through_its_most_selective_index() {
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
-        let (index, columns): (_, &[&str]) = match (event, function, status) {
+        let (index, columns): (_, &[&str]) = match (event, function, code, status) {
             (true, ..) => ("runs_by_event", &["event_id"]),
-            (false, true, true) => ("runs_by_function_status", &["function", "status"]),
-            (false, true, false) => ("runs_by_function", &["function"]),
-            (false, false, true) => ("runs_by_status", &["status"]),
-            (false, false, false) => ("sqlite_autoindex_runs_2", &[]),
+            (false, true, _, true) => ("runs_by_function_status", &["function", "status"]),
+            (false, true, _, false) => ("runs_by_function", &["function"]),
+            (false, false, true, true) => ("runs_by_code_status", &["code", "status"]),
+            (false, false, true, false) => ("runs_by_code", &["code"]),
+            (false, false, false, true) => ("runs_by_status", &["status"]),
+            (false, false, false, false) => ("sqlite_autoindex_runs_2", &[]),
         };
         let mut terms: Vec<String> = columns.iter().map(|c| format!("{c}=?")).collect();
         if before {
