@@ -122,8 +122,7 @@ fn begin_first_step(t: &mut SqlTables) -> (RunId, Step) {
 }
 
 #[test]
-#[ignore = "production bug ironflowx/foundation#308"]
-fn known_step_and_run_failure_should_match_without_a_step_reference() {
+fn step_and_run_failure_should_match_without_a_step_reference() {
     let mut t = SqlTables::empty();
     let (run, step) = begin_first_step(&mut t);
     let failure = RunError {

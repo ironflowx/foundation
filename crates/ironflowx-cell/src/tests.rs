@@ -4927,8 +4927,19 @@ async fn the_log_keeps_each_report_with_its_error_time_and_execution() {
     );
 }
 
+/// A code without its message, or an error's step position without its name or not a number.
 #[tokio::test]
-async fn an_error_code_without_a_message_is_a_store_failure() {
+async fn a_malformed_error_is_a_store_failure() {
+    for set in [
+        "error_code = 'missing_message'",
+        "error_message = 'm', error_step_position = 1",
+        "error_message = 'm', error_step_position = 'x', error_step_name = 'pay'",
+    ] {
+        malformed_error_fails_reads(set).await;
+    }
+}
+
+async fn malformed_error_fails_reads(set: &str) {
     use ironflowx_execution::{Command, ExecutionView as _};
 
     let dir = tempfile::tempdir().unwrap();
@@ -4955,14 +4966,59 @@ async fn an_error_code_without_a_message_is_a_store_failure() {
         let view = ReadStore(&conn);
         assert_eq!(view.run(run).unwrap().unwrap().error, None);
         assert_eq!(view.step(run, 1).unwrap().error, None);
-        conn.execute_batch(
-            "UPDATE runs SET error_code = 'missing_message';
-            UPDATE steps SET error_code = 'missing_message';",
-        )
-        .unwrap();
-        assert!(view.run(run).is_err());
-        assert!(view.step(run, 1).is_err());
+        conn.execute_batch(&format!("UPDATE runs SET {set}; UPDATE steps SET {set};"))
+            .unwrap();
+        assert!(view.run(run).is_err(), "{set}");
+        assert!(view.step(run, 1).is_err(), "{set}");
     }
+    ledger.close().await;
+}
+
+/// A step failure's step reference reads back from a store of the schema before `steps` kept it,
+/// which is rebuilt rather than read without it.
+#[tokio::test]
+async fn a_step_failure_survives_a_store_without_its_step_reference() {
+    use ironflowx_execution::{Command, ExecutionView as _, StepRef};
+
+    let dir = tempfile::tempdir().unwrap();
+    let env = new_env_ref();
+    let ledger = open(dir.path(), env).await;
+    execute(&ledger, put("charge", "v1", &[])).await.unwrap();
+    let run = started(&ledger, "charge").await;
+    let lease = claimed_lease(&ledger, 60).await.unwrap().to_string();
+    let begin = Command::BeginStep {
+        lease: lease.clone(),
+        position: 1,
+        name: "pay".into(),
+        once: false,
+        input: None,
+    };
+    execute(&ledger, begin).await.unwrap();
+    let fail = Command::FailStep {
+        lease,
+        position: 1,
+        code: None,
+        message: "declined".into(),
+        final_failure: true,
+        retry_after_seconds: None,
+    };
+    execute(&ledger, fail).await.unwrap();
+    let step = |ledger: &Ledger| {
+        let conn = ledger.store.lock().unwrap();
+        ReadStore(&conn).step(run, 1).unwrap().error.unwrap().step
+    };
+    let named = Some(StepRef {
+        position: 1,
+        name: "pay".into(),
+    });
+    assert_eq!(step(&ledger), named);
+    ledger.close().await;
+    rusqlite::Connection::open(dir.path().join("read.db"))
+        .unwrap()
+        .execute_batch("ALTER TABLE steps DROP COLUMN error_step_name")
+        .unwrap();
+    let ledger = open(dir.path(), env).await;
+    assert_eq!(step(&ledger), named);
     ledger.close().await;
 }
 
