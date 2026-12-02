@@ -443,6 +443,12 @@ async fn a_journal_survives_every_rebuild_and_its_read_appends_nothing() {
         Some("DROP TABLE journal"),
         // A column the read returns.
         Some("ALTER TABLE journal DROP COLUMN error_step_name"),
+        Some("ALTER TABLE meta DROP COLUMN journaled"),
+        // A writer before the journal folded the last record: `applied` moved, the journal did not.
+        Some(
+            "DELETE FROM journal WHERE rowid = (SELECT MAX(rowid) FROM journal);
+             UPDATE meta SET journaled = journaled - 1",
+        ),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let env = new_env_ref();
@@ -518,6 +524,33 @@ async fn a_journal_survives_every_rebuild_and_its_read_appends_nothing() {
         for (run, journal) in runs.iter().zip(&journals) {
             let read = ledger.get_run_journal(run).await.unwrap();
             assert_eq!(&read, journal, "{damage:?}");
+        }
+        ledger.close().await;
+    }
+}
+
+/// A journal whose run's row is gone is a store that lost it: the read fails, not `NotFound`.
+/// With no entries either, the run is unknown.
+#[tokio::test]
+async fn a_journal_without_its_run_fails_the_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = new_env_ref();
+    let ledger = open(dir.path(), env).await;
+    execute(&ledger, put("charge", "v1", &[])).await.unwrap();
+    let run = started(&ledger, "charge").await.to_string();
+    ledger.close().await;
+    for (damage, lost) in [("DELETE FROM runs", true), ("DELETE FROM journal", false)] {
+        let db = rusqlite::Connection::open(dir.path().join("read.db")).unwrap();
+        db.execute_batch(damage).unwrap();
+        drop(db);
+        let ledger = open(dir.path(), env).await;
+        let read = ledger.get_run_journal(&run).await;
+        if lost {
+            assert!(matches!(read, Err(ReadError::Unavailable)), "{read:?}");
+        } else {
+            let not_found =
+                matches!(&read, Err(ReadError::Refused(r)) if r.kind() == ErrorKind::NotFound);
+            assert!(not_found, "{read:?}");
         }
         ledger.close().await;
     }

@@ -291,6 +291,7 @@ fn domain_property(field: &FieldDescriptor, mut schema: Value) -> Value {
         | "ironflowx.v1.Run.run_id"
         | "ironflowx.v1.RunSummary.run_id"
         | "ironflowx.v1.RunSummary.event_id"
+        | "ironflowx.v1.JournalCreated.event_id"
         | "ironflowx.v1.RunEnd.run_id"
         | "ironflowx.v1.Claim.run_id" => {
             schema["pattern"] =

@@ -38,7 +38,7 @@ pub const FUNCTION_RUNS: (usize, usize) = (46, 46);
 pub const FUNCTION_PENDING: (usize, usize) = (0, 0);
 pub const EXECUTION_RUNS: (usize, usize) = (83, 69);
 pub const EXECUTION_PENDING: (usize, usize) = (0, 0);
-pub const JOURNAL_RUNS: (usize, usize) = (12, 11);
+pub const JOURNAL_RUNS: (usize, usize) = (14, 13);
 pub const JOURNAL_PENDING: (usize, usize) = (5, 4);
 
 const T: i64 = 1_800_000_000_000;

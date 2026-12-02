@@ -577,11 +577,13 @@ fn the_whole_proto_generates() {
         start.contains(r#"\"idempotency_key\":{\"type\":\"string\"}"#),
         "{start}"
     );
-    // A journal entry is exactly one of its nine kinds, and the run it reads is named by a run ID.
+    // A journal entry is exactly one of its nine kinds, and the run it reads, and the event a
+    // creation names, by an ID.
     let journal = line("runs journal");
     let kinds = r#"\"oneOf\":[{\"required\":[\"created\"]},{\"required\":[\"claimed\"]},{\"required\":[\"released\"]},{\"required\":[\"step_began\"]},{\"required\":[\"step_completed\"]},{\"required\":[\"step_failed\"]},{\"required\":[\"body_failed\"]},{\"required\":[\"completed\"]},{\"required\":[\"failed\"]}]"#;
     assert!(journal.contains(kinds), "{journal}");
     assert!(journal.contains(run_id), "{journal}");
+    assert!(journal.contains(&event_id), "{journal}");
     // A journal entry's time and maker are always printed, and so is each field a kind always
     // has; a retried step failure's due time is not.
     for required in [

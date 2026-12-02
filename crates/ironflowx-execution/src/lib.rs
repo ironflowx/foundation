@@ -703,7 +703,8 @@ pub trait ExecutionView {
         opened: Timestamp,
         skip: u32,
     ) -> Result<Option<Run>, Self::Error>;
-    /// Up to `limit` of the run's journal entries numbered above `after`, in number order.
+    /// Up to `limit` of the run's journal entries numbered above `after`, in number order. Entries
+    /// it would read whose run is gone are a store that lost its row: an error.
     fn journal_rows(
         &self,
         run: RunId,
@@ -2162,7 +2163,7 @@ pub fn get_run<V: ExecutionView>(view: &V, id: &str) -> Result<Run, Error<V::Err
 /// The first page of a run's journal, oldest first: up to 20 entries (#325 adds the rest). Each
 /// entry's execution is that of the latest claim at or before it, and a failure's attempt counts
 /// the failures before it of the same step that count, or of the body. An unknown ID, or one that
-/// does not parse, is `NotFound`.
+/// does not parse, is `NotFound`; entries left without their run are the view's error.
 ///
 /// # Errors
 ///
@@ -2175,7 +2176,13 @@ pub fn get_run_journal<V: ExecutionView>(
     view: &V,
     id: &str,
 ) -> Result<Vec<JournalEntry>, Error<V::Error>> {
-    let run = get_run(view, id)?;
+    let not_found = || refused(Refusal::not_found("run not found"));
+    let id: RunId = id.parse().map_err(|_| not_found())?;
+    let Some(run) = view.run(id).map_err(Error::Store)? else {
+        // Entries left without their run are a store that lost a row, which the read reports.
+        view.journal_rows(id, 0, 1).map_err(Error::Store)?;
+        return Err(not_found());
+    };
     let rows = view
         .journal_rows(run.id, 0, DEFAULT_PAGE)
         .map_err(Error::Store)?;

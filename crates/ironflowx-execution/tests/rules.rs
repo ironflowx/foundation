@@ -4237,6 +4237,22 @@ fn a_journal_read_answers_not_found_and_its_first_page() {
     assert_eq!(entries.last().unwrap().number, 20);
 }
 
+/// Entries whose run's row is gone are a store that lost it, not an unknown run.
+#[test]
+fn a_journal_without_its_run_is_the_stores_failure() {
+    let (s, _) = claimed();
+    let id = the_run(&s).id.to_string();
+    let mut t = s.tables;
+    t.runs.remove(&id);
+    let read = get_run_journal(&t, &id);
+    assert_eq!(read, Err(Error::Store(format!("run {id} is lost"))));
+    t.journals.remove(&id);
+    let Err(Error::Refused(r)) = get_run_journal(&t, &id) else {
+        panic!("a refusal")
+    };
+    assert_eq!(r.kind(), ErrorKind::NotFound);
+}
+
 /// `replay` needs the creation first, and only once.
 #[test]
 fn replay_begins_with_the_creation() {

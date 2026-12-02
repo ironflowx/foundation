@@ -168,8 +168,16 @@ impl ExecutionView for MemoryTables {
 
     fn journal_rows(&self, run: RunId, after: u32, limit: u32) -> Result<Vec<JournalRow>, String> {
         let rows = self.journals.get(&run.to_string()).into_iter().flatten();
-        let rows = rows.filter(|row| row.number > after).take(limit as usize);
-        Ok(rows.cloned().collect())
+        let rows: Vec<_> = rows
+            .filter(|row| row.number > after)
+            .take(limit as usize)
+            .cloned()
+            .collect();
+        // As the SQL read: entries it would read without their run are a lost row.
+        if !rows.is_empty() && !self.runs.contains_key(&run.to_string()) {
+            return Err(format!("run {run} is lost"));
+        }
+        Ok(rows)
     }
 }
 
