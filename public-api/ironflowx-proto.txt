@@ -601,6 +601,7 @@ impl core::fmt::Debug for ironflowx_proto::ListKeysRequest
 pub fn ironflowx_proto::ListKeysRequest::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for ironflowx_proto::ListKeysRequest
 pub struct ironflowx_proto::ListRunsRequest
+pub ironflowx_proto::ListRunsRequest::code: core::option::Option<alloc::string::String>
 pub ironflowx_proto::ListRunsRequest::cursor: core::option::Option<alloc::string::String>
 pub ironflowx_proto::ListRunsRequest::event_id: core::option::Option<alloc::string::String>
 pub ironflowx_proto::ListRunsRequest::function: core::option::Option<alloc::string::String>

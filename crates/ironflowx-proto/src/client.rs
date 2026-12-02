@@ -740,12 +740,27 @@ impl Operations for Client {
     ///
     /// # Errors
     ///
-    /// As [`Client`].
+    /// As [`Client`]; `Unavailable` for a page by code label that holds a run on another label, as
+    /// an engine that ignores the code answers: one from before it ignores a field it lacks (D79,
+    /// D139).
     async fn list_runs(&self, cx: &Call, req: ListRunsRequest) -> Result<RunPage, OpError> {
-        let req = fits(req.try_into()?)?;
+        let req: wire::ListRunsRequest = fits(req.try_into()?)?;
+        let code = req.code.clone();
         let answer = self.runs.list_runs_with_options(req, self.options(cx));
         let answer = answer.await.map(UnaryResponse::into_owned);
-        answered(Operation::ListRuns, None, answer)
+        let page: RunPage = answered(Operation::ListRuns, None, answer)?;
+        if let Some(code) = code
+            && page.runs.iter().any(|r| r.code != code)
+        {
+            return Err(OpError {
+                kind: ErrorKind::Unavailable,
+                message: "the engine listed a run on another code label than the one asked for"
+                    .into(),
+                hint: Some("an engine from before ListRuns' code ignores it: upgrade it".into()),
+                reason: None,
+            });
+        }
+        Ok(page)
     }
 
     /// Claims one due run of the functions named, under a lease; `None` when none is due.

@@ -554,6 +554,7 @@ pub trait ExecutionView {
     fn runs_before(
         &self,
         function: Option<&str>,
+        code: Option<&str>,
         status: Option<Status>,
         event: Option<EventId>,
         before: Option<u64>,
@@ -1959,10 +1960,12 @@ pub struct ListedError {
 }
 
 /// Which runs a list holds: those that match each filter that is set. The function and the event
-/// ID are text as sent: one that names nothing, or does not parse, matches no run.
+/// ID are text as sent: one that names nothing, or does not parse, matches no run. A code label
+/// keeps a label's rules, and matches the runs on that label now.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunFilter {
     pub function: Option<String>,
+    pub code: Option<String>,
     pub status: Option<Status>,
     pub event_id: Option<String>,
 }
@@ -1977,11 +1980,12 @@ pub struct RunPage {
 /// Lists the runs `filter` keeps, newest first by run sequence. `limit` is 20 when `None` and at
 /// most 200. A cursor that does not decode, or names an incarnation other than `token`, is
 /// `Invalid`, as an events cursor is; a cursor is checked before the filters. An event ID that does
-/// not parse matches no run: the page is empty.
+/// not parse matches no run: the page is empty. A code label outside a label's rules is `Invalid`,
+/// as a put's is.
 ///
 /// # Errors
 ///
-/// `Invalid` for a bad cursor, or the view's error.
+/// `Invalid` for a bad cursor or code label, or the view's error.
 pub fn list_runs<V: ExecutionView>(
     view: &V,
     token: IncarnationToken,
@@ -1992,6 +1996,9 @@ pub fn list_runs<V: ExecutionView>(
     let before = cursor
         .map(|c| cursor::read_sequence(c, token).ok_or_else(|| invalid("invalid cursor")))
         .transpose()?;
+    if let Some(code) = &filter.code {
+        label("a code label", code)?;
+    }
     let limit = limit.map_or(DEFAULT_PAGE, |l| l.get().min(MAX_PAGE));
     let event = match filter.event_id.as_deref().map(str::parse) {
         None => None,
@@ -2008,6 +2015,7 @@ pub fn list_runs<V: ExecutionView>(
     let mut runs = view
         .runs_before(
             filter.function.as_deref(),
+            filter.code.as_deref(),
             filter.status,
             event,
             before,

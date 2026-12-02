@@ -58,6 +58,7 @@ The behavior runner and its feature files are workspace test inputs.
 - EXE-052, EXE-053 and EXE-054 are `@local`. EXE-052 checks a retry one millisecond before and exactly at its due time after reopening. In EXE-053 the run is due at its start, stamped by the event clock an hour ahead of the clock that was set back. EXE-054 closes the engine, steps its clock 60 s and opens it again on the same root.
 - EXE-006 and EXE-007 wait in real time under either adapter. EXE-006 starts its run once the engine clock has signaled that the claim has been admitted and has read for due runs, so the claim has found nothing and waits.
 - FUN-010 and EXE-050 use `ListRuns` and read every page, two runs at a time. FUN-022 uses the same operation to check that no run of "refund" exists.
+- `ListRuns` by `code` (D139) has no scenario yet: FRK-038 needs a relabel and lands with it ([#327](https://github.com/ironflowx/foundation/issues/327)). Until then `ironflowx-behaviors`' `tests/runs_by_code.rs` lists runs on two labels on the engine and through the door.
 - A refusal as not found names what the call named, a run or a function. A conflict on a start's idempotency key has its own hint.
 - FUN-003's last step claims both code labels and gets an empty answer. It catches an emit that creates a run of a function whose current definition has no matching trigger.
 - FUN-011 and FUN-012 count claims of the function's label without waiting, until a claim is empty. FUN-012 also checks that the claims carry the two stored events in order.

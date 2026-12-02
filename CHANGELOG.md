@@ -4,6 +4,8 @@ Each release lists what it adds and changes. All published crates share one vers
 
 ## Unreleased
 
+- **List runs by code label** ([#326](https://github.com/ironflowx/foundation/issues/326)). `ListRuns` takes an optional `code`, wire field 6, and lists only the runs on that label now, beside its other filters; a label outside a label's rules is `Invalid`, as a put's is. `read.db` gains the indexes `runs_by_code` and `runs_by_code_status`, created at open in an existing store (D139). Upgrade the engine first: one from before the filter ignores `code` and lists every label; `Client` refuses such a page as `Unavailable` when it holds another label, and cannot tell when all its runs happen to match: such a page holds the right runs for a valid label, but its `next` can lead to a refused page. **Breaking Rust API change.** `ExecutionView::runs_before` takes `code: Option<&str>` after `function`, and `RunFilter` and `ListRunsRequest` gain `code`: struct literals add `code: None` or `..Default::default()`.
+
 - **A step failure reads back as recorded** ([#308](https://github.com/ironflowx/foundation/issues/308)). `read.db`'s `steps` keeps the step its failure's error names, as the run's error does, so a step failure without a step reference no longer reads back naming its own step. A store written before is rebuilt at open (D137).
 
 - **Execution fold owns derived values** ([#306](https://github.com/ironflowx/foundation/issues/306)). **Breaking Rust API change.** Implementers of `ExecutionTables` take `counts: bool` in `fail_step` and `target: RetryTarget` in `retry` (D137). The fold supplies both. Stored entries keep their encoding.

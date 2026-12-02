@@ -483,12 +483,12 @@ impl Ledger {
     /// A page of the runs `filter` keeps, newest first, once the read store holds every write
     /// acknowledged before this call. `limit` is 20 when `None` and at most 200; `cursor` is a
     /// page's `next` from this ledger. An event ID that does not parse, or a function or event that
-    /// names nothing, gives an empty page.
+    /// names nothing, gives an empty page, as does a code label no run is on.
     ///
     /// # Errors
     ///
-    /// `Refused` with `Invalid` for a cursor that does not decode or names another incarnation;
-    /// `Unavailable` if the ledger failed.
+    /// `Refused` with `Invalid` for a cursor that does not decode or names another incarnation, or
+    /// a code label outside a label's rules; `Unavailable` if the ledger failed.
     ///
     /// # Panics
     ///

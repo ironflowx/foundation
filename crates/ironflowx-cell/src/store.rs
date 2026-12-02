@@ -164,7 +164,7 @@ pub(crate) fn open(
 ) -> std::io::Result<Connection> {
     let path = dir.join("read.db");
     if !rebuild && let Some(conn) = existing(&path, env, watermark) {
-        return with_event_name_index(conn).map_err(std::io::Error::other);
+        return with_later_indexes(conn).map_err(std::io::Error::other);
     }
     for suffix in ["", "-wal", "-shm"] {
         let mut p = path.clone().into_os_string();
@@ -175,14 +175,17 @@ pub(crate) fn open(
         }
     }
     create(&path, env)
-        .and_then(with_event_name_index)
+        .and_then(with_later_indexes)
         .map_err(std::io::Error::other)
 }
 
-fn with_event_name_index(conn: Connection) -> rusqlite::Result<Connection> {
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS events_by_name ON events (name, sequence)",
-        [],
+/// The indexes added after a store's tables were set: an existing store gains them at open, with
+/// no rebuild. A list's filters by an event's name, and by a run's code label (D139).
+fn with_later_indexes(conn: Connection) -> rusqlite::Result<Connection> {
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS events_by_name ON events (name, sequence);
+         CREATE INDEX IF NOT EXISTS runs_by_code ON runs (code, sequence);
+         CREATE INDEX IF NOT EXISTS runs_by_code_status ON runs (code, status, sequence);",
     )?;
     Ok(conn)
 }
@@ -772,19 +775,29 @@ const RUN_COLUMNS: &str = "id, sequence, function, code, status, input, event_id
 
 /// A list's query: the runs that match each filter that is set, below `:before` if it is,
 /// newest first, `:limit` of them. It reads through one index, of its most selective filters: an
-/// event ID's; else a function's, with its status if one is set; else a status's. A unary `+` keeps
+/// event ID's; else a function's, with its status if one is set; else a code label's, with its
+/// status if one is set; else a status's. A unary `+` keeps
 /// SQLite from reading through another, which on a status most runs share reads nearly all of
 /// them. No filter: the sequence's own index.
-pub(crate) fn runs_sql(function: bool, status: bool, event: bool, before: bool) -> String {
+pub(crate) fn runs_sql(
+    function: bool,
+    code: bool,
+    status: bool,
+    event: bool,
+    before: bool,
+) -> String {
     let mut sql = format!("SELECT {SUMMARY_COLUMNS} WHERE 1");
-    // Which filters the index takes: an event ID alone, or a function and a status together.
+    // Which filters the index takes: an event ID alone, else a function or else a code label, each
+    // with a status.
     let indexed = |column| match column {
         "event_id" => true,
+        "code" => !event && !function,
         _ => !event,
     };
     for (set, column) in [
         (event, "event_id"),
         (function, "function"),
+        (code, "code"),
         (status, "status"),
     ] {
         if set {
@@ -1056,6 +1069,7 @@ impl ExecutionView for ReadStore<'_> {
     fn runs_before(
         &self,
         function: Option<&str>,
+        code: Option<&str>,
         status: Option<Status>,
         event: Option<EventId>,
         before: Option<u64>,
@@ -1067,6 +1081,7 @@ impl ExecutionView for ReadStore<'_> {
         let status = status.map(Status::as_str);
         let sql = runs_sql(
             function.is_some(),
+            code.is_some(),
             status.is_some(),
             event.is_some(),
             before.is_some(),
@@ -1075,6 +1090,7 @@ impl ExecutionView for ReadStore<'_> {
         let set = [
             (":before", before.as_ref().map(|b| b as &dyn ToSql)),
             (":function", function.as_ref().map(|f| f as &dyn ToSql)),
+            (":code", code.as_ref().map(|c| c as &dyn ToSql)),
             (":status", status.as_ref().map(|s| s as &dyn ToSql)),
             (":event_id", event.as_ref().map(|e| e as &dyn ToSql)),
         ];
@@ -1201,7 +1217,7 @@ mod event_index {
         conn.execute_batch(SCHEMA).unwrap();
         conn.pragma_update(None, "query_only", true).unwrap();
 
-        let Err(err) = with_event_name_index(conn) else {
+        let Err(err) = with_later_indexes(conn) else {
             panic!("index creation reported success on a query-only connection");
         };
         assert_eq!(err.sqlite_error_code(), Some(rusqlite::ErrorCode::ReadOnly));

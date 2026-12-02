@@ -199,6 +199,13 @@ pub fn started() -> StartRunResponse {
     }
 }
 
+/// `run_page` with its second run on `v2`, between two on `v1`.
+pub fn mixed_run_page() -> RunPage {
+    let mut page = run_page();
+    page.runs[1].code = "v2".into();
+    page
+}
+
 /// A started run's summary with each field at or near its edge and no two alike, one an event
 /// created whose error is a codeless body failure, `{}` on the wire, and one with no error.
 pub fn run_page() -> RunPage {
@@ -533,8 +540,17 @@ mod answers {
         move |_| answer
     }
 
-    pub(super) fn list_runs(_: &Recording, _: &ListRunsRequest) -> fn(Whoami) -> RunPage {
-        |_| run_page()
+    /// `run_page`, or with a function of `TRIGGERED`, `mixed_run_page`.
+    pub(super) fn list_runs(
+        _: &Recording,
+        req: &ListRunsRequest,
+    ) -> impl FnOnce(Whoami) -> RunPage + use<> {
+        let answer = if req.function.as_deref() == Some(TRIGGERED) {
+            mixed_run_page()
+        } else {
+            run_page()
+        };
+        move |_| answer
     }
 
     pub(super) fn claim_run(
