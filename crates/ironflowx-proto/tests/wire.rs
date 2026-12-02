@@ -171,6 +171,10 @@ fn every_json_value_is_json_text() {
         "ironflowx.v1.EmitRequest.metadata",
         "ironflowx.v1.Event.data",
         "ironflowx.v1.Event.metadata",
+        "ironflowx.v1.JournalCompleted.output",
+        "ironflowx.v1.JournalCreated.input",
+        "ironflowx.v1.JournalStepBegan.input",
+        "ironflowx.v1.JournalStepCompleted.output",
         "ironflowx.v1.Run.input",
         "ironflowx.v1.Run.output",
         "ironflowx.v1.StartRunRequest.input",
@@ -1382,5 +1386,189 @@ fn a_reason_is_optional_and_open_ended() {
         assert_eq!(refused.kind, ErrorKind::Invalid);
         assert_eq!(refused.reason.as_deref(), reason);
         assert_eq!(ErrorInfo::from(&refused).reason.as_deref(), reason);
+    }
+}
+
+/// A journal entry crosses whole, or does not decode: one kind, its time, a maker that parses,
+/// one origin, the fields its kind always has, and flags that agree with the field they repeat.
+#[test]
+fn a_journal_entry_that_disagrees_with_itself_does_not_decode() {
+    use ironflowx_proto::{JournalEntry, JournalKind as K, RunError};
+    use wire::journal_entry::Kind;
+    let entry = |kind| JournalEntry {
+        number: 1,
+        at: Timestamp::from_millis(0),
+        by: "embedder:app".parse().unwrap(),
+        kind,
+    };
+    let error = RunError {
+        code: Some("declined".into()),
+        message: "no".into(),
+        step: None,
+    };
+    let at = Timestamp::from_millis(5);
+    let created = K::Created {
+        function: "charge".into(),
+        code: "v1".into(),
+        input: Some(b"null".to_vec()),
+        event_id: None,
+    };
+    let claimed = K::Claimed {
+        execution: 2,
+        lease_until: at,
+        lost_leases: Some(1),
+    };
+    let step_completed = K::StepCompleted {
+        execution: 1,
+        position: 1,
+        output: b"1".to_vec(),
+    };
+    let step_failed = K::StepFailed {
+        execution: 1,
+        position: 1,
+        error: error.clone(),
+        attempt: 1,
+        due_at: None,
+    };
+    let body_failed = K::BodyFailed {
+        execution: 1,
+        error: error.clone(),
+        attempt: 1,
+        due_at: at,
+    };
+    let completed = K::Completed {
+        execution: 1,
+        output: b"1".to_vec(),
+    };
+    let failed = K::Failed {
+        execution: 1,
+        error,
+        lost_leases: None,
+    };
+    let all = [
+        &created,
+        &claimed,
+        &step_completed,
+        &step_failed,
+        &body_failed,
+        &completed,
+        &failed,
+    ];
+    for kind in all {
+        let good = entry(kind.clone());
+        let wire = wire::JournalEntry::from(good.clone());
+        assert_eq!(JournalEntry::try_from(wire), Ok(good));
+    }
+    let with = |kind: &K, change: &dyn Fn(&mut Kind)| {
+        let mut wire = wire::JournalEntry::from(entry(kind.clone()));
+        change(wire.kind.as_mut().unwrap());
+        wire
+    };
+    let cases: [(&str, wire::JournalEntry); 13] = [
+        (
+            "no kind",
+            wire::JournalEntry {
+                kind: None,
+                ..wire::JournalEntry::from(entry(created.clone()))
+            },
+        ),
+        (
+            "no time",
+            wire::JournalEntry {
+                at: None.into(),
+                ..wire::JournalEntry::from(entry(created.clone()))
+            },
+        ),
+        (
+            "a maker that does not parse",
+            wire::JournalEntry {
+                by: "nobody".into(),
+                ..wire::JournalEntry::from(entry(created.clone()))
+            },
+        ),
+        (
+            "both origins",
+            with(&created, &|k| {
+                if let Kind::Created(c) = k {
+                    c.event_id = Some(ID.into());
+                }
+            }),
+        ),
+        (
+            "neither origin",
+            with(&created, &|k| {
+                if let Kind::Created(c) = k {
+                    c.input = None;
+                }
+            }),
+        ),
+        (
+            "an event ID that does not parse",
+            with(&created, &|k| {
+                if let Kind::Created(c) = k {
+                    c.input = None;
+                    c.event_id = Some("x".into());
+                }
+            }),
+        ),
+        (
+            "lost_leases without lost_lease",
+            with(&claimed, &|k| {
+                if let Kind::Claimed(c) = k {
+                    c.lost_lease = false;
+                }
+            }),
+        ),
+        (
+            "lost_lease without lost_leases",
+            with(&claimed, &|k| {
+                if let Kind::Claimed(c) = k {
+                    c.lost_leases = None;
+                }
+            }),
+        ),
+        (
+            "a step's output missing",
+            with(&step_completed, &|k| {
+                if let Kind::StepCompleted(c) = k {
+                    c.output = None;
+                }
+            }),
+        ),
+        (
+            "a retried failure marked final",
+            with(&step_failed, &|k| {
+                if let Kind::StepFailed(f) = k {
+                    f.r#final = false;
+                }
+            }),
+        ),
+        (
+            "a step failure without its error",
+            with(&step_failed, &|k| {
+                if let Kind::StepFailed(f) = k {
+                    f.error = None.into();
+                }
+            }),
+        ),
+        (
+            "a body failure without its due time",
+            with(&body_failed, &|k| {
+                if let Kind::BodyFailed(f) = k {
+                    f.due_at = None.into();
+                }
+            }),
+        ),
+        (
+            "a completion without its output",
+            with(&completed, &|k| {
+                if let Kind::Completed(c) = k {
+                    c.output = None;
+                }
+            }),
+        ),
+    ];
+    for (why, wire) in cases {
+        assert_eq!(JournalEntry::try_from(wire), Err(Undecodable), "{why}");
     }
 }

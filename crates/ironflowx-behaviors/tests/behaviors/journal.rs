@@ -1,0 +1,725 @@
+//! The steps of `journal.feature`, on the scenario's `Runs`. "The operator" is the builder's key,
+//! which holds `read` and `write`.
+
+use cucumber::gherkin::Step;
+use cucumber::{given, then, when};
+use ironflowx_core::{Clock as _, ErrorKind, RunId};
+use ironflowx_execution as execution;
+use ironflowx_proto::{
+    BeginStepRequest, BeginStepResponse, Call, CompleteRunRequest, CompleteStepRequest,
+    FailRunRequest, FailStepRequest, FailStepResponse, GetRunJournalRequest, GetRunRequest,
+    HeartbeatRequest, JournalEntry, JournalKind, OpError, Operations, PutFunctionRequest, Run,
+    RunError, RunJournal, RunStatus, StartRunRequest, StepRef, WhoamiRequest,
+};
+
+use super::{Runs, call, scopes};
+
+impl Runs {
+    async fn journal_of(&mut self, run_id: String) -> Result<RunJournal, OpError> {
+        let operator = self.builder().await;
+        let req = GetRunJournalRequest { run_id };
+        self.ops().get_run_journal(&operator, req).await
+    }
+
+    async fn read_journal(&mut self) -> RunJournal {
+        let run_id = self.run_id.clone().expect("a run");
+        let journal = self.journal_of(run_id).await;
+        self.journal = Some(journal.clone());
+        journal.unwrap()
+    }
+
+    fn entries(&self) -> &[JournalEntry] {
+        let read = self.journal.as_ref().expect("a journal read");
+        &read.as_ref().expect("the read succeeded").entries
+    }
+
+    async fn run_as_operator(&mut self, run_id: String) -> Run {
+        let operator = self.builder().await;
+        self.ops()
+            .get_run(&operator, GetRunRequest { run_id })
+            .await
+            .unwrap()
+    }
+
+    /// The executor begins step `position` "`name`" with `input`, which must run.
+    async fn begin_with(&self, position: u32, name: &str, input: Option<&[u8]>) {
+        let req = BeginStepRequest {
+            lease: self.lease(),
+            position,
+            name: name.into(),
+            once: false,
+            input: input.map(<[u8]>::to_vec),
+        };
+        let begun = self.ops().begin_step(&self.executor(), req).await.unwrap();
+        assert!(matches!(begun, BeginStepResponse::Run { .. }), "{begun:?}");
+    }
+
+    async fn complete_with(&self, position: u32, output: &[u8]) {
+        let req = CompleteStepRequest {
+            lease: self.lease(),
+            position,
+            output: Some(output.to_vec()),
+        };
+        self.ops()
+            .complete_step(&self.executor(), req)
+            .await
+            .unwrap();
+    }
+
+    async fn finish(&self, steps: u32, output: Option<&[u8]>) {
+        let req = CompleteRunRequest {
+            lease: self.lease(),
+            steps,
+            output: output.map(<[u8]>::to_vec),
+        };
+        self.ops()
+            .complete_run(&self.executor(), req)
+            .await
+            .unwrap();
+    }
+
+    async fn fail(&mut self, position: u32, code: &str, final_failure: bool) -> FailStepResponse {
+        let req = FailStepRequest {
+            lease: self.lease(),
+            position,
+            code: Some(code.into()),
+            message: format!("{code} failed"),
+            final_failure,
+            retry_after_seconds: None,
+        };
+        self.report_step(req).await;
+        self.step_failure.clone().expect("the failure was taken")
+    }
+
+    /// The `by` a call's entries carry.
+    async fn emitter(&self, cx: &Call) -> String {
+        let me = self.ops().whoami(cx, WhoamiRequest {}).await.unwrap();
+        format!("key:{}", me.key_id.expect("a key's call"))
+    }
+}
+
+/// A journal's entries as execution rules take them: what the wire carries, back.
+fn rules_entry(e: &JournalEntry) -> execution::JournalEntry {
+    use execution::JournalKind as K;
+    let error = |e: &RunError| execution::RunError {
+        code: e.code.clone(),
+        message: e.message.clone(),
+        step: e.step.as_ref().map(|s| execution::StepRef {
+            position: s.position,
+            name: s.name.clone(),
+        }),
+    };
+    let kind = match &e.kind {
+        JournalKind::Created {
+            function,
+            code,
+            input,
+            event_id,
+        } => K::Created {
+            function: function.clone(),
+            code: code.clone(),
+            origin: match (input, event_id) {
+                (Some(input), None) => execution::Origin::Input(input.clone()),
+                (None, Some(id)) => execution::Origin::Event(*id),
+                other => panic!("one origin: {other:?}"),
+            },
+        },
+        JournalKind::Claimed {
+            execution,
+            lease_until,
+            lost_leases,
+        } => K::Claimed {
+            execution: *execution,
+            lease_until: *lease_until,
+            lost_leases: *lost_leases,
+        },
+        JournalKind::Released { execution, due_at } => K::Released {
+            execution: *execution,
+            due_at: *due_at,
+        },
+        JournalKind::StepBegan {
+            execution,
+            position,
+            name,
+            once,
+            input,
+        } => K::StepBegan {
+            execution: *execution,
+            position: *position,
+            name: name.clone(),
+            once: *once,
+            input: input.clone(),
+        },
+        JournalKind::StepCompleted {
+            execution,
+            position,
+            output,
+        } => K::StepCompleted {
+            execution: *execution,
+            position: *position,
+            output: output.clone(),
+        },
+        JournalKind::StepFailed {
+            execution,
+            position,
+            error: e,
+            attempt,
+            due_at,
+        } => K::StepFailed {
+            execution: *execution,
+            position: *position,
+            error: error(e),
+            attempt: *attempt,
+            due_at: *due_at,
+        },
+        JournalKind::BodyFailed {
+            execution,
+            error: e,
+            attempt,
+            due_at,
+        } => K::BodyFailed {
+            execution: *execution,
+            error: error(e),
+            attempt: *attempt,
+            due_at: *due_at,
+        },
+        JournalKind::Completed { execution, output } => K::Completed {
+            execution: *execution,
+            output: output.clone(),
+        },
+        JournalKind::Failed {
+            execution,
+            error: e,
+            lost_leases,
+        } => K::Failed {
+            execution: *execution,
+            error: error(e),
+            lost_leases: *lost_leases,
+        },
+    };
+    execution::JournalEntry {
+        number: e.number,
+        at: e.at,
+        by: e.by.clone(),
+        kind,
+    }
+}
+
+/// The run `entries` replay to, as `GetRun` shows a run.
+fn replayed(run_id: RunId, entries: &[JournalEntry]) -> Run {
+    let r = execution::replay(run_id, entries.iter().map(rules_entry))
+        .expect("a journal begins with its creation");
+    let (event_id, input) = match r.origin {
+        execution::Origin::Event(id) => (Some(id), None),
+        execution::Origin::Input(input) => (None, Some(input)),
+    };
+    Run {
+        run_id: r.id,
+        function: r.function,
+        code: r.code,
+        status: match r.status {
+            execution::Status::Queued => RunStatus::Queued,
+            execution::Status::Running => RunStatus::Running,
+            execution::Status::Completed => RunStatus::Completed,
+            execution::Status::Failed => RunStatus::Failed,
+        },
+        input,
+        created_at: r.created_at,
+        created_by: r.created_by,
+        due_at: r.due_at,
+        execution: r.execution,
+        lease_until: r.lease_until,
+        steps: r.steps,
+        step: r.step,
+        lost_leases: r.lost_leases,
+        body_failures: r.body_failures,
+        output: r.output,
+        error: r.error.map(|e| RunError {
+            code: e.code,
+            message: e.message,
+            step: e.step.map(|s| StepRef {
+                position: s.position,
+                name: s.name,
+            }),
+        }),
+        ended_at: r.ended_at,
+        event_id,
+    }
+}
+
+fn kind_name(kind: &JournalKind) -> &'static str {
+    match kind {
+        JournalKind::Created { .. } => "created",
+        JournalKind::Claimed { .. } => "claimed",
+        JournalKind::Released { .. } => "released",
+        JournalKind::StepBegan { .. } => "step_began",
+        JournalKind::StepCompleted { .. } => "step_completed",
+        JournalKind::StepFailed { .. } => "step_failed",
+        JournalKind::BodyFailed { .. } => "body_failed",
+        JournalKind::Completed { .. } => "completed",
+        JournalKind::Failed { .. } => "failed",
+    }
+}
+
+#[given(regex = r#"^an operator with scopes "read" and "write"$"#)]
+async fn operator(w: &mut Runs) {
+    w.builder().await;
+}
+
+#[given(regex = r#"^a run of "charge" was started by the operator$"#)]
+async fn started_by_operator(w: &mut Runs) {
+    w.start().await;
+}
+
+#[given(
+    regex = r#"^an execution completed step 1 "reserve" with output (\{.*\}) and completed the run with output (\{.*\})$"#
+)]
+async fn completed_with_outputs(w: &mut Runs, step_output: String, output: String) {
+    w.claim_it().await;
+    w.begin_with(1, "reserve", None).await;
+    w.complete_with(1, step_output.as_bytes()).await;
+    w.finish(1, Some(output.as_bytes())).await;
+}
+
+#[when(regex = r"^the operator reads the run's journal$")]
+#[given(regex = r"^the operator read the run's journal$")]
+async fn reads(w: &mut Runs) {
+    w.read_journal().await;
+}
+
+#[then("its entries are, in order:")]
+async fn entries_in_order(w: &mut Runs, step: &Step) {
+    let operator = w.builder().await;
+    let operator = w.emitter(&operator).await;
+    let executor = w.emitter(&w.executor()).await;
+    let key_of = |text: &str| match text {
+        "the operator" => operator.clone(),
+        "the executor" => executor.clone(),
+        other => panic!("who is {other:?}"),
+    };
+    let table = step.table.as_ref().expect("a table");
+    let want: Vec<(u32, String, String)> = table.rows[1..]
+        .iter()
+        .map(|row| (row[0].parse().unwrap(), row[1].clone(), key_of(&row[2])))
+        .collect();
+    let got: Vec<(u32, String, String)> = w
+        .entries()
+        .iter()
+        .map(|e| (e.number, kind_name(&e.kind).to_owned(), e.by.to_string()))
+        .collect();
+    assert_eq!(got, want);
+}
+
+#[then("every entry has the time of its record")]
+async fn times(w: &mut Runs) {
+    // Nothing moved the clock: every record of this scenario has its reading.
+    let now = w.clock.now();
+    for e in w.entries() {
+        assert_eq!(e.at, now, "{e:?}");
+    }
+    let run = w.run().await;
+    assert_eq!(w.entries()[0].at, run.created_at);
+    assert_eq!(Some(w.entries().last().unwrap().at), run.ended_at);
+}
+
+#[then("replaying the entries gives the run as the operator gets it")]
+async fn replays(w: &mut Runs) {
+    let journal = w.read_journal().await;
+    let run_id = w.run_id.clone().unwrap();
+    let run = w.run_as_operator(run_id).await;
+    let replayed = replayed(run.run_id, &journal.entries);
+    let deadline = |r: Run| Run {
+        lease_until: None,
+        ..r
+    };
+    assert_eq!(deadline(replayed), deadline(run));
+}
+
+#[given(regex = r#"^an execution began step 1 "reserve" with input (\{.*\})$"#)]
+async fn began_with_input(w: &mut Runs, input: String) {
+    w.start().await;
+    w.claim_it().await;
+    w.begin_with(1, "reserve", Some(input.as_bytes())).await;
+    w.journal_bytes.0 = Some(input.into_bytes());
+}
+
+#[given(regex = r"^it completed the step with output (\{.*\})$")]
+async fn completed_the_step(w: &mut Runs, output: String) {
+    w.complete_with(1, output.as_bytes()).await;
+    w.journal_bytes.1 = Some(output.into_bytes());
+}
+
+#[then("the step_began entry has that input, byte for byte")]
+async fn began_input(w: &mut Runs) {
+    let input = w.entries().iter().find_map(|e| match &e.kind {
+        JournalKind::StepBegan { input, .. } => Some(input.clone()),
+        _ => None,
+    });
+    assert_eq!(input, Some(w.journal_bytes.0.clone()));
+}
+
+#[then("the step_completed entry has that output, byte for byte")]
+async fn completed_output(w: &mut Runs) {
+    let output = w.entries().iter().find_map(|e| match &e.kind {
+        JournalKind::StepCompleted { output, .. } => Some(output.clone()),
+        _ => None,
+    });
+    assert_eq!(output, w.journal_bytes.1.clone());
+}
+
+#[given(regex = r#"^an execution began step 1 "pay" and its lease's deadline passed$"#)]
+async fn lease_passed(w: &mut Runs) {
+    w.start().await;
+    w.claim_it().await;
+    w.begin_with(1, "pay", None).await;
+    let deadline = w.run().await.lease_until.expect("a lease");
+    w.clock
+        .step(deadline.as_millis() - w.clock.now().as_millis() + 1);
+}
+
+#[when("another executor claims the run")]
+async fn another_claims_the_run(w: &mut Runs) {
+    w.another_execution(2).await;
+}
+
+#[then(
+    regex = r"^the journal's last entry is claimed, with execution 2, lost_lease true and lost_leases 1$"
+)]
+async fn last_is_lost_lease_claim(w: &mut Runs) {
+    let journal = w.read_journal().await;
+    let run = w.run().await;
+    let last = &journal.entries.last().unwrap().kind;
+    let want = JournalKind::Claimed {
+        execution: 2,
+        lease_until: run.lease_until.unwrap(),
+        lost_leases: Some(1),
+    };
+    assert_eq!(last, &want);
+}
+
+#[then("its last entry is released, with execution 1 and the time the run is due")]
+async fn last_is_release(w: &mut Runs) {
+    let due_at = w.run().await.due_at.expect("a released run is due");
+    let last = &w.entries().last().unwrap().kind;
+    assert_eq!(
+        last,
+        &JournalKind::Released {
+            execution: 1,
+            due_at
+        }
+    );
+}
+
+#[when(regex = r"^the executor sends 5 heartbeats for its lease$")]
+async fn heartbeats(w: &mut Runs) {
+    w.before = Some(w.run().await);
+    for _ in 0..5 {
+        w.clock.step(1_000);
+        let req = HeartbeatRequest {
+            leases: vec![w.lease()],
+        };
+        let beat = w.ops().heartbeat(&w.executor(), req).await.unwrap();
+        assert!(beat.results.iter().all(Result::is_ok), "{beat:?}");
+    }
+}
+
+#[then("the journal is as it was")]
+async fn journal_as_it_was(w: &mut Runs) {
+    let before = w.journal.clone().expect("a journal read").unwrap();
+    assert_eq!(w.read_journal().await, before);
+}
+
+#[then("the run reads with a later lease deadline")]
+async fn later_deadline(w: &mut Runs) {
+    let before = w.before.clone().unwrap().lease_until.unwrap();
+    let after = w.run().await.lease_until.unwrap();
+    assert!(after > before, "{before:?} -> {after:?}");
+}
+
+#[then("it holds one entry, created, with the run's input")]
+async fn one_created(w: &mut Runs) {
+    let run = w.run().await;
+    let created = JournalKind::Created {
+        function: "charge".into(),
+        code: "v1".into(),
+        input: run.input,
+        event_id: None,
+    };
+    let kinds: Vec<_> = w.entries().iter().map(|e| &e.kind).collect();
+    assert_eq!(kinds, [&created]);
+}
+
+#[given(regex = r#"^an execution failed step 1 "pay" for good with code "declined"$"#)]
+async fn failed_for_good(w: &mut Runs) {
+    w.start().await;
+    w.claim_it().await;
+    w.begin_with(1, "pay", None).await;
+    let failed = w.fail(1, "declined", true).await;
+    assert!(
+        matches!(failed, FailStepResponse::Failed { .. }),
+        "{failed:?}"
+    );
+}
+
+#[given(regex = r"^it failed the run naming step 1$")]
+async fn failed_naming(w: &mut Runs) {
+    let req = FailRunRequest {
+        lease: w.lease(),
+        failed_step: Some(1),
+        ..FailRunRequest::default()
+    };
+    w.ops().fail_run(&w.executor(), req).await.unwrap();
+}
+
+#[then(
+    regex = r#"^its last two entries are step_failed, final, and failed, both with code "declined"$"#
+)]
+async fn last_two_failed(w: &mut Runs) {
+    let error = RunError {
+        code: Some("declined".into()),
+        message: "declined failed".into(),
+        step: Some(StepRef {
+            position: 1,
+            name: "pay".into(),
+        }),
+    };
+    let entries = w.entries();
+    let last_two: Vec<_> = entries[entries.len() - 2..]
+        .iter()
+        .map(|e| &e.kind)
+        .collect();
+    let want = [
+        &JournalKind::StepFailed {
+            execution: 1,
+            position: 1,
+            error: error.clone(),
+            attempt: 1,
+            due_at: None,
+        },
+        &JournalKind::Failed {
+            execution: 1,
+            error,
+            lost_leases: None,
+        },
+    ];
+    assert_eq!(last_two, want);
+}
+
+#[given(regex = r#"^function "plain" with code "v1", put with a name, a label and nothing else$"#)]
+async fn plain(w: &mut Runs) {
+    let req = PutFunctionRequest {
+        name: "plain".into(),
+        code: "v1".into(),
+        ..PutFunctionRequest::default()
+    };
+    w.put_def(req).await.unwrap();
+}
+
+#[given(regex = r#"^an execution of "plain" completed one step and the run$"#)]
+async fn plain_completed(w: &mut Runs) {
+    let builder = w.builder().await;
+    let req = StartRunRequest {
+        function: "plain".into(),
+        ..StartRunRequest::default()
+    };
+    let started = w.ops().start_run(&builder, req).await.unwrap();
+    w.run_id = Some(started.run_id.to_string());
+    let claim = w.claim(&w.executor(), &["plain@v1"]).await.unwrap();
+    w.lease = Some(claim.expect("the run is due").lease.to_string());
+    w.begin_with(1, "only", None).await;
+    w.complete_with(1, b"1").await;
+    w.finish(1, None).await;
+}
+
+#[when(regex = r"^the operator reads that run's journal$")]
+async fn reads_that(w: &mut Runs) {
+    w.read_journal().await;
+}
+
+#[then(regex = r"^it holds the run's five entries$")]
+async fn five(w: &mut Runs) {
+    let kinds: Vec<_> = w.entries().iter().map(|e| kind_name(&e.kind)).collect();
+    assert_eq!(
+        kinds,
+        [
+            "created",
+            "claimed",
+            "step_began",
+            "step_completed",
+            "completed"
+        ]
+    );
+}
+
+#[given(
+    regex = r#"^an execution completed step 1 "reserve", then failed step 2 "pay" and was retried, then completed step 2 and the run$"#
+)]
+async fn retried_then_completed(w: &mut Runs) {
+    w.start().await;
+    w.claim_it().await;
+    w.begin_with(1, "reserve", None).await;
+    w.complete_with(1, b"1").await;
+    w.begin_with(2, "pay", None).await;
+    let retry = w.fail(2, "declined", false).await;
+    assert!(matches!(retry, FailStepResponse::Retry { .. }), "{retry:?}");
+    w.retry_claimed().await;
+    let replayed = w.begin(&w.executor(), &w.lease(), 1, "reserve").await;
+    assert!(
+        matches!(replayed, BeginStepResponse::Completed { .. }),
+        "{replayed:?}"
+    );
+    w.begin_with(2, "pay", None).await;
+    w.complete_with(2, b"2").await;
+    w.finish(2, None).await;
+}
+
+#[when(regex = r"^the operator replays the journal's entries up to the retry$")]
+async fn replays_up_to_retry(w: &mut Runs) {
+    let journal = w.read_journal().await;
+    let retry = journal
+        .entries
+        .iter()
+        .position(|e| {
+            matches!(
+                e.kind,
+                JournalKind::StepFailed {
+                    due_at: Some(_),
+                    ..
+                }
+            )
+        })
+        .expect("a retried failure");
+    let run_id = w.run_id.as_ref().unwrap().parse().unwrap();
+    w.before = Some(replayed(run_id, &journal.entries[..=retry]));
+}
+
+#[then(regex = r"^they give a queued run with 2 steps, step 2 open, and one failure of step 2$")]
+async fn queued_with_open_step(w: &mut Runs) {
+    let run = w.before.clone().unwrap();
+    let error = run.error.clone().expect("the failure");
+    assert_eq!(
+        (run.status, run.steps, run.step.as_deref(), error.step),
+        (
+            RunStatus::Queued,
+            2,
+            Some("pay"),
+            Some(StepRef {
+                position: 2,
+                name: "pay".into()
+            })
+        )
+    );
+    let failures = w
+        .entries()
+        .iter()
+        .filter(|e| matches!(e.kind, JournalKind::StepFailed { position: 2, .. }));
+    assert_eq!(failures.count(), 1);
+}
+
+#[given(
+    regex = r#"^three runs of "charge", one completed, one failed and one queued for a retry$"#
+)]
+async fn three_runs(w: &mut Runs) {
+    for end in 0..3 {
+        w.start().await;
+        w.claim_it().await;
+        w.begin_with(1, "pay", None).await;
+        match end {
+            0 => {
+                w.complete_with(1, b"1").await;
+                w.finish(1, None).await;
+            }
+            1 => {
+                w.fail(1, "declined", true).await;
+                failed_naming(w).await;
+            }
+            _ => {
+                w.fail(1, "declined", false).await;
+            }
+        }
+    }
+}
+
+#[given(regex = r"^the operator read each run's journal$")]
+async fn read_each(w: &mut Runs) {
+    for run in w.started.clone() {
+        let journal = w.journal_of(run).await.unwrap();
+        w.journals.push(journal);
+    }
+}
+
+#[when(regex = r"^the engine is closed, its read store is deleted, and it is opened again$")]
+async fn rebuilt(w: &mut Runs) {
+    assert!(!w.remote, "a restart is @local");
+    w.ops.take().expect("an engine").close().await;
+    let stores = read_stores(w.dir.path());
+    assert!(!stores.is_empty(), "a read store");
+    for db in stores {
+        std::fs::remove_file(db).unwrap();
+    }
+    super::open_again(w).await;
+}
+
+#[then(regex = r"^each run's journal is as it was, entry for entry$")]
+async fn each_as_it_was(w: &mut Runs) {
+    let before = w.journals.clone();
+    assert_eq!(before.len(), 3);
+    for (run, journal) in w.started.clone().into_iter().zip(before) {
+        assert_eq!(w.journal_of(run).await.unwrap(), journal);
+    }
+}
+
+#[when(regex = r"^the executor reads the run's journal$")]
+async fn executor_reads(w: &mut Runs) {
+    let req = GetRunJournalRequest {
+        run_id: w.run_id.clone().unwrap(),
+    };
+    let read = w.ops().get_run_journal(&w.executor(), req).await;
+    w.journal = Some(read);
+}
+
+#[when(regex = r#"^a key with scope "read" alone reads the run's journal$"#)]
+async fn reader_reads(w: &mut Runs) {
+    let reader = call(&w.create(scopes("read")).await);
+    let req = GetRunJournalRequest {
+        run_id: w.run_id.clone().unwrap(),
+    };
+    let read = w.ops().get_run_journal(&reader, req).await;
+    w.journal = Some(read);
+}
+
+#[then(regex = r"^the read is refused as (permission denied|not found)$")]
+async fn read_refused(w: &mut Runs, kind: String) {
+    let kind = match kind.as_str() {
+        "permission denied" => ErrorKind::PermissionDenied,
+        _ => ErrorKind::NotFound,
+    };
+    let read = w.journal.as_ref().expect("a journal read");
+    assert_eq!(read.as_ref().map_err(|e| e.kind), Err(kind), "{read:?}");
+}
+
+#[then(regex = r"^it holds one entry$")]
+async fn holds_one(w: &mut Runs) {
+    assert_eq!(w.entries().len(), 1);
+}
+
+#[when(regex = r"^the operator reads the journal of a run that does not exist$")]
+async fn reads_missing(w: &mut Runs) {
+    let missing = "0190b5f0-0000-7000-8000-000000000999".to_owned();
+    w.journal = Some(w.journal_of(missing).await);
+}
+
+/// Every `read.db` under `dir`, with its WAL files.
+fn read_stores(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy();
+        if path.is_dir() {
+            found.extend(read_stores(&path));
+        } else if name.starts_with("read.db") {
+            found.push(path);
+        }
+    }
+    found
+}

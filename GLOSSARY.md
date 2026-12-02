@@ -198,6 +198,10 @@ A lease whose deadline passed and whose run another claim then took. Ten in a ro
 **Heartbeat**:
 A call that renews the leases it names, each answered on its own, in one record.
 
+**Journal**, **journal entry**:
+A run's journal is the entries about it, in commit order, numbered from 1 with no gap: its creation, each claim and release, each step's begin, output and failure, a failure outside any step, and its end. Each entry has the time of its record and who made it. A lease renewal is not an entry. `GetRunJournal` reads it, and replaying it gives the run but for its lease deadline.
+_Avoid_: History, audit log, where the journal is meant
+
 **Release**:
 An executor's giving its run back: the run is due now, and nothing is counted against it.
 

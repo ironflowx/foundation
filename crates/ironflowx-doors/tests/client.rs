@@ -10,19 +10,20 @@ use std::time::Duration;
 
 use common::{
     CREATED, DATA, KEY, KINDS, METADATA, TRIGGERED, batch, begun, claim, created, emitted,
-    environments, event, event_page, function, function_page, key_page, put, released, renewed,
-    run, run_end, run_page, serve, serving, started, step_output, triggered_claim, triggered_run,
-    whoami,
+    environments, event, event_page, function, function_page, journal, key_page, put, released,
+    renewed, run, run_end, run_page, serve, serving, started, step_output, triggered_claim,
+    triggered_run, whoami,
 };
 use ironflowx_core::{Address, ErrorKind, Scope, Secret, Timestamp};
 use ironflowx_doors::Slot;
 use ironflowx_proto::{
     BeginStepRequest, Call, ClaimRunRequest, Client, CompleteRunRequest, CompleteStepRequest,
     CreateKeyRequest, EmitBatchRequest, EmitRequest, FailRunRequest, FailRunResponse,
-    FailStepRequest, FailStepResponse, GetEventRequest, GetFunctionRequest, GetRunRequest,
-    HeartbeatRequest, ListEnvironmentsRequest, ListEventsRequest, ListFunctionsRequest,
-    ListKeysRequest, ListRunsRequest, OpError, Operation, Operations, PutFunctionRequest,
-    ReleaseRunRequest, RevokeKeyRequest, RunStatus, StartRunRequest, Whoami, WhoamiRequest,
+    FailStepRequest, FailStepResponse, GetEventRequest, GetFunctionRequest, GetRunJournalRequest,
+    GetRunRequest, HeartbeatRequest, ListEnvironmentsRequest, ListEventsRequest,
+    ListFunctionsRequest, ListKeysRequest, ListRunsRequest, OpError, Operation, Operations,
+    PutFunctionRequest, ReleaseRunRequest, RevokeKeyRequest, RunStatus, StartRunRequest, Whoami,
+    WhoamiRequest,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
@@ -193,6 +194,13 @@ async fn ask_one(client: &Client, cx: &Call, op: Operation) -> Result<String, Op
             let answer = client.get_run(cx, request).await;
             answer.map(|a| format!("{a:?}"))
         }
+        Operation::GetRunJournal => {
+            let request = GetRunJournalRequest {
+                run_id: "no ID".into(),
+            };
+            let answer = client.get_run_journal(cx, request).await;
+            answer.map(|a| format!("{a:?}"))
+        }
         Operation::ListRuns => {
             let request = ListRunsRequest {
                 function: Some("f".into()),
@@ -300,6 +308,7 @@ async fn each_operation_crosses_to_the_engine_and_back() {
         format!("{:?}", started()),
         format!("{:?}", run()),
         format!("{:?}", run_page()),
+        format!("{:?}", journal()),
         format!("{:?}", claim()),
         format!("{:?}", begun()),
         format!("{:?}", step_output()),
@@ -343,6 +352,7 @@ async fn each_operation_crosses_to_the_engine_and_back() {
         format!(r#"StartRunRequest {{ function: "f", input: Some({:?}), idempotency_key: Some("clé") }}"#, DATA.as_bytes()),
         r#"GetRunRequest { run_id: "no ID" }"#.to_owned(),
         r#"ListRunsRequest { function: Some("f"), status: Some(Failed), event_id: Some("no ID"), limit: Some(2), cursor: Some("c") }"#.to_owned(),
+        r#"GetRunJournalRequest { run_id: "no ID" }"#.to_owned(),
         r#"ClaimRunRequest { functions: ["f@v1"], lease_seconds: Some(10), wait_seconds: Some(0) }"#.to_owned(),
         format!(r#"BeginStepRequest {{ lease: "l", position: 2, name: "s", once: true, input: Some({:?}) }}"#, DATA.as_bytes()),
         format!(r#"CompleteStepRequest {{ lease: "l", position: 2, output: Some({:?}) }}"#, METADATA.as_bytes()),
@@ -756,7 +766,8 @@ fn unanswered(op: Operation) -> (ErrorKind, Option<&'static str>) {
         | Operation::GetFunction
         | Operation::ListFunctions
         | Operation::GetRun
-        | Operation::ListRuns => (ErrorKind::Unavailable, None),
+        | Operation::ListRuns
+        | Operation::GetRunJournal => (ErrorKind::Unavailable, None),
     }
 }
 
@@ -1116,6 +1127,7 @@ async fn a_call_no_engine_answers_says_whether_it_may_have_run() {
                 Operation::ListEvents => Some("EventPage { events: [], next: None }"),
                 Operation::ListFunctions => Some("FunctionPage { functions: [], next: None }"),
                 Operation::ListRuns => Some("RunPage { runs: [], next: None }"),
+                Operation::GetRunJournal => Some("RunJournal { entries: [] }"),
                 Operation::ListEnvironments => Some("[]"),
                 _ => None,
             };
@@ -1142,8 +1154,12 @@ async fn a_call_no_engine_answers_says_whether_it_may_have_run() {
                     | Operation::FailRun
                     | Operation::ReleaseRun
             );
-            let one = !matches!(op, Operation::EmitBatch | Operation::Heartbeat)
-                && !op.rpc().contains("/List")
+            // An answer that is a list, whose one field repeats, takes the other messages as
+            // items it cannot read.
+            let one = !matches!(
+                op,
+                Operation::EmitBatch | Operation::Heartbeat | Operation::GetRunJournal
+            ) && !op.rpc().contains("/List")
                 && !(first_is_a_message && *answer != answers[0]);
             let message = match decoded.contains(&answer) && one {
                 true => "the answer does not decode".to_owned(),

@@ -576,8 +576,13 @@ fn the_whole_proto_generates() {
         start.contains(r#"\"idempotency_key\":{\"type\":\"string\"}"#),
         "{start}"
     );
-    // One command per method of the proto: 9 of 0.3, and 14 of runs.
-    assert_eq!(cli.matches("    Command { path: ").count(), 23);
+    // A journal entry is exactly one of its nine kinds, and the run it reads is named by a run ID.
+    let journal = line("runs journal");
+    let kinds = r#"\"oneOf\":[{\"required\":[\"created\"]},{\"required\":[\"claimed\"]},{\"required\":[\"released\"]},{\"required\":[\"step_began\"]},{\"required\":[\"step_completed\"]},{\"required\":[\"step_failed\"]},{\"required\":[\"body_failed\"]},{\"required\":[\"completed\"]},{\"required\":[\"failed\"]}]"#;
+    assert!(journal.contains(kinds), "{journal}");
+    assert!(journal.contains(run_id), "{journal}");
+    // One command per method of the proto: 9 of 0.3, 14 of 0.4 and the journal of 0.5.
+    assert_eq!(cli.matches("    Command { path: ").count(), 24);
 }
 
 /// What a door sends of the embedder's call (D121): `Whoami`'s output still requires `key_id`,

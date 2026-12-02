@@ -149,6 +149,12 @@ impl Fixed {
         }
     }
 
+    fn get_run_journal(_req: GetRunJournalRequest) -> RunJournal {
+        RunJournal {
+            entries: Vec::new(),
+        }
+    }
+
     fn claim_run(_req: ClaimRunRequest) -> Option<Claim> {
         Some(Claim {
             lease: Lease {
@@ -398,6 +404,8 @@ fn drive<O: Operations>(ops: &O) {
     assert_eq!(ready(assert_send(run)).unwrap().run_id, started.run_id);
     let runs = ops.list_runs(&cx, ListRunsRequest::default());
     assert_eq!(ready(assert_send(runs)).unwrap().runs.len(), 0);
+    let journal = ops.get_run_journal(&cx, GetRunJournalRequest::default());
+    assert_eq!(ready(assert_send(journal)).unwrap().entries.len(), 0);
     let claim = ClaimRunRequest {
         functions: vec!["charge@v1".into()],
         ..ClaimRunRequest::default()
@@ -481,6 +489,7 @@ fn each_operation_requires_its_scope() {
         (Operation::StartRun, Some(Scope::Write)),
         (Operation::GetRun, Some(Scope::Read)),
         (Operation::ListRuns, Some(Scope::Read)),
+        (Operation::GetRunJournal, Some(Scope::Read)),
         (Operation::ClaimRun, Some(Scope::Execute)),
         (Operation::BeginStep, Some(Scope::Execute)),
         (Operation::CompleteStep, Some(Scope::Execute)),

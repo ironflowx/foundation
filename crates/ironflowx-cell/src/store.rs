@@ -6,8 +6,8 @@ use std::path::Path;
 use ironflowx_core::{ContentType, Emitter, EnvRef, EventId, RunId, Timestamp};
 use ironflowx_events::{Event, EventTables, EventsView, PageBudget};
 use ironflowx_execution::{
-    Definition, ExecutionTables, ExecutionView, Function, ListedError, Origin, RetryTarget, Run,
-    RunError, RunSummary, Status, Step, StepRef,
+    Definition, ExecutionTables, ExecutionView, Function, JournalRow, ListedError, Origin,
+    Recorded, RetryTarget, Run, RunError, RunSummary, Status, Step, StepRef,
 };
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, Type, ValueRef};
 use rusqlite::{Connection, OptionalExtension, Transaction, params, params_from_iter};
@@ -151,6 +151,27 @@ CREATE TABLE steps (
     error_step_name TEXT,
     PRIMARY KEY (run_id, position)
 );
+-- Each run's journal entries (O1): its kind, and the fields of that kind the rows above do not
+-- hold. A step's input and output stay in its row, a completed run's output in its run's.
+CREATE TABLE journal (
+    run_id TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    at INTEGER NOT NULL,
+    by TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    function TEXT,
+    code TEXT,
+    execution INTEGER,
+    lease_until INTEGER,
+    lost_leases INTEGER,
+    position INTEGER,
+    due_at INTEGER,
+    error_code TEXT,
+    error_message TEXT,
+    error_step_position INTEGER,
+    error_step_name TEXT,
+    PRIMARY KEY (run_id, number)
+);
 ";
 
 /// Opens `read.db` if it exists, has `meta`, agrees with the genesis record and is not ahead of
@@ -243,6 +264,8 @@ fn existing(path: &Path, env: EnvRef, watermark: u64) -> Option<Connection> {
         // `run_id` too, which the step lookup reads beside the columns it returns.
         conn.prepare(&format!("SELECT run_id, {STEP_COLUMNS} LIMIT 0"))?;
         conn.prepare("SELECT key, run_id FROM start_keys LIMIT 0")?;
+        // A store from before 0.5 lacks the journal: rebuilt, it gains every run's (O19).
+        conn.prepare(&format!("SELECT run_id, {JOURNAL_COLUMNS} LIMIT 0"))?;
         let check: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
         Ok(check == "ok")
     };
@@ -274,9 +297,12 @@ pub(crate) fn apply(
     }
     if let Some((_, entries, emitted_by)) = record {
         ironflowx_events::fold(&mut Tables(&tx), &entries.record, emitted_by)?;
-        for entry in &entries.execution {
-            ironflowx_execution::fold(&mut Tables(&tx), entry, entries.record.time, emitted_by)?;
-        }
+        ironflowx_execution::fold(
+            &mut Tables(&tx),
+            &entries.execution,
+            entries.record.time,
+            emitted_by,
+        )?;
         #[cfg(feature = "__fault-points")]
         ironflowx_core::reach_fault_point(if recovering {
             ironflowx_core::FaultPoint::DuringOpen
@@ -662,6 +688,146 @@ impl ExecutionTables for Tables<'_> {
         )?;
         Ok(())
     }
+    fn journal(
+        &mut self,
+        run: RunId,
+        at: Timestamp,
+        by: &Emitter,
+        entry: &Recorded,
+    ) -> rusqlite::Result<()> {
+        let (kind, function, code, execution, lease_until, lost_leases, position, due_at, error) =
+            match entry {
+                Recorded::Created { function, code } => (
+                    "created",
+                    Some(function),
+                    Some(code),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+                Recorded::Claimed {
+                    execution,
+                    lease_until,
+                    lost_leases,
+                } => {
+                    let lease = Some(Millis(*lease_until));
+                    let lost = *lost_leases;
+                    (
+                        "claimed",
+                        None,
+                        None,
+                        Some(*execution),
+                        lease,
+                        lost,
+                        None,
+                        None,
+                        None,
+                    )
+                }
+                Recorded::Released => ("released", None, None, None, None, None, None, None, None),
+                Recorded::StepBegan { position } => (
+                    "step_began",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(*position),
+                    None,
+                    None,
+                ),
+                Recorded::StepCompleted { position } => {
+                    let position = Some(*position);
+                    (
+                        "step_completed",
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        position,
+                        None,
+                        None,
+                    )
+                }
+                Recorded::StepFailed {
+                    position,
+                    error,
+                    due_at,
+                } => {
+                    let (position, due_at) = (Some(*position), due_at.map(Millis));
+                    (
+                        "step_failed",
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        position,
+                        due_at,
+                        Some(error),
+                    )
+                }
+                Recorded::BodyFailed { error, due_at } => {
+                    let due_at = Some(Millis(*due_at));
+                    (
+                        "body_failed",
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        due_at,
+                        Some(error),
+                    )
+                }
+                Recorded::Completed => {
+                    ("completed", None, None, None, None, None, None, None, None)
+                }
+                Recorded::Failed { error, lost_leases } => {
+                    let lost = *lost_leases;
+                    (
+                        "failed",
+                        None,
+                        None,
+                        None,
+                        None,
+                        lost,
+                        None,
+                        None,
+                        Some(error),
+                    )
+                }
+            };
+        let step = error.and_then(|e| e.step.as_ref());
+        self.0.execute(
+            "INSERT INTO journal VALUES (?1,
+             (SELECT COALESCE(MAX(number), 0) + 1 FROM journal WHERE run_id = ?1),
+             ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            params![
+                run.to_string(),
+                Millis(at),
+                by.to_string(),
+                kind,
+                function,
+                code,
+                execution,
+                lease_until,
+                lost_leases,
+                position,
+                due_at,
+                error.map(|e| &e.code),
+                error.map(|e| &e.message),
+                step.map(|s| s.position),
+                step.map(|s| &s.name),
+            ],
+        )?;
+        Ok(())
+    }
 }
 
 const RETRY_STEP: &str = "UPDATE steps SET failures = failures + 1 WHERE run_id = ?1
@@ -805,6 +971,68 @@ const SUMMARY_COLUMNS: &str = "id, sequence, function, code, status, input IS NO
     created_at, created_by, due_at, execution, lease_until, lost_leases, steps, step, error_code, \
     ended_at, error_step_position, error_step_name, error_message IS NOT NULL, body_failures \
     FROM runs";
+
+const JOURNAL_COLUMNS: &str = "number, at, by, kind, function, code, execution, lease_until, \
+     lost_leases, position, due_at, error_code, error_message, error_step_position, \
+     error_step_name FROM journal";
+
+fn row_journal(r: &rusqlite::Row<'_>) -> rusqlite::Result<JournalRow> {
+    let kind: String = r.get(3)?;
+    let error = || -> rusqlite::Result<RunError> {
+        let (code, message) = error_text(r, 11, 12)?.ok_or_else(|| {
+            rusqlite::Error::InvalidColumnType(12, "error_message".into(), Type::Null)
+        })?;
+        Ok(RunError {
+            code,
+            message,
+            step: step_ref(r, 13)?,
+        })
+    };
+    let time = |i| r.get::<_, Millis>(i).map(|m| m.0);
+    let recorded = match kind.as_str() {
+        "created" => Recorded::Created {
+            function: r.get(4)?,
+            code: r.get(5)?,
+        },
+        "claimed" => Recorded::Claimed {
+            execution: r.get(6)?,
+            lease_until: time(7)?,
+            lost_leases: r.get(8)?,
+        },
+        "released" => Recorded::Released,
+        "step_began" => Recorded::StepBegan {
+            position: r.get(9)?,
+        },
+        "step_completed" => Recorded::StepCompleted {
+            position: r.get(9)?,
+        },
+        "step_failed" => Recorded::StepFailed {
+            position: r.get(9)?,
+            error: error()?,
+            due_at: r.get::<_, Option<Millis>>(10)?.map(|m| m.0),
+        },
+        "body_failed" => Recorded::BodyFailed {
+            error: error()?,
+            due_at: time(10)?,
+        },
+        "completed" => Recorded::Completed,
+        "failed" => Recorded::Failed {
+            error: error()?,
+            lost_leases: r.get(8)?,
+        },
+        _ => {
+            return Err(FromSqlError::InvalidType).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(3, Type::Text, Box::new(e))
+            });
+        }
+    };
+    Ok(JournalRow {
+        number: r.get(0)?,
+        at: time(1)?,
+        by: r.get::<_, Text<Emitter>>(2)?.0,
+        recorded,
+    })
+}
 
 const STEP_COLUMNS: &str = "position, name, once, input, execution, output, error_code, error_message, failures, error_step_position, error_step_name FROM steps";
 
@@ -1112,6 +1340,22 @@ impl ExecutionView for ReadStore<'_> {
             });
         // No row: a step the run counts is lost, so the read store has failed.
         store_err(step)
+    }
+
+    fn journal_rows(
+        &self,
+        run: RunId,
+        after: u32,
+        limit: u32,
+    ) -> Result<Vec<JournalRow>, StoreError> {
+        let sql = format!(
+            "SELECT {JOURNAL_COLUMNS} WHERE run_id = ?1 AND number > ?2 ORDER BY number LIMIT ?3"
+        );
+        store_err((|| {
+            let mut rows = self.0.prepare(&sql)?;
+            let rows = rows.query_map(params![run.to_string(), after, limit], row_journal)?;
+            rows.collect()
+        })())
     }
 
     fn triggered(&self, event: &str) -> Result<Vec<(String, String)>, StoreError> {

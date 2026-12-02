@@ -9,8 +9,8 @@ use std::fmt::Debug;
 use ironflowx_core::{Emitter, IncarnationToken, RunId, Timestamp};
 
 use crate::{
-    Definition, ExecutionTables, ExecutionView, Function, Origin, RetryTarget, Run, RunError,
-    RunFilter, Status, Step, StepRef, list_runs,
+    Definition, ExecutionTables, ExecutionView, Function, JournalRow, Origin, Recorded,
+    RetryTarget, Run, RunError, RunFilter, Status, Step, StepRef, list_runs,
 };
 
 /// Checks the same setters and reads on each implementation. `make` opens empty tables.
@@ -28,6 +28,7 @@ where
     start_keys(&mut make());
     claims(&mut make());
     run_sequence_bounds(&mut make());
+    journals(&mut make());
 }
 
 fn at(millis: i64) -> Timestamp {
@@ -964,4 +965,95 @@ fn run_sequence_bounds(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionVi
 #[test]
 fn memory_tables_follow_the_contract() {
     run(MemoryTables::default);
+}
+
+/// Every kind of journal entry is stored as told, each run numbered on its own from 1, and read
+/// back in number order from past a number, up to a limit.
+fn journals(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: Debug>)) {
+    let id = queued(1, 100).id;
+    let other = queued(2, 100).id;
+    let first = step(1);
+    let kinds = [
+        Recorded::Created {
+            function: "charge".into(),
+            code: "v1".into(),
+        },
+        Recorded::Claimed {
+            execution: 1,
+            lease_until: at(10_100),
+            lost_leases: None,
+        },
+        Recorded::Claimed {
+            execution: 2,
+            lease_until: at(20_100),
+            lost_leases: Some(3),
+        },
+        Recorded::Released,
+        Recorded::StepBegan { position: 1 },
+        Recorded::StepCompleted { position: 1 },
+        Recorded::StepFailed {
+            position: 2,
+            error: step_error(&first, Some("declined")),
+            due_at: Some(at(30_000)),
+        },
+        Recorded::StepFailed {
+            position: 2,
+            error: step_error(&first, None),
+            due_at: None,
+        },
+        Recorded::BodyFailed {
+            error: body_error(),
+            due_at: at(40_000),
+        },
+        Recorded::Completed,
+        Recorded::Failed {
+            error: body_error(),
+            lost_leases: Some(10),
+        },
+        Recorded::Failed {
+            error: step_error(&first, Some("declined")),
+            lost_leases: None,
+        },
+    ];
+    let mut want = Vec::new();
+    for (i, kind) in kinds.iter().enumerate() {
+        let n = u32::try_from(i).unwrap() + 1;
+        t.journal(id, at(i64::from(n) * 1_000), &by(n), kind)
+            .unwrap();
+        want.push(JournalRow {
+            number: n,
+            at: at(i64::from(n) * 1_000),
+            by: by(n),
+            recorded: kind.clone(),
+        });
+        if n == 2 {
+            // Another run's entries take none of this run's numbers.
+            t.journal(other, at(5), &by(9), &kinds[0]).unwrap();
+        }
+    }
+    assert_eq!(
+        t.journal_rows(id, 0, 200).unwrap(),
+        want,
+        "every entry, in order"
+    );
+    assert_eq!(
+        t.journal_rows(id, 3, 2).unwrap(),
+        want[3..5],
+        "after a number, up to a limit"
+    );
+    assert_eq!(
+        t.journal_rows(other, 0, 200).unwrap(),
+        [JournalRow {
+            number: 1,
+            at: at(5),
+            by: by(9),
+            recorded: kinds[0].clone(),
+        }],
+        "each run numbered from 1"
+    );
+    assert_eq!(
+        t.journal_rows(queued(3, 100).id, 0, 200).unwrap(),
+        [],
+        "a run with no entry has an empty journal"
+    );
 }

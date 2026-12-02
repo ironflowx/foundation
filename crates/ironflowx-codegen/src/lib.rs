@@ -286,6 +286,7 @@ fn domain_property(field: &FieldDescriptor, mut schema: Value) -> Value {
         | "ironflowx.v1.EmitResponse.event_id"
         | "ironflowx.v1.Environment.project_id"
         | "ironflowx.v1.GetRunRequest.run_id"
+        | "ironflowx.v1.GetRunJournalRequest.run_id"
         | "ironflowx.v1.StartRunResponse.run_id"
         | "ironflowx.v1.Run.run_id"
         | "ironflowx.v1.RunSummary.run_id"

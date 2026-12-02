@@ -1,6 +1,6 @@
-//! `functions.feature` and `execution.feature`, on the engine and, but for what is `@local`,
-//! through the door. A scenario tagged `@pending` is not built yet: it runs apart, is reported,
-//! and fails the run if it passes, so its tag is dropped when it can be.
+//! `functions.feature`, `execution.feature` and `journal.feature`, on the engine and, but for
+//! what is `@local`, through the door. A scenario tagged `@pending` is not built yet: it runs
+//! apart, is reported, and fails the run if it passes, so its tag is dropped when it can be.
 
 #[path = "../support/log.rs"]
 mod ledger_log;
@@ -22,12 +22,15 @@ use ironflowx_proto::{
     EmitResponse, Event, EventPage, FailRunRequest, FailRunResponse, FailStepRequest,
     FailStepResponse, GetFunctionRequest, GetRunRequest, HeartbeatRequest, HeartbeatResponse,
     ListEventsRequest, ListFunctionsRequest, ListRunsRequest, OpError, Operations,
-    PutFunctionRequest, PutFunctionResponse, ReleaseRunRequest, Run, RunEnd, RunError, RunStatus,
-    RunSummary, StartRunRequest, StartRunResponse, StepRef, WhoamiRequest,
+    PutFunctionRequest, PutFunctionResponse, ReleaseRunRequest, Run, RunEnd, RunError, RunJournal,
+    RunStatus, RunSummary, StartRunRequest, StartRunResponse, StepRef, WhoamiRequest,
 };
 use tempfile::TempDir;
 
 use super::adapter::{Adapter, SERVED, selected};
+
+#[path = "journal.rs"]
+mod journal;
 
 /// How many cases of each file pass on the engine, and through the door, an outline once per
 /// example; and how many are pending, on the engine and through the door.
@@ -35,6 +38,8 @@ pub const FUNCTION_RUNS: (usize, usize) = (46, 46);
 pub const FUNCTION_PENDING: (usize, usize) = (0, 0);
 pub const EXECUTION_RUNS: (usize, usize) = (83, 69);
 pub const EXECUTION_PENDING: (usize, usize) = (0, 0);
+pub const JOURNAL_RUNS: (usize, usize) = (12, 11);
+pub const JOURNAL_PENDING: (usize, usize) = (5, 4);
 
 const T: i64 = 1_800_000_000_000;
 
@@ -111,6 +116,11 @@ pub struct Runs {
     listed: Vec<Vec<RunSummary>>,
     /// What the last list of events answered.
     events: Option<EventPage>,
+    /// What the last journal read answered, and each run's journal as a step read it.
+    journal: Option<Result<RunJournal, OpError>>,
+    journals: Vec<RunJournal>,
+    /// The input and output a step sent, for its journal entries to match.
+    journal_bytes: (Option<Vec<u8>>, Option<Vec<u8>>),
 }
 
 impl fmt::Debug for Runs {
@@ -210,6 +220,9 @@ impl Runs {
             start: None,
             listed: Vec::new(),
             events: None,
+            journal: None,
+            journals: Vec::new(),
+            journal_bytes: (None, None),
         }
     }
 
@@ -2381,6 +2394,11 @@ async fn reopen(w: &mut Runs, millis: i64) {
     assert!(!w.remote, "a restart is @local");
     w.ops.take().expect("an engine").close().await;
     w.clock.step(millis);
+    open_again(w).await;
+}
+
+/// Opens the scenario's closed engine on its directory.
+async fn open_again(w: &mut Runs) {
     let clock = Told::new(w.clock.clone(), &w.told);
     let opened = Engine::open(w.dir.path(), clock, None).await.unwrap();
     assert!(

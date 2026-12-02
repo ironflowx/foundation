@@ -9,9 +9,9 @@ use ironflowx_execution::{
 use ironflowx_proto::{
     BeginStepRequest, BeginStepResponse, Claim, ClaimRunRequest, CompleteRunRequest,
     CompleteStepRequest, CompleteStepResponse, FailRunRequest, FailRunResponse, FailStepRequest,
-    FailStepResponse, Function, HeartbeatRequest, HeartbeatResponse, ListRunsRequest, ListedError,
-    PutFunctionRequest, PutFunctionResponse, ReleaseRunRequest, Run, RunEnd, RunError, RunStatus,
-    RunSummary, StartRunRequest, StartRunResponse, StepRef,
+    FailStepResponse, Function, HeartbeatRequest, HeartbeatResponse, JournalEntry, JournalKind,
+    ListRunsRequest, ListedError, PutFunctionRequest, PutFunctionResponse, ReleaseRunRequest, Run,
+    RunEnd, RunError, RunStatus, RunSummary, StartRunRequest, StartRunResponse, StepRef,
 };
 
 use crate::events::refused;
@@ -333,5 +333,99 @@ pub(crate) fn run(r: execution::Run) -> Run {
         error: r.error.map(error),
         ended_at: r.ended_at,
         event_id,
+    }
+}
+
+pub(crate) fn journal_entry(e: execution::JournalEntry) -> JournalEntry {
+    use execution::JournalKind as K;
+    let kind = match e.kind {
+        K::Created {
+            function,
+            code,
+            origin,
+        } => {
+            let (event_id, input) = match origin {
+                Origin::Event(id) => (Some(id), None),
+                Origin::Input(input) => (None, Some(input)),
+            };
+            JournalKind::Created {
+                function,
+                code,
+                input,
+                event_id,
+            }
+        }
+        K::Claimed {
+            execution,
+            lease_until,
+            lost_leases,
+        } => JournalKind::Claimed {
+            execution,
+            lease_until,
+            lost_leases,
+        },
+        K::Released { execution, due_at } => JournalKind::Released { execution, due_at },
+        K::StepBegan {
+            execution,
+            position,
+            name,
+            once,
+            input,
+        } => JournalKind::StepBegan {
+            execution,
+            position,
+            name,
+            once,
+            input,
+        },
+        K::StepCompleted {
+            execution,
+            position,
+            output,
+        } => JournalKind::StepCompleted {
+            execution,
+            position,
+            output,
+        },
+        K::StepFailed {
+            execution,
+            position,
+            error: e,
+            attempt,
+            due_at,
+        } => JournalKind::StepFailed {
+            execution,
+            position,
+            error: error(e),
+            attempt,
+            due_at,
+        },
+        K::BodyFailed {
+            execution,
+            error: e,
+            attempt,
+            due_at,
+        } => JournalKind::BodyFailed {
+            execution,
+            error: error(e),
+            attempt,
+            due_at,
+        },
+        K::Completed { execution, output } => JournalKind::Completed { execution, output },
+        K::Failed {
+            execution,
+            error: e,
+            lost_leases,
+        } => JournalKind::Failed {
+            execution,
+            error: error(e),
+            lost_leases,
+        },
+    };
+    JournalEntry {
+        number: e.number,
+        at: e.at,
+        by: e.by,
+        kind,
     }
 }

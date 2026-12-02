@@ -32,11 +32,11 @@ use crate::{
     CompleteStepRequest, CompleteStepResponse, CreateKeyRequest, CreatedKey, EmitBatchRequest,
     EmitBatchResponse, EmitRequest, EmitResponse, Environment, Event, EventPage, FailRunRequest,
     FailRunResponse, FailStepRequest, FailStepResponse, Function, FunctionPage, GetEventRequest,
-    GetFunctionRequest, GetRunRequest, HeartbeatRequest, HeartbeatResponse, KeyPage,
-    ListEnvironmentsRequest, ListEventsRequest, ListFunctionsRequest, ListKeysRequest,
+    GetFunctionRequest, GetRunJournalRequest, GetRunRequest, HeartbeatRequest, HeartbeatResponse,
+    KeyPage, ListEnvironmentsRequest, ListEventsRequest, ListFunctionsRequest, ListKeysRequest,
     ListRunsRequest, OpError, Operation, Operations, PutFunctionRequest, PutFunctionResponse,
-    ReleaseRunRequest, RevokeKeyRequest, Run, RunEnd, RunPage, StartRunRequest, StartRunResponse,
-    Whoami, WhoamiRequest,
+    ReleaseRunRequest, RevokeKeyRequest, Run, RunEnd, RunJournal, RunPage, StartRunRequest,
+    StartRunResponse, Whoami, WhoamiRequest,
 };
 
 /// [`Operations`] over the network. It holds no key: each call sends its [`Call`]'s as the Bearer
@@ -746,6 +746,24 @@ impl Operations for Client {
         let answer = self.runs.list_runs_with_options(req, self.options(cx));
         let answer = answer.await.map(UnaryResponse::into_owned);
         answered(Operation::ListRuns, None, answer)
+    }
+
+    /// Reads a run's journal, oldest first: its first 20 entries.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client`].
+    async fn get_run_journal(
+        &self,
+        cx: &Call,
+        req: GetRunJournalRequest,
+    ) -> Result<RunJournal, OpError> {
+        let req = fits(req.try_into()?)?;
+        let answer = self
+            .runs
+            .get_run_journal_with_options(req, self.options(cx));
+        let answer = answer.await.map(UnaryResponse::into_owned);
+        answered(Operation::GetRunJournal, None, answer)
     }
 
     /// Claims one due run of the functions named, under a lease; `None` when none is due.

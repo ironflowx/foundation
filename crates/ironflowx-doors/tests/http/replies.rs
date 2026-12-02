@@ -210,6 +210,133 @@ pub fn run(triggered: bool) -> wire::Run {
     }; created_at = 3, due_at = 4, lease_until = 5, ended_at = 6)
 }
 
+pub fn journal() -> wire::GetRunJournalResponse {
+    use wire::journal_entry::Kind;
+    let key = format!("key:{}", &KEY[4..40]);
+    let kinds: Vec<Kind> = vec![
+        wire::JournalCreated {
+            function: "charge".into(),
+            code: "v1".into(),
+            input: Some(DATA.into()),
+            ..Default::default()
+        }
+        .into(),
+        wire::JournalCreated {
+            function: "charge".into(),
+            code: "v2".into(),
+            event_id: Some(EVENT.into()),
+            ..Default::default()
+        }
+        .into(),
+        times!(wire::JournalClaimed {
+            execution: u32::MAX,
+            ..Default::default()
+        }; lease_until = 3)
+        .into(),
+        times!(wire::JournalClaimed {
+            execution: 2,
+            lost_lease: true,
+            lost_leases: Some(u32::MAX - 1),
+            ..Default::default()
+        }; lease_until = 4)
+        .into(),
+        times!(wire::JournalReleased {
+            execution: 3,
+            ..Default::default()
+        }; due_at = 5)
+        .into(),
+        wire::JournalStepBegan {
+            execution: 4,
+            position: u32::MAX - 3,
+            name: "réserve\u{1}".into(),
+            once: true,
+            input: Some(METADATA.into()),
+            ..Default::default()
+        }
+        .into(),
+        wire::JournalStepBegan {
+            execution: 5,
+            position: 1,
+            name: "pay".into(),
+            ..Default::default()
+        }
+        .into(),
+        wire::JournalStepCompleted {
+            execution: 6,
+            position: 2,
+            output: Some(DATA.into()),
+            ..Default::default()
+        }
+        .into(),
+        times!(wire::JournalStepFailed {
+            execution: 7,
+            position: 3,
+            error: Some(error(true)).into(),
+            attempt: u32::MAX - 2,
+            ..Default::default()
+        }; due_at = 6)
+        .into(),
+        wire::JournalStepFailed {
+            execution: 8,
+            position: 4,
+            error: Some(error(false)).into(),
+            attempt: 1,
+            r#final: true,
+            ..Default::default()
+        }
+        .into(),
+        times!(wire::JournalBodyFailed {
+            execution: 9,
+            error: Some(wire::RunError {
+                step: None.into(),
+                ..error(true)
+            }).into(),
+            attempt: 2,
+            ..Default::default()
+        }; due_at = 7)
+        .into(),
+        wire::JournalCompleted {
+            execution: 10,
+            output: Some(METADATA.into()),
+            ..Default::default()
+        }
+        .into(),
+        wire::JournalFailed {
+            execution: 11,
+            error: Some(error(true)).into(),
+            lost_leases: Some(10),
+            ..Default::default()
+        }
+        .into(),
+        wire::JournalFailed {
+            execution: 12,
+            error: Some(error(true)).into(),
+            ..Default::default()
+        }
+        .into(),
+    ];
+    let entries = kinds.into_iter().zip(1..).map(|(kind, n)| {
+        let mut entry = wire::JournalEntry {
+            number: if n == 14 { u32::MAX } else { n },
+            by: if n % 2 == 0 {
+                "embedder:app".into()
+            } else {
+                key.clone()
+            },
+            kind: Some(kind),
+            ..Default::default()
+        };
+        let at = entry.at.get_or_insert_default();
+        at.seconds = 1_700_000_000;
+        at.nanos = i32::try_from(n * 10).unwrap() * 1_000_000;
+        entry
+    });
+    wire::GetRunJournalResponse {
+        entries: entries.collect(),
+        ..Default::default()
+    }
+}
+
 pub fn runs() -> wire::ListRunsResponse {
     let started = times!(wire::RunSummary {
         run_id: RUN.into(),

@@ -979,6 +979,7 @@ const SCENARIOS: &[(&str, usize)] = &[
     ("tenancy.feature", 40),
     ("functions.feature", 19),
     ("execution.feature", 51),
+    ("journal.feature", 17),
 ];
 
 const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/behaviors");
@@ -1059,6 +1060,7 @@ async fn main() {
                 runs::EXECUTION_RUNS,
                 runs::EXECUTION_PENDING,
             ),
+            ("journal.feature", runs::JOURNAL_RUNS, runs::JOURNAL_PENDING),
         ] {
             let (failed, passed, not_built) = runs::run(path(file), remote).await;
             let pending = count(pending.0, pending.1);

@@ -4,6 +4,8 @@ Each release lists what it adds and changes. All published crates share one vers
 
 ## Unreleased
 
+- **Read a run's journal** ([#324](https://github.com/ironflowx/foundation/issues/324)). `GetRunJournal` (`read`, CLI `runs journal`) answers a run's first 20 entries, oldest first, each with its number, time, maker and its kind's fields: created, claimed, released, step began, completed and failed, body failed, completed, failed. A lease renewal is no entry. `ironflowx_execution::replay` adds the entries up to the run `GetRun` reads but for its lease deadline. `read.db` gains a `journal` table; a store without it is rebuilt at open, so 0.4 runs gain their journals (D139–D141). A position, a limit and a cursor arrive with #325. **Breaking Rust API change.** `Operations` gains `get_run_journal`; `ExecutionView` gains `journal_rows` and `ExecutionTables` gains `journal`; `fold` takes a record's entries as a slice.
+
 - **A step failure reads back as recorded** ([#308](https://github.com/ironflowx/foundation/issues/308)). `read.db`'s `steps` keeps the step its failure's error names, as the run's error does, so a step failure without a step reference no longer reads back naming its own step. A store written before is rebuilt at open (D137).
 
 - **Execution fold owns derived values** ([#306](https://github.com/ironflowx/foundation/issues/306)). **Breaking Rust API change.** Implementers of `ExecutionTables` take `counts: bool` in `fail_step` and `target: RetryTarget` in `retry` (D137). The fold supplies both. Stored entries keep their encoding.
