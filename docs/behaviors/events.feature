@@ -235,6 +235,7 @@ Feature: Emitting events and reading them back
   @EVT-074 @release-0.5
   Scenario Outline: A key no event has is not found
     Given the client emitted event "order.placed" with idempotency key "ord-7"
+    And the client emitted event "order.placed" with idempotency key a key of 256 ASCII letters
     When the client gets the event with idempotency key <key>
     Then the read is refused as not found with "event not found"
 

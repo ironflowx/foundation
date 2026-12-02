@@ -59,7 +59,7 @@ struct Env {
     first_page: usize,
     cursor: Option<String>,
     /// The name the last list by name sent.
-    name: Option<String>,
+    list_name: Option<String>,
 }
 
 impl fmt::Debug for Env {
@@ -105,7 +105,7 @@ impl Env {
             originals: Vec::new(),
             first_page: 0,
             cursor: None,
-            name: None,
+            list_name: None,
         }
     }
 
@@ -790,18 +790,20 @@ async fn emitted_interleaved(w: &mut Env, n: usize, name: String, after: String)
 #[when(regex = r#"^the client lists events with name (".*?")(?: and a limit of (\d+))?$"#)]
 async fn lists_by_name(w: &mut Env, name: String, limit: String) {
     let limit = limit.parse().ok();
-    w.name = Some(text(&name));
-    let page = w.list_as(w.client(), limit, None, w.name.clone()).await;
-    w.first_page = limit.unwrap_or(20) as usize;
-    w.cursor = page.as_ref().ok().and_then(|p| p.next.clone());
-    w.page = Some(page);
+    w.list_name = Some(text(&name));
+    w.page = Some(
+        w.list_as(w.client(), limit, None, w.list_name.clone())
+            .await,
+    );
+    w.first_page = w.page().events.len();
+    w.cursor = w.page().next.clone();
 }
 
 #[when("the client follows the next cursor with the same name")]
 async fn follows_by_name(w: &mut Env) {
     let next = w.page().next.clone().expect("a next cursor");
     w.page = Some(
-        w.list_as(w.client(), None, Some(next), w.name.clone())
+        w.list_as(w.client(), None, Some(next), w.list_name.clone())
             .await,
     );
 }
@@ -846,6 +848,7 @@ fn before_first_last(w: &mut Env) {
     let at = all.iter().position(|id| *id == last).unwrap();
     let expected: Vec<_> = all[..at].iter().rev().copied().collect();
     assert_eq!(page_ids(w), expected);
+    assert_eq!(w.page().next, None);
 }
 
 // ---- Read your writes ----
