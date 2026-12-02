@@ -9,8 +9,8 @@ use std::fmt::Debug;
 use ironflowx_core::{Emitter, IncarnationToken, RunId, Timestamp};
 
 use crate::{
-    Definition, ExecutionTables, ExecutionView, Function, JournalRow, Origin, Recorded,
-    RetryTarget, Run, RunError, RunFilter, Status, Step, StepRef, list_runs,
+    Definition, ExecutionTables, ExecutionView, Function, JournalRow, Origin, QueuedBecause,
+    Recorded, RetryTarget, Run, RunError, RunFilter, Status, Step, StepRef, list_runs,
 };
 
 /// Checks the same setters and reads on each implementation. `make` opens empty tables.
@@ -32,6 +32,7 @@ where
     journals(&mut make());
     runs_by_code(&mut make());
     relabels(&mut make());
+    explain_reads(&mut make());
 }
 
 fn at(millis: i64) -> Timestamp {
@@ -1275,4 +1276,108 @@ fn relabels(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: D
         t.relabel(lost, "v2", None).is_err(),
         "a run that does not exist"
     );
+}
+
+/// What an explanation reads beside the run: how many runs of a label an execution holds, by
+/// the claim's rule at its edges, and the latest journal entry that queued a run.
+fn explain_reads(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: Debug>)) {
+    // Run 1 holds a 10-second lease until 10,100, as `running` claims it.
+    running(t, 1);
+    let other = |n: u32, function: &str, code: &str| Run {
+        function: function.into(),
+        code: code.into(),
+        ..queued(n, 100)
+    };
+    for (n, function, code) in [(2, "charge", "v2"), (3, "refund", "v1")] {
+        let run = other(n, function, code);
+        t.create_run(&run).unwrap();
+        t.claim(run.id, 1, at(10_100), 10, &by(2)).unwrap();
+    }
+    t.create_run(&queued(4, 100)).unwrap();
+    for (now, opened, expected) in [
+        (10_099, 0, 1),
+        (10_100, 0, 0),
+        // Opened at 5,000, a 10-second lease is protected until 15,000.
+        (14_999, 5_000, 1),
+        (15_000, 5_000, 0),
+    ] {
+        let held = t.held("charge", "v1", at(now), at(opened)).unwrap();
+        assert_eq!(held, expected, "at {now}, opened at {opened}");
+    }
+    assert_eq!(t.held("charge", "v3", at(0), at(0)).unwrap(), 0);
+
+    let id = queued(5, 100).id;
+    t.create_run(&queued(5, 100)).unwrap();
+    assert!(t.queued_because(id).is_err(), "a run with no journal");
+    let error = body_error();
+    let because = [
+        (
+            Recorded::Created {
+                function: "charge".into(),
+                code: "v1".into(),
+            },
+            QueuedBecause::Created,
+        ),
+        (
+            Recorded::Claimed {
+                execution: 1,
+                lease_until: at(900),
+                lost_leases: None,
+            },
+            QueuedBecause::Created,
+        ),
+        (Recorded::Released, QueuedBecause::Released),
+        (Recorded::StepBegan { position: 1 }, QueuedBecause::Released),
+        (
+            Recorded::StepFailed {
+                position: 1,
+                error: error.clone(),
+                due_at: Some(at(950)),
+            },
+            QueuedBecause::Retried,
+        ),
+        (
+            Recorded::Relabelled {
+                from: "v1".into(),
+                to: "v2".into(),
+                ended: false,
+            },
+            QueuedBecause::Relabelled,
+        ),
+        (
+            Recorded::StepFailed {
+                position: 1,
+                error: error.clone(),
+                due_at: None,
+            },
+            QueuedBecause::Relabelled,
+        ),
+        (
+            Recorded::BodyFailed {
+                error: error.clone(),
+                due_at: at(990),
+            },
+            QueuedBecause::Retried,
+        ),
+        (
+            Recorded::StepCompleted { position: 1 },
+            QueuedBecause::Retried,
+        ),
+        (Recorded::Completed, QueuedBecause::Retried),
+        (
+            Recorded::Failed {
+                error,
+                lost_leases: None,
+            },
+            QueuedBecause::Retried,
+        ),
+    ];
+    for (recorded, expected) in because {
+        t.journal(id, at(1_000), &by(3), &recorded).unwrap();
+        assert_eq!(
+            t.queued_because(id).unwrap(),
+            expected,
+            "after {recorded:?}"
+        );
+    }
 }

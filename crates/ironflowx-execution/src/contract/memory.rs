@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use ironflowx_core::{Emitter, EventId, RunId, Timestamp};
 
 use crate::{
-    Event, ExecutionTables, ExecutionView, Function, JournalRow, ListedError, Origin, Recorded,
-    RetryTarget, Run, RunError, RunSummary, Status, Step,
+    Event, ExecutionTables, ExecutionView, Function, JournalRow, ListedError, Origin,
+    QueuedBecause, Recorded, RetryTarget, Run, RunError, RunSummary, Status, Step,
 };
 
 /// In-memory execution tables for this repository's tests.
@@ -192,6 +192,44 @@ impl ExecutionView for MemoryTables {
             return Err(format!("run {run} is lost"));
         }
         Ok(rows)
+    }
+
+    fn held(
+        &self,
+        function: &str,
+        code: &str,
+        now: Timestamp,
+        opened: Timestamp,
+    ) -> Result<u64, String> {
+        let held = self.runs.values().filter(|r| {
+            r.function == function
+                && r.code == code
+                && r.status == Status::Running
+                && crate::lapses_at(r, opened).is_some_and(|at| at > now)
+        });
+        Ok(held.count() as u64)
+    }
+
+    fn queued_because(&self, run: RunId) -> Result<QueuedBecause, String> {
+        let id = run.to_string();
+        let rows = self.journals.get(&id).into_iter().flatten();
+        rows.rev()
+            .find_map(|row| match row.recorded {
+                Recorded::Created { .. } => Some(QueuedBecause::Created),
+                Recorded::Released => Some(QueuedBecause::Released),
+                Recorded::Relabelled { .. } => Some(QueuedBecause::Relabelled),
+                Recorded::BodyFailed { .. }
+                | Recorded::StepFailed {
+                    due_at: Some(_), ..
+                } => Some(QueuedBecause::Retried),
+                Recorded::Claimed { .. }
+                | Recorded::StepBegan { .. }
+                | Recorded::StepCompleted { .. }
+                | Recorded::StepFailed { due_at: None, .. }
+                | Recorded::Completed
+                | Recorded::Failed { .. } => None,
+            })
+            .ok_or_else(|| format!("the journal of {id} is lost"))
     }
 }
 

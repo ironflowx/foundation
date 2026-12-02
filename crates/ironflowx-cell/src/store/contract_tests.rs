@@ -76,6 +76,8 @@ impl ExecutionView for SqlTables {
         fn claimable(pairs: &[(String, String)], now: Timestamp, opened: Timestamp, skip: u32) -> Option<Run>;
         fn recorded_origin(run: RunId, position: u32) -> Option<RunId>;
         fn journal_rows(run: RunId, after: u32, limit: u32) -> Vec<JournalRow>;
+        fn held(function: &str, code: &str, now: Timestamp, opened: Timestamp) -> u64;
+        fn queued_because(run: RunId) -> QueuedBecause;
     }
 }
 

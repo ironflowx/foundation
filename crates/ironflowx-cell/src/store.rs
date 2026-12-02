@@ -7,7 +7,7 @@ use ironflowx_core::{ContentType, Emitter, EnvRef, EventId, RunId, Timestamp};
 use ironflowx_events::{Event, EventTables, EventsView, PageBudget};
 use ironflowx_execution::{
     Definition, ExecutionTables, ExecutionView, Function, JournalRow, ListedError, Origin,
-    Recorded, RetryTarget, Run, RunError, RunSummary, Status, Step, StepRef,
+    QueuedBecause, Recorded, RetryTarget, Run, RunError, RunSummary, Status, Step, StepRef,
 };
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, Type, ValueRef};
 use rusqlite::{Connection, OptionalExtension, Transaction, params, params_from_iter};
@@ -1679,7 +1679,46 @@ impl ExecutionView for ReadStore<'_> {
                 .optional(),
         )
     }
+
+    fn held(
+        &self,
+        function: &str,
+        code: &str,
+        now: Timestamp,
+        opened: Timestamp,
+    ) -> Result<u64, StoreError> {
+        let sql = format!(
+            "SELECT COUNT(*) FROM runs WHERE function = ?1 AND code = ?2 AND status = 'running' \
+             AND {} > ?3",
+            may_take("?4")
+        );
+        let values = params![function, code, now.as_millis(), opened.as_millis()];
+        store_err(self.0.query_row(&sql, values, |r| r.get(0)))
+    }
+
+    fn queued_because(&self, run: RunId) -> Result<QueuedBecause, StoreError> {
+        let kind = self
+            .0
+            .query_row(QUEUED_BECAUSE_SQL, [run.to_string()], |r| {
+                let kind: String = r.get(0)?;
+                Ok(match kind.as_str() {
+                    "created" => QueuedBecause::Created,
+                    "released" => QueuedBecause::Released,
+                    "relabelled" => QueuedBecause::Relabelled,
+                    "step_failed" | "body_failed" => QueuedBecause::Retried,
+                    _ => return Err(rusqlite::Error::InvalidColumnType(0, kind, Type::Text)),
+                })
+            });
+        // No row: a run's journal is lost, so the read store has failed.
+        store_err(kind)
+    }
 }
+
+/// The kind of the latest journal entry that left the run ?1 queued.
+const QUEUED_BECAUSE_SQL: &str = "SELECT kind FROM journal WHERE run_id = ?1
+    AND (kind IN ('created', 'released', 'relabelled', 'body_failed')
+    OR (kind = 'step_failed' AND due_at IS NOT NULL))
+    ORDER BY number DESC LIMIT 1";
 
 impl ReadStore<'_> {
     /// The earliest time a claim of one of `pairs` may take a run, due or not: a queued run's due
