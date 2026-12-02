@@ -22,7 +22,7 @@ use tempfile::TempDir;
 use super::adapter::{Adapter, Served};
 
 /// How many cases pass on the engine, and through the door; and how many are pending.
-pub const RUNS: (usize, usize) = (13, 12);
+pub const RUNS: (usize, usize) = (14, 13);
 pub const PENDING: (usize, usize) = (4, 3);
 
 const T: i64 = 1_800_000_000_000;
@@ -249,12 +249,24 @@ impl Journal {
     }
 
     async fn fail_step(&mut self, position: u32, code: &str, final_failure: bool) {
+        let message = format!("{code} at step {position}");
+        self.fail_step_saying(position, code, &message, final_failure)
+            .await;
+    }
+
+    async fn fail_step_saying(
+        &mut self,
+        position: u32,
+        code: &str,
+        message: &str,
+        final_failure: bool,
+    ) {
         self.tick();
         let req = FailStepRequest {
             lease: self.lease(),
             position,
             code: Some(code.into()),
-            message: format!("{code} at step {position}"),
+            message: message.into(),
             final_failure,
             retry_after_seconds: None,
         };
@@ -598,6 +610,22 @@ async fn failed_for_good(w: &mut Journal, code: String) {
     w.fail_step(1, &code, true).await;
 }
 
+#[given(
+    regex = r#"^(\d+) executions each failed step 1 "pay" with code "declined" and a message that names its number, the last for good$"#
+)]
+async fn failed_each(w: &mut Journal, n: u32) {
+    w.start("charge").await;
+    for k in 1..=n {
+        w.claim().await;
+        w.begin(1, "pay", None).await;
+        let message = format!("declined, attempt {k}");
+        w.fail_step_saying(1, "declined", &message, k == n).await;
+        if k < n {
+            w.come_due();
+        }
+    }
+}
+
 #[given("it failed the run naming step 1")]
 async fn failed_run_naming(w: &mut Journal) {
     let req = FailRunRequest {
@@ -880,6 +908,40 @@ fn failed_last(w: &mut Journal, code: String) {
         panic!("a failure: {run:?}")
     };
     assert_eq!(error.code.as_deref(), Some(code.as_str()));
+}
+
+#[then(
+    regex = r"^it holds (\d+) step_began and (\d+) step_failed entries, the failures with attempts 1 to (\d+) and each its own message$"
+)]
+fn every_failure(w: &mut Journal, began: usize, failed: usize, last: u32) {
+    let entries = w.entries();
+    let begun = entries
+        .iter()
+        .filter(|e| matches!(e.kind, JournalKind::StepBegan { .. }));
+    assert_eq!(begun.count(), began, "{entries:?}");
+    let failures: Vec<_> = entries
+        .iter()
+        .filter_map(|e| match &e.kind {
+            JournalKind::StepFailed { attempt, error, .. } => {
+                Some((*attempt, error.message.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    let expected: Vec<_> = (1..=last)
+        .map(|k| (k, format!("declined, attempt {k}")))
+        .collect();
+    assert_eq!(failures.len(), failed);
+    assert_eq!(failures, expected);
+}
+
+#[then("the last one is final")]
+fn last_final(w: &mut Journal) {
+    let last = w.entries().iter().rev().find_map(|e| match e.kind {
+        JournalKind::StepFailed { final_failure, .. } => Some(final_failure),
+        _ => None,
+    });
+    assert_eq!(last, Some(true));
 }
 
 #[then("it holds the run's five entries")]

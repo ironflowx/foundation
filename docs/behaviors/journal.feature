@@ -36,6 +36,13 @@ Feature: Reading what a run did
     Then the step_began entry has that input, byte for byte
     And the step_completed entry has that output, byte for byte
 
+  @JRN-003 @release-0.5
+  Scenario: Every failure of a step is on the journal's first page, each with its own message
+    Given 3 executions each failed step 1 "pay" with code "declined" and a message that names its number, the last for good
+    When the operator reads the run's journal
+    Then it holds 3 step_began and 3 step_failed entries, the failures with attempts 1 to 3 and each its own message
+    And the last one is final
+
   @JRN-003 @release-0.5 @local @pending
   Scenario: Every failure of a step is in the journal, not only the last
     Given "charge" was put with max_attempts 13

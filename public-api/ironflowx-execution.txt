@@ -377,23 +377,6 @@ pub fn ironflowx_execution::JournalEntry::eq(&self, &Self) -> bool
 impl core::fmt::Debug for ironflowx_execution::JournalEntry
 pub fn ironflowx_execution::JournalEntry::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for ironflowx_execution::JournalEntry
-pub struct ironflowx_execution::JournalRow
-pub ironflowx_execution::JournalRow::at: ironflowx_core::time::Timestamp
-pub ironflowx_execution::JournalRow::attempt: u32
-pub ironflowx_execution::JournalRow::by: ironflowx_core::who::Emitter
-pub ironflowx_execution::JournalRow::execution: u32
-pub ironflowx_execution::JournalRow::lost_leases: core::option::Option<u32>
-pub ironflowx_execution::JournalRow::noted: ironflowx_execution::Noted
-pub ironflowx_execution::JournalRow::number: u64
-impl core::clone::Clone for ironflowx_execution::JournalRow
-pub fn ironflowx_execution::JournalRow::clone(&self) -> Self
-impl core::cmp::Eq for ironflowx_execution::JournalRow
-pub fn ironflowx_execution::JournalRow::assert_fields_are_eq(&self)
-impl core::cmp::PartialEq for ironflowx_execution::JournalRow
-pub fn ironflowx_execution::JournalRow::eq(&self, &Self) -> bool
-impl core::fmt::Debug for ironflowx_execution::JournalRow
-pub fn ironflowx_execution::JournalRow::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::marker::StructuralPartialEq for ironflowx_execution::JournalRow
 pub struct ironflowx_execution::ListedError
 pub ironflowx_execution::ListedError::code: core::option::Option<alloc::string::String>
 pub ironflowx_execution::ListedError::step: core::option::Option<ironflowx_execution::StepRef>

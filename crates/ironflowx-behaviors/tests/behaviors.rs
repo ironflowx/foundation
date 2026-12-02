@@ -981,7 +981,7 @@ const SCENARIOS: &[(&str, usize)] = &[
     ("tenancy.feature", 40),
     ("functions.feature", 19),
     ("execution.feature", 51),
-    ("journal.feature", 17),
+    ("journal.feature", 18),
 ];
 
 const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/behaviors");

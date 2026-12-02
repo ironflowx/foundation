@@ -38,7 +38,7 @@ pub use ironflowx_events::{EngineEmit, Error, Event, NewEvent, Refusal};
 use ironflowx_events::{EngineEvent, check_key, check_name, check_value, engine_event};
 
 pub use codec::{decode, encode};
-pub use journal::{JournalEntry, JournalKind, JournalRow, Noted, get_run_journal, replay};
+pub use journal::{JournalEntry, JournalKind, Noted, get_run_journal, replay};
 
 /// The most triggers a function holds.
 const MAX_TRIGGERS: usize = 10;

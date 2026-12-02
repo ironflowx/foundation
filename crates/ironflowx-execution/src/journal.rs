@@ -133,22 +133,6 @@ pub enum Noted {
     },
 }
 
-/// A journal entry as the tables hold it: the [`Noted`] row `fold` passed, numbered and stamped.
-/// `execution`, `attempt` and `lost_leases` mean what [`ExecutionTables::append_journal`] says,
-/// for the kinds that have them.
-///
-/// [`ExecutionTables::append_journal`]: crate::ExecutionTables::append_journal
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct JournalRow {
-    pub number: u64,
-    pub at: Timestamp,
-    pub by: Emitter,
-    pub execution: u32,
-    pub attempt: u32,
-    pub lost_leases: Option<u32>,
-    pub noted: Noted,
-}
-
 /// The first page of a run's journal, oldest first, of the default page size. An unknown run ID,
 /// or one that does not parse, is `NotFound`.
 ///

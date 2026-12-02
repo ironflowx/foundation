@@ -5,9 +5,25 @@ use std::ops::Bound;
 use ironflowx_core::{Emitter, EventId, RunId, Timestamp};
 
 use crate::{
-    Event, ExecutionTables, ExecutionView, Function, JournalEntry, JournalKind, JournalRow,
-    ListedError, Noted, Origin, RetryTarget, Run, RunError, RunSummary, Status, Step,
+    Event, ExecutionTables, ExecutionView, Function, JournalEntry, JournalKind, ListedError, Noted,
+    Origin, RetryTarget, Run, RunError, RunSummary, Status, Step,
 };
+
+/// A journal entry as the tables hold it: the [`Noted`] row `fold` passed, numbered and stamped.
+/// `execution`, `attempt` and `lost_leases` mean what [`ExecutionTables::append_journal`] says,
+/// for the kinds that have them.
+///
+/// [`ExecutionTables::append_journal`]: crate::ExecutionTables::append_journal
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JournalRow {
+    pub number: u64,
+    pub at: Timestamp,
+    pub by: Emitter,
+    pub execution: u32,
+    pub attempt: u32,
+    pub lost_leases: Option<u32>,
+    pub noted: Noted,
+}
 
 /// In-memory execution tables for this repository's tests.
 #[derive(Default)]
