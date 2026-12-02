@@ -17,7 +17,8 @@ pub enum ErrorKind {
     /// this call, which can be retried at once, a `create_key` once the keys are listed (see
     /// [`Self::retryable`]), unless a call has panicked under its lock: then only after a reopen.
     /// Through a door, the engine is not open yet; from the proto client, no engine answered a
-    /// read, or no connection opened.
+    /// read, no connection opened, or a `ListRuns` page by code label holds a run on another label,
+    /// as an engine from before that filter answers.
     Unavailable,
     /// No key, or a key that is not valid for this environment.
     Unauthenticated,
