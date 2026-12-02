@@ -374,7 +374,8 @@ fn step_outcomes(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Err
 
     t.begin_step(id, &next).unwrap();
     t.lose_lease(id, 3).unwrap();
-    let error = step_error(&next, Some("ironflowx.unknown_outcome"));
+    // Names step 1, not the failed step: a store keeps the reference it is told (D137).
+    let error = step_error(&first, Some("ironflowx.unknown_outcome"));
     t.fail_step(id, 2, &error, true).unwrap();
     let failed = Step {
         failures: 1,

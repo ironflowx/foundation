@@ -143,10 +143,12 @@ CREATE TABLE steps (
     input BLOB,
     execution INTEGER NOT NULL,
     output BLOB,
-    -- A final failure, the step's outcome; its error names the step itself.
+    -- A final failure, the step's outcome, and the step its error names, as recorded.
     error_code TEXT,
     error_message TEXT,
     failures INTEGER NOT NULL DEFAULT 0,
+    error_step_position INTEGER,
+    error_step_name TEXT,
     PRIMARY KEY (run_id, position)
 );
 ";
@@ -562,12 +564,21 @@ impl ExecutionTables for Tables<'_> {
         counts: bool,
     ) -> rusqlite::Result<()> {
         let id = run.to_string();
-        one(self.0.execute(
-            "UPDATE steps SET error_code = ?3, error_message = ?4, failures = failures + ?5
-             WHERE run_id = ?1 AND position = ?2 AND output IS NULL AND error_message IS NULL",
-            params![id, position, error.code, error.message, counts],
-        )?)?;
         let step = error.step.as_ref();
+        one(self.0.execute(
+            "UPDATE steps SET error_code = ?3, error_message = ?4, failures = failures + ?5,
+             error_step_position = ?6, error_step_name = ?7
+             WHERE run_id = ?1 AND position = ?2 AND output IS NULL AND error_message IS NULL",
+            params![
+                id,
+                position,
+                error.code,
+                error.message,
+                counts,
+                step.map(|s| s.position),
+                step.map(|s| &s.name)
+            ],
+        )?)?;
         one(self.0.execute(
             "UPDATE runs SET step = NULL, lost_leases = 0, error_code = ?2, error_message = ?3,
              error_step_position = ?4, error_step_name = ?5 WHERE id = ?1",
@@ -795,7 +806,7 @@ const SUMMARY_COLUMNS: &str = "id, sequence, function, code, status, input IS NO
     ended_at, error_step_position, error_step_name, error_message IS NOT NULL, body_failures \
     FROM runs";
 
-const STEP_COLUMNS: &str = "position, name, once, input, execution, output, error_code, error_message, failures FROM steps";
+const STEP_COLUMNS: &str = "position, name, once, input, execution, output, error_code, error_message, failures, error_step_position, error_step_name FROM steps";
 
 /// A status as stored, which only `Status::as_str` writes.
 struct StoredStatus(Status);
@@ -851,13 +862,7 @@ fn row_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
             Some((code, message)) => Some(RunError {
                 code,
                 message,
-                step: match r.get(21)? {
-                    Some(position) => Some(StepRef {
-                        position,
-                        name: r.get(22)?,
-                    }),
-                    None => None,
-                },
+                step: step_ref(r, 21)?,
             }),
             None => None,
         },
@@ -911,13 +916,7 @@ fn row_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<RunSummary> {
         error: match (r.get::<_, Option<String>>(15)?, r.get::<_, bool>(19)?) {
             (code, true) => Some(ListedError {
                 code,
-                step: match r.get(17)? {
-                    Some(position) => Some(StepRef {
-                        position,
-                        name: r.get(18)?,
-                    }),
-                    None => None,
-                },
+                step: step_ref(r, 17)?,
             }),
             (None, false) => None,
             (Some(_), false) => {
@@ -931,6 +930,17 @@ fn row_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<RunSummary> {
         ended_at: r.get::<_, Option<Millis>>(16)?.map(|m| m.0),
         body_failures: r.get(20)?,
     })
+}
+
+/// The step an error names: a position at `position_column`, its name in the next column.
+fn step_ref(row: &rusqlite::Row<'_>, position_column: usize) -> rusqlite::Result<Option<StepRef>> {
+    match row.get(position_column)? {
+        Some(position) => Ok(Some(StepRef {
+            position,
+            name: row.get(position_column + 1)?,
+        })),
+        None => Ok(None),
+    }
 }
 
 fn error_text(
@@ -1081,14 +1091,14 @@ impl ExecutionView for ReadStore<'_> {
             .0
             .query_row(&sql, params![run.to_string(), position], |r| {
                 let (position, name): (u32, String) = (r.get(0)?, r.get(1)?);
-                let error = error_text(r, 6, 7)?.map(|(code, message)| RunError {
-                    code,
-                    message,
-                    step: Some(StepRef {
-                        position,
-                        name: name.clone(),
+                let error = match error_text(r, 6, 7)? {
+                    Some((code, message)) => Some(RunError {
+                        code,
+                        message,
+                        step: step_ref(r, 9)?,
                     }),
-                });
+                    None => None,
+                };
                 Ok(Step {
                     position,
                     name,
