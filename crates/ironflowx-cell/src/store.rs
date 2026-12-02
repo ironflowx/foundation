@@ -180,7 +180,7 @@ pub(crate) fn open(
 }
 
 /// The indexes added after a store's tables were set: an existing store gains them at open, with
-/// no rebuild. A list's filters by an event's name, and by a run's code label (D143).
+/// no rebuild. A list's filters by an event's name, and by a run's code label (D139).
 fn with_later_indexes(conn: Connection) -> rusqlite::Result<Connection> {
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS events_by_name ON events (name, sequence);

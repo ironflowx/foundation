@@ -2146,7 +2146,7 @@ async fn the_ledger_gets_an_event_and_lists_pages_of_its_own() {
 }
 
 /// A store written before an index existed gains it at open, with no rebuild, which a sentinel
-/// table left in the store shows: an event name's index, and a code label's two (D143).
+/// table left in the store shows: an event name's index, and a code label's two (D139).
 #[tokio::test]
 async fn reopening_an_existing_read_store_adds_the_later_indexes() {
     let dir = tempfile::tempdir().unwrap();

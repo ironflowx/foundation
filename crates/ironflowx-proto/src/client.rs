@@ -742,7 +742,7 @@ impl Operations for Client {
     ///
     /// As [`Client`]; `Unavailable` for a page by code label that holds a run on another label, as
     /// an engine that ignores the code answers: one from before it ignores a field it lacks (D79,
-    /// D143).
+    /// D139).
     async fn list_runs(&self, cx: &Call, req: ListRunsRequest) -> Result<RunPage, OpError> {
         let req: wire::ListRunsRequest = fits(req.try_into()?)?;
         let code = req.code.clone();
