@@ -402,6 +402,10 @@ const RETRY_START_KEYED: &str =
     "retry with the same idempotency key: it answers the run that landed, if one did";
 const RETRY_START: &str =
     "check first what landed: a retry without an idempotency key starts a second run";
+const RETRY_FORK: &str = "check first what landed: a retry without an idempotency key forks again";
+const RETRY_FORK_KEYED: &str = "retry with the same idempotency key only if both attempts reach \
+                                an engine that takes fork keys: it then answers the run that \
+                                landed, if one did; else check first what landed";
 const RETRY_RELABEL: &str =
     "check the run first: the relabel may have landed, and the run moved again since";
 const RETRY_CLAIM: &str = "claim again: the run of a lost claim waits for its lease's deadline";
@@ -732,17 +736,17 @@ impl Operations for Client {
         cx: &Call,
         req: crate::ForkRunRequest,
     ) -> Result<crate::ForkRunResponse, OpError> {
+        let hint = match req.idempotency_key {
+            Some(_) => RETRY_FORK_KEYED,
+            None => RETRY_FORK,
+        };
         let req = fits(req.into())?;
         let reply = self
             .runs
             .fork_run_with_options(req, self.options(cx))
             .await
             .map(UnaryResponse::into_owned);
-        answered(
-            Operation::ForkRun,
-            Some("the fork may have committed. Retrying may create another run"),
-            reply,
-        )
+        answered(Operation::ForkRun, Some(hint), reply)
     }
 
     /// Reads one run by ID.

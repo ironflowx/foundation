@@ -74,14 +74,14 @@ Feature: Forking a run
     And listing runs by that event's ID gives the fork and its source
     And no event was emitted by the fork
 
-  @FRK-008 @release-0.5 @pending
+  @FRK-008 @release-0.5
   Scenario: A fork with a repeated key answers the first fork
     Given the source of FRK-001
     When the operator forks it from step 2 with key "retry-1", twice, the second time from step 1
     Then both answers name one run, the second as a duplicate
     And that run has 1 step
 
-  @FRK-009 @release-0.5 @pending
+  @FRK-009 @release-0.5
   Scenario: A fork's key is in the key space of started runs
     Given function "refund" with code "v1", and a run of "refund" started with key "k-1"
     And the source of FRK-001
@@ -170,7 +170,7 @@ Feature: Forking a run
     When an execution of the fork begins step 1 "reserve", is answered completed, and completes the run with 1 step
     Then the events hold one "ironflowx.run.failed" for the source and one "ironflowx.run.completed" for the fork
 
-  @FRK-020 @release-0.5 @pending
+  @FRK-020 @release-0.5
   Scenario: A repeated fork key is checked after the fork's rules
     Given the source of FRK-001, and the operator forked it from step 2 with key "retry-2"
     When the operator forks it from step 1002 with key "retry-2"
@@ -179,7 +179,7 @@ Feature: Forking a run
     Then the fork is refused as invalid, with the reason steps_not_recorded
     And the source's journal holds one forked entry
 
-  @FRK-021 @release-0.5 @pending
+  @FRK-021 @release-0.5
   Scenario: A start cannot reuse a fork's key for another function
     Given the source of FRK-001, and the operator forked it from step 2 with key "k-3"
     And function "refund" with code "v1"

@@ -1171,11 +1171,17 @@ async fn a_start_takes_an_input_and_a_key() {
         .await
         .unwrap_err();
     assert_eq!(
-        (err.kind, err.message.as_str(), err.hint.as_deref()),
+        (
+            err.kind,
+            err.reason.as_deref(),
+            err.message.as_str(),
+            err.hint.as_deref()
+        ),
         (
             ErrorKind::Conflict,
-            "the idempotency key started a run of another function",
-            Some("a start key names one function: start this one with another key"),
+            Some("idempotency_key_other_function"),
+            "this key made a run of another function",
+            Some("use another key"),
         )
     );
     let long = format!("\"{}\"", "a".repeat(524_288 - 1));

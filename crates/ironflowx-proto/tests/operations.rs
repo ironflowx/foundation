@@ -439,6 +439,7 @@ fn drive<O: Operations>(ops: &O) {
             run_id: ID.into(),
             from_step: 1,
             code: None,
+            idempotency_key: None,
         },
     );
     assert!(!ready(assert_send(forked)).unwrap().duplicate);

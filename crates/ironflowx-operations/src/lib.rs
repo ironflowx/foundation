@@ -548,25 +548,27 @@ impl Operations for Engine {
     ///
     /// # Errors
     ///
-    /// An unknown source returns `NotFound`. An invalid code label, an out-of-range fork
-    /// point, or an earlier step without an outcome returns `Invalid`.
+    /// An unknown source returns `NotFound`. An invalid code label or key, an out-of-range fork
+    /// point, or an earlier step without an outcome returns `Invalid`. A key that started or
+    /// forked a run of another function returns `Conflict`; one of the source's function
+    /// appends nothing and answers that run, `duplicate: true`.
     async fn fork_run(
         &self,
         cx: &Call,
         req: ironflowx_proto::ForkRunRequest,
     ) -> Result<ironflowx_proto::ForkRunResponse, OpError> {
+        let if_unknown = match req.idempotency_key {
+            Some(_) => execution::FORK_KEYED_IF_UNKNOWN,
+            None => execution::FORK_IF_UNKNOWN,
+        };
         let cmd = ironflowx_execution::Command::Fork {
             run_id: req.run_id,
             from_step: req.from_step,
             code: req.code,
+            idempotency_key: req.idempotency_key,
         };
         let outcome = self
-            .execute(
-                cx,
-                Operation::ForkRun,
-                cmd,
-                "the fork may have committed. Retrying may create another run",
-            )
+            .execute(cx, Operation::ForkRun, cmd, if_unknown)
             .await?;
         Ok(execution::start_answer(outcome))
     }

@@ -1684,13 +1684,16 @@ async fn another_completes(w: &mut Runs) {
 
 #[then("it is refused as a conflict")]
 fn conflict(w: &mut Runs) {
-    let hint = match w.subject {
-        // A start key another function's run holds.
-        "function" => "a start key names one function: start this one with another key",
-        _ => "another key holds this lease",
+    let (reason, hint) = match w.subject {
+        // A start key another function's run holds (O18).
+        "function" => (Some("idempotency_key_other_function"), "use another key"),
+        _ => (None, "another key holds this lease"),
     };
     let e = w.refused(ErrorKind::Conflict);
-    assert_eq!(e.hint.as_deref(), Some(hint));
+    assert_eq!(
+        (e.reason.as_deref(), e.hint.as_deref()),
+        (reason, Some(hint))
+    );
     assert!(!e.kind.retryable());
 }
 

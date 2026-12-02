@@ -30,7 +30,7 @@ pub enum ErrorKind {
     /// have the operation.
     Internal,
     /// The state the call relies on no longer holds (D106): an executor that lost its run must
-    /// stop, or a start's idempotency key started a run of another function (D102).
+    /// stop, or a start's or a fork's idempotency key made a run of another function (D102).
     Conflict,
 }
 

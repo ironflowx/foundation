@@ -19,7 +19,11 @@ service RunService {
   // Creates a run from the source's input and recorded steps before from_step.
   rpc ForkRun(ForkRunRequest) returns (ForkRunResponse) {
     option (ironflowx.v1.cli) = "runs fork";
-    option (ironflowx.v1.summary) = "Fork a run, carrying the recorded steps before from_step. Uses the function's current code unless code is supplied";
+    option (ironflowx.v1.summary) =
+      "Fork a run, carrying the recorded steps before from_step. Uses the function's current code "
+      "unless code is supplied. Sent again with the same idempotency_key, when both attempts reach "
+      "an engine that takes fork keys, it answers the first run as a duplicate; without one it "
+      "forks again";
     option (ironflowx.v1.example) = "{\"run_id\": \"0190b5f0-0000-7000-8000-000000000001\", \"from_step\": 2}";
   }
   // Reads one run by ID.
@@ -159,6 +163,11 @@ message ForkRunRequest {
   string run_id = 1 [json_name = "run_id"];
   uint32 from_step = 2 [json_name = "from_step"];
   optional string code = 3;
+  // 1 to 256 bytes, no NUL, in StartRun's key space. A fork again with it that passes the
+  // request's rules and the source's recorded steps answers the run it made, whatever from_step
+  // and code, as does a start of the same function; a key that started or forked a run of
+  // another function is refused.
+  optional string idempotency_key = 4 [json_name = "idempotency_key"];
 }
 
 message ForkRunResponse {
@@ -199,8 +208,8 @@ message StartRunRequest {
   string function = 1;
   // The run's input, JSON text under event data's rules. Absent: null.
   optional string input = 2 [(ironflowx.v1.json_text) = true];
-  // 1 to 256 bytes, no NUL. A start again with it answers the run it started, of the same
-  // function; of another function it is refused. Start keys do not meet events' keys.
+  // 1 to 256 bytes, no NUL. A start again with it answers the run it started or a fork made, of
+  // the same function; of another function it is refused. Start keys do not meet events' keys.
   optional string idempotency_key = 3 [json_name = "idempotency_key"];
 }
 

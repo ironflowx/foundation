@@ -264,11 +264,14 @@ pub enum Command {
         input: Option<Vec<u8>>,
         idempotency_key: Option<String>,
     },
-    /// Creates a new run carrying the source's recorded steps before `from_step`.
+    /// Creates a new run carrying the source's recorded steps before `from_step`. Its key is a
+    /// start key (D102): one that started or forked a run of the source's function answers
+    /// that run.
     Fork {
         run_id: String,
         from_step: u32,
         code: Option<String>,
+        idempotency_key: Option<String>,
     },
     /// Takes at most one due run of the pairs it names. It never waits (#226 adds the wait).
     Claim {
@@ -396,8 +399,9 @@ pub enum Entry {
     },
     RunCompleted(RunCompleted),
     RunFailed(RunFailed),
-    /// A start's idempotency key names `run`, which the same record created, for as long as the
-    /// run lasts. Start keys are a space of their own, beside events' keys (D102).
+    /// A start's or a fork's idempotency key names `run`, which the same record created or
+    /// forked, for as long as the run lasts. Start keys are a space of their own, beside events'
+    /// keys, shared by starts and forks (D102).
     StartKey {
         key: String,
         run: RunId,
@@ -1065,7 +1069,15 @@ pub fn decide<V: ExecutionView>(
             run_id,
             from_step,
             code,
-        } => fork_run(view, run_id, *from_step, code.as_deref(), draws),
+            idempotency_key,
+        } => fork_run(
+            view,
+            run_id,
+            *from_step,
+            code.as_deref(),
+            idempotency_key.as_deref(),
+            draws,
+        ),
         Command::Claim {
             functions,
             lease_seconds,
@@ -1200,11 +1212,15 @@ pub fn decide<V: ExecutionView>(
     }
 }
 
+/// `ForkRun`: its rules, then the source, then the source's recorded steps, then the key
+/// (architecture.md, "Fork"). A key that started or forked a run of the source's function
+/// answers that run, whatever `from_step` and `code`; one of another function is `Conflict`.
 fn fork_run<V: ExecutionView>(
     view: &V,
     run_id: &str,
     from_step: u32,
     code: Option<&str>,
+    key: Option<&str>,
     draws: Draws<'_>,
 ) -> Result<Decision, Error<V::Error>> {
     if !(1..=MAX_STEPS + 1).contains(&from_step) {
@@ -1215,6 +1231,9 @@ fn fork_run<V: ExecutionView>(
     }
     if let Some(code) = code {
         label("a code label", code)?;
+    }
+    if let Some(key) = key {
+        check_key("a fork's idempotency key", key).map_err(refused)?;
     }
     let source = get_run(view, run_id)?;
     let mut origins: Vec<OriginRange> = Vec::new();
@@ -1241,6 +1260,9 @@ fn fork_run<V: ExecutionView>(
             });
         }
     }
+    if let Some(first) = keyed_run(view, key, &source.function)? {
+        return duplicate(first);
+    }
     let code = match code {
         Some(code) => code.to_owned(),
         None => {
@@ -1257,23 +1279,59 @@ fn fork_run<V: ExecutionView>(
         .checked_add(1)
         .ok_or_else(|| invalid("run sequences are used up"))?;
     let run = draws.run_ids.next().expect("draws yield a run ID per run");
-    answer(
-        Outcome::RunStarted {
-            run,
-            duplicate: false,
+    let mut entries = vec![Entry::RunForked(RunForked {
+        run,
+        sequence,
+        function: source.function,
+        code,
+        source: ForkSource {
+            run_id: source.id,
+            step: from_step,
         },
-        vec![Entry::RunForked(RunForked {
+        origins,
+    })];
+    if let Some(key) = key {
+        entries.push(Entry::StartKey {
+            key: key.to_owned(),
             run,
-            sequence,
-            function: source.function,
-            code,
-            source: ForkSource {
-                run_id: source.id,
-                step: from_step,
-            },
-            origins,
-        })],
-    )
+        });
+    }
+    let outcome = Outcome::RunStarted {
+        run,
+        duplicate: false,
+    };
+    answer(outcome, entries)
+}
+
+/// The run a start's or a fork's key already made, when it is of `function`; one of another
+/// function is `Conflict` (D102). `None` for no key, or one no run holds.
+fn keyed_run<V: ExecutionView>(
+    view: &V,
+    key: Option<&str>,
+    function: &str,
+) -> Result<Option<RunId>, Error<V::Error>> {
+    let Some(key) = key else {
+        return Ok(None);
+    };
+    let Some((first, of)) = view.started(key).map_err(Error::Store)? else {
+        return Ok(None);
+    };
+    if of != function {
+        let r = Refusal::conflict("this key made a run of another function")
+            .with_reason("idempotency_key_other_function")
+            .with_hint("use another key");
+        return Err(refused(r));
+    }
+    Ok(Some(first))
+}
+
+/// The first run of a repeated key, appending nothing.
+fn duplicate<E>(run: RunId) -> Result<Decision, Error<E>> {
+    let outcome = Outcome::RunStarted {
+        run,
+        duplicate: true,
+    };
+    answer(outcome, Vec::new())
 }
 
 /// When a claim may take a running run: once its lease's deadline, and `opened` plus the lease's
@@ -1348,8 +1406,8 @@ fn relabel<V: ExecutionView>(
 }
 
 /// `StartRun`: every rule, then the function exists, then the key (architecture.md, "Creating
-/// runs"). A key that started a run of this function answers that run, whatever the input; one
-/// that started a run of another function is `Conflict` (D102).
+/// runs"). A key that started or forked a run of this function answers that run, whatever the
+/// input; one of another function is `Conflict` (D102).
 fn start_run<V: ExecutionView>(
     view: &V,
     function: &str,
@@ -1366,21 +1424,8 @@ fn start_run<V: ExecutionView>(
         .function(function)
         .map_err(Error::Store)?
         .ok_or_else(|| refused(Refusal::not_found("function not found")))?;
-    let started = match key {
-        Some(key) => view.started(key).map_err(Error::Store)?,
-        None => None,
-    };
-    if let Some((first, of)) = started {
-        if of != function.definition.name {
-            let r = Refusal::conflict("the idempotency key started a run of another function")
-                .with_hint("a start key names one function: start this one with another key");
-            return Err(refused(r));
-        }
-        let outcome = Outcome::RunStarted {
-            run: first,
-            duplicate: true,
-        };
-        return answer(outcome, Vec::new());
+    if let Some(first) = keyed_run(view, key, &function.definition.name)? {
+        return duplicate(first);
     }
     let sequence = view.last_run_sequence().map_err(Error::Store)?;
     let sequence = sequence

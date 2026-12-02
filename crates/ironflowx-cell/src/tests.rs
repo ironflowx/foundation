@@ -4046,6 +4046,7 @@ async fn a_fork_with_contradictory_source_outcomes_appends_nothing() {
             run_id: run.to_string(),
             from_step: 2,
             code: None,
+            idempotency_key: None,
         };
         assert_eq!(execute(&ledger, fork).await, Err(SubmitError::Unavailable));
         {
@@ -4332,6 +4333,92 @@ async fn a_start_key_names_its_run_across_reopen_and_rebuild() {
         assert_eq!(run_ids(&all), [run], "{rebuild}");
         ledger.close().await;
     }
+}
+
+/// D102, O10: a fork's key is a start key. It commits in the fork's record, right after the
+/// `RunForked`; a repeat fork, and a start of the same function, answer the
+/// fork's run and append nothing, after a reopen and a rebuilt read store too; another
+/// function's start with it is `Conflict`.
+#[tokio::test]
+async fn a_fork_key_names_its_run_across_reopen_and_rebuild() {
+    use ironflowx_execution::{Command, Entry, ForkSource, Outcome as Answer, RunForked};
+    let dir = tempfile::tempdir().unwrap();
+    let env = new_env_ref();
+    let ledger = open(dir.path(), env).await;
+    execute(&ledger, put("charge", "v1", &[])).await.unwrap();
+    execute(&ledger, put("refund", "v1", &[])).await.unwrap();
+    let Answer::RunStarted { run: source, .. } = execute(&ledger, start_with("charge", None, None))
+        .await
+        .unwrap()
+    else {
+        panic!("a source");
+    };
+    let fork = |from_step| Command::Fork {
+        run_id: source.to_string(),
+        from_step,
+        code: None,
+        idempotency_key: Some("k-3".into()),
+    };
+    let Answer::RunStarted {
+        run,
+        duplicate: false,
+    } = execute(&ledger, fork(1)).await.unwrap()
+    else {
+        panic!("a new fork");
+    };
+    ledger.close().await;
+    let entries = last_entries(dir.path());
+    let records = log_records(dir.path()).0.len();
+    let forked = Entry::RunForked(RunForked {
+        run,
+        sequence: 2,
+        function: "charge".into(),
+        code: "v1".into(),
+        source: ForkSource {
+            run_id: source,
+            step: 1,
+        },
+        origins: Vec::new(),
+    });
+    let key = Entry::StartKey {
+        key: "k-3".into(),
+        run,
+    };
+    assert_eq!(entries.execution, [forked, key]);
+    let first = Answer::RunStarted {
+        run,
+        duplicate: true,
+    };
+    for rebuild in [false, true] {
+        if rebuild {
+            std::fs::remove_file(dir.path().join("read.db")).unwrap();
+        }
+        let ledger = open(dir.path(), env).await;
+        assert_eq!(execute(&ledger, fork(1)).await.unwrap(), first, "{rebuild}");
+        let start = start_with("charge", Some(b"2"), Some("k-3"));
+        assert_eq!(execute(&ledger, start).await.unwrap(), first, "{rebuild}");
+        let Err(SubmitError::Refused(r)) =
+            execute(&ledger, start_with("refund", None, Some("k-3"))).await
+        else {
+            panic!("another function's start took the fork's key");
+        };
+        assert_eq!(
+            (r.kind(), r.reason()),
+            (ErrorKind::Conflict, Some("idempotency_key_other_function")),
+            "{rebuild}"
+        );
+        let all = ledger
+            .list_runs(crate::RunFilter::default(), None, None)
+            .await
+            .unwrap();
+        assert_eq!(run_ids(&all), [run, source], "{rebuild}");
+        ledger.close().await;
+    }
+    assert_eq!(
+        log_records(dir.path()).0.len(),
+        records,
+        "a repeat appends nothing"
+    );
 }
 
 /// Runs list from the read store newest first, by each filter alone and all together, each as
@@ -5079,6 +5166,7 @@ async fn a_restart_after_a_record_of_each_entry_kind_keeps_or_rebuilds_its_read_
                 run_id: runs[0].clone(),
                 from_step: 2,
                 code: None,
+                idempotency_key: None,
             }),
             41 => Step::Execute(start_with("charge", Some(b"{}"), Some("k-1"))),
             43 => Step::Execute(Command::Relabel {
