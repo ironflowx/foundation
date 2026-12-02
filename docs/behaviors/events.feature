@@ -226,7 +226,7 @@ Feature: Emitting events and reading them back
 
   @EVT-073 @release-0.5
   Scenario: An event is found by the idempotency key it was emitted with
-    Given the client emitted event "order.placed" with data {"order_id": "o-7"} and idempotency key "ord-7:request"
+    Given the client emitted event "order.placed" with data {"order_id": "o-7"}, metadata {"trace": "t-1"} and idempotency key "ord-7:request"
     When the client gets the event with idempotency key "ord-7:request"
     Then it is that event, whole
     When the client emits event "order.placed" with idempotency key "ord-7:request" again

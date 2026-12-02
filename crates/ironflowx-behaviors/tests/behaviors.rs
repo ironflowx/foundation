@@ -410,21 +410,30 @@ async fn another_client(w: &mut Env) {
 
 #[when(regex = r"^the client emits (event .*|an event with no name)$")]
 async fn emits(w: &mut Env, phrase: String) {
-    emitted(w, phrase, String::new()).await;
+    emit_phrase_times(w, &phrase).await;
 }
 
+/// A Given's emits set the scene, so each must succeed; a When's are what the scenario checks.
 #[given(regex = r"^the client emitted (event .*?)(?: (\d+) days ago)?$")]
 async fn emitted(w: &mut Env, phrase: String, days: String) {
-    let (req, times) = match phrase.strip_prefix("event ") {
-        Some(p) => emit_phrase(p),
-        None => (request(""), 1),
-    };
-    for _ in 0..times {
-        let _ = w.emit(req.clone()).await;
+    for r in emit_phrase_times(w, &phrase).await {
+        r.expect("a Given's emit succeeds");
     }
     if let Ok(days) = days.parse::<i64>() {
         w.clock.step(days * DAY);
     }
+}
+
+async fn emit_phrase_times(w: &mut Env, phrase: &str) -> Vec<Result<EmitResponse, OpError>> {
+    let (req, times) = match phrase.strip_prefix("event ") {
+        Some(p) => emit_phrase(p),
+        None => (request(""), 1),
+    };
+    let mut answers = Vec::new();
+    for _ in 0..times {
+        answers.push(w.emit(req.clone()).await);
+    }
+    answers
 }
 
 #[given(regex = r#"^the client emitted events (.*) in that order$"#)]
@@ -789,7 +798,7 @@ async fn emitted_interleaved(w: &mut Env, n: usize, name: String, after: String)
 
 #[when(regex = r#"^the client lists events with name (".*?")(?: and a limit of (\d+))?$"#)]
 async fn lists_by_name(w: &mut Env, name: String, limit: String) {
-    let limit = limit.parse().ok();
+    let limit = (!limit.is_empty()).then(|| limit.parse().expect("a u32 limit"));
     w.list_name = Some(text(&name));
     w.page = Some(
         w.list_as(w.client(), limit, None, w.list_name.clone())
@@ -821,9 +830,9 @@ fn third_then_first(w: &mut Env) {
 }
 
 #[then(
-    regex = r#"^the page holds the (\d+ newest|other \d+) "[^"]+" events and has (a|no) next page$"#
+    regex = r#"^the page holds the (\d+ newest|other \d+) "([^"]+)" events and has (a|no) next page$"#
 )]
-fn named_page(w: &mut Env, which: String, next: String) {
+fn named_page(w: &mut Env, which: String, name: String, next: String) {
     let (skip, n) = match which.split_once(' ') {
         Some(("other", n)) => (w.first_page, n.parse().unwrap()),
         Some((n, _)) => (0, n.parse().unwrap()),
@@ -837,7 +846,9 @@ fn named_page(w: &mut Env, which: String, next: String) {
         .take(n)
         .copied()
         .collect();
+    assert_eq!(expected.len(), n, "the scenario emitted that many");
     assert_eq!(page_ids(w), expected);
+    assert!(w.page().events.iter().all(|e| e.name == name), "{name}");
     assert_eq!(w.page().next.is_some(), next == "a");
 }
 
