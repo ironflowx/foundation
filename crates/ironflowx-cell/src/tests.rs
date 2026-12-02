@@ -542,27 +542,35 @@ async fn a_journal_survives_every_rebuild_and_its_read_appends_nothing() {
 }
 
 /// A journal whose run's row is gone is a store that lost it: the read fails, not `NotFound`.
-/// With no entries either, the run is unknown.
+/// With no entries either, the run is unknown. An entry that does not read fails the read too,
+/// rather than leaving the page short.
 #[tokio::test]
 async fn a_journal_without_its_run_fails_the_read() {
-    let dir = tempfile::tempdir().unwrap();
-    let env = new_env_ref();
-    let ledger = open(dir.path(), env).await;
-    execute(&ledger, put("charge", "v1", &[])).await.unwrap();
-    let run = started(&ledger, "charge").await.to_string();
-    ledger.close().await;
-    for (damage, lost) in [("DELETE FROM runs", true), ("DELETE FROM journal", false)] {
+    for (damage, lost) in [
+        ("UPDATE journal SET kind = 'lost'", true),
+        ("DELETE FROM runs", true),
+        ("DELETE FROM runs; DELETE FROM journal", false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let env = new_env_ref();
+        let ledger = open(dir.path(), env).await;
+        execute(&ledger, put("charge", "v1", &[])).await.unwrap();
+        let run = started(&ledger, "charge").await.to_string();
+        ledger.close().await;
         let db = rusqlite::Connection::open(dir.path().join("read.db")).unwrap();
         db.execute_batch(damage).unwrap();
         drop(db);
         let ledger = open(dir.path(), env).await;
         let read = ledger.get_run_journal(&run).await;
         if lost {
-            assert!(matches!(read, Err(ReadError::Unavailable)), "{read:?}");
+            assert!(
+                matches!(read, Err(ReadError::Unavailable)),
+                "{damage}: {read:?}"
+            );
         } else {
             let not_found =
                 matches!(&read, Err(ReadError::Refused(r)) if r.kind() == ErrorKind::NotFound);
-            assert!(not_found, "{read:?}");
+            assert!(not_found, "{damage}: {read:?}");
         }
         ledger.close().await;
     }

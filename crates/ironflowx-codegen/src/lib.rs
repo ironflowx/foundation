@@ -401,6 +401,7 @@ fn always_printed(field: &FieldDescriptor) -> bool {
                 | "ironflowx.v1.JournalBodyFailed.due_at"
                 | "ironflowx.v1.JournalCompleted.output"
                 | "ironflowx.v1.JournalFailed.error"
+                | "ironflowx.v1.JournalFailed.body_failures"
                 // Absent only for an embedder's call, which no door carries (D121).
                 | "ironflowx.v1.WhoamiResponse.key_id"
         )

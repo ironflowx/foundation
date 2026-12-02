@@ -305,13 +305,14 @@ pub fn journal() -> wire::GetRunJournalResponse {
             execution: 11,
             error: Some(error(true)).into(),
             lost_leases: Some(10),
+            body_failures: Some(0),
             ..Default::default()
         }
         .into(),
         wire::JournalFailed {
             execution: 12,
             error: Some(error(true)).into(),
-            body_failures: u32::MAX,
+            body_failures: Some(u32::MAX),
             ..Default::default()
         }
         .into(),

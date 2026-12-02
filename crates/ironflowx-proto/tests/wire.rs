@@ -1444,9 +1444,16 @@ fn a_journal_entry_that_disagrees_with_itself_does_not_decode() {
     };
     let failed = K::Failed {
         execution: 1,
-        error,
+        error: error.clone(),
         lost_leases: None,
         body_failures: 1,
+    };
+    // A count of none crosses as itself, not as an absent field.
+    let failed_none = K::Failed {
+        execution: 1,
+        error: error.clone(),
+        lost_leases: None,
+        body_failures: 0,
     };
     let all = [
         &created,
@@ -1456,6 +1463,7 @@ fn a_journal_entry_that_disagrees_with_itself_does_not_decode() {
         &body_failed,
         &completed,
         &failed,
+        &failed_none,
     ];
     for kind in all {
         let good = entry(kind.clone());
@@ -1467,7 +1475,7 @@ fn a_journal_entry_that_disagrees_with_itself_does_not_decode() {
         change(wire.kind.as_mut().unwrap());
         wire
     };
-    let cases: [(&str, wire::JournalEntry); 13] = [
+    let cases: [(&str, wire::JournalEntry); 14] = [
         (
             "no kind",
             wire::JournalEntry {
@@ -1567,6 +1575,14 @@ fn a_journal_entry_that_disagrees_with_itself_does_not_decode() {
             with(&completed, &|k| {
                 if let Kind::Completed(c) = k {
                     c.output = None;
+                }
+            }),
+        ),
+        (
+            "a failure without its body failures, as an engine from before them sends it",
+            with(&failed, &|k| {
+                if let Kind::Failed(f) = k {
+                    f.body_failures = None;
                 }
             }),
         ),
