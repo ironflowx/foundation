@@ -41,17 +41,17 @@ async fn start(ops: &impl Operations, admin: &Call) -> RunId {
     ops.start_run(admin, start).await.unwrap().run_id
 }
 
-/// The runs of each page at `limit`, following `next` until a page has none: every page but the
-/// last has one.
-async fn listed(
+/// Reads the list at `limit` once per page `expected` holds, following each `next`: each page's
+/// runs are its expected runs, and every page but the last has a `next`, which the last lacks.
+async fn pages(
     ops: &impl Operations,
     admin: &Call,
-    code: &str,
-    status: Option<RunStatus>,
-    limit: u32,
-) -> Vec<Vec<RunId>> {
-    let (mut pages, mut cursor) = (Vec::new(), None);
-    loop {
+    (code, status, limit): (&str, Option<RunStatus>, u32),
+    expected: &[Vec<RunId>],
+    case: &str,
+) {
+    let mut cursor = None;
+    for (index, runs) in expected.iter().enumerate() {
         let req = ListRunsRequest {
             code: Some(code.to_owned()),
             status,
@@ -60,14 +60,14 @@ async fn listed(
             ..Default::default()
         };
         let page = ops.list_runs(admin, req).await.unwrap();
-        for run in &page.runs {
-            assert_eq!(run.code, code, "a run of another label");
-        }
-        pages.push(page.runs.iter().map(|r| r.run_id).collect());
+        let got: Vec<RunId> = page.runs.iter().map(|r| r.run_id).collect();
+        let last = index + 1 == expected.len();
+        assert_eq!(
+            (&got, page.next.is_some()),
+            (runs, !last),
+            "{case}, page {index}"
+        );
         cursor = page.next;
-        if cursor.is_none() {
-            return pages;
-        }
     }
 }
 
@@ -112,8 +112,8 @@ async fn by_code(ops: &impl Operations, admin: &Call, adapter: &str) {
         ("v3", None, 20, vec![vec![]]),
     ];
     for (code, status, limit, expected) in cases {
-        let got = listed(ops, admin, code, status, limit).await;
-        assert_eq!(got, expected, "{adapter}: {code} {status:?} by {limit}");
+        let case = format!("{adapter}: {code} {status:?} by {limit}");
+        pages(ops, admin, (code, status, limit), &expected, &case).await;
     }
     let message = format!("a code label is 1 to {MAX} bytes of letters, digits, '.', '_' and '-'");
     for code in ["", "v 1", "v@1", &"v".repeat(MAX + 1)] {

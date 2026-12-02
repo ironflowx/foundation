@@ -740,12 +740,26 @@ impl Operations for Client {
     ///
     /// # Errors
     ///
-    /// As [`Client`].
+    /// As [`Client`]; `Unavailable` for a page by code label that holds a run on another label,
+    /// as an engine from before the filter answers, which ignores a field it lacks (D79, D143).
     async fn list_runs(&self, cx: &Call, req: ListRunsRequest) -> Result<RunPage, OpError> {
+        let code = req.code.clone();
         let req = fits(req.try_into()?)?;
         let answer = self.runs.list_runs_with_options(req, self.options(cx));
         let answer = answer.await.map(UnaryResponse::into_owned);
-        answered(Operation::ListRuns, None, answer)
+        let page: RunPage = answered(Operation::ListRuns, None, answer)?;
+        if let Some(code) = code
+            && page.runs.iter().any(|r| r.code != code)
+        {
+            return Err(OpError {
+                kind: ErrorKind::Unavailable,
+                message: "the engine listed runs on other code labels: it predates the filter"
+                    .into(),
+                hint: Some("upgrade the engine to list runs by code label".into()),
+                reason: None,
+            });
+        }
+        Ok(page)
     }
 
     /// Claims one due run of the functions named, under a lease; `None` when none is due.

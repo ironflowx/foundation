@@ -3453,9 +3453,9 @@ fn a_run_cursor_that_does_not_decode_or_names_another_incarnation_is_invalid() {
         for filter in [&all, &unparsed, &bad_code] {
             match list_runs(&s.tables, token(1), filter, None, Some(cursor)) {
                 Err(Error::Refused(r)) => assert_eq!(
-                    (r.kind(), r.message()),
-                    (ErrorKind::Invalid, "invalid cursor"),
-                    "{cursor:?}"
+                    (r.kind(), r.message(), r.hint(), r.reason()),
+                    (ErrorKind::Invalid, "invalid cursor", None, None),
+                    "{cursor:?} {filter:?}"
                 ),
                 other => panic!("expected invalid for {cursor:?}, got {other:?}"),
             }
