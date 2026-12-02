@@ -524,10 +524,13 @@ impl ExecutionTables for Tables<'_> {
     fn begin_step(&mut self, run: RunId, s: &Step) -> rusqlite::Result<()> {
         let id = run.to_string();
         // Begun again: only the execution changes, only while the step is open, and only under
-        // its name, which the run's open step then keeps.
+        // its name, which the run's open step then keeps. A step the run counts is never
+        // inserted, so a missing counted step stays the store's error (#309).
         one(self.0.execute(
             "INSERT INTO steps (run_id, position, name, once, input, execution)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6
+             WHERE ?2 > (SELECT steps FROM runs WHERE id = ?1)
+                OR EXISTS (SELECT 1 FROM steps WHERE run_id = ?1 AND position = ?2)
              ON CONFLICT (run_id, position) DO UPDATE SET execution = excluded.execution
              WHERE output IS NULL AND error_message IS NULL AND name = excluded.name",
             params![id, s.position, s.name, s.once, s.input, s.execution],
