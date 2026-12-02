@@ -581,6 +581,20 @@ fn the_whole_proto_generates() {
     let kinds = r#"\"oneOf\":[{\"required\":[\"created\"]},{\"required\":[\"claimed\"]},{\"required\":[\"released\"]},{\"required\":[\"step_began\"]},{\"required\":[\"step_completed\"]},{\"required\":[\"step_failed\"]},{\"required\":[\"body_failed\"]},{\"required\":[\"completed\"]},{\"required\":[\"failed\"]}]"#;
     assert!(journal.contains(kinds), "{journal}");
     assert!(journal.contains(run_id), "{journal}");
+    // A journal entry's time and maker are always printed, and so is each field a kind always
+    // has; a retried step failure's due time is not.
+    for required in [
+        r#"\"required\":[\"number\",\"at\",\"by\"]"#,
+        r#"\"required\":[\"execution\",\"lease_until\",\"lost_lease\"]"#,
+        r#"\"required\":[\"execution\",\"due_at\"]"#,
+        r#"\"required\":[\"execution\",\"position\",\"error\",\"attempt\",\"final\"]"#,
+        r#"\"required\":[\"execution\",\"error\",\"attempt\",\"due_at\"]"#,
+        r#"\"required\":[\"execution\",\"position\",\"output\"]"#,
+        r#"\"required\":[\"execution\",\"output\"]"#,
+        r#"\"required\":[\"execution\",\"error\"]"#,
+    ] {
+        assert!(journal.contains(required), "{required}: {journal}");
+    }
     // One command per method of the proto: 9 of 0.3, 14 of 0.4 and the journal of 0.5.
     assert_eq!(cli.matches("    Command { path: ").count(), 24);
 }
