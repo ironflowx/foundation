@@ -485,6 +485,30 @@ fn missing_steps(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Err
         run,
         "missing step refusals leave the run alone"
     );
+
+    // A run counting steps 1 and 2 whose rows are gone; another run has step 1.
+    let counted = Run {
+        steps: 2,
+        ..queued(3, 300)
+    };
+    t.create_run(&counted).unwrap();
+    t.claim(counted.id, 1, at(10_300), 10, &by(2)).unwrap();
+    t.begin_step(id, &step).unwrap();
+    t.begin_step(counted.id, &self::step(3)).unwrap();
+    let run = read_run(t, counted.id);
+    assert_eq!((run.steps, run.step.as_deref()), (3, Some("step-3")));
+    for position in [1, 2] {
+        assert!(
+            t.begin_step(counted.id, &self::step(position)).is_err(),
+            "begin recreated counted step {position}, beside another run's or a later row"
+        );
+        assert!(t.step(counted.id, position).is_err());
+    }
+    assert_eq!(
+        read_run(t, counted.id),
+        run,
+        "refused begins of counted steps leave the run alone"
+    );
 }
 
 fn retries(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: Debug>)) {
