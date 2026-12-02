@@ -152,7 +152,10 @@ fn rebegin_refuses_a_missing_counted_step() {
         ..step
     };
     assert!(
-        t.begin_step(run, &replacement).is_err(),
+        matches!(
+            t.begin_step(run, &replacement),
+            Err(rusqlite::Error::QueryReturnedNoRows)
+        ),
         "begin repaired a missing step"
     );
     assert_eq!(t.run(run).unwrap().unwrap(), before);

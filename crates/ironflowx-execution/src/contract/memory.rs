@@ -279,6 +279,8 @@ impl ExecutionTables for MemoryTables {
                 ));
             }
             begun.execution = step.execution;
+        } else if step.position <= r.steps {
+            return Err(format!("step {} is counted but missing", step.position));
         } else {
             self.steps.insert(
                 key,
