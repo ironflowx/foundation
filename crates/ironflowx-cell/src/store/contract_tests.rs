@@ -414,21 +414,20 @@ fn a_fork_fold_is_atomic_at_each_setter() {
 
 #[test]
 fn the_pre_fork_journal_insert_still_works() {
-    let tables = SqlTables::empty();
+    let mut tables = SqlTables::empty();
+    let run = queued(&mut tables, 1, "charge", 42);
+    let expected = tables.journal_rows(run, 0, 1).unwrap();
+    tables.0.execute("DELETE FROM journal", []).unwrap();
     // The previous writer supplies every column positionally, including nulls.
     tables
         .0
         .execute(
             "INSERT INTO journal VALUES (?1, 1, 42, ?2, 'created', 'charge', 'v1',
              NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)",
-            params![run_id(1).to_string(), emitter().to_string()],
+            params![run.to_string(), emitter().to_string()],
         )
         .unwrap();
-    let rows = tables.journal_rows(run_id(1), 0, 1).unwrap();
-    assert!(
-        matches!(&rows[0].recorded, Recorded::Created { function, code }
-        if function == "charge" && code == "v1")
-    );
+    assert_eq!(tables.journal_rows(run, 0, 1).unwrap(), expected);
 }
 
 #[test]
