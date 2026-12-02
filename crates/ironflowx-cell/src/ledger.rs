@@ -13,7 +13,7 @@ use std::time::Duration;
 use ironflowx_core::{Clock, Emitter, EnvRef, EventId, RunId, SequencedTime, SubmitAs, Timestamp};
 use ironflowx_events::{Error, Event, EventPage, ItemOutcome, Record, Refusal};
 use ironflowx_execution::{
-    Command, Draws, Function, FunctionPage, JournalEntry, Run, RunFilter, RunPage,
+    Command, Draws, Explanation, Function, FunctionPage, JournalEntry, Run, RunFilter, RunPage,
 };
 use rusqlite::Connection;
 use segment_log_core::{
@@ -497,6 +497,38 @@ impl Ledger {
         let id = id.to_owned();
         self.read(move |v| ironflowx_execution::get_run_journal(v, &id))
             .await
+    }
+
+    /// Why the run is where it is, and what would move it, once the read store holds every write
+    /// acknowledged before this call; and the event time it was explained at. That time is the
+    /// later of `clock`, read with the snapshot held, and the snapshot's last record (D7), and a
+    /// lease is read against this open's time, both as a claim reads them (OPR-4). A read appends
+    /// nothing (OPR-3).
+    ///
+    /// # Errors
+    ///
+    /// `Refused` with `NotFound` for an unknown or malformed ID; `Unavailable` if the ledger
+    /// failed.
+    ///
+    /// # Panics
+    ///
+    /// Outside a tokio runtime.
+    pub async fn explain(
+        &self,
+        id: &str,
+        clock: Arc<dyn Clock + Send + Sync>,
+    ) -> Result<(Explanation, Timestamp), ReadError> {
+        let (id, progress, opened) = (id.to_owned(), self.progress.clone(), self.opened);
+        self.read(move |v| {
+            // The fold moves it holding the store's lock, which this read holds.
+            let last = progress.borrow().time;
+            let now = clock.now();
+            let now = last.map_or(now, |t| t.max(now));
+            let at = SequencedTime::from_event_clock(now);
+            let opened = SequencedTime::from_event_clock(opened);
+            ironflowx_execution::explain(v, &id, at, opened).map(|e| (e, now))
+        })
+        .await
     }
 
     /// A page of the runs `filter` keeps, newest first, once the read store holds every write

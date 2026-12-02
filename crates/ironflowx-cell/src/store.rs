@@ -1715,7 +1715,7 @@ impl ExecutionView for ReadStore<'_> {
 }
 
 /// The kind of the latest journal entry that left the run ?1 queued.
-const QUEUED_BECAUSE_SQL: &str = "SELECT kind FROM journal WHERE run_id = ?1
+const QUEUED_BECAUSE_SQL: &str = "SELECT kind FROM run_journal WHERE run_id = ?1
     AND (kind IN ('created', 'released', 'relabelled', 'body_failed')
     OR (kind = 'step_failed' AND due_at IS NOT NULL))
     ORDER BY number DESC LIMIT 1";

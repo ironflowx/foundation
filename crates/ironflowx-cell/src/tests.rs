@@ -652,6 +652,178 @@ async fn a_read_store_without_an_execution_table_is_rebuilt() {
     }
 }
 
+/// Runs of "charge" in each state: completed, failed, queued for a retry, running with a step
+/// open, and queued, in that order.
+async fn every_state(ledger: &Ledger) -> Vec<ironflowx_core::RunId> {
+    use ironflowx_execution::Command;
+    execute(ledger, put("charge", "v1", &[])).await.unwrap();
+    let mut runs = Vec::new();
+    let begin = |run| Command::BeginStep {
+        lease: format!("{run}.1"),
+        position: 1,
+        name: "pay".into(),
+        once: false,
+        input: None,
+    };
+    let fail_body = |run, final_failure| Command::FailRun {
+        lease: format!("{run}.1"),
+        failed_step: None,
+        code: None,
+        message: Some("no".into()),
+        final_failure: Some(final_failure),
+        retry_after_seconds: None,
+    };
+    for state in 0..5 {
+        let run = started(ledger, "charge").await;
+        runs.push(run);
+        if state == 4 {
+            break;
+        }
+        assert_eq!(claim_of(ledger, &["charge@v1"]).await, Some(run));
+        let cmd = match state {
+            0 => Command::Complete {
+                lease: format!("{run}.1"),
+                steps: 0,
+                output: None,
+            },
+            1 => fail_body(run, true),
+            2 => fail_body(run, false),
+            _ => begin(run),
+        };
+        execute(ledger, cmd).await.unwrap();
+    }
+    runs
+}
+
+/// The explanations of `runs`, each with the time it was explained at.
+async fn explanations(
+    ledger: &Ledger,
+    clock: &ManualClock,
+    runs: &[ironflowx_core::RunId],
+) -> Vec<(crate::Explanation, Timestamp)> {
+    let mut all = Vec::new();
+    for run in runs {
+        let clock = std::sync::Arc::new(clock.clone());
+        all.push(ledger.explain(&run.to_string(), clock).await.unwrap());
+    }
+    all
+}
+
+/// OPR-3, OPR-4, OPR-11: explaining every run twice at one time answers the same and appends
+/// nothing; a read store rebuilt from the log explains every run the same, with the clock and
+/// the open's time held; an unknown run is not found.
+#[tokio::test]
+async fn an_explanation_is_committed_state() {
+    use ironflowx_core::Clock;
+    let dir = tempfile::tempdir().unwrap();
+    let env = new_env_ref();
+    let clock = clock();
+    let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    let runs = every_state(&ledger).await;
+    ledger.close().await;
+    let (_, before) = log_records(dir.path());
+    let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    let first = explanations(&ledger, &clock, &runs).await;
+    let reasons: Vec<_> = first.iter().map(|(e, _)| e.reason.as_str()).collect();
+    assert_eq!(
+        reasons,
+        [
+            "completed",
+            "failed",
+            "retry_delay",
+            "leased",
+            "waiting_for_claim"
+        ]
+    );
+    assert!(
+        first.iter().all(|(_, at)| *at == clock.now()),
+        "explained now"
+    );
+    assert_eq!(explanations(&ledger, &clock, &runs).await, first);
+    let unknown = ledger
+        .explain(
+            "0190b5f0-0000-7000-8000-000000000999",
+            std::sync::Arc::new(clock.clone()),
+        )
+        .await;
+    assert!(matches!(unknown, Err(ReadError::Refused(r)) if r.kind() == ErrorKind::NotFound));
+    ledger.close().await;
+    assert_eq!(
+        log_records(dir.path()).1,
+        before,
+        "explaining appended nothing"
+    );
+    // The clock stands still, so the reopen's time is the first open's.
+    std::fs::remove_file(dir.path().join("read.db")).unwrap();
+    let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    assert_eq!(explanations(&ledger, &clock, &runs).await, first, "rebuilt");
+    ledger.close().await;
+}
+
+/// OPR-11: a reopen starts every lease's length again, so a run that read `lease_lapsed` reads
+/// `leased` after it, until the open's time plus its lease's length, and `lease_lapsed` from
+/// then, as a claim would find; every other run explains the same.
+#[tokio::test]
+async fn a_reopen_holds_a_lapsed_lease_again_for_its_length() {
+    use crate::Reason;
+    use ironflowx_core::Clock;
+    let dir = tempfile::tempdir().unwrap();
+    let env = new_env_ref();
+    let clock = clock();
+    let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    let runs = every_state(&ledger).await;
+    let held = runs[3];
+    // The default lease is 60 seconds; past its deadline, it has lapsed.
+    clock.step(61_000);
+    let before = explanations(&ledger, &clock, &runs).await;
+    let Reason::LeaseLapsed { lease_until, .. } = before[3].0.reason.clone() else {
+        panic!("lapsed: {:?}", before[3]);
+    };
+    ledger.close().await;
+    let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    let opened = clock.now();
+    let after = explanations(&ledger, &clock, &runs).await;
+    assert_eq!(
+        after[3].0.reason,
+        Reason::Leased {
+            execution: 1,
+            held_by: emitter(),
+            lease_until,
+            step: Some(ironflowx_execution::StepRef {
+                position: 1,
+                name: "pay".into()
+            }),
+        },
+        "held again by the reopen"
+    );
+    // Every other run explains the same, but that the held run is now counted on its label.
+    let others = |all: &[(crate::Explanation, Timestamp)], held: u64| {
+        let mut all = all.to_vec();
+        all.remove(3);
+        for (e, _) in &mut all {
+            if let Reason::WaitingForClaim {
+                leased_on_label, ..
+            } = &mut e.reason
+            {
+                assert_eq!(*leased_on_label, held);
+                *leased_on_label = 0;
+            }
+        }
+        all
+    };
+    assert_eq!(others(&after, 1), others(&before, 0));
+    clock.step(59_999);
+    let one = explanations(&ledger, &clock, &[held]).await;
+    assert_eq!(one[0].0.reason.as_str(), "leased", "a millisecond before");
+    clock.step(1);
+    let one = explanations(&ledger, &clock, &[held]).await;
+    let Reason::LeaseLapsed { claimable_at, .. } = one[0].0.reason else {
+        panic!("lapsed: {one:?}");
+    };
+    assert_eq!(claimable_at.as_millis(), opened.as_millis() + 60_000);
+    ledger.close().await;
+}
+
 #[tokio::test]
 async fn a_panicking_query_fails_the_ledger_and_reopen_recovers() {
     let dir = tempfile::tempdir().unwrap();
