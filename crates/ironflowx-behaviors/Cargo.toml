@@ -11,6 +11,7 @@ license.workspace = true
 ironflowx-core.workspace = true
 ironflowx-cell.workspace = true
 ironflowx-events.workspace = true
+ironflowx-execution.workspace = true
 ironflowx-operations.workspace = true
 ironflowx-doors = { workspace = true, features = ["http"] }
 ironflowx-proto = { workspace = true, features = ["client"] }

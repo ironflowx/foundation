@@ -1,11 +1,12 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::ops::Bound;
 
 use ironflowx_core::{Emitter, EventId, RunId, Timestamp};
 
 use crate::{
-    Event, ExecutionTables, ExecutionView, Function, ListedError, Origin, RetryTarget, Run,
-    RunError, RunSummary, Status, Step,
+    Event, ExecutionTables, ExecutionView, Function, JournalEntry, JournalKind, JournalRow,
+    ListedError, Noted, Origin, RetryTarget, Run, RunError, RunSummary, Status, Step,
 };
 
 /// In-memory execution tables for this repository's tests.
@@ -16,6 +17,7 @@ pub struct MemoryTables {
     pub runs: BTreeMap<String, Run>,
     pub steps: BTreeMap<(String, u32), Step>,
     pub start_keys: BTreeMap<String, RunId>,
+    pub journal: BTreeMap<(String, u64), JournalRow>,
     pub run_reads: Cell<usize>,
     pub step_reads: Cell<usize>,
 }
@@ -162,6 +164,105 @@ impl ExecutionView for MemoryTables {
             .collect();
         due.sort_by_key(|r| (due_at(r), r.sequence));
         Ok(due.into_iter().nth(skip as usize).cloned())
+    }
+
+    fn journal(&self, run: RunId, after: u64, limit: u32) -> Result<Vec<JournalEntry>, String> {
+        let id = run.to_string();
+        let mut rows = self
+            .journal
+            .range((
+                Bound::Excluded((id.clone(), after)),
+                Bound::Included((id.clone(), u64::MAX)),
+            ))
+            .take(limit as usize)
+            .peekable();
+        let Some(r) = self.runs.get(&id) else {
+            // As the SQL read: an entry it would read without its run is a lost row; none, no page.
+            return match rows.peek() {
+                None => Ok(Vec::new()),
+                Some(_) => Err(format!("run {id} is lost")),
+            };
+        };
+        let step = |position: u32| {
+            let step = self.steps.get(&(id.clone(), position));
+            step.ok_or_else(|| format!("step {position} of {id} is lost"))
+        };
+        let mut entries = Vec::new();
+        for (_, row) in rows {
+            // The stored execution, as the SQL read takes its column, never the noted one.
+            let execution = row.execution;
+            let kind = match row.noted.clone() {
+                Noted::Created { code } => JournalKind::Created {
+                    sequence: r.sequence,
+                    function: r.function.clone(),
+                    code,
+                    origin: r.origin.clone(),
+                },
+                Noted::Claimed { lease_until, .. } => JournalKind::Claimed {
+                    execution,
+                    lease_until,
+                    lost_leases: row.lost_leases,
+                },
+                Noted::Released => JournalKind::Released {
+                    execution,
+                    due_at: row.at,
+                },
+                Noted::StepBegan { position, .. } => {
+                    let step = step(position)?;
+                    JournalKind::StepBegan {
+                        execution,
+                        position,
+                        name: step.name.clone(),
+                        once: step.once,
+                        input: step.input.clone(),
+                    }
+                }
+                Noted::StepCompleted { position } => JournalKind::StepCompleted {
+                    execution,
+                    position,
+                    output: step(position)?
+                        .output
+                        .clone()
+                        .ok_or_else(|| format!("the output of step {position} is lost"))?,
+                },
+                Noted::StepFailed {
+                    position,
+                    error,
+                    final_failure,
+                    due_at,
+                } => JournalKind::StepFailed {
+                    execution,
+                    position,
+                    error,
+                    attempt: row.attempt,
+                    final_failure,
+                    due_at,
+                },
+                Noted::BodyFailed { error, due_at } => JournalKind::BodyFailed {
+                    execution,
+                    error,
+                    attempt: row.attempt,
+                    due_at,
+                },
+                Noted::Completed => JournalKind::Completed {
+                    execution,
+                    output: r.output.clone().ok_or("the run's output is lost")?,
+                },
+                Noted::Failed { error, .. } => JournalKind::Failed {
+                    execution,
+                    error,
+                    lost_leases: row.lost_leases,
+                    body_failures: row.attempt,
+                },
+            };
+            entries.push(JournalEntry {
+                number: row.number,
+                at: row.at,
+                by: row.by.clone(),
+                kind,
+            });
+        }
+        Ok(entries)
     }
 }
 
@@ -374,5 +475,56 @@ impl ExecutionTables for MemoryTables {
                 Ok(())
             }
         }
+    }
+
+    fn append_journal(
+        &mut self,
+        run: RunId,
+        at: Timestamp,
+        by: &Emitter,
+        noted: &Noted,
+    ) -> Result<(), String> {
+        let id = run.to_string();
+        let r = self
+            .runs
+            .get(&id)
+            .ok_or_else(|| format!("run {id} is lost"))?;
+        let failures = |position| self.steps.get(&(id.clone(), position)).map(|s| s.failures);
+        let attempt = match noted {
+            Noted::StepFailed { position, .. } => {
+                failures(*position).ok_or_else(|| format!("step {position} of {id} is lost"))? + 1
+            }
+            Noted::BodyFailed { .. } => r.body_failures + 1,
+            Noted::Failed { .. } => r.body_failures,
+            _ => 0,
+        };
+        let lost_leases = match noted {
+            Noted::Claimed { .. } if r.status == Status::Running => Some(r.lost_leases),
+            Noted::Failed {
+                lost_leases: true, ..
+            } => Some(r.lost_leases),
+            _ => None,
+        };
+        let number = self
+            .journal
+            .range((id.clone(), 0)..=(id.clone(), u64::MAX))
+            .next_back()
+            .map_or(1, |((_, n), _)| n + 1);
+        // A claim and a begin name their own execution; every other entry takes the run's.
+        let execution = match noted {
+            Noted::Claimed { execution, .. } | Noted::StepBegan { execution, .. } => *execution,
+            _ => r.execution,
+        };
+        let row = JournalRow {
+            number,
+            at,
+            by: by.clone(),
+            execution,
+            attempt,
+            lost_leases,
+            noted: noted.clone(),
+        };
+        self.journal.insert((id, number), row);
+        Ok(())
     }
 }

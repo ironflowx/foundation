@@ -171,6 +171,10 @@ fn every_json_value_is_json_text() {
         "ironflowx.v1.EmitRequest.metadata",
         "ironflowx.v1.Event.data",
         "ironflowx.v1.Event.metadata",
+        "ironflowx.v1.JournalCompleted.output",
+        "ironflowx.v1.JournalCreated.input",
+        "ironflowx.v1.JournalStepBegan.input",
+        "ironflowx.v1.JournalStepCompleted.output",
         "ironflowx.v1.Run.input",
         "ironflowx.v1.Run.output",
         "ironflowx.v1.StartRunRequest.input",
@@ -1384,5 +1388,170 @@ fn a_reason_is_optional_and_open_ended() {
         assert_eq!(refused.kind, ErrorKind::Invalid);
         assert_eq!(refused.reason.as_deref(), reason);
         assert_eq!(ErrorInfo::from(&refused).reason.as_deref(), reason);
+    }
+}
+
+/// A journal entry holds one kind, with each field that kind always has, and agrees with itself.
+#[test]
+fn a_journal_entry_that_disagrees_with_itself_does_not_decode() {
+    use ironflowx_proto::{JournalEntry, JournalKind, JournalPage, RunError};
+    use wire::journal_entry::Kind;
+    let error = RunError {
+        code: None,
+        message: "m".into(),
+        step: None,
+    };
+    let at = Timestamp::from_millis(1_000);
+    let entry = |kind| JournalEntry {
+        number: 1,
+        at,
+        by: "embedder:app".parse().unwrap(),
+        kind,
+    };
+    let kinds = [
+        JournalKind::Created {
+            function: "charge".into(),
+            code: "v1".into(),
+            input: Some(b"null".to_vec()),
+            event_id: None,
+        },
+        JournalKind::Claimed {
+            execution: 1,
+            lease_until: at,
+            lost_leases: Some(1),
+        },
+        JournalKind::StepCompleted {
+            execution: 1,
+            position: 1,
+            output: b"1".to_vec(),
+        },
+        JournalKind::StepFailed {
+            execution: 1,
+            position: 1,
+            error: error.clone(),
+            attempt: 1,
+            final_failure: false,
+            due_at: Some(at),
+        },
+        JournalKind::Completed {
+            execution: 1,
+            output: b"2".to_vec(),
+        },
+        JournalKind::Failed {
+            execution: 1,
+            error,
+            lost_leases: None,
+            body_failures: 2,
+        },
+    ];
+    let good: Vec<_> = kinds.into_iter().map(entry).collect();
+    let page = JournalPage {
+        entries: good.clone(),
+    };
+    let wire_page = wire::GetRunJournalResponse::from(page.clone());
+    assert_eq!(JournalPage::try_from(wire_page), Ok(page));
+    let wire = |i: usize| wire::JournalEntry::from(good[i].clone());
+    let mut bad: Vec<(&str, wire::JournalEntry)> = vec![
+        (
+            "no kind",
+            wire::JournalEntry {
+                kind: None,
+                ..wire(0)
+            },
+        ),
+        (
+            "no time",
+            wire::JournalEntry {
+                at: None.into(),
+                ..wire(0)
+            },
+        ),
+        (
+            "no creator",
+            wire::JournalEntry {
+                by: "x".into(),
+                ..wire(0)
+            },
+        ),
+    ];
+    let mut edit = |why, i, f: fn(&mut Kind)| {
+        let mut w = wire(i);
+        f(w.kind.as_mut().unwrap());
+        bad.push((why, w));
+    };
+    edit("an event and an input", 0, |k| {
+        if let Kind::Created(c) = k {
+            c.event_id = Some(ID.into());
+        }
+    });
+    edit("neither event nor input", 0, |k| {
+        if let Kind::Created(c) = k {
+            c.input = None;
+        }
+    });
+    edit("a count without a lost lease", 1, |k| {
+        if let Kind::Claimed(c) = k {
+            c.lost_lease = false;
+        }
+    });
+    edit("a lost lease without its count", 1, |k| {
+        if let Kind::Claimed(c) = k {
+            c.lost_leases = None;
+        }
+    });
+    edit("a claim without its deadline", 1, |k| {
+        if let Kind::Claimed(c) = k {
+            c.lease_until = None.into();
+        }
+    });
+    edit("an event ID that does not parse", 0, |k| {
+        if let Kind::Created(c) = k {
+            c.input = None;
+            c.event_id = Some("event-1".into());
+        }
+    });
+    edit("a retry due at a time with nanoseconds", 3, |k| {
+        if let Kind::StepFailed(f) = k {
+            f.due_at.get_or_insert_default().nanos = 1;
+        }
+    });
+    edit("a step's output missing", 2, |k| {
+        if let Kind::StepCompleted(c) = k {
+            c.output = None;
+        }
+    });
+    edit("a retried failure not due", 3, |k| {
+        if let Kind::StepFailed(f) = k {
+            f.due_at = None.into();
+        }
+    });
+    edit("a final failure due", 3, |k| {
+        if let Kind::StepFailed(f) = k {
+            f.r#final = true;
+        }
+    });
+    edit("a step's failure without its error", 3, |k| {
+        if let Kind::StepFailed(f) = k {
+            f.error = None.into();
+        }
+    });
+    edit("a run's output missing", 4, |k| {
+        if let Kind::Completed(c) = k {
+            c.output = None;
+        }
+    });
+    edit("a failure without its error", 5, |k| {
+        if let Kind::Failed(f) = k {
+            f.error = None.into();
+        }
+    });
+    for (why, w) in bad {
+        // A page holding it does not decode either.
+        let page = wire::GetRunJournalResponse {
+            entries: vec![wire(0), w.clone()],
+            ..Default::default()
+        };
+        assert_eq!(JournalPage::try_from(page), Err(Undecodable), "{why}");
+        assert_eq!(JournalEntry::try_from(w), Err(Undecodable), "{why}");
     }
 }

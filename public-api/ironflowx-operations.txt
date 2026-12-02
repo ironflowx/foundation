@@ -66,6 +66,7 @@ pub async fn ironflowx_operations::Engine::fail_step(&self, &ironflowx_proto::Ca
 pub async fn ironflowx_operations::Engine::get_event(&self, &ironflowx_proto::Call, ironflowx_proto::GetEventRequest) -> core::result::Result<ironflowx_proto::Event, ironflowx_proto::OpError>
 pub async fn ironflowx_operations::Engine::get_function(&self, &ironflowx_proto::Call, ironflowx_proto::GetFunctionRequest) -> core::result::Result<ironflowx_proto::Function, ironflowx_proto::OpError>
 pub async fn ironflowx_operations::Engine::get_run(&self, &ironflowx_proto::Call, ironflowx_proto::GetRunRequest) -> core::result::Result<ironflowx_proto::Run, ironflowx_proto::OpError>
+pub async fn ironflowx_operations::Engine::get_run_journal(&self, &ironflowx_proto::Call, ironflowx_proto::GetRunJournalRequest) -> core::result::Result<ironflowx_proto::JournalPage, ironflowx_proto::OpError>
 pub async fn ironflowx_operations::Engine::heartbeat(&self, &ironflowx_proto::Call, ironflowx_proto::HeartbeatRequest) -> core::result::Result<ironflowx_proto::HeartbeatResponse, ironflowx_proto::OpError>
 pub async fn ironflowx_operations::Engine::list_environments(&self, &ironflowx_proto::Call, ironflowx_proto::ListEnvironmentsRequest) -> core::result::Result<alloc::vec::Vec<ironflowx_proto::Environment>, ironflowx_proto::OpError>
 pub async fn ironflowx_operations::Engine::list_events(&self, &ironflowx_proto::Call, ironflowx_proto::ListEventsRequest) -> core::result::Result<ironflowx_proto::EventPage, ironflowx_proto::OpError>

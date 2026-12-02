@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 use ironflowx_core::{
-    Address, ErrorKind, KeyId, KeyOrigin, Lease, RunId, Scope, Secret, Timestamp,
+    Address, Emitter, ErrorKind, KeyId, KeyOrigin, Lease, RunId, Scope, Secret, Timestamp,
 };
 use ironflowx_doors::{Readiness, Slot, WaitingOn, router};
 use ironflowx_proto::*;
@@ -259,6 +259,121 @@ pub fn run_page() -> RunPage {
     RunPage {
         runs: vec![started, triggered, clean],
         next: Some("0123456789abcdef0123456789abcdef.7".into()),
+    }
+}
+
+/// A journal entry of each kind, each field at or near its edge and no two alike, the optional
+/// ones set and unset.
+pub fn journal_page() -> JournalPage {
+    let at = |n: i64| Timestamp::from_millis(1_700_000_000_010 + n);
+    let by = |n: u64| -> Emitter {
+        match n % 2 {
+            0 => format!("key:{}", &KEY[4..40]).parse().unwrap(),
+            _ => "embedder:app".parse().unwrap(),
+        }
+    };
+    let kinds = vec![
+        JournalKind::Created {
+            function: "charge".into(),
+            code: "v1".into(),
+            input: Some(DATA.into()),
+            event_id: None,
+        },
+        JournalKind::Created {
+            function: "charge".into(),
+            code: "v2".into(),
+            input: None,
+            event_id: Some(EVENT_ID.parse().unwrap()),
+        },
+        JournalKind::Claimed {
+            execution: u32::MAX,
+            lease_until: at(100),
+            lost_leases: Some(u32::MAX - 1),
+        },
+        JournalKind::Claimed {
+            execution: 1,
+            lease_until: at(101),
+            lost_leases: None,
+        },
+        JournalKind::Released {
+            execution: 2,
+            due_at: at(102),
+        },
+        JournalKind::StepBegan {
+            execution: 3,
+            position: u32::MAX,
+            name: "réserve\u{1}".into(),
+            once: true,
+            input: Some(METADATA.into()),
+        },
+        JournalKind::StepBegan {
+            execution: 4,
+            position: 1,
+            name: "pay".into(),
+            once: false,
+            input: None,
+        },
+        JournalKind::StepCompleted {
+            execution: 5,
+            position: 2,
+            output: DATA.into(),
+        },
+        JournalKind::StepFailed {
+            execution: 6,
+            position: 3,
+            error: error(),
+            attempt: u32::MAX - 2,
+            final_failure: false,
+            due_at: Some(at(103)),
+        },
+        JournalKind::StepFailed {
+            execution: 7,
+            position: 4,
+            error: RunError {
+                code: None,
+                ..error()
+            },
+            attempt: 1,
+            final_failure: true,
+            due_at: None,
+        },
+        JournalKind::BodyFailed {
+            execution: 8,
+            error: RunError {
+                step: None,
+                ..error()
+            },
+            attempt: 9,
+            due_at: at(104),
+        },
+        JournalKind::Completed {
+            execution: 10,
+            output: METADATA.into(),
+        },
+        JournalKind::Failed {
+            execution: 11,
+            error: error(),
+            lost_leases: Some(10),
+            body_failures: 0,
+        },
+        JournalKind::Failed {
+            execution: 12,
+            error: error(),
+            lost_leases: None,
+            body_failures: 3,
+        },
+    ];
+    let entries = kinds
+        .into_iter()
+        .zip(1..)
+        .map(|(kind, number)| JournalEntry {
+            number: if number == 1 { u64::MAX } else { number },
+            at: at(number.try_into().unwrap()),
+            by: by(number),
+            kind,
+        });
+    JournalPage {
+        entries: entries.collect(),
     }
 }
 
@@ -551,6 +666,13 @@ mod answers {
             run_page()
         };
         move |_| answer
+    }
+
+    pub(super) fn get_run_journal(
+        _: &Recording,
+        _: &GetRunJournalRequest,
+    ) -> fn(Whoami) -> JournalPage {
+        |_| journal_page()
     }
 
     pub(super) fn claim_run(

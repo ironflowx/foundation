@@ -13,10 +13,10 @@ use ironflowx_proto::{
     BeginStepRequest, BeginStepResponse, Call, ClaimRunRequest, CompleteRunRequest,
     CompleteStepRequest, CompleteStepResponse, CreateKeyRequest, EmitBatchRequest, EmitRequest,
     FailRunRequest, FailRunResponse, FailStepRequest, FailStepResponse, GetEventRequest,
-    GetFunctionRequest, GetRunRequest, HeartbeatRequest, ListEnvironmentsRequest,
-    ListEventsRequest, ListFunctionsRequest, ListKeysRequest, ListRunsRequest, OpError, Operation,
-    Operations, PutFunctionRequest, ReleaseRunRequest, RevokeKeyRequest, RunStatus,
-    StartRunRequest, WhoamiRequest,
+    GetFunctionRequest, GetRunJournalRequest, GetRunRequest, HeartbeatRequest,
+    ListEnvironmentsRequest, ListEventsRequest, ListFunctionsRequest, ListKeysRequest,
+    ListRunsRequest, OpError, Operation, Operations, PutFunctionRequest, ReleaseRunRequest,
+    RevokeKeyRequest, RunStatus, StartRunRequest, WhoamiRequest,
 };
 
 /// The test of each operation, by its function, so a new operation fails to compile here until
@@ -38,6 +38,7 @@ fn tested(op: Operation) -> fn() {
         Operation::StartRun => a_run_started_is_created_by_the_embedder,
         Operation::GetRun => get_run_reads_any_run,
         Operation::ListRuns => list_runs_lists_every_run,
+        Operation::GetRunJournal => a_journal_names_who_made_each_entry,
         Operation::ClaimRun => a_claim_is_held_by_the_embedder,
         Operation::BeginStep | Operation::CompleteStep => the_embedder_steps_its_own_claim,
         Operation::CompleteRun => a_run_the_embedder_completes_is_its_event,
@@ -379,6 +380,20 @@ async fn get_run_reads_any_run() {
     let run_id = engine.start_run(&admin, start()).await.unwrap().run_id;
     let run = run_of(&engine, &app_call, run_id.to_string()).await;
     assert_eq!((run.run_id, run.status), (run_id, RunStatus::Queued));
+}
+
+/// TEN-6: an entry's maker is its record's grant: the key that started the run, the embedder that
+/// claimed it; and the embedder reads any run's journal.
+#[tokio::test]
+async fn a_journal_names_who_made_each_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, admin, app_call) = open(dir.path()).await;
+    let (run_id, _) = claimed(&engine, &admin, &app_call).await;
+    let req = GetRunJournalRequest { run_id };
+    let journal = engine.get_run_journal(&app_call, req).await.unwrap();
+    let by: Vec<_> = journal.entries.iter().map(|e| e.by.to_string()).collect();
+    let key = format!("key:{}", key_id(&engine, &admin).await);
+    assert_eq!(by, [key, app().to_string()]);
 }
 
 #[tokio::test]

@@ -577,8 +577,60 @@ fn the_whole_proto_generates() {
         start.contains(r#"\"idempotency_key\":{\"type\":\"string\"}"#),
         "{start}"
     );
-    // One command per method of the proto: 9 of 0.3, and 14 of runs.
-    assert_eq!(cli.matches("    Command { path: ").count(), 23);
+    // A journal entry's time and maker are always printed, and so is each field a kind always
+    // has; a retried step failure's due time is not. Each kind's object holds its own list.
+    let journal = line("runs journal");
+    assert!(
+        journal.contains(r#"\"required\":[\"number\",\"at\",\"by\"]"#),
+        "{journal}"
+    );
+    let kinds = [
+        ("created", r#"[\"function\",\"code\"]"#),
+        (
+            "claimed",
+            r#"[\"execution\",\"lease_until\",\"lost_lease\"]"#,
+        ),
+        ("released", r#"[\"execution\",\"due_at\"]"#),
+        (
+            "step_began",
+            r#"[\"execution\",\"position\",\"name\",\"once\"]"#,
+        ),
+        (
+            "step_completed",
+            r#"[\"execution\",\"position\",\"output\"]"#,
+        ),
+        (
+            "step_failed",
+            r#"[\"execution\",\"position\",\"error\",\"attempt\",\"final\"]"#,
+        ),
+        (
+            "body_failed",
+            r#"[\"execution\",\"error\",\"attempt\",\"due_at\"]"#,
+        ),
+        ("completed", r#"[\"execution\",\"output\"]"#),
+        ("failed", r#"[\"execution\",\"error\",\"body_failures\"]"#),
+    ];
+    let start = |kind: &str| {
+        journal
+            .find(&format!(r#"\"{kind}\":{{\"additionalProperties\""#))
+            .unwrap_or_else(|| panic!("{kind}: {journal}"))
+    };
+    for (kind, required) in kinds {
+        let from = start(kind);
+        let to = kinds
+            .iter()
+            .map(|(other, _)| start(other))
+            .filter(|&at| at > from)
+            .min()
+            .unwrap_or(journal.len());
+        let required = format!(r#"\"required\":{required}"#);
+        assert!(journal[from..to].contains(&required), "{kind}: {journal}");
+    }
+    // The run's ID and the creating event's are IDs, as `GetRun`'s are.
+    assert!(journal.contains(run_id), "{journal}");
+    assert!(journal.contains(&event_id), "{journal}");
+    // One command per method of the proto: 9 of 0.3, and 15 of runs.
+    assert_eq!(cli.matches("    Command { path: ").count(), 24);
 }
 
 /// What a door sends of the embedder's call (D121): `Whoami`'s output still requires `key_id`,

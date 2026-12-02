@@ -7,6 +7,8 @@
 mod adapter;
 #[path = "../../ironflowx-operations/tests/support/claim.rs"]
 mod claim;
+#[path = "behaviors/journal.rs"]
+mod journal;
 #[path = "behaviors/runs.rs"]
 mod runs;
 #[path = "behaviors/tenancy.rs"]
@@ -979,6 +981,7 @@ const SCENARIOS: &[(&str, usize)] = &[
     ("tenancy.feature", 40),
     ("functions.feature", 19),
     ("execution.feature", 51),
+    ("journal.feature", 17),
 ];
 
 const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/behaviors");
@@ -1048,19 +1051,24 @@ async fn main() {
         let expected = count(tenancy::RUNS, tenancy::REMOTE_RUNS);
         let tenancy = tenancy::run(Unescaped, remote).await;
         runs.push((of("tenancy.feature"), tenancy, expected));
-        for (file, built, pending) in [
+        let functions = runs::run::<runs::Runs>(path("functions.feature"), remote).await;
+        let execution = runs::run::<runs::Runs>(path("execution.feature"), remote).await;
+        let journal = runs::run::<journal::Journal>(path("journal.feature"), remote).await;
+        for (file, built, pending, (failed, passed, not_built)) in [
             (
                 "functions.feature",
                 runs::FUNCTION_RUNS,
                 runs::FUNCTION_PENDING,
+                functions,
             ),
             (
                 "execution.feature",
                 runs::EXECUTION_RUNS,
                 runs::EXECUTION_PENDING,
+                execution,
             ),
+            ("journal.feature", journal::RUNS, journal::PENDING, journal),
         ] {
-            let (failed, passed, not_built) = runs::run(path(file), remote).await;
             let pending = count(pending.0, pending.1);
             println!("{}: {not_built} cases pending", of(file));
             if tag.is_none() {

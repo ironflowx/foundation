@@ -296,13 +296,38 @@ impl Model {
         run
     }
 
+    /// Every run, not only `id`'s, reads as the model has it and replays from its journal: a write
+    /// to the wrong run fails the command that made it.
     async fn check_run(&self, id: RunId) {
-        assert_eq!(
-            self.ledger.get_run(&id.to_string()).await,
-            Ok(self.run(id).clone()),
-            "RUN-7/8/9/10/11 GetRun of sequence {}",
-            self.run(id).sequence,
+        assert!(
+            self.runs.iter().any(|run| run.id == id),
+            "run {id} is modelled"
         );
+        for run in &self.runs {
+            assert_eq!(
+                self.ledger.get_run(&run.id.to_string()).await.as_ref(),
+                Ok(run),
+                "RUN-7/8/9/10/11 GetRun of sequence {}",
+                run.sequence,
+            );
+            // GetRun waited for the fold, so the store holds the journal of every command so far.
+            let replayed = ironflowx_execution::replay(run.id, self.journal(run.id));
+            assert_eq!(
+                Run {
+                    lease_until: run.lease_until,
+                    ..replayed
+                },
+                *run,
+                "OPR-1 the journal of sequence {} replays to its run",
+                run.sequence,
+            );
+        }
+    }
+
+    /// Every entry of the run's journal, read from the store as it is.
+    fn journal(&self, id: RunId) -> Vec<ironflowx_execution::JournalEntry> {
+        let conn = self.ledger.store.lock().unwrap();
+        ReadStore(&conn).journal(id, 0, u32::MAX).unwrap()
     }
 
     fn run(&self, id: RunId) -> &Run {

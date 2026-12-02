@@ -31,6 +31,13 @@ pub fn selected(scenario: &Scenario, remote: bool) -> bool {
     tag().is_none_or(|tag| has(&tag)) && !(remote && has("local"))
 }
 
+/// A World whose scenarios run on either adapter: told which before a scenario, and giving its
+/// engine back after it to be closed.
+pub trait Served {
+    fn set_remote(&mut self, remote: bool);
+    fn take_ops(&mut self) -> Option<Adapter>;
+}
+
 pub enum Adapter {
     Engine(Engine),
     Door(Box<Remote>),

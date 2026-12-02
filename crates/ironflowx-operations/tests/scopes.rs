@@ -10,10 +10,10 @@ use ironflowx_operations::Engine;
 use ironflowx_proto::{
     BeginStepRequest, Call, ClaimRunRequest, CompleteRunRequest, CompleteStepRequest,
     CreateKeyRequest, EmitBatchRequest, EmitRequest, FailRunRequest, FailStepRequest,
-    GetEventRequest, GetFunctionRequest, GetRunRequest, HeartbeatRequest, ListEnvironmentsRequest,
-    ListEventsRequest, ListFunctionsRequest, ListKeysRequest, ListRunsRequest, OpError, Operation,
-    Operations, PutFunctionRequest, ReleaseRunRequest, RevokeKeyRequest, StartRunRequest,
-    WhoamiRequest, required_scope,
+    GetEventRequest, GetFunctionRequest, GetRunJournalRequest, GetRunRequest, HeartbeatRequest,
+    ListEnvironmentsRequest, ListEventsRequest, ListFunctionsRequest, ListKeysRequest,
+    ListRunsRequest, OpError, Operation, Operations, PutFunctionRequest, ReleaseRunRequest,
+    RevokeKeyRequest, StartRunRequest, WhoamiRequest, required_scope,
 };
 
 fn emit() -> EmitRequest {
@@ -120,6 +120,12 @@ async fn call(engine: &Engine, op: Operation, cx: &Call, t: &Targets) -> Result<
             .list_runs(cx, ListRunsRequest::default())
             .await
             .map(drop),
+        Operation::GetRunJournal => {
+            let req = GetRunJournalRequest {
+                run_id: t.run_id.clone(),
+            };
+            engine.get_run_journal(cx, req).await.map(drop)
+        }
         Operation::ClaimRun => engine.claim_run(cx, claim()).await.map(drop),
         Operation::BeginStep => {
             let req = BeginStepRequest {

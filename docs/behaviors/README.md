@@ -9,9 +9,10 @@ What a client observes. Invariants that no single example can show are in [`../i
 | [`events.feature`](events.feature) | 49 | Emit EVT-001–009 · gates EVT-010–017, EVT-038–039 · content type EVT-070–072 · lookup by key and by name EVT-073–077 · batch EVT-020–025 · idempotency EVT-030–037 · reading EVT-040–055 · read your writes EVT-060–062 |
 | [`tenancy.feature`](tenancy.feature) | 40 | Bootstrap and open ACC-001–018 · authentication ACC-020–024 · scopes ACC-030–032 · creating and listing keys ACC-040–047 · revoking and expiry ACC-050–054 · who emitted ACC-060–061 |
 | [`functions.feature`](functions.feature) | 19 | Definitions FUN-001–008 · triggers FUN-010–014 · starting a run FUN-020–025 |
+| [`journal.feature`](journal.feature) | 17 | What a journal holds JRN-001–009, JRN-016 · reading it JRN-010–015 |
 | [`execution.feature`](execution.feature) | 51 | Claiming EXE-001–008 · steps and replay EXE-010–019 · failure and retries EXE-020–028 · leases and the fence EXE-030–039 · the end of a run EXE-040–047 · reading runs EXE-050–051 · restarts and clocks EXE-052–054 · engine events by name EXE-055 |
 
-IDs missing from these ranges are unassigned, except EVT-005, which is retired. `serve.feature` and `cli.feature`, the `HOST-nnn` and `CLI-nnn` scenarios of the binary and its CLI, are in [`ironflowx/ironflow`](https://github.com/ironflowx/ironflow) (D85). The app suite also runs the vendored `events.feature` and `tenancy.feature` against the binary. Foundation runs `functions.feature` and `execution.feature` on the engine in process and through its HTTP door, with the `@local` cases run on the engine only. Foundation's `conformance` job runs the app suite against each foundation PR that is not only `docs/` and Markdown, at the app branch `ci/app-ref` names (D122).
+IDs missing from these ranges are unassigned, except EVT-005, which is retired. `serve.feature` and `cli.feature`, the `HOST-nnn` and `CLI-nnn` scenarios of the binary and its CLI, are in [`ironflowx/ironflow`](https://github.com/ironflowx/ironflow) (D85). The app suite also runs the vendored `events.feature` and `tenancy.feature` against the binary. Foundation runs `functions.feature`, `execution.feature` and `journal.feature` on the engine in process and through its HTTP door, with the `@local` cases run on the engine only. Foundation's `conformance` job runs the app suite against each foundation PR that is not only `docs/` and Markdown, at the app branch `ci/app-ref` names (D122).
 
 Each scenario of 0.1, in `events.feature`, is mapped to the spec stories that own it in [Spec 4, "Behavior coverage"](https://github.com/ironflowx/foundation/blob/93f0bb261276d7522180d7307464256239a44030/docs/milestones/0.1-ledger/specs/04-ledger.md#behavior-coverage). The [coverage sweep](https://github.com/ironflowx/foundation/blob/a192bdb8f63e08ef85cf4549ffeac8c3f3dc7907/docs/behaviors/coverage.md), a dated planning record of the first release, lists the items deferred to later releases for when they are drafted.
 
@@ -28,7 +29,7 @@ Through the door, "a fresh environment" and "a fresh engine directory" are an en
 
 The runner is the `cucumber` crate, in an unpublished workspace crate (D20). It runs the files in this folder in place; they are not copied. It fails unless the `.feature` files here are exactly those its `SCENARIOS` table names, each with that many scenario declarations (before outline expansion), so a new scenario updates its count and a new file is added there (`crates/ironflowx-behaviors/tests/behaviors.rs`). Each file runs on its own World: an engine each, or an engine and its door. The engine adapter covers every scenario. All scenarios without `@local` run again through the door. The runner checks the number of passing cases, counting each outline example separately. Run the scenarios with `cargo test -p ironflowx-behaviors --locked --test behaviors`. With `BEHAVIORS_TAG=@<ID>` set, it runs only the scenarios with that tag, on both adapters, and checks, in place of the counts, that none failed and that the cases passed on each adapter are those the files tag, counted apart from the filter; `ci/stable.sh` runs one scenario under load so.
 
-**Pending.** The runner counts and reports `@pending` scenarios and outline examples separately in `functions.feature` and `execution.feature`. Skipped and failed cases count as pending, and a passing pending case fails the suite. The expected count is zero for both files under either adapter.
+**Pending.** The runner counts and reports `@pending` scenarios and outline examples separately in `functions.feature`, `execution.feature` and `journal.feature`. Skipped and failed cases count as pending, and a passing pending case fails the suite. The expected count is zero for the first two under either adapter. In `journal.feature` it is 4 on the engine and 3 through the door: JRN-003, JRN-010, JRN-011 and the cursor half of JRN-015, which need a position filter, a limit and cursors ([#325](https://github.com/ironflowx/foundation/issues/325)). JRN-015's two halves are two scenarios with one ID.
 
 The [execution model](../invariants.md#execution-model) complements the scenarios with generated
 histories at the ledger. It varies executors, repeated requests, lease takeovers and clock changes,
@@ -39,7 +40,7 @@ The behavior runner and its feature files are workspace test inputs.
 
 ## Conventions
 
-- Each scenario has a stable ID (`@EVT-nnn`, `@ACC-nnn`, `@FUN-nnn` or `@EXE-nnn`) and the release tag that added it. The function and execution scenarios use `@release-0.4`, except EXE-055, which uses `@release-0.5`. IDs are never reused.
+- Each scenario has a stable ID (`@EVT-nnn`, `@ACC-nnn`, `@FUN-nnn`, `@EXE-nnn` or `@JRN-nnn`) and the release tag that added it. The function and execution scenarios use `@release-0.4`, except EXE-055, which uses `@release-0.5`, as the journal scenarios do. IDs are never reused.
 - A quoted table cell is a JSON string literal after Gherkin unescaping. A data cell is the JSON sent, byte for byte.
 - A data or metadata cell that starts `built:` describes its input (`built: 128 nested arrays`, `built: a string holding the byte 0xFF`), and the step builds it: a feature file is UTF-8 and cannot hold an invalid byte itself. A description the step does not know fails the step; it is never sent as data.
 - Lengths count UTF-8 bytes. Sizes are the bytes of the JSON as sent. The size limits the scenarios name are the constants of `ironflowx_core::limits` (D120). `check_emit`, which answers as event rules answer an admitted emit, without a submit, is proven by a test in `ironflowx-operations` over each event rule's refusal (LED-3), not by a scenario.
@@ -63,13 +64,14 @@ The behavior runner and its feature files are workspace test inputs.
 - FUN-003's last step claims both code labels and gets an empty answer. It catches an emit that creates a run of a function whose current definition has no matching trigger.
 - FUN-011 and FUN-012 count claims of the function's label without waiting, until a claim is empty. FUN-012 also checks that the claims carry the two stored events in order.
 - EXE-038 checks the body failure count. EXE-034 checks the first step attempt after a lost lease.
+- In `journal.feature`, "an operator" holds `read` and `write` and puts the functions; "an execution" is a fresh run of "charge", started by the operator and claimed by the executor with a 10 second lease. Each record a step makes is one second of the `ManualClock` after the last, so "every entry has the time of its record" compares each entry's `at` with the time of the call that made it. "Replaying the entries" adds the journal up with the rules' `replay` and compares the result with `GetRun`, field by field but for the lease's deadline, which no entry renews. "The journal is as it was" compares the whole first page. JRN-013 is `@local`: it closes the engine, deletes `read.db` and opens it again.
 
 ## Not yet
 
 | Left out | Where |
 |---|---|
 | Emits attributed to a run, paging back toward newer events, event totals, listing distinct event names | After 0.4 |
-| The journal, explain, fork; step listing; moving a run to another code label; event filters other than one exact name | 0.5 |
+| A journal's position filter, limit, cursors and page budget (#325); explain, fork; step listing; moving a run to another code label; event filters other than one exact name | 0.5 |
 | Sleep, step and run timeouts, engine-fired timers | 0.6 |
 | Cancelling a run, waiting for an event, invoking a function from a step | 0.7 |
 | WASM FaaS containers and pure WASM plugins | 0.8 |

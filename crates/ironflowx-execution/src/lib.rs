@@ -16,6 +16,7 @@
 #![forbid(clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro)]
 
 mod codec;
+mod journal;
 
 #[cfg(feature = "__tables-contract")]
 #[doc(hidden)]
@@ -37,6 +38,7 @@ pub use ironflowx_events::{EngineEmit, Error, Event, NewEvent, Refusal};
 use ironflowx_events::{EngineEvent, check_key, check_name, check_value, engine_event};
 
 pub use codec::{decode, encode};
+pub use journal::{JournalEntry, JournalKind, JournalRow, Noted, get_run_journal, replay};
 
 /// The most triggers a function holds.
 const MAX_TRIGGERS: usize = 10;
@@ -580,6 +582,13 @@ pub trait ExecutionView {
         opened: Timestamp,
         skip: u32,
     ) -> Result<Option<Run>, Self::Error>;
+    /// Up to `limit` entries of the run's journal, oldest first, each numbered after `after`: each
+    /// row as [`ExecutionTables::append_journal`] stored it, with the input or output of its run's
+    /// or step's row. A store that lacks a row an entry it would read points at, its run's among
+    /// them, has failed; entries it would not read, past `after` or beyond `limit`, are not read,
+    /// so a run with no row and no such entries gives an empty page.
+    fn journal(&self, run: RunId, after: u64, limit: u32)
+    -> Result<Vec<JournalEntry>, Self::Error>;
 }
 
 /// The read store, as `fold` writes it.
@@ -643,6 +652,25 @@ pub trait ExecutionTables {
     fn fail_run(&mut self, run: RunId, error: &RunError, at: Timestamp) -> Result<(), Self::Error>;
     /// The start key `key` names `run`. A key already taken is a store that has failed.
     fn start_key(&mut self, key: &str, run: RunId) -> Result<(), Self::Error>;
+    /// Appends `noted` to the run's journal, numbered one past its last entry (from 1), made `at`
+    /// by `by`, and stamped from the run as it stands, before the change the entry records
+    /// (D140):
+    ///
+    /// - `execution`: the one `noted` names (a claim, a begin), else the run's;
+    /// - `attempt`: on `StepFailed`, one more than the failures its step counts; on `BodyFailed`,
+    ///   one more than the body's failures; on `Failed`, the body's failures as they stand, the
+    ///   final report's already counted (its `body_failures`); else 0;
+    /// - `lost_leases`: the run's, on a claim of a `running` run and on a `Failed` for lost
+    ///   leases; else none.
+    ///
+    /// A run that does not exist, or a step failure of a step it lacks, is the store's error.
+    fn append_journal(
+        &mut self,
+        run: RunId,
+        at: Timestamp,
+        by: &Emitter,
+        noted: &Noted,
+    ) -> Result<(), Self::Error>;
 }
 
 fn refused<E>(r: Refusal) -> Error<E> {
@@ -1739,7 +1767,10 @@ pub fn trigger<V: ExecutionView>(
     Ok(entries)
 }
 
-/// Applies one appended entry to the read store. `time` and `by` are its record's.
+/// Applies one appended entry to the read store. `time` and `by` are its record's. An entry that
+/// changes a run also appends its journal row, before the run's tables change, but `RunCreated`'s,
+/// after the run exists; a lease renewal, a lost lease (which its claim's or failure's row tells),
+/// a reported terminal failure (its failure's row) and a start key append none (D140, D141).
 ///
 /// # Errors
 ///
@@ -1750,6 +1781,8 @@ pub fn fold<T: ExecutionTables>(
     time: Timestamp,
     by: &Emitter,
 ) -> Result<(), T::Error> {
+    let note =
+        |tables: &mut T, run: RunId, noted: Noted| tables.append_journal(run, time, by, &noted);
     match entry {
         Entry::FunctionPut(definition) => tables.put_function(&Function {
             definition: definition.clone(),
@@ -1762,34 +1795,45 @@ pub fn fold<T: ExecutionTables>(
             function,
             code,
             origin,
-        } => tables.create_run(&Run {
-            id: *run,
-            sequence: *sequence,
-            function: function.clone(),
-            code: code.clone(),
-            status: Status::Queued,
-            origin: origin.clone(),
-            created_at: time,
-            created_by: by.clone(),
-            due_at: Some(time),
-            execution: 0,
-            lease_until: None,
-            lease_seconds: 0,
-            claimed_by: None,
-            lost_leases: 0,
-            body_failures: 0,
-            retry: None,
-            steps: 0,
-            step: None,
-            output: None,
-            error: None,
-            ended_at: None,
-        }),
+        } => {
+            tables.create_run(&Run {
+                id: *run,
+                sequence: *sequence,
+                function: function.clone(),
+                code: code.clone(),
+                status: Status::Queued,
+                origin: origin.clone(),
+                created_at: time,
+                created_by: by.clone(),
+                due_at: Some(time),
+                execution: 0,
+                lease_until: None,
+                lease_seconds: 0,
+                claimed_by: None,
+                lost_leases: 0,
+                body_failures: 0,
+                retry: None,
+                steps: 0,
+                step: None,
+                output: None,
+                error: None,
+                ended_at: None,
+            })?;
+            note(tables, *run, Noted::Created { code: code.clone() })
+        }
         Entry::Claimed {
             run,
             execution,
             lease_until,
         } => {
+            note(
+                tables,
+                *run,
+                Noted::Claimed {
+                    execution: *execution,
+                    lease_until: *lease_until,
+                },
+            )?;
             // `decide` set the deadline to the record's time plus the length, in whole seconds,
             // so a log written before the length was kept reads the same. A deadline that
             // saturated at the last timestamp reads short: rounded up, and never below 10
@@ -1807,7 +1851,10 @@ pub fn fold<T: ExecutionTables>(
         }
         Entry::LeaseRenewed { run, lease_until } => tables.renew(*run, *lease_until),
         Entry::LeaseLost { run, lost_leases } => tables.lose_lease(*run, *lost_leases),
-        Entry::Released { run } => tables.release(*run, time),
+        Entry::Released { run } => {
+            note(tables, *run, Noted::Released)?;
+            tables.release(*run, time)
+        }
         Entry::StepBegan {
             run,
             position,
@@ -1815,46 +1862,93 @@ pub fn fold<T: ExecutionTables>(
             once,
             input,
             execution,
-        } => tables.begin_step(
-            *run,
-            &Step {
-                position: *position,
-                name: name.clone(),
-                once: *once,
-                input: input.clone(),
-                execution: *execution,
-                failures: 0,
-                output: None,
-                error: None,
-            },
-        ),
+        } => {
+            note(
+                tables,
+                *run,
+                Noted::StepBegan {
+                    execution: *execution,
+                    position: *position,
+                },
+            )?;
+            tables.begin_step(
+                *run,
+                &Step {
+                    position: *position,
+                    name: name.clone(),
+                    once: *once,
+                    input: input.clone(),
+                    execution: *execution,
+                    failures: 0,
+                    output: None,
+                    error: None,
+                },
+            )
+        }
         Entry::StepCompleted {
             run,
             position,
             output,
-        } => tables.complete_step(*run, *position, output),
+        } => {
+            let noted = Noted::StepCompleted {
+                position: *position,
+            };
+            note(tables, *run, noted)?;
+            tables.complete_step(*run, *position, output)
+        }
         Entry::StepFailed {
             run,
             position,
             error,
         } => {
+            let noted = Noted::StepFailed {
+                position: *position,
+                error: error.clone(),
+                final_failure: true,
+                due_at: None,
+            };
+            note(tables, *run, noted)?;
             let counts = !error.code.as_deref().is_some_and(is_engine_code);
             tables.fail_step(*run, *position, error, counts)
         }
         Entry::RetryScheduled { run, error, due_at } => {
-            let target = error
-                .step
-                .as_ref()
-                .map_or(RetryTarget::Body, |step| RetryTarget::Step(step.position));
+            let (target, noted) = match &error.step {
+                Some(step) => (
+                    RetryTarget::Step(step.position),
+                    Noted::StepFailed {
+                        position: step.position,
+                        error: error.clone(),
+                        final_failure: false,
+                        due_at: Some(*due_at),
+                    },
+                ),
+                None => (
+                    RetryTarget::Body,
+                    Noted::BodyFailed {
+                        error: error.clone(),
+                        due_at: *due_at,
+                    },
+                ),
+            };
+            note(tables, *run, noted)?;
             tables.retry(*run, error, *due_at, target)
         }
         Entry::TerminalFailureReported { run, body } => {
             tables.terminal_failure_reported(*run, *body)
         }
         Entry::RunCompleted(completed) => {
+            note(tables, completed.run, Noted::Completed)?;
             tables.complete_run(completed.run, &completed.output, time)
         }
-        Entry::RunFailed(failed) => tables.fail_run(failed.run, &failed.error, time),
+        Entry::RunFailed(failed) => {
+            let lost_leases = failed.error.code.as_deref() == Some(EXECUTOR_LOST);
+            let noted = Noted::Failed {
+                error: failed.error.clone(),
+                lost_leases,
+            };
+            note(tables, failed.run, noted)?;
+            tables.fail_run(failed.run, &failed.error, time)
+        }
         Entry::StartKey { key, run } => tables.start_key(key, *run),
     }
 }

@@ -20,7 +20,7 @@ found=$(CRATES=${crates%|} perl -ne '
       && !/^pub use ironflowx::proto::<<ironflowx_proto::\*>>$/
       && !/^pub use ironflowx_cell::(Emit|Event|EventPage|EventSubmission|ItemOutcome|Refusal)$/
       && !/^pub use ironflowx_cell::(Begun|Claim|Command|Definition|ExecutionOutcome|Function)$/
-      && !/^pub use ironflowx_cell::(FunctionPage|ListedError|Origin|Run|RunEnd|RunFilter|RunPage|RunSummary|Status)$/
+      && !/^pub use ironflowx_cell::(FunctionPage|JournalEntry|JournalKind|ListedError|Origin|Run|RunEnd|RunFilter|RunPage|RunSummary|Status)$/
       && !/^pub use ironflowx_execution::(EngineEmit|Error|Event|NewEvent|Refusal)$/
       && !/^pub use ironflowx_operations::(Fault|HostClock|LedgerState|OpenError|RecoverError|SeedState|StoreError)$/
       && !/^pub use ironflowx_proto::limits$/) {

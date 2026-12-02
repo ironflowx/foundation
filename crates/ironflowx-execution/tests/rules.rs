@@ -1,12 +1,15 @@
 //! Execution rules against an in-memory read store: `decide`, then `fold` of what it decided.
 
+use std::collections::BTreeSet;
+
 use ironflowx_core::limits::{MAX_DATA_BYTES, MAX_IDEMPOTENCY_KEY_BYTES};
 use ironflowx_core::{Emitter, ErrorKind, EventId, Lease, RunId, SequencedTime, Timestamp};
 use ironflowx_execution::contract::{MemoryTables, summary};
 use ironflowx_execution::{
-    Begun, Command, Decision, Definition, Draws, Entry, Error, Event, ExecutionView, Function,
-    Origin, Outcome, Refusal, Run, RunEnd, RunError, RunFilter, RunPage, RunSummary, Status, Step,
-    StepRef, claim_pairs, decide, decode, encode, fold, list_runs,
+    Begun, Command, Decision, Definition, Draws, Entry, Error, Event, ExecutionTables,
+    ExecutionView, Function, JournalEntry, JournalKind, Noted, Origin, Outcome, Refusal,
+    RetryTarget, Run, RunEnd, RunError, RunFilter, RunPage, RunSummary, Status, Step, StepRef,
+    claim_pairs, decide, decode, encode, fold, list_runs, replay,
 };
 
 const T: i64 = 1_800_000_000_000;
@@ -18,6 +21,10 @@ struct Store {
     /// The event time of the ledger's open, which delays a claim of a running run (RUN-18).
     opened: i64,
     drawn: usize,
+    /// A test changed a run below the rules, so its journal no longer adds up to it.
+    seeded: bool,
+    /// Every entry folded, with its record's time and key, in order.
+    log: Vec<(Entry, Timestamp, Emitter)>,
 }
 
 impl std::ops::Deref for Store {
@@ -78,15 +85,46 @@ impl Store {
         let (outcome, entries, events) = decision.clone().into_parts();
         let _ = (outcome, events);
         for entry in &entries {
-            fold(
-                &mut self.tables,
-                &entry.clone().into(),
-                Timestamp::from_millis(self.time),
-                by,
-            )
-            .unwrap();
+            let time = Timestamp::from_millis(self.time);
+            fold(&mut self.tables, &entry.clone().into(), time, by).unwrap();
+            self.log.push((entry.clone(), time, by.clone()));
         }
+        self.replays();
         Ok(decision)
+    }
+
+    /// OPR-1: each run's journal replays to the run, but for its lease's deadline. A run a test
+    /// put in the tables by hand has no `created` entry, and is left out.
+    fn replays(&self) {
+        if self.seeded {
+            return;
+        }
+        // A row stores the execution its entry names, as the SQL tables do, not the run's before.
+        for row in self.tables.journal.values() {
+            if let Noted::Claimed { execution, .. } | Noted::StepBegan { execution, .. } = row.noted
+            {
+                assert_eq!(row.execution, execution, "a stored row's execution");
+            }
+        }
+        for run in self.tables.runs.values() {
+            let journal = self.tables.journal(run.id, 0, u32::MAX).unwrap();
+            if !matches!(journal.first(), Some(e) if matches!(e.kind, JournalKind::Created { .. }))
+            {
+                continue;
+            }
+            let numbers: Vec<u64> = journal.iter().map(|e| e.number).collect();
+            let dense: Vec<u64> = (1..=journal.len() as u64).collect();
+            assert_eq!(numbers, dense, "OPR-2: numbers are dense from 1");
+            let replayed = replay(run.id, journal);
+            assert_eq!(
+                Run {
+                    lease_until: run.lease_until,
+                    ..replayed
+                },
+                *run,
+                "OPR-1: the journal replays to the run"
+            );
+        }
     }
 
     fn outcome(&mut self, cmd: Command, by: &Emitter) -> Result<Outcome, Refusal> {
@@ -1646,6 +1684,7 @@ fn sequences_and_execution_numbers_run_out_refused() {
     s.outcome(Command::PutFunction(definition()), &key(1))
         .unwrap();
     s.outcome(start(), &key(1)).unwrap();
+    s.seeded = true;
     let run = s.runs.values_mut().next().unwrap();
     run.sequence = u64::MAX;
     run.execution = u32::MAX;
@@ -1676,6 +1715,7 @@ fn a_claim_takes_no_run_before_it_is_due() {
         .unwrap();
     s.outcome(start(), &key(1)).unwrap();
     // Due later than now; no command of this slice makes one, a retry will.
+    s.seeded = true;
     s.runs.values_mut().next().unwrap().due_at = Some(Timestamp::from_millis(T + 1_000));
     s.time = T + 999;
     assert_eq!(
@@ -2085,6 +2125,10 @@ impl ExecutionView for Failing<'_> {
     ) -> Result<Option<Run>, String> {
         self.store.claimable(pairs, now, opened, skip)
     }
+
+    fn journal(&self, run: RunId, after: u64, limit: u32) -> Result<Vec<JournalEntry>, String> {
+        self.fail("journal", self.store.journal(run, after, limit))
+    }
 }
 
 /// A read the caps or a page need that fails is the store's error, never a put that passes a cap
@@ -2378,6 +2422,7 @@ fn an_events_runs_past_the_last_sequence_are_refused() {
     };
     put_def(&mut s, named_fn("charge", &["order.placed"])).unwrap();
     s.outcome(start(), &key(1)).unwrap();
+    s.seeded = true;
     s.runs.values_mut().next().unwrap().sequence = u64::MAX;
     let new = stored_event(&mut s, 1, "order.placed");
     let drawn = s.drawn;
@@ -2620,6 +2665,7 @@ fn a_claim_fails_at_most_100_runs() {
         claim_10(&mut s, &key(1)).expect("a due run");
     }
     // Seeded below the rules: every run has lost 9 leases, and its tenth has lapsed.
+    s.seeded = true;
     for run in s.runs.values_mut() {
         run.lost_leases = 9;
     }
@@ -3861,5 +3907,615 @@ fn a_legacy_empty_failure_code_keeps_its_kind_and_bytes() {
         let mut encoded = Vec::new();
         encode(&legacy, &mut encoded);
         assert_eq!(encoded, bytes);
+    }
+}
+
+// ---- The journal (D140, D141) ----
+
+fn fail_step(lease: &str, position: u32, code: &str, final_failure: bool) -> Command {
+    Command::FailStep {
+        lease: lease.to_owned(),
+        position,
+        code: Some(code.to_owned()),
+        message: format!("{code} failed"),
+        final_failure,
+        retry_after_seconds: None,
+    }
+}
+
+fn fail_body(lease: &str, code: &str) -> Command {
+    Command::FailRun {
+        lease: lease.to_owned(),
+        failed_step: None,
+        code: Some(code.to_owned()),
+        message: Some(format!("{code} failed")),
+        final_failure: None,
+        retry_after_seconds: None,
+    }
+}
+
+/// Tables whose journal fails: every other setter is `MemoryTables`'.
+struct JournalFails<'a>(&'a mut MemoryTables);
+
+impl ExecutionTables for JournalFails<'_> {
+    type Error = String;
+
+    fn put_function(&mut self, function: &Function) -> Result<(), String> {
+        self.0.put_function(function)
+    }
+
+    fn create_run(&mut self, run: &Run) -> Result<(), String> {
+        self.0.create_run(run)
+    }
+
+    fn claim(
+        &mut self,
+        run: RunId,
+        execution: u32,
+        lease_until: Timestamp,
+        lease_seconds: u32,
+        by: &Emitter,
+    ) -> Result<(), String> {
+        self.0.claim(run, execution, lease_until, lease_seconds, by)
+    }
+
+    fn renew(&mut self, run: RunId, lease_until: Timestamp) -> Result<(), String> {
+        self.0.renew(run, lease_until)
+    }
+
+    fn lose_lease(&mut self, run: RunId, lost_leases: u32) -> Result<(), String> {
+        self.0.lose_lease(run, lost_leases)
+    }
+
+    fn release(&mut self, run: RunId, at: Timestamp) -> Result<(), String> {
+        self.0.release(run, at)
+    }
+
+    fn begin_step(&mut self, run: RunId, step: &Step) -> Result<(), String> {
+        self.0.begin_step(run, step)
+    }
+
+    fn complete_step(&mut self, run: RunId, position: u32, output: &[u8]) -> Result<(), String> {
+        self.0.complete_step(run, position, output)
+    }
+
+    fn fail_step(
+        &mut self,
+        run: RunId,
+        position: u32,
+        error: &RunError,
+        counts: bool,
+    ) -> Result<(), String> {
+        self.0.fail_step(run, position, error, counts)
+    }
+
+    fn retry(
+        &mut self,
+        run: RunId,
+        error: &RunError,
+        due_at: Timestamp,
+        target: RetryTarget,
+    ) -> Result<(), String> {
+        self.0.retry(run, error, due_at, target)
+    }
+
+    fn terminal_failure_reported(&mut self, run: RunId, body: bool) -> Result<(), String> {
+        self.0.terminal_failure_reported(run, body)
+    }
+
+    fn complete_run(&mut self, run: RunId, output: &[u8], at: Timestamp) -> Result<(), String> {
+        self.0.complete_run(run, output, at)
+    }
+
+    fn fail_run(&mut self, run: RunId, error: &RunError, at: Timestamp) -> Result<(), String> {
+        self.0.fail_run(run, error, at)
+    }
+
+    fn start_key(&mut self, key: &str, run: RunId) -> Result<(), String> {
+        self.0.start_key(key, run)
+    }
+
+    fn append_journal(
+        &mut self,
+        _: RunId,
+        _: Timestamp,
+        _: &Emitter,
+        _: &Noted,
+    ) -> Result<(), String> {
+        Err("the journal failed".into())
+    }
+}
+
+/// D140: a journal row is part of its change. When the tables fail to append it, `fold` fails,
+/// for every entry that has one, and folding a created run again fails as its creation did.
+#[test]
+fn a_journal_that_fails_to_append_fails_the_fold() {
+    let (mut ended, lease) = claimed();
+    let first = lease.to_string();
+    ended.outcome(begin(&first, 1, "reserve"), &key(1)).unwrap();
+    ended
+        .outcome(complete_step(&first, 1, b"1"), &key(1))
+        .unwrap();
+    ended.outcome(release(&first), &key(1)).unwrap();
+    let second = claim_10(&mut ended, &key(1)).unwrap().to_string();
+    ended.outcome(complete(&second, 1), &key(1)).unwrap();
+    let (mut failed, lease) = claimed();
+    let first = lease.to_string();
+    failed.outcome(begin(&first, 1, "pay"), &key(1)).unwrap();
+    failed
+        .outcome(fail_step(&first, 1, "declined", false), &key(1))
+        .unwrap();
+    failed.time = the_run(&failed).due_at.unwrap().as_millis();
+    let second = claim_10(&mut failed, &key(1)).unwrap().to_string();
+    failed.outcome(fail_body(&second, "bug"), &key(1)).unwrap();
+    failed.time = the_run(&failed).due_at.unwrap().as_millis();
+    let third = claim_10(&mut failed, &key(1)).unwrap().to_string();
+    failed.outcome(begin(&third, 1, "pay"), &key(1)).unwrap();
+    failed
+        .outcome(fail_step(&third, 1, "declined", true), &key(1))
+        .unwrap();
+    let fail = Command::FailRun {
+        lease: third.clone(),
+        failed_step: Some(1),
+        code: None,
+        message: None,
+        final_failure: None,
+        retry_after_seconds: None,
+    };
+    failed.outcome(fail, &key(1)).unwrap();
+    let mut kinds = BTreeSet::new();
+    for s in [&ended, &failed] {
+        for (i, (entry, time, by)) in s.log.iter().enumerate() {
+            let mut tables = MemoryTables::default();
+            for (entry, time, by) in &s.log[..i] {
+                fold(&mut tables, &entry.clone().into(), *time, by).unwrap();
+            }
+            let before = tables.journal.len();
+            let failing = fold(
+                &mut JournalFails(&mut tables),
+                &entry.clone().into(),
+                *time,
+                by,
+            );
+            let mut real = MemoryTables::default();
+            for (entry, time, by) in &s.log[..=i] {
+                fold(&mut real, &entry.clone().into(), *time, by).unwrap();
+            }
+            let journaled = real.journal.len() > before;
+            assert_eq!(failing.is_err(), journaled, "{entry:?}");
+            if journaled {
+                kinds.insert(
+                    format!("{entry:?}")
+                        .split([' ', '('])
+                        .next()
+                        .unwrap()
+                        .to_owned(),
+                );
+            }
+        }
+        let mut tables = MemoryTables::default();
+        for (entry, time, by) in &s.log {
+            fold(&mut tables, &entry.clone().into(), *time, by).unwrap();
+        }
+        let (created, time, by) = s
+            .log
+            .iter()
+            .find(|(e, ..)| matches!(e, Entry::RunCreated { .. }))
+            .unwrap();
+        assert!(fold(&mut tables, &created.clone().into(), *time, by).is_err());
+    }
+    let expected = [
+        "Claimed",
+        "Released",
+        "RetryScheduled",
+        "RunCompleted",
+        "RunCreated",
+        "RunFailed",
+        "StepBegan",
+        "StepCompleted",
+        "StepFailed",
+    ];
+    assert_eq!(kinds.into_iter().collect::<Vec<_>>(), expected);
+}
+
+fn journal_of(s: &Store) -> Vec<JournalEntry> {
+    let id = the_run(s).id.to_string();
+    ironflowx_execution::get_run_journal(&s.tables, &id).unwrap()
+}
+
+fn error(code: &str, step: Option<StepRef>) -> RunError {
+    RunError {
+        code: Some(code.into()),
+        message: format!("{code} failed"),
+        step,
+    }
+}
+
+/// Every kind a 0.4 run's journal holds, each with its execution, numbered from 1, at its record's
+/// time and by its record's key; a renewal, by a heartbeat or by a step call, adds none.
+#[test]
+fn a_journal_holds_each_change_of_its_run_in_order() {
+    let (mut s, lease) = claimed();
+    let first = lease.to_string();
+    let input = br#"{"sku":  "a"}"#;
+    s.outcome(begin_with(&first, 1, "reserve", true, Some(input)), &key(1))
+        .unwrap();
+    s.outcome(complete_step(&first, 1, b" 7"), &key(1)).unwrap();
+    s.outcome(heartbeat(&[&first]), &key(1)).unwrap();
+    s.outcome(begin(&first, 2, "pay"), &key(1)).unwrap();
+    s.time += 1;
+    s.outcome(fail_step(&first, 2, "declined", false), &key(1))
+        .unwrap();
+    let retry_due = the_run(&s).due_at.unwrap();
+    s.time = retry_due.as_millis();
+    let second = claim_10(&mut s, &key(2)).unwrap().to_string();
+    s.outcome(begin(&second, 1, "reserve"), &key(2)).unwrap();
+    s.outcome(begin(&second, 2, "pay"), &key(2)).unwrap();
+    s.outcome(fail_body(&second, "bug"), &key(2)).unwrap();
+    let body_due = the_run(&s).due_at.unwrap();
+    s.time = body_due.as_millis();
+    let third = claim_10(&mut s, &key(1)).unwrap().to_string();
+    s.outcome(release(&third), &key(1)).unwrap();
+    let fourth = claim_10(&mut s, &key(2)).unwrap().to_string();
+    s.outcome(begin(&fourth, 2, "pay"), &key(2)).unwrap();
+    s.outcome(complete_step(&fourth, 2, b"2"), &key(2)).unwrap();
+    s.outcome(complete(&fourth, 2), &key(2)).unwrap();
+
+    let run = the_run(&s);
+    let journal = journal_of(&s);
+    let pay = step_ref(2, "pay");
+    let ms = Timestamp::from_millis;
+    let expected = [
+        (
+            T,
+            key(1),
+            JournalKind::Created {
+                sequence: 1,
+                function: "charge".into(),
+                code: "v1".into(),
+                origin: Origin::Input(b"null".to_vec()),
+            },
+        ),
+        (
+            T,
+            key(1),
+            JournalKind::Claimed {
+                execution: 1,
+                lease_until: ms(T + 60_000),
+                lost_leases: None,
+            },
+        ),
+        (
+            T,
+            key(1),
+            JournalKind::StepBegan {
+                execution: 1,
+                position: 1,
+                name: "reserve".into(),
+                once: true,
+                input: Some(input.to_vec()),
+            },
+        ),
+        (
+            T,
+            key(1),
+            JournalKind::StepCompleted {
+                execution: 1,
+                position: 1,
+                output: b" 7".to_vec(),
+            },
+        ),
+        (
+            T,
+            key(1),
+            JournalKind::StepBegan {
+                execution: 1,
+                position: 2,
+                name: "pay".into(),
+                once: false,
+                input: None,
+            },
+        ),
+        (
+            T + 1,
+            key(1),
+            JournalKind::StepFailed {
+                execution: 1,
+                position: 2,
+                error: error("declined", pay.clone()),
+                attempt: 1,
+                final_failure: false,
+                due_at: Some(retry_due),
+            },
+        ),
+        (
+            retry_due.as_millis(),
+            key(2),
+            JournalKind::Claimed {
+                execution: 2,
+                lease_until: ms(retry_due.as_millis() + 10_000),
+                lost_leases: None,
+            },
+        ),
+        (
+            retry_due.as_millis(),
+            key(2),
+            JournalKind::StepBegan {
+                execution: 2,
+                position: 2,
+                name: "pay".into(),
+                once: false,
+                input: None,
+            },
+        ),
+        (
+            retry_due.as_millis(),
+            key(2),
+            JournalKind::BodyFailed {
+                execution: 2,
+                error: error("bug", None),
+                attempt: 1,
+                due_at: body_due,
+            },
+        ),
+        (
+            body_due.as_millis(),
+            key(1),
+            JournalKind::Claimed {
+                execution: 3,
+                lease_until: ms(body_due.as_millis() + 10_000),
+                lost_leases: None,
+            },
+        ),
+        (
+            body_due.as_millis(),
+            key(1),
+            JournalKind::Released {
+                execution: 3,
+                due_at: body_due,
+            },
+        ),
+        (
+            body_due.as_millis(),
+            key(2),
+            JournalKind::Claimed {
+                execution: 4,
+                lease_until: ms(body_due.as_millis() + 10_000),
+                lost_leases: None,
+            },
+        ),
+        (
+            body_due.as_millis(),
+            key(2),
+            JournalKind::StepBegan {
+                execution: 4,
+                position: 2,
+                name: "pay".into(),
+                once: false,
+                input: None,
+            },
+        ),
+        (
+            body_due.as_millis(),
+            key(2),
+            JournalKind::StepCompleted {
+                execution: 4,
+                position: 2,
+                output: b"2".to_vec(),
+            },
+        ),
+        (
+            body_due.as_millis(),
+            key(2),
+            JournalKind::Completed {
+                execution: 4,
+                output: b"null".to_vec(),
+            },
+        ),
+    ];
+    let expected: Vec<JournalEntry> = expected
+        .into_iter()
+        .zip(1..)
+        .map(|((at, by, kind), number)| JournalEntry {
+            number,
+            at: ms(at),
+            by,
+            kind,
+        })
+        .collect();
+    assert_eq!(journal, expected);
+    assert_eq!(
+        Run {
+            lease_until: run.lease_until,
+            ..replay(run.id, journal)
+        },
+        run
+    );
+}
+
+/// A step failure's attempt counts its step's failures, and a final one
+/// is final; the run's failure that names it follows it.
+#[test]
+fn a_journal_counts_each_failure_of_a_step() {
+    let (mut s, lease) = claimed();
+    let mut lease = lease.to_string();
+    s.outcome(
+        Command::PutFunction(Definition {
+            max_attempts: Some(3),
+            ..definition()
+        }),
+        &key(1),
+    )
+    .unwrap();
+    for _ in 0..2 {
+        s.outcome(begin(&lease, 1, "pay"), &key(1)).unwrap();
+        s.outcome(fail_step(&lease, 1, "declined", false), &key(1))
+            .unwrap();
+        s.time = the_run(&s).due_at.unwrap().as_millis();
+        lease = claim_10(&mut s, &key(1)).unwrap().to_string();
+    }
+    s.outcome(begin(&lease, 1, "pay"), &key(1)).unwrap();
+    s.outcome(fail_step(&lease, 1, "declined", false), &key(1))
+        .unwrap();
+    let failing = Command::FailRun {
+        lease: lease.clone(),
+        failed_step: Some(1),
+        code: None,
+        message: None,
+        final_failure: None,
+        retry_after_seconds: None,
+    };
+    s.outcome(failing, &key(1)).unwrap();
+    let failures: Vec<_> = journal_of(&s)
+        .into_iter()
+        .filter_map(|e| match e.kind {
+            JournalKind::StepFailed {
+                attempt,
+                final_failure,
+                due_at,
+                ..
+            } => Some((attempt, final_failure, due_at.is_some())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        failures,
+        [(1, false, true), (2, false, true), (3, true, false)]
+    );
+    let last = journal_of(&s).pop().unwrap().kind;
+    let declined = error("declined", step_ref(1, "pay"));
+    assert_eq!(
+        last,
+        JournalKind::Failed {
+            execution: 3,
+            error: declined,
+            lost_leases: None,
+            body_failures: 0,
+        }
+    );
+}
+
+/// A run failed naming a step whose recorded failure names no step, as an earlier log may hold,
+/// counts no failure against the body, and its journal replays to it (OPR-1).
+#[test]
+fn a_run_failed_for_a_step_whose_error_names_none_replays() {
+    let (mut s, lease) = claimed();
+    let lease = lease.to_string();
+    s.outcome(begin(&lease, 1, "pay"), &key(1)).unwrap();
+    let failed = Entry::StepFailed {
+        run: the_run(&s).id,
+        position: 1,
+        error: RunError {
+            code: Some("declined".into()),
+            message: "no".into(),
+            step: None,
+        },
+    };
+    let time = Timestamp::from_millis(s.time);
+    fold(&mut s.tables, &failed.into(), time, &key(1)).unwrap();
+    let fail = Command::FailRun {
+        lease,
+        failed_step: Some(1),
+        code: None,
+        message: None,
+        final_failure: None,
+        retry_after_seconds: None,
+    };
+    // `run_cmd` replays every run after it folds.
+    s.outcome(fail, &key(1)).unwrap();
+    assert_eq!(the_run(&s).body_failures, 0);
+}
+
+/// A claim that takes a running run shows its lost lease, and the failure the tenth one makes
+/// shows the count.
+#[test]
+fn a_lost_lease_shows_on_its_claim_and_on_the_failure_it_makes() {
+    let (mut s, _) = lost(1);
+    let claimed = journal_of(&s).pop().unwrap().kind;
+    assert_eq!(
+        claimed,
+        JournalKind::Claimed {
+            execution: 2,
+            lease_until: Timestamp::from_millis(s.time + 10_000),
+            lost_leases: Some(1),
+        }
+    );
+    for _ in 0..9 {
+        s.time += 60_000;
+        claim_10(&mut s, &key(2));
+    }
+    let JournalKind::Failed {
+        execution,
+        error,
+        lost_leases,
+        ..
+    } = journal_of(&s).pop().unwrap().kind
+    else {
+        panic!("the run failed");
+    };
+    assert_eq!(
+        (execution, error.code.as_deref(), lost_leases),
+        (10, Some("ironflowx.executor_lost"), Some(10))
+    );
+}
+
+/// A read is the first 20 entries, from 1: of 19, 20 or 21, as many as there are up to 20.
+#[test]
+fn a_journal_read_is_its_first_twenty_entries() {
+    let (mut s, lease) = claimed();
+    let lease = lease.to_string();
+    let run = the_run(&s).id.to_string();
+    // `created` and `claimed`, then two per step.
+    let mut stored = 2;
+    for position in 1..=10 {
+        for cmd in [
+            begin(&lease, position, "s"),
+            complete_step(&lease, position, b"1"),
+        ] {
+            s.outcome(cmd, &key(1)).unwrap();
+            stored += 1;
+            if stored >= 19 {
+                let read = ironflowx_execution::get_run_journal(&s.tables, &run).unwrap();
+                let numbers: Vec<u64> = read.iter().map(|e| e.number).collect();
+                let expected: Vec<u64> = (1..=stored.min(20)).collect();
+                assert_eq!(numbers, expected, "of {stored}");
+            }
+        }
+    }
+    assert_eq!(stored, 22);
+}
+
+/// A run ID that does not parse, or names no run, is `NotFound`; a failed read is the store's
+/// error.
+#[test]
+fn a_journal_of_no_run_is_not_found() {
+    let (mut s, lease) = claimed();
+    for id in ["not a run", "0190b5f0-0000-7000-8000-000000000999"] {
+        let Err(Error::Refused(r)) = ironflowx_execution::get_run_journal(&s.tables, id) else {
+            panic!("{id} was found");
+        };
+        assert_eq!(
+            (r.kind(), r.message()),
+            (ErrorKind::NotFound, "run not found")
+        );
+    }
+    let id = lease.run.to_string();
+    for read in ["run", "journal"] {
+        let view = Failing { store: &s, read };
+        let read_journal = ironflowx_execution::get_run_journal(&view, &id);
+        assert_eq!(read_journal, Err(Error::Store(format!("{read} failed"))));
+    }
+    // Entries whose run's row is gone are a store that lost it, not an unknown run.
+    s.tables.runs.remove(&id);
+    let read_journal = ironflowx_execution::get_run_journal(&s.tables, &id);
+    assert_eq!(read_journal, Err(Error::Store(format!("run {id} is lost"))));
+    // Past its entries, or none asked for: nothing read, so no page, as the SQL read.
+    let entries = s.tables.journal.len() as u64;
+    for (after, limit) in [(entries, 1), (0, 0)] {
+        assert_eq!(
+            s.tables.journal(lease.run, after, limit),
+            Ok(vec![]),
+            "{after}, {limit}"
+        );
     }
 }

@@ -27,7 +27,7 @@ use ironflowx_proto::{
 };
 use tempfile::TempDir;
 
-use super::adapter::{Adapter, SERVED, selected};
+use super::adapter::{Adapter, SERVED, Served, selected};
 
 /// How many cases of each file pass on the engine, and through the door, an outline once per
 /// example; and how many are pending, on the engine and through the door.
@@ -111,6 +111,16 @@ pub struct Runs {
     listed: Vec<Vec<RunSummary>>,
     /// What the last list of events answered.
     events: Option<EventPage>,
+}
+
+impl Served for Runs {
+    fn set_remote(&mut self, remote: bool) {
+        self.remote = remote;
+    }
+
+    fn take_ops(&mut self) -> Option<Adapter> {
+        self.ops.take()
+    }
 }
 
 impl fmt::Debug for Runs {
@@ -2417,17 +2427,20 @@ async fn first_completes(w: &mut Runs) {
 
 /// Runs `file` through the door or on the engine, its pending cases apart: whether a case failed,
 /// how many passed, and how many pending cases ran without passing.
-pub async fn run(file: &'static str, remote: bool) -> (bool, usize, usize) {
+pub async fn run<W: World + cucumber::codegen::WorldInventory + Served + fmt::Debug>(
+    file: &'static str,
+    remote: bool,
+) -> (bool, usize, usize) {
     let pass = async |pending: bool| {
-        let cucumber = Runs::cucumber::<&str>()
+        let cucumber = W::cucumber::<&str>()
             .with_parser(super::Unescaped)
             .before(move |_, _, _, world| {
-                world.remote = remote;
+                world.set_remote(remote);
                 Box::pin(async {})
             })
             .after(move |_, _, _, _, world| {
                 Box::pin(async move {
-                    if let Some(ops) = world.and_then(|w| w.ops.take()) {
+                    if let Some(ops) = world.and_then(Served::take_ops) {
                         assert_eq!(matches!(ops, Adapter::Door(..)), remote, "the adapter");
                         ops.close().await;
                     }

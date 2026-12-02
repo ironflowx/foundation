@@ -43,6 +43,7 @@ impl ExecutionTables for SqlTables {
         fn complete_run(run: RunId, output: &[u8], at: Timestamp);
         fn fail_run(run: RunId, error: &RunError, at: Timestamp);
         fn start_key(key: &str, run: RunId);
+        fn append_journal(run: RunId, at: Timestamp, by: &Emitter, noted: &Noted);
     }
 }
 
@@ -70,6 +71,7 @@ impl ExecutionView for SqlTables {
         fn run_event(id: EventId) -> Event;
         fn last_run_sequence() -> u64;
         fn claimable(pairs: &[(String, String)], now: Timestamp, opened: Timestamp, skip: u32) -> Option<Run>;
+        fn journal(run: RunId, after: u64, limit: u32) -> Vec<JournalEntry>;
     }
 }
 
@@ -295,7 +297,7 @@ fn sql_a_refused_record_leaves_the_fold_unchanged() {
     let mut t = SqlTables::empty();
     let previous = Uuid::from_u128(1);
     t.0.execute(
-        "INSERT INTO meta VALUES (1, 'env', 'token', ?1, ?2)",
+        "INSERT INTO meta VALUES (1, 'env', 'token', ?1, ?2, 1)",
         params![FORMAT, previous.to_string()],
     )
     .unwrap();

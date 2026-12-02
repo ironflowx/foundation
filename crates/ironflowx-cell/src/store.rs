@@ -6,8 +6,8 @@ use std::path::Path;
 use ironflowx_core::{ContentType, Emitter, EnvRef, EventId, RunId, Timestamp};
 use ironflowx_events::{Event, EventTables, EventsView, PageBudget};
 use ironflowx_execution::{
-    Definition, ExecutionTables, ExecutionView, Function, ListedError, Origin, RetryTarget, Run,
-    RunError, RunSummary, Status, Step, StepRef,
+    Definition, ExecutionTables, ExecutionView, Function, JournalEntry, JournalKind, ListedError,
+    Noted, Origin, RetryTarget, Run, RunError, RunSummary, Status, Step, StepRef,
 };
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, Type, ValueRef};
 use rusqlite::{Connection, OptionalExtension, Transaction, params, params_from_iter};
@@ -77,7 +77,9 @@ CREATE TABLE events (
     content_type TEXT
 );
 CREATE TABLE idempotency (key TEXT PRIMARY KEY, event_id TEXT NOT NULL);
-CREATE TABLE meta (applied INTEGER NOT NULL, env_id TEXT NOT NULL, token TEXT NOT NULL, format INTEGER NOT NULL, record_id TEXT);
+-- `journaled`: the applied position as of the last fold that kept the journal. A writer before
+-- the journal advances `applied` alone, so the two disagree and the store is rebuilt (D143).
+CREATE TABLE meta (applied INTEGER NOT NULL, env_id TEXT NOT NULL, token TEXT NOT NULL, format INTEGER NOT NULL, record_id TEXT, journaled INTEGER NOT NULL);
 CREATE TABLE functions (
     name TEXT PRIMARY KEY,
     code TEXT NOT NULL,
@@ -151,6 +153,28 @@ CREATE TABLE steps (
     error_step_name TEXT,
     PRIMARY KEY (run_id, position)
 );
+-- A run's journal (D140): an entry's kind and the fields the kind has, each failure's error among
+-- them; a step's input and output stay in its row, and a run's input and output in its row.
+CREATE TABLE journal (
+    run_id TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    by TEXT NOT NULL,
+    execution INTEGER NOT NULL,
+    attempt INTEGER NOT NULL,
+    lost_leases INTEGER,
+    code TEXT,
+    lease_until INTEGER,
+    position INTEGER,
+    final INTEGER,
+    due_at INTEGER,
+    error_code TEXT,
+    error_message TEXT,
+    error_step_position INTEGER,
+    error_step_name TEXT,
+    PRIMARY KEY (run_id, number)
+);
 ";
 
 /// Opens `read.db` if it exists, has `meta`, agrees with the genesis record and is not ahead of
@@ -195,7 +219,7 @@ fn create(path: &Path, env: EnvRef) -> rusqlite::Result<Connection> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.execute_batch(SCHEMA)?;
     conn.execute(
-        "INSERT INTO meta VALUES (0, ?1, ?2, ?3, NULL)",
+        "INSERT INTO meta VALUES (0, ?1, ?2, ?3, NULL, 0)",
         params![env.id().to_string(), env.token().to_string(), FORMAT],
     )?;
     Ok(conn)
@@ -246,6 +270,14 @@ fn existing(path: &Path, env: EnvRef, watermark: u64) -> Option<Connection> {
         // `run_id` too, which the step lookup reads beside the columns it returns.
         conn.prepare(&format!("SELECT run_id, {STEP_COLUMNS} LIMIT 0"))?;
         conn.prepare("SELECT key, run_id FROM start_keys LIMIT 0")?;
+        // A store made before the journal lacks it, and is rebuilt from the log (D143); so is one
+        // a writer before the journal has since folded into.
+        conn.prepare(JOURNAL_SQL)?;
+        let journaled: bool =
+            conn.query_row("SELECT journaled = applied FROM meta", [], |r| r.get(0))?;
+        if !journaled {
+            return Ok(false);
+        }
         let check: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
         Ok(check == "ok")
     };
@@ -288,7 +320,7 @@ pub(crate) fn apply(
         });
     }
     tx.execute(
-        "UPDATE meta SET applied = ?1, record_id = ?2",
+        "UPDATE meta SET applied = ?1, record_id = ?2, journaled = ?1",
         params![position + 1, record.map(|(id, ..)| id.to_string())],
     )?;
     tx.commit()
@@ -665,6 +697,212 @@ impl ExecutionTables for Tables<'_> {
         )?;
         Ok(())
     }
+
+    fn append_journal(
+        &mut self,
+        run: RunId,
+        at: Timestamp,
+        by: &Emitter,
+        noted: &Noted,
+    ) -> rusqlite::Result<()> {
+        let mut execution = None;
+        let mut code = None;
+        let mut lease_until = None;
+        let mut position = None;
+        let mut final_failure = None;
+        let mut due = None;
+        let mut error = None;
+        let mut lost = false;
+        let kind = match noted {
+            Noted::Created { code: c } => {
+                code = Some(c);
+                "created"
+            }
+            Noted::Claimed {
+                execution: e,
+                lease_until: l,
+            } => {
+                execution = Some(*e);
+                lease_until = Some(Millis(*l));
+                "claimed"
+            }
+            Noted::Released => "released",
+            Noted::StepBegan {
+                execution: e,
+                position: p,
+            } => {
+                execution = Some(*e);
+                position = Some(*p);
+                "step_began"
+            }
+            Noted::StepCompleted { position: p } => {
+                position = Some(*p);
+                "step_completed"
+            }
+            Noted::StepFailed {
+                position: p,
+                error: e,
+                final_failure: f,
+                due_at,
+            } => {
+                position = Some(*p);
+                final_failure = Some(*f);
+                due = due_at.map(Millis);
+                error = Some(e);
+                "step_failed"
+            }
+            Noted::BodyFailed { error: e, due_at } => {
+                due = Some(Millis(*due_at));
+                error = Some(e);
+                "body_failed"
+            }
+            Noted::Completed => "completed",
+            Noted::Failed {
+                error: e,
+                lost_leases,
+            } => {
+                error = Some(e);
+                lost = *lost_leases;
+                "failed"
+            }
+        };
+        let step = error.and_then(|e| e.step.as_ref());
+        one(self.0.execute(
+            APPEND_JOURNAL,
+            params![
+                run.to_string(),
+                kind,
+                Millis(at),
+                by.to_string(),
+                execution,
+                lost,
+                code,
+                lease_until,
+                position,
+                final_failure,
+                due,
+                error.and_then(|e| e.code.as_ref()),
+                error.map(|e| &e.message),
+                step.map(|s| s.position),
+                step.map(|s| &s.name),
+            ],
+        )?)
+    }
+}
+
+/// An entry, numbered one past its run's last and stamped from the run's row as it stands: the
+/// run's execution, unless the entry names its own (?5); a failure's attempt, one more than its
+/// step's (?9) or the body's failures, and in its place on a run's failure the body's failures;
+/// and the run's lost leases on a claim of a running run, or on a failure for lost leases (?6). No
+/// run, no row; a failure of a step it lacks, no attempt.
+const APPEND_JOURNAL: &str = "INSERT INTO journal (run_id, number, kind, at, by, execution,
+    attempt, lost_leases, code, lease_until, position, final, due_at, error_code, error_message,
+    error_step_position, error_step_name)
+    SELECT ?1, (SELECT COALESCE(MAX(number), 0) + 1 FROM journal WHERE run_id = ?1), ?2, ?3, ?4,
+    COALESCE(?5, r.execution),
+    CASE ?2 WHEN 'step_failed' THEN
+        (SELECT failures + 1 FROM steps WHERE run_id = ?1 AND position = ?9)
+    WHEN 'body_failed' THEN r.body_failures + 1 WHEN 'failed' THEN r.body_failures ELSE 0 END,
+    CASE WHEN (?2 = 'claimed' AND r.status = 'running') OR ?6 THEN r.lost_leases END,
+    ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15
+    FROM runs r WHERE r.id = ?1";
+
+/// A journal entry's columns, then those of its run's and its step's rows that it points at, and
+/// the run's ID: a left join, so an entry whose run's row is gone still reads, and fails the read.
+const JOURNAL_SQL: &str = "SELECT j.number, j.kind, j.at, j.by, j.execution, j.attempt,     j.lost_leases, j.code, j.lease_until, j.position, j.final, j.due_at, j.error_code,     j.error_message, j.error_step_position, j.error_step_name,     r.sequence, r.function, r.input, r.event_id, r.output, s.name, s.once, s.input, s.output,     r.id     FROM journal j LEFT JOIN runs r ON r.id = j.run_id     LEFT JOIN steps s ON s.run_id = j.run_id AND s.position = j.position     WHERE j.run_id = ?1 AND j.number > ?2 ORDER BY j.number LIMIT ?3";
+
+fn row_journal(r: &rusqlite::Row<'_>) -> rusqlite::Result<JournalEntry> {
+    // Any entry, `created` or not: one whose run's row is gone is a store that lost it.
+    if r.get::<_, Option<String>>(25)?.is_none() {
+        return Err(rusqlite::Error::InvalidColumnType(
+            25,
+            "id".into(),
+            Type::Null,
+        ));
+    }
+    let kind: String = r.get(1)?;
+    let execution = r.get(4)?;
+    let error = || -> rusqlite::Result<RunError> {
+        let (code, message) = error_text(r, 12, 13)?.ok_or_else(|| {
+            rusqlite::Error::InvalidColumnType(13, "error_message".into(), Type::Null)
+        })?;
+        Ok(RunError {
+            code,
+            message,
+            step: step_ref(r, 14)?,
+        })
+    };
+    let kind = match kind.as_str() {
+        "created" => JournalKind::Created {
+            sequence: r.get(16)?,
+            function: r.get(17)?,
+            code: r.get(7)?,
+            origin: match (r.get::<_, Option<Text<EventId>>>(19)?, r.get(18)?) {
+                (Some(id), None) => Origin::Event(id.0),
+                (None, Some(input)) => Origin::Input(input),
+                _ => {
+                    let one = "a run holds its input or its event's ID";
+                    return Err(rusqlite::Error::FromSqlConversionFailure(
+                        19,
+                        Type::Text,
+                        one.into(),
+                    ));
+                }
+            },
+        },
+        "claimed" => JournalKind::Claimed {
+            execution,
+            lease_until: r.get::<_, Millis>(8)?.0,
+            lost_leases: r.get(6)?,
+        },
+        "released" => JournalKind::Released {
+            execution,
+            due_at: r.get::<_, Millis>(2)?.0,
+        },
+        "step_began" => JournalKind::StepBegan {
+            execution,
+            position: r.get(9)?,
+            name: r.get(21)?,
+            once: r.get(22)?,
+            input: r.get(23)?,
+        },
+        "step_completed" => JournalKind::StepCompleted {
+            execution,
+            position: r.get(9)?,
+            output: r.get(24)?,
+        },
+        "step_failed" => JournalKind::StepFailed {
+            execution,
+            position: r.get(9)?,
+            error: error()?,
+            attempt: r.get(5)?,
+            final_failure: r.get(10)?,
+            due_at: r.get::<_, Option<Millis>>(11)?.map(|m| m.0),
+        },
+        "body_failed" => JournalKind::BodyFailed {
+            execution,
+            error: error()?,
+            attempt: r.get(5)?,
+            due_at: r.get::<_, Millis>(11)?.0,
+        },
+        "completed" => JournalKind::Completed {
+            execution,
+            output: r.get(20)?,
+        },
+        "failed" => JournalKind::Failed {
+            execution,
+            error: error()?,
+            lost_leases: r.get(6)?,
+            body_failures: r.get(5)?,
+        },
+        _ => return Err(rusqlite::Error::InvalidColumnType(1, kind, Type::Text)),
+    };
+    Ok(JournalEntry {
+        number: r.get(0)?,
+        at: r.get::<_, Millis>(2)?.0,
+        by: r.get::<_, Text<Emitter>>(3)?.0,
+        kind,
+    })
 }
 
 const RETRY_STEP: &str = "UPDATE steps SET failures = failures + 1 WHERE run_id = ?1
@@ -1176,6 +1414,16 @@ impl ExecutionView for ReadStore<'_> {
                 .query_row(&sql, params_from_iter(values), row_run)
                 .optional(),
         )
+    }
+
+    fn journal(&self, run: RunId, after: u64, limit: u32) -> Result<Vec<JournalEntry>, StoreError> {
+        // A number past every entry's reads none.
+        let after = i64::try_from(after).unwrap_or(i64::MAX);
+        store_err((|| {
+            let mut rows = self.0.prepare(JOURNAL_SQL)?;
+            let rows = rows.query_map(params![run.to_string(), after, limit], row_journal)?;
+            rows.collect()
+        })())
     }
 }
 

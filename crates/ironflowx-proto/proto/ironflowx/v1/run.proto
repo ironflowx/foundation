@@ -33,6 +33,15 @@ service RunService {
       "without inputs or outputs. Only a page without next is the last";
     option (ironflowx.v1.example) = "{\"function\": \"refund\", \"limit\": 20}";
   }
+  // Reads a run's journal: everything it did, oldest first.
+  rpc GetRunJournal(GetRunJournalRequest) returns (GetRunJournalResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+    option (ironflowx.v1.cli) = "runs journal";
+    option (ironflowx.v1.summary) =
+      "Read a run's journal, oldest first: each claim, step, input, output, failure and release, "
+      "with its time and the key that made it. Its first page";
+    option (ironflowx.v1.example) = "{\"run_id\": \"0190b5f0-0000-7000-8000-000000000001\"}";
+  }
 }
 
 message StartRunRequest {
@@ -74,6 +83,126 @@ message ListRunsResponse {
   repeated RunSummary runs = 1;
   // The cursor of the next page. Absent on the last page, and only there.
   optional string next = 2;
+}
+
+message GetRunJournalRequest {
+  string run_id = 1 [json_name = "run_id"];
+}
+
+message GetRunJournalResponse {
+  // Oldest first, numbered from 1.
+  repeated JournalEntry entries = 1;
+}
+
+// One entry of a run's journal: a change to the run. A lease renewal is not one.
+message JournalEntry {
+  // From 1 in its run, with no gap.
+  uint64 number = 1;
+  // The time of the record that made it.
+  google.protobuf.Timestamp at = 2;
+  // Who made it: "key:<key ID>", or "embedder:<name>".
+  string by = 3;
+  // What it records: exactly one.
+  oneof kind {
+    JournalCreated created = 4;
+    JournalClaimed claimed = 5;
+    JournalReleased released = 6;
+    JournalStepBegan step_began = 7 [json_name = "step_began"];
+    JournalStepCompleted step_completed = 8 [json_name = "step_completed"];
+    JournalStepFailed step_failed = 9 [json_name = "step_failed"];
+    JournalBodyFailed body_failed = 10 [json_name = "body_failed"];
+    JournalCompleted completed = 11;
+    JournalFailed failed = 12;
+  }
+}
+
+// An event or a direct start created the run.
+message JournalCreated {
+  string function = 1;
+  // The function's code label when the run was created.
+  string code = 2;
+  // A started run's input, JSON text. Absent for a run an event created.
+  optional string input = 3 [(ironflowx.v1.json_text) = true];
+  // The ID of the event that created the run. Absent for a started run.
+  optional string event_id = 4 [json_name = "event_id"];
+}
+
+// A claim took the run.
+message JournalClaimed {
+  uint32 execution = 1;
+  // The deadline the claim set; a renewal moves it, and is not an entry.
+  google.protobuf.Timestamp lease_until = 2 [json_name = "lease_until"];
+  // Whether the claim took the run while it was running: a lost lease.
+  bool lost_lease = 3 [json_name = "lost_lease"];
+  // The run's leases lost in a row, with this one. Only with lost_lease.
+  optional uint32 lost_leases = 4 [json_name = "lost_leases"];
+}
+
+// The executor gave the run back.
+message JournalReleased {
+  uint32 execution = 1;
+  google.protobuf.Timestamp due_at = 2 [json_name = "due_at"];
+}
+
+// A step was begun for the first time, or again by a later execution.
+message JournalStepBegan {
+  uint32 execution = 1;
+  uint32 position = 2;
+  // As its first begin named it.
+  string name = 3;
+  bool once = 4;
+  // As its first begin sent it, JSON text, byte for byte.
+  optional string input = 5 [(ironflowx.v1.json_text) = true];
+}
+
+// A step's output was recorded.
+message JournalStepCompleted {
+  uint32 execution = 1;
+  uint32 position = 2;
+  // JSON text, byte for byte. Always there.
+  optional string output = 3 [(ironflowx.v1.json_text) = true];
+}
+
+// A failure of a step was reported, or the engine failed a once step whose outcome is unknown.
+message JournalStepFailed {
+  uint32 execution = 1;
+  uint32 position = 2;
+  // Always there.
+  RunError error = 3;
+  // One more than the failures counted for the step before it.
+  uint32 attempt = 4;
+  // Whether it is the step's outcome.
+  bool final = 5;
+  // When the run is due for its retry. Absent for a final failure.
+  optional google.protobuf.Timestamp due_at = 6 [json_name = "due_at"];
+}
+
+// A failure outside any step was reported, and the run is retried.
+message JournalBodyFailed {
+  uint32 execution = 1;
+  // Always there.
+  RunError error = 2;
+  // One more than the failures counted outside steps before it.
+  uint32 attempt = 3;
+  google.protobuf.Timestamp due_at = 4 [json_name = "due_at"];
+}
+
+// The run ended with its output.
+message JournalCompleted {
+  uint32 execution = 1;
+  // JSON text, byte for byte. Always there.
+  optional string output = 2 [(ironflowx.v1.json_text) = true];
+}
+
+// The run ended with an error, an executor's or the engine's.
+message JournalFailed {
+  uint32 execution = 1;
+  // Always there.
+  RunError error = 2;
+  // The leases lost in a row, when the last of them ended the run.
+  optional uint32 lost_leases = 3 [json_name = "lost_leases"];
+  // The failures outside any step the run ended with, the report of a final one among them.
+  uint32 body_failures = 4 [json_name = "body_failures"];
 }
 
 // A run.

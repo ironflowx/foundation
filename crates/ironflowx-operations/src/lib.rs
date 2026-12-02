@@ -33,11 +33,11 @@ use ironflowx_proto::{
     CompleteStepRequest, CompleteStepResponse, CreateKeyRequest, CreatedKey, EmitBatchRequest,
     EmitBatchResponse, EmitRequest, EmitResponse, Environment, Event, EventPage, FailRunRequest,
     FailRunResponse, FailStepRequest, FailStepResponse, Function, FunctionPage, GetEventRequest,
-    GetFunctionRequest, GetRunRequest, HeartbeatRequest, HeartbeatResponse, KeyInfo, KeyPage,
-    KeyStatus, ListEnvironmentsRequest, ListEventsRequest, ListFunctionsRequest, ListKeysRequest,
-    ListRunsRequest, OpError, Operation, Operations, PutFunctionRequest, PutFunctionResponse,
-    ReleaseRunRequest, RevokeKeyRequest, Run, RunEnd, RunPage, StartRunRequest, StartRunResponse,
-    Whoami, WhoamiRequest,
+    GetFunctionRequest, GetRunJournalRequest, GetRunRequest, HeartbeatRequest, HeartbeatResponse,
+    JournalPage, KeyInfo, KeyPage, KeyStatus, ListEnvironmentsRequest, ListEventsRequest,
+    ListFunctionsRequest, ListKeysRequest, ListRunsRequest, OpError, Operation, Operations,
+    PutFunctionRequest, PutFunctionResponse, ReleaseRunRequest, RevokeKeyRequest, Run, RunEnd,
+    RunPage, StartRunRequest, StartRunResponse, Whoami, WhoamiRequest,
 };
 use ironflowx_store::{ControlPlane, EnvironmentRecord, KeyChangeError, KeyRow, NewKey};
 use tokio::sync::watch;
@@ -579,6 +579,24 @@ impl Operations for Engine {
             .get_run(&req.run_id)
             .await
             .map(execution::run)
+            .map_err(events::read_error)
+    }
+
+    /// Reads the first page of a run's journal, oldest first. It appends nothing (OPR-3).
+    ///
+    /// # Errors
+    ///
+    /// As [`Engine::get_run`].
+    async fn get_run_journal(
+        &self,
+        cx: &Call,
+        req: GetRunJournalRequest,
+    ) -> Result<JournalPage, OpError> {
+        let a = self.admit(cx, Operation::GetRunJournal).await?;
+        self.ledger(&a)
+            .journal(&req.run_id)
+            .await
+            .map(execution::journal)
             .map_err(events::read_error)
     }
 

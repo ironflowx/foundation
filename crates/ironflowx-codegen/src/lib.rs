@@ -291,7 +291,9 @@ fn domain_property(field: &FieldDescriptor, mut schema: Value) -> Value {
         | "ironflowx.v1.RunSummary.run_id"
         | "ironflowx.v1.RunSummary.event_id"
         | "ironflowx.v1.RunEnd.run_id"
-        | "ironflowx.v1.Claim.run_id" => {
+        | "ironflowx.v1.Claim.run_id"
+        | "ironflowx.v1.GetRunJournalRequest.run_id"
+        | "ironflowx.v1.JournalCreated.event_id" => {
             schema["pattern"] =
                 json!("^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$");
         }
@@ -390,6 +392,15 @@ fn always_printed(field: &FieldDescriptor) -> bool {
                 | "ironflowx.v1.Retry.due_at"
                 | "ironflowx.v1.Renewed.lease_until"
                 | "ironflowx.v1.ReleaseRunResponse.due_at"
+                | "ironflowx.v1.JournalEntry.at"
+                | "ironflowx.v1.JournalClaimed.lease_until"
+                | "ironflowx.v1.JournalReleased.due_at"
+                | "ironflowx.v1.JournalStepCompleted.output"
+                | "ironflowx.v1.JournalStepFailed.error"
+                | "ironflowx.v1.JournalBodyFailed.error"
+                | "ironflowx.v1.JournalBodyFailed.due_at"
+                | "ironflowx.v1.JournalCompleted.output"
+                | "ironflowx.v1.JournalFailed.error"
                 // Absent only for an embedder's call, which no door carries (D121).
                 | "ironflowx.v1.WhoamiResponse.key_id"
         )

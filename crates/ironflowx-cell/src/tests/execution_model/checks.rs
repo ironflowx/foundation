@@ -256,9 +256,15 @@ impl Model {
         self.queries().await;
         let (opened, now) = (self.opened, self.now());
         self.claim_queries(opened, now);
+        let journals: Vec<_> = self.runs.iter().map(|r| self.journal(r.id)).collect();
         let rebuilt = self.reopen(true).await;
         rebuilt.queries().await;
         rebuilt.claim_queries(opened, now);
+        let again: Vec<_> = rebuilt.runs.iter().map(|r| rebuilt.journal(r.id)).collect();
+        assert_eq!(
+            again, journals,
+            "OPR-2 a rebuilt store gives the same journals"
+        );
         rebuilt.ledger.close().await;
         let (records, _) = log_records(rebuilt.dir.path());
         let mut records = records.into_iter();

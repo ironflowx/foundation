@@ -237,6 +237,16 @@ The names a run's code asks for, position by position. Asking for another name a
 **Replay**:
 Running a function's code again from the top, where each step with a recorded outcome returns it instead of doing the work.
 
+**Journal**:
+The entries about one run, in commit order, numbered from 1 with no gap: everything the run did but renew its lease. A read, kept in `read.db`'s `journal` table and rebuilt from the log with the rest of the store.
+
+**Journal entry**:
+One change to a run: its kind (`created`, `claimed`, `released`, `step_began`, `step_completed`, `step_failed`, `body_failed`, `completed`, `failed`), the time and maker of its record, and its kind's fields. It never changes.
+
+**Replaying a journal** (`replay`):
+Adding a run's journal up, entry by entry, to the run it describes: `GetRun` in every field but its lease's deadline.
+_Avoid_: replay, which is an executor running a function's code again
+
 ### Packaging
 
 **Foundation**:

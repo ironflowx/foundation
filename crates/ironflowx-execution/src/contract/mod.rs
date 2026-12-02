@@ -9,8 +9,8 @@ use std::fmt::Debug;
 use ironflowx_core::{Emitter, IncarnationToken, RunId, Timestamp};
 
 use crate::{
-    Definition, ExecutionTables, ExecutionView, Function, Origin, RetryTarget, Run, RunError,
-    RunFilter, Status, Step, StepRef, list_runs,
+    Definition, ExecutionTables, ExecutionView, Function, JournalEntry, JournalKind, Noted, Origin,
+    RetryTarget, Run, RunError, RunFilter, Status, Step, StepRef, list_runs,
 };
 
 /// Checks the same setters and reads on each implementation. `make` opens empty tables.
@@ -29,6 +29,7 @@ where
     claims(&mut make());
     run_sequence_bounds(&mut make());
     runs_by_code(&mut make());
+    journals(&mut make());
 }
 
 fn at(millis: i64) -> Timestamp {
@@ -1003,6 +1004,331 @@ fn runs_by_code(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Erro
             "{function:?} {code} {status:?} {event:?} {before:?}"
         );
     }
+}
+
+/// The journal setter numbers each run's entries from 1 and stamps each from the run as it
+/// stands before its change; the read gives the run's and the steps' inputs and outputs.
+fn journals(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: Debug>)) {
+    let run = queued(1, 100);
+    let id = run.id;
+    let other = running(t, 2);
+    t.create_run(&run).unwrap();
+    let mut n = 0;
+    let mut note = |t: &mut _, noted: Noted| {
+        n += 1;
+        journal(t, id, at(n), &by(n as u32), &noted);
+    };
+    note(t, Noted::Created { code: "v0".into() });
+    note(
+        t,
+        Noted::Claimed {
+            execution: 1,
+            lease_until: at(10_100),
+        },
+    );
+    t.claim(id, 1, at(10_100), 10, &by(2)).unwrap();
+    // A begin names its execution, which the entry keeps over the run row's (here 1).
+    note(
+        t,
+        Noted::StepBegan {
+            execution: 3,
+            position: 1,
+        },
+    );
+    let first = step(1);
+    t.begin_step(id, &first).unwrap();
+    note(t, Noted::StepCompleted { position: 1 });
+    t.complete_step(id, 1, b"{ }").unwrap();
+    let second = Step {
+        once: false,
+        input: None,
+        ..step(2)
+    };
+    t.begin_step(id, &second).unwrap();
+    let declined = step_error(&second, Some("declined"));
+    note(
+        t,
+        Noted::StepFailed {
+            position: 2,
+            error: declined.clone(),
+            final_failure: false,
+            due_at: Some(at(500)),
+        },
+    );
+    t.retry(id, &declined, at(500), RetryTarget::Step(2))
+        .unwrap();
+    // A second failure of the step is its second attempt.
+    t.claim(id, 2, at(20_000), 10, &by(3)).unwrap();
+    note(
+        t,
+        Noted::StepFailed {
+            position: 2,
+            error: declined.clone(),
+            final_failure: true,
+            due_at: None,
+        },
+    );
+    t.fail_step(id, 2, &declined, true).unwrap();
+    note(
+        t,
+        Noted::BodyFailed {
+            error: body_error(),
+            due_at: at(600),
+        },
+    );
+    t.retry(id, &body_error(), at(600), RetryTarget::Body)
+        .unwrap();
+    // A claim of a running run is a lost lease, and shows the run's count.
+    t.claim(id, 3, at(30_000), 10, &by(3)).unwrap();
+    t.lose_lease(id, 4).unwrap();
+    note(
+        t,
+        Noted::Claimed {
+            execution: 4,
+            lease_until: at(40_000),
+        },
+    );
+    t.claim(id, 4, at(40_000), 10, &by(3)).unwrap();
+    note(t, Noted::Released);
+    t.release(id, at(9)).unwrap();
+    t.claim(id, 5, at(50_000), 10, &by(3)).unwrap();
+    note(
+        t,
+        Noted::Failed {
+            error: body_error(),
+            lost_leases: true,
+        },
+    );
+    // A final failure outside any step counts before the run's failure is noted.
+    t.terminal_failure_reported(id, true).unwrap();
+    note(
+        t,
+        Noted::Failed {
+            error: body_error(),
+            lost_leases: false,
+        },
+    );
+    note(t, Noted::Completed);
+    t.complete_run(id, b"[ ]", at(12)).unwrap();
+
+    let entry = |number: u64, kind| JournalEntry {
+        number,
+        at: at(number.try_into().unwrap()),
+        by: by(number.try_into().unwrap()),
+        kind,
+    };
+    let expected = vec![
+        entry(
+            1,
+            JournalKind::Created {
+                sequence: 1,
+                function: "charge".into(),
+                code: "v0".into(),
+                origin: run.origin.clone(),
+            },
+        ),
+        entry(
+            2,
+            JournalKind::Claimed {
+                execution: 1,
+                lease_until: at(10_100),
+                lost_leases: None,
+            },
+        ),
+        entry(
+            3,
+            JournalKind::StepBegan {
+                execution: 3,
+                position: 1,
+                name: first.name.clone(),
+                once: true,
+                input: first.input.clone(),
+            },
+        ),
+        entry(
+            4,
+            JournalKind::StepCompleted {
+                execution: 1,
+                position: 1,
+                output: b"{ }".to_vec(),
+            },
+        ),
+        entry(
+            5,
+            JournalKind::StepFailed {
+                execution: 1,
+                position: 2,
+                error: declined.clone(),
+                attempt: 1,
+                final_failure: false,
+                due_at: Some(at(500)),
+            },
+        ),
+        entry(
+            6,
+            JournalKind::StepFailed {
+                execution: 2,
+                position: 2,
+                error: declined,
+                attempt: 2,
+                final_failure: true,
+                due_at: None,
+            },
+        ),
+        entry(
+            7,
+            JournalKind::BodyFailed {
+                execution: 2,
+                error: body_error(),
+                attempt: 1,
+                due_at: at(600),
+            },
+        ),
+        entry(
+            8,
+            JournalKind::Claimed {
+                execution: 4,
+                lease_until: at(40_000),
+                lost_leases: Some(4),
+            },
+        ),
+        entry(
+            9,
+            JournalKind::Released {
+                execution: 4,
+                due_at: at(9),
+            },
+        ),
+        entry(
+            10,
+            JournalKind::Failed {
+                execution: 5,
+                error: body_error(),
+                lost_leases: Some(4),
+                body_failures: 1,
+            },
+        ),
+        entry(
+            11,
+            JournalKind::Failed {
+                execution: 5,
+                error: body_error(),
+                lost_leases: None,
+                body_failures: 2,
+            },
+        ),
+        entry(
+            12,
+            JournalKind::Completed {
+                execution: 5,
+                output: b"[ ]".to_vec(),
+            },
+        ),
+    ];
+    assert_eq!(
+        t.journal(id, 0, 200).unwrap(),
+        expected,
+        "the whole journal"
+    );
+    assert_eq!(
+        t.journal(id, 2, 3).unwrap(),
+        expected[2..5],
+        "entries after a number, up to the limit"
+    );
+    assert_eq!(t.journal(id, 12, 200).unwrap(), [], "none after the last");
+    assert_eq!(
+        t.journal(id, u64::MAX, 200).unwrap(),
+        [],
+        "none after the greatest"
+    );
+    assert_eq!(
+        t.journal(other, 0, 200).unwrap(),
+        [],
+        "another run's journal"
+    );
+    let missing = queued(3, 300).id;
+    let made = t.append_journal(missing, at(1), &by(1), &Noted::Released);
+    assert!(made.is_err(), "no journal entry for a missing run");
+
+    // A failure's attempt is its own step's: here between steps that failed more.
+    let three = queued(4, 400);
+    t.create_run(&three).unwrap();
+    let three = three.id;
+    let mut execution = 1;
+    t.claim(three, execution, at(10_000), 10, &by(1)).unwrap();
+    for (position, failures) in [(1, 2), (2, 0), (3, 3)] {
+        let begun = Step {
+            once: false,
+            ..step(position)
+        };
+        t.begin_step(three, &begun).unwrap();
+        let error = step_error(&begun, None);
+        for _ in 0..failures {
+            t.retry(three, &error, at(500), RetryTarget::Step(position))
+                .unwrap();
+            execution += 1;
+            t.claim(three, execution, at(10_000), 10, &by(1)).unwrap();
+        }
+    }
+    let error = step_error(&step(2), None);
+    let noted = Noted::StepFailed {
+        position: 2,
+        error: error.clone(),
+        final_failure: true,
+        due_at: None,
+    };
+    journal(t, three, at(1), &by(1), &noted);
+    let attempts: Vec<_> = t
+        .journal(three, 0, 200)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.kind)
+        .collect();
+    let failed = JournalKind::StepFailed {
+        execution,
+        position: 2,
+        error,
+        attempt: 1,
+        final_failure: true,
+        due_at: None,
+    };
+    assert_eq!(attempts, [failed], "step 2's first failure");
+    let never = Noted::StepFailed {
+        position: 9,
+        error: body_error(),
+        final_failure: true,
+        due_at: None,
+    };
+    let made = t.append_journal(three, at(2), &by(1), &never);
+    assert!(made.is_err(), "no attempt for a step the run lacks");
+
+    // An entry whose output its step or run lacks is a store that has failed.
+    let four = queued(5, 500);
+    t.create_run(&four).unwrap();
+    t.claim(four.id, 1, at(10_000), 10, &by(1)).unwrap();
+    t.begin_step(four.id, &step(1)).unwrap();
+    journal(
+        t,
+        four.id,
+        at(1),
+        &by(1),
+        &Noted::StepCompleted { position: 1 },
+    );
+    assert!(t.journal(four.id, 0, 200).is_err(), "a step's output lost");
+    let five = queued(6, 600);
+    t.create_run(&five).unwrap();
+    journal(t, five.id, at(1), &by(1), &Noted::Completed);
+    assert!(t.journal(five.id, 0, 200).is_err(), "a run's output lost");
+}
+
+fn journal(
+    t: &mut impl ExecutionTables<Error: Debug>,
+    run: crate::RunId,
+    at: Timestamp,
+    by: &Emitter,
+    noted: &Noted,
+) {
+    t.append_journal(run, at, by, noted).unwrap();
 }
 
 #[cfg(test)]

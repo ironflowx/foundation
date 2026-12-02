@@ -201,6 +201,7 @@ async fn an_operation_is_served_at_its_rpc() {
         r#"GetRunRequest { run_id: "" }"#.to_owned(),
         "ListRunsRequest { function: None, code: None, status: None, event_id: None, limit: None, cursor: None }"
             .to_owned(),
+        r#"GetRunJournalRequest { run_id: "" }"#.to_owned(),
         "ClaimRunRequest { functions: [], lease_seconds: None, wait_seconds: None }".to_owned(),
         r#"BeginStepRequest { lease: "", position: 0, name: "", once: false, input: None }"#
             .to_owned(),
@@ -656,6 +657,19 @@ async fn record_run_operations(protocol: &str, addr: SocketAddr, recording: &Rec
                 },
                 replies::runs(),
                 common::run_page()
+            ),
+            Operation::GetRunJournal => crossed!(
+                runs,
+                get_run_journal_with_options,
+                api::GetRunJournalRequest {
+                    run_id: common::TRIGGERED.into()
+                },
+                wire::GetRunJournalRequest {
+                    run_id: common::TRIGGERED.into(),
+                    ..Default::default()
+                },
+                replies::journal_page(),
+                common::journal_page()
             ),
             Operation::ClaimRun => {
                 for (pair, answer) in [
