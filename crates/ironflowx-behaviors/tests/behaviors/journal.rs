@@ -204,10 +204,12 @@ fn rules_entry(e: &JournalEntry) -> execution::JournalEntry {
             execution,
             error: e,
             lost_leases,
+            body_failures,
         } => K::Failed {
             execution: *execution,
             error: error(e),
             lost_leases: *lost_leases,
+            body_failures: *body_failures,
         },
     };
     execution::JournalEntry {
@@ -513,6 +515,7 @@ async fn last_two_failed(w: &mut Runs) {
             execution: 1,
             error,
             lost_leases: None,
+            body_failures: 0,
         },
     ];
     assert_eq!(last_two, want);

@@ -4131,6 +4131,7 @@ fn a_lost_lease_is_on_the_claim_that_took_the_run_and_on_the_failure_it_caused()
             execution: 10,
             error: the_run(&s).error.unwrap(),
             lost_leases: Some(10),
+            body_failures: 0,
         }
     );
     assert_eq!(the_run(&s).lost_leases, 10);
@@ -4188,6 +4189,7 @@ fn a_final_body_failure_ends_the_journal_and_counts() {
             execution: 1,
             error: error("bug", None),
             lost_leases: None,
+            body_failures: 1,
         }
     );
     assert_eq!(the_run(&s).body_failures, 1);
@@ -4235,6 +4237,38 @@ fn a_journal_read_answers_not_found_and_its_first_page() {
     let entries = journal(&s);
     assert_eq!(entries.len(), 20);
     assert_eq!(entries.last().unwrap().number, 20);
+}
+
+/// OPR-1 over a mixed history: a 0.4 writer stores a step's failure without the step its error
+/// names, so a later `FailRun` naming the step ends the run with an error that names none, and
+/// counts no body failure. The journal replays to the run's count, not one the error suggests.
+#[test]
+fn a_run_failed_for_a_step_whose_error_names_none_replays() {
+    let (mut s, lease) = claimed();
+    let lease = lease.to_string();
+    s.outcome(begin(&lease, 1, "pay"), &key(1)).unwrap();
+    let failed = Entry::StepFailed {
+        run: the_run(&s).id,
+        position: 1,
+        error: RunError {
+            code: Some("declined".into()),
+            message: "no".into(),
+            step: None,
+        },
+    };
+    let time = Timestamp::from_millis(s.time);
+    fold(&mut s.tables, &[failed.into()], time, &key(1)).unwrap();
+    let fail = Command::FailRun {
+        lease,
+        failed_step: Some(1),
+        code: None,
+        message: None,
+        final_failure: None,
+        retry_after_seconds: None,
+    };
+    s.outcome(fail, &key(1)).unwrap();
+    assert_eq!(the_run(&s).body_failures, 0);
+    assert_replays(&s);
 }
 
 /// Entries whose run's row is gone are a store that lost it, not an unknown run.

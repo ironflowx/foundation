@@ -1446,6 +1446,7 @@ fn a_journal_entry_that_disagrees_with_itself_does_not_decode() {
         execution: 1,
         error,
         lost_leases: None,
+        body_failures: 1,
     };
     let all = [
         &created,

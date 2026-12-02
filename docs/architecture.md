@@ -595,7 +595,7 @@ A journal is the entries about one run, in commit order (D140). `fold` writes ea
 | `step_failed` | A failure of a step was reported, or the engine failed a `once` step whose outcome is unknown | `execution`, `position`, `error`, `attempt`, `final`, `due_at` when it is retried |
 | `body_failed` | A failure outside any step was reported and the run is retried | `execution`, `error`, `attempt`, `due_at` |
 | `completed` | The run ended with its output | `execution`, `output` |
-| `failed` | The run ended with an error, an executor's or the engine's | `execution`, `error`; `lost_leases` when the tenth lost lease ended it |
+| `failed` | The run ended with an error, an executor's or the engine's | `execution`, `error`, `body_failures` (the run's failures outside any step as it ended, from its row: an error that names no step does not show whether its report counted, since a 0.4 writer stores a step's failure without its step); `lost_leases` when the tenth lost lease ended it |
 
 **A lease renewal is not an entry** (D141), by a heartbeat or by any other accepted call: a step that runs for an hour would add 180 that say nothing. The lease deadline is the one field of a run its journal does not give: a `claimed` entry holds the deadline the claim set, not the latest. `replay(run, entries)`, pure and sharing no code with `fold`'s tables, adds a journal up to the run `GetRun` reads, but for that deadline (OPR-1).
 
@@ -766,7 +766,7 @@ The committed head and the applied position are exclusive positions: one past th
 | Log, genesis matches the `EnvRef` and format | Runs SQLite's `quick_check` over `read.db`, so open takes longer as it grows, and checks that the record ID `meta` keeps matches the ID of the log's record at the applied position less one, whatever that record holds (D117); a store that holds only the genesis record keeps none. Rebuilds on either failure. Replays one record at a time from the applied position, and appends nothing |
 | Log, genesis differs in environment ID or token | `OpenError::WrongIncarnation` |
 | Log, genesis differs in format version, or the log's own format is unsupported | `OpenError::Format` |
-| `read.db` missing, without `meta`, unreadable, its tables damaged, or `meta` disagrees with the genesis record | Deletes `read.db` and its `-wal` and `-shm` files, rebuilds from position 0 |
+| `read.db` missing, without `meta`, unreadable, its tables damaged, `meta` disagrees with the genesis record, or `meta.journaled` trails its applied position (a 0.4 binary folded into it, D143) | Deletes `read.db` and its `-wal` and `-shm` files, rebuilds from position 0 |
 | Empty log and an existing `read.db` whose applied position cannot be read | `OpenError::Io` preserves the store for inspection |
 | Empty log and a readable `read.db` with a positive applied position, for any incarnation | `OpenError::Corrupt` before writing genesis or replacing the store |
 | The log ends in a torn last frame, after a crash | The log truncates it; opens with the records before it |

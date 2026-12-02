@@ -443,7 +443,11 @@ async fn a_journal_survives_every_rebuild_and_its_read_appends_nothing() {
         Some("DROP TABLE journal"),
         // A column the read returns.
         Some("ALTER TABLE journal DROP COLUMN error_step_name"),
-        Some("ALTER TABLE meta DROP COLUMN journaled"),
+        // Without the marker, and a journal it would show is behind: kept, it would read wrong.
+        Some(
+            "ALTER TABLE meta DROP COLUMN journaled;
+             DELETE FROM journal WHERE rowid = (SELECT MAX(rowid) FROM journal)",
+        ),
         // A writer before the journal folded the last record: `applied` moved, the journal did not.
         Some(
             "DELETE FROM journal WHERE rowid = (SELECT MAX(rowid) FROM journal);

@@ -311,6 +311,7 @@ pub fn journal() -> wire::GetRunJournalResponse {
         wire::JournalFailed {
             execution: 12,
             error: Some(error(true)).into(),
+            body_failures: u32::MAX,
             ..Default::default()
         }
         .into(),

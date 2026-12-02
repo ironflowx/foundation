@@ -554,10 +554,13 @@ pub enum JournalKind {
         output: Vec<u8>,
     },
     /// The run ended with an error; `lost_leases` when the tenth lost lease ended it.
+    /// `body_failures`: the run's failures outside any step, as it ended, the terminal report's
+    /// included when it counted.
     Failed {
         execution: u32,
         error: RunError,
         lost_leases: Option<u32>,
+        body_failures: u32,
     },
 }
 
@@ -2263,10 +2266,13 @@ pub fn get_run_journal<V: ExecutionView>(
                 execution,
                 output: run.output.clone().expect("a completed run has its output"),
             },
+            // The run's last entry: its row holds the count as it ended, which the error alone
+            // does not tell (a step's error stored without its step by a 0.4 writer).
             Recorded::Failed { error, lost_leases } => JournalKind::Failed {
                 execution,
                 error,
                 lost_leases,
+                body_failures: run.body_failures,
             },
         };
         entries.push(JournalEntry {
@@ -2378,11 +2384,14 @@ pub fn replay(run: RunId, entries: impl IntoIterator<Item = JournalEntry>) -> Op
                 (r.ended_at, r.lease_until) = (Some(at), None);
             }
             JournalKind::Failed {
-                error, lost_leases, ..
+                error,
+                lost_leases,
+                body_failures,
+                ..
             } => {
-                // An executor's report, unlike the engine's own failures, ends its losing streak,
-                // and one outside any step counts against the body. The engine fails a run itself
-                // only for its tenth lost lease, step order, or too many steps.
+                // An executor's report, unlike the engine's own failures, ends its losing streak.
+                // The engine fails a run itself only for its tenth lost lease, step order, or too
+                // many steps.
                 let engine = lost_leases.is_some()
                     || matches!(error.code.as_deref(), Some(STEP_ORDER | TOO_MANY_STEPS));
                 if let Some(lost) = lost_leases {
@@ -2390,8 +2399,8 @@ pub fn replay(run: RunId, entries: impl IntoIterator<Item = JournalEntry>) -> Op
                 }
                 if !engine {
                     r.lost_leases = 0;
-                    r.body_failures += u32::from(error.step.is_none());
                 }
+                r.body_failures = body_failures;
                 (r.status, r.error) = (Status::Failed, Some(error));
                 (r.ended_at, r.lease_until) = (Some(at), None);
             }

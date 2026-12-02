@@ -819,10 +819,12 @@ pub enum JournalKind {
     /// The run ended with its output, JSON text.
     Completed { execution: u32, output: Vec<u8> },
     /// The run ended with an error; `lost_leases` when the tenth lost lease ended it.
+    /// `body_failures`: the run's failures outside any step, as it ended.
     Failed {
         execution: u32,
         error: RunError,
         lost_leases: Option<u32>,
+        body_failures: u32,
     },
 }
 
