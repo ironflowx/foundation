@@ -2145,8 +2145,10 @@ async fn the_ledger_gets_an_event_and_lists_pages_of_its_own() {
     assert_eq!(rest.next, None);
 }
 
+/// A store written before an index existed gains it at open, with no rebuild: an event name's,
+/// and a code label's two (D143).
 #[tokio::test]
-async fn reopening_an_existing_read_store_adds_the_event_name_index() {
+async fn reopening_an_existing_read_store_adds_the_later_indexes() {
     let dir = tempfile::tempdir().unwrap();
     let env = new_env_ref();
     let ledger = open(dir.path(), env).await;
@@ -2156,7 +2158,10 @@ async fn reopening_an_existing_read_store_adds_the_event_name_index() {
     let db = dir.path().join("read.db");
     {
         let conn = rusqlite::Connection::open(&db).unwrap();
-        conn.execute("DROP INDEX events_by_name", []).unwrap();
+        conn.execute_batch(
+            "DROP INDEX events_by_name; DROP INDEX runs_by_code; DROP INDEX runs_by_code_status;",
+        )
+        .unwrap();
     }
 
     let ledger = open(dir.path(), env).await;
@@ -2169,15 +2174,20 @@ async fn reopening_an_existing_read_store_adds_the_event_name_index() {
     ledger.close().await;
 
     let conn = rusqlite::Connection::open(&db).unwrap();
-    let mut cols = conn
-        .prepare("SELECT name FROM pragma_index_info('events_by_name') ORDER BY seqno")
-        .unwrap();
-    let cols = cols
-        .query_map([], |row| row.get::<_, String>(0))
-        .unwrap()
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .unwrap();
-    assert_eq!(cols, ["name", "sequence"]);
+    for (index, expected) in [
+        ("events_by_name", &["name", "sequence"][..]),
+        ("runs_by_code", &["code", "sequence"]),
+        ("runs_by_code_status", &["code", "status", "sequence"]),
+    ] {
+        let sql = format!("SELECT name FROM pragma_index_info('{index}') ORDER BY seqno");
+        let mut cols = conn.prepare(&sql).unwrap();
+        let cols = cols
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(cols, expected, "{index}");
+    }
 }
 
 #[tokio::test]

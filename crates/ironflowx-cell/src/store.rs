@@ -132,8 +132,6 @@ CREATE INDEX runs_lapse ON runs (function, code, status, lease_until, sequence);
 CREATE INDEX runs_by_event ON runs (event_id, sequence);
 CREATE INDEX runs_by_function ON runs (function, sequence);
 CREATE INDEX runs_by_function_status ON runs (function, status, sequence);
-CREATE INDEX runs_by_code ON runs (code, sequence);
-CREATE INDEX runs_by_code_status ON runs (code, status, sequence);
 CREATE INDEX runs_by_status ON runs (status, sequence);
 -- A start's idempotency key and the run it created, for as long as the run lasts.
 CREATE TABLE start_keys (key TEXT PRIMARY KEY, run_id TEXT NOT NULL);
@@ -166,7 +164,7 @@ pub(crate) fn open(
 ) -> std::io::Result<Connection> {
     let path = dir.join("read.db");
     if !rebuild && let Some(conn) = existing(&path, env, watermark) {
-        return with_event_name_index(conn).map_err(std::io::Error::other);
+        return with_later_indexes(conn).map_err(std::io::Error::other);
     }
     for suffix in ["", "-wal", "-shm"] {
         let mut p = path.clone().into_os_string();
@@ -177,14 +175,17 @@ pub(crate) fn open(
         }
     }
     create(&path, env)
-        .and_then(with_event_name_index)
+        .and_then(with_later_indexes)
         .map_err(std::io::Error::other)
 }
 
-fn with_event_name_index(conn: Connection) -> rusqlite::Result<Connection> {
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS events_by_name ON events (name, sequence)",
-        [],
+/// The indexes added after a store's tables were set: an existing store gains them at open, with
+/// no rebuild. A list's filters by an event's name, and by a run's code label (D143).
+fn with_later_indexes(conn: Connection) -> rusqlite::Result<Connection> {
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS events_by_name ON events (name, sequence);
+         CREATE INDEX IF NOT EXISTS runs_by_code ON runs (code, sequence);
+         CREATE INDEX IF NOT EXISTS runs_by_code_status ON runs (code, status, sequence);",
     )?;
     Ok(conn)
 }
@@ -1216,7 +1217,7 @@ mod event_index {
         conn.execute_batch(SCHEMA).unwrap();
         conn.pragma_update(None, "query_only", true).unwrap();
 
-        let Err(err) = with_event_name_index(conn) else {
+        let Err(err) = with_later_indexes(conn) else {
             panic!("index creation reported success on a query-only connection");
         };
         assert_eq!(err.sqlite_error_code(), Some(rusqlite::ErrorCode::ReadOnly));
