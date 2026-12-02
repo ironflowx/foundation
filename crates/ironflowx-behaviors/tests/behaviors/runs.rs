@@ -1216,7 +1216,7 @@ async fn claim_empty(w: &mut Runs) {
         assert_eq!(&w.run().await, before);
     }
     if let Some(took) = w.took {
-        // It waited what it asked for, and no longer: it ended before the next 5 s reading.
+        // It waited at least what it asked for, and ended before the next 5 s reading.
         let asked = Duration::from_secs(1);
         assert!(
             asked <= took && took < SOONER_THAN_A_READING,
