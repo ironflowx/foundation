@@ -117,6 +117,21 @@ impl fmt::Display for EventId {
     }
 }
 
+impl RunId {
+    /// The 16 bytes of the UUID in network byte order.
+    pub const fn to_bytes(self) -> [u8; 16] {
+        *self.0.0.as_bytes()
+    }
+
+    /// Reads a binary UUIDv7 in network byte order.
+    pub fn from_bytes(bytes: [u8; 16]) -> Option<Self> {
+        let id = uuid::Uuid::from_bytes(bytes);
+        (id.get_version() == Some(uuid::Version::SortRand)
+            && id.get_variant() == uuid::Variant::RFC4122)
+            .then_some(Self(Uuid7(id)))
+    }
+}
+
 impl FromStr for RunId {
     type Err = ParseError;
     fn from_str(s: &str) -> Result<Self, ParseError> {

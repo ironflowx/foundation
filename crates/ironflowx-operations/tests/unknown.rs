@@ -186,6 +186,7 @@ async fn an_unknown_execution_calls_hint_says_what_a_retry_does() {
         "put",
         "start",
         "start-keyed",
+        "fork",
         "claim",
         "begin-step",
         "complete-step",
@@ -203,14 +204,14 @@ async fn an_unknown_execution_calls_hint_says_what_a_retry_does() {
             function: "charge".into(),
             ..StartRunRequest::default()
         };
-        engine.start_run(&cx, start()).await.unwrap();
+        let source = engine.start_run(&cx, start()).await.unwrap().run_id;
         let claim = || ClaimRunRequest {
             functions: vec!["charge@v1".into()],
             ..ClaimRunRequest::default()
         };
         // Each step call needs what the one before it recorded.
         let mut lease_text = String::new();
-        if !["put", "start", "start-keyed", "claim"].contains(&call) {
+        if !["put", "start", "start-keyed", "fork", "claim"].contains(&call) {
             let claimed = engine.claim_run(&cx, claim()).await.unwrap();
             lease_text = claimed.unwrap().lease.to_string();
         }
@@ -239,6 +240,20 @@ async fn an_unknown_execution_calls_hint_says_what_a_retry_does() {
                 engine.start_run(&cx, start()).await.map(drop),
                 "reopen the engine, then check first what landed: a retry without an idempotency \
                  key starts a second run",
+            ),
+            "fork" => (
+                engine
+                    .fork_run(
+                        &cx,
+                        ironflowx_proto::ForkRunRequest {
+                            run_id: source.to_string(),
+                            from_step: 1,
+                            code: None,
+                        },
+                    )
+                    .await
+                    .map(drop),
+                "the fork may have committed. Retrying may create another run",
             ),
             "start-keyed" => {
                 let keyed = StartRunRequest {

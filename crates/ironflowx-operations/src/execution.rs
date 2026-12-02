@@ -316,6 +316,10 @@ pub(crate) fn run(r: execution::Run) -> Run {
         Origin::Input(input) => (None, Some(input)),
     };
     Run {
+        forked_from: r.forked_from.map(|f| ironflowx_proto::ForkSource {
+            run_id: f.run_id,
+            step: f.step,
+        }),
         run_id: r.id,
         function: r.function,
         code: r.code,
@@ -340,6 +344,46 @@ pub(crate) fn run(r: execution::Run) -> Run {
 pub(crate) fn journal_entry(e: execution::JournalEntry) -> JournalEntry {
     use execution::JournalKind as K;
     let kind = match e.kind {
+        K::ForkTo { run, step } => JournalKind::ForkTo { run, step },
+        K::ForkFrom {
+            function,
+            code,
+            origin,
+            source,
+            ..
+        } => {
+            let (event_id, input) = match origin {
+                Origin::Event(id) => (Some(id), None),
+                Origin::Input(input) => (None, Some(input)),
+            };
+            JournalKind::ForkFrom {
+                function,
+                code,
+                input,
+                event_id,
+                source: ironflowx_proto::ForkSource {
+                    run_id: source.run_id,
+                    step: source.step,
+                },
+            }
+        }
+        K::Carried {
+            position,
+            name,
+            once,
+            input,
+            output,
+            error: failure,
+            origin,
+        } => JournalKind::Carried {
+            position,
+            name,
+            once,
+            input,
+            output,
+            error: failure.map(error),
+            origin,
+        },
         K::Created {
             function,
             code,

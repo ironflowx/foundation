@@ -35,6 +35,7 @@ fn tested(op: Operation) -> fn() {
         Operation::PutFunction => put_function_is_attributed_to_the_embedder,
         Operation::GetFunction => get_function_reads_any_function,
         Operation::ListFunctions => list_functions_lists_every_function,
+        Operation::ForkRun => a_fork_is_created_by_the_embedder,
         Operation::StartRun => a_run_started_is_created_by_the_embedder,
         Operation::GetRun => get_run_reads_any_run,
         Operation::ListRuns => list_runs_lists_every_run,
@@ -625,5 +626,25 @@ async fn a_run_the_embedder_fails_is_its_event() {
     assert_eq!(
         (event.name.as_str(), &event.emitted_by),
         ("ironflowx.run.failed", &app())
+    );
+}
+
+#[tokio::test]
+async fn a_fork_is_created_by_the_embedder() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, admin, app_call) = open(dir.path()).await;
+    engine.put_function(&admin, charge()).await.unwrap();
+    let source = engine.start_run(&admin, start()).await.unwrap().run_id;
+    let req = ironflowx_proto::ForkRunRequest {
+        run_id: source.to_string(),
+        from_step: 1,
+        code: None,
+    };
+    let fork = engine.fork_run(&app_call, req).await.unwrap();
+    assert_eq!(
+        run_of(&engine, &admin, fork.run_id.to_string())
+            .await
+            .created_by,
+        app()
     );
 }

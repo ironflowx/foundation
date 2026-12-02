@@ -178,6 +178,14 @@ async fn ask_one(client: &Client, cx: &Call, op: Operation) -> Result<String, Op
             let answer = client.list_functions(cx, request).await;
             answer.map(|a| format!("{a:?}"))
         }
+        Operation::ForkRun => {
+            let req = ironflowx_proto::ForkRunRequest {
+                run_id: "source".into(),
+                from_step: 2,
+                code: Some("v2".into()),
+            };
+            client.fork_run(cx, req).await.map(|a| format!("{a:?}"))
+        }
         Operation::StartRun => {
             let request = StartRunRequest {
                 function: "f".into(),
@@ -307,6 +315,7 @@ async fn each_operation_crosses_to_the_engine_and_back() {
         format!("{:?}", function()),
         format!("{:?}", function_page()),
         format!("{:?}", started()),
+        format!("{:?}", started()),
         format!("{:?}", run()),
         format!("{:?}", run_page()),
         format!("{:?}", journal()),
@@ -350,6 +359,7 @@ async fn each_operation_crosses_to_the_engine_and_back() {
         r#"PutFunctionRequest { name: "charge", code: "v1", triggers: ["a", "b"], max_attempts: Some(0), first_delay_seconds: Some(4294967295), max_delay_seconds: None }"#.to_owned(),
         r#"GetFunctionRequest { name: "f" }"#.to_owned(),
         r#"ListFunctionsRequest { limit: Some(2), cursor: Some("c") }"#.to_owned(),
+        r#"ForkRunRequest { run_id: "source", from_step: 2, code: Some("v2") }"#.to_owned(),
         format!(r#"StartRunRequest {{ function: "f", input: Some({:?}), idempotency_key: Some("clé") }}"#, DATA.as_bytes()),
         r#"GetRunRequest { run_id: "no ID" }"#.to_owned(),
         r#"ListRunsRequest { function: Some("f"), code: Some("v1"), status: Some(Failed), event_id: Some("no ID"), limit: Some(2), cursor: Some("c") }"#.to_owned(),
@@ -659,6 +669,17 @@ async fn a_request_over_16_mib_is_not_sent() {
         hint: None,
     };
     for refused in [
+        client
+            .fork_run(
+                &cx,
+                ironflowx_proto::ForkRunRequest {
+                    run_id: text(over),
+                    from_step: 1,
+                    code: None,
+                },
+            )
+            .await
+            .unwrap_err(),
         client.emit(&cx, emit(over)).await.unwrap_err(),
         client.emit_batch(&cx, items(over)).await.unwrap_err(),
         client.get_event(&cx, get(over)).await.unwrap_err(),
@@ -740,6 +761,10 @@ fn unanswered(op: Operation) -> (ErrorKind, Option<&'static str>) {
             Some(
                 "retry only if this definition should still replace the current one: another put may have landed since",
             ),
+        ),
+        Operation::ForkRun => (
+            ErrorKind::Unknown,
+            Some("the fork may have committed. Retrying may create another run"),
         ),
         Operation::StartRun => (
             ErrorKind::Unknown,

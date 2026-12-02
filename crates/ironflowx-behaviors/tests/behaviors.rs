@@ -7,6 +7,8 @@
 mod adapter;
 #[path = "../../ironflowx-operations/tests/support/claim.rs"]
 mod claim;
+#[path = "behaviors/fork_world.rs"]
+mod fork_world;
 #[path = "behaviors/runs.rs"]
 mod runs;
 #[path = "behaviors/tenancy.rs"]
@@ -980,6 +982,7 @@ const SCENARIOS: &[(&str, usize)] = &[
     ("functions.feature", 19),
     ("execution.feature", 51),
     ("journal.feature", 19),
+    ("fork.feature", 21),
 ];
 
 const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/behaviors");
@@ -1061,8 +1064,13 @@ async fn main() {
                 runs::EXECUTION_PENDING,
             ),
             ("journal.feature", runs::JOURNAL_RUNS, runs::JOURNAL_PENDING),
+            ("fork.feature", (19, 19), (4, 4)),
         ] {
-            let (failed, passed, not_built) = runs::run(path(file), remote).await;
+            let (failed, passed, not_built) = if file == "fork.feature" {
+                runs::run::<fork_world::ForkWorld>(path(file), remote).await
+            } else {
+                runs::run::<runs::Runs>(path(file), remote).await
+            };
             let pending = count(pending.0, pending.1);
             println!("{}: {not_built} cases pending", of(file));
             if tag.is_none() {

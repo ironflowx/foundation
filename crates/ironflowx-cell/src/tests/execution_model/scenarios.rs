@@ -704,6 +704,60 @@ async fn walk(m: &mut Model, rng: &mut Seed) {
     }
 }
 
+async fn successive_forks(m: &mut Model, rng: &mut Seed) {
+    m.put(def("forks", "base", &[])).await;
+    let mut source = m.start("forks", &rng.bytes(), None).await;
+    let mut lease = m.claim(0, &["forks@base"]).await.unwrap();
+    let mut count = 0;
+    let mut statuses = [
+        Status::Queued,
+        Status::Running,
+        Status::Completed,
+        Status::Failed,
+    ];
+    statuses.rotate_left(usize::try_from(rng.pick(4)).unwrap());
+    for (generation, status) in statuses.into_iter().enumerate() {
+        // Record new outcomes between generations and vary how much history each fork carries.
+        for _ in 0..=rng.pick(3) {
+            count += 1;
+            m.open_step(0, &lease, count, rng.pick(2) == 0, &rng.bytes())
+                .await;
+            m.record_output(0, &lease, count, &rng.bytes()).await;
+        }
+        let text = lease.to_string();
+        let body = run_error(Some("body"), "body could not finish", None);
+        match status {
+            Status::Queued => {
+                m.retried(0, &lease, RetryTarget::Body, fail_body(&text, false), body)
+                    .await;
+            }
+            Status::Running => {}
+            Status::Completed => {
+                m.finished(0, &lease, &rng.bytes()).await;
+            }
+            Status::Failed => {
+                m.failed(0, &lease, fail_body(&text, true), body).await;
+            }
+        }
+        assert_eq!(m.run(source).status, status);
+        let carried = 1 + u32::try_from(rng.pick(u64::from(count))).unwrap();
+        let label = format!("v{generation}");
+        source = m.fork(1, source, carried + 1, &label).await;
+        lease = m.claim(0, &[&format!("forks@{label}")]).await.unwrap();
+        assert_eq!(lease.run, source);
+        for position in 1..=carried {
+            let output = m.steps[&(source, position)].output.clone().unwrap();
+            m.answered(
+                0,
+                begin(&lease.to_string(), position, false, b"null"),
+                Answer::StepBegun(Begun::Completed { output }),
+            )
+            .await;
+        }
+        count = carried;
+    }
+}
+
 async fn step_limit(m: &mut Model) {
     m.put(def("limit", "v1", &[])).await;
     m.start("limit", b"null", None).await;
@@ -755,6 +809,7 @@ async fn seeded_execution_model() {
         // statuses in the store for the query comparisons at the end of each case.
         creation(&mut m, &mut rng).await;
         walk(&mut m, &mut rng).await;
+        successive_forks(&mut m, &mut rng).await;
         let order = rng.pick(4);
         for shift in 0..4 {
             match (order + shift) % 4 {

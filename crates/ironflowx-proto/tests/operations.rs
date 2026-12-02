@@ -112,6 +112,13 @@ impl Fixed {
         }
     }
 
+    fn fork_run(_req: ForkRunRequest) -> ForkRunResponse {
+        ForkRunResponse {
+            run_id: ID.parse().unwrap(),
+            duplicate: false,
+        }
+    }
+
     fn start_run(_req: StartRunRequest) -> StartRunResponse {
         StartRunResponse {
             run_id: ID.parse().unwrap(),
@@ -121,6 +128,7 @@ impl Fixed {
 
     fn get_run(req: GetRunRequest) -> Run {
         Run {
+            forked_from: None,
             run_id: req.run_id.parse().unwrap(),
             function: "charge".into(),
             code: "v1".into(),
@@ -387,6 +395,15 @@ fn drive<O: Operations>(ops: &O) {
     assert_eq!(ready(assert_send(got)).unwrap().name, "charge");
     let listed = ops.list_functions(&cx, ListFunctionsRequest::default());
     assert_eq!(ready(assert_send(listed)).unwrap().functions.len(), 1);
+    let forked = ops.fork_run(
+        &cx,
+        ForkRunRequest {
+            run_id: ID.into(),
+            from_step: 1,
+            code: None,
+        },
+    );
+    assert!(!ready(assert_send(forked)).unwrap().duplicate);
     let started = ops.start_run(
         &cx,
         StartRunRequest {
@@ -486,6 +503,7 @@ fn each_operation_requires_its_scope() {
         (Operation::PutFunction, Some(Scope::Write)),
         (Operation::GetFunction, Some(Scope::Read)),
         (Operation::ListFunctions, Some(Scope::Read)),
+        (Operation::ForkRun, Some(Scope::Write)),
         (Operation::StartRun, Some(Scope::Write)),
         (Operation::GetRun, Some(Scope::Read)),
         (Operation::ListRuns, Some(Scope::Read)),

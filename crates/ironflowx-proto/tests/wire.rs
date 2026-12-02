@@ -171,8 +171,11 @@ fn every_json_value_is_json_text() {
         "ironflowx.v1.EmitRequest.metadata",
         "ironflowx.v1.Event.data",
         "ironflowx.v1.Event.metadata",
+        "ironflowx.v1.JournalCarried.input",
+        "ironflowx.v1.JournalCarried.output",
         "ironflowx.v1.JournalCompleted.output",
         "ironflowx.v1.JournalCreated.input",
+        "ironflowx.v1.JournalForked.input",
         "ironflowx.v1.JournalStepBegan.input",
         "ironflowx.v1.JournalStepCompleted.output",
         "ironflowx.v1.Run.input",
@@ -1191,6 +1194,7 @@ fn a_run_with_a_failed_step_can_have_no_open_step() {
     use ironflowx_proto::{Run, RunError, RunStatus, StepRef};
 
     let run = Run {
+        forked_from: None,
         run_id: ID.parse().unwrap(),
         function: "charge".into(),
         code: "v1".into(),
@@ -1231,6 +1235,7 @@ fn a_runs_event_that_does_not_decode_spoils_the_answer() {
     use ironflowx_proto::{Claim, Event, Run, RunStatus};
     let event_id: ironflowx_core::EventId = ID.parse().unwrap();
     let run = Run {
+        forked_from: None,
         run_id: ID.parse().unwrap(),
         function: "charge".into(),
         code: "v1".into(),
@@ -1252,6 +1257,9 @@ fn a_runs_event_that_does_not_decode_spoils_the_answer() {
     };
     assert_eq!(Run::try_from(wire::Run::from(run.clone())), Ok(run.clone()));
     let good_run = wire::Run::from(run);
+    let mut damaged = good_run.clone();
+    damaged.forked_from.get_or_insert_default().run_id = "bad".into();
+    assert_eq!(Run::try_from(damaged), Err(Undecodable));
     for (why, wire) in [
         (
             "an event ID that does not parse",
@@ -1589,5 +1597,155 @@ fn a_journal_entry_that_disagrees_with_itself_does_not_decode() {
     ];
     for (why, wire) in cases {
         assert_eq!(JournalEntry::try_from(wire), Err(Undecodable), "{why}");
+    }
+}
+
+#[test]
+fn fork_journal_entries_validate_ancestry_and_recorded_outcomes() {
+    use ironflowx_proto::{JournalEntry, JournalKind, RunJournal};
+    use wire::journal_entry::Kind;
+    let entry = |kind| JournalEntry {
+        number: 1,
+        at: Timestamp::from_millis(1000),
+        by: "embedder:app".parse().unwrap(),
+        kind,
+    };
+    let kinds = [
+        JournalKind::ForkFrom {
+            source: ironflowx_proto::ForkSource {
+                run_id: ID.parse().unwrap(),
+                step: 2,
+            },
+            function: "charge".into(),
+            code: "v2".into(),
+            input: None,
+            event_id: Some(ID.parse().unwrap()),
+        },
+        JournalKind::ForkTo {
+            run: ID.parse().unwrap(),
+            step: 2,
+        },
+        JournalKind::Carried {
+            position: 1,
+            name: "pay".into(),
+            once: true,
+            input: Some(b"[]".to_vec()),
+            output: Some(b"1".to_vec()),
+            error: None,
+            origin: ID.parse().unwrap(),
+        },
+    ];
+    let good: Vec<_> = kinds.into_iter().map(entry).collect();
+    let page = RunJournal {
+        entries: good.clone(),
+    };
+    assert_eq!(
+        RunJournal::try_from(wire::GetRunJournalResponse::from(page.clone())),
+        Ok(page)
+    );
+    let wire = |i: usize| wire::JournalEntry::from(good[i].clone());
+    for step in [0, 1, 1001, 1002] {
+        let mut from = wire(0);
+        let Some(Kind::Forked(f)) = &mut from.kind else {
+            unreachable!()
+        };
+        f.from.get_or_insert_default().step = step;
+        let mut to = wire(1);
+        let Some(Kind::Forked(f)) = &mut to.kind else {
+            unreachable!()
+        };
+        f.step = Some(step);
+        for entry in [from, to] {
+            assert_eq!(
+                JournalEntry::try_from(entry).is_ok(),
+                (1..=1001).contains(&step),
+                "fork step {step}"
+            );
+        }
+    }
+    let mut bad = Vec::new();
+    let mut edit = |why, i, f: fn(&mut Kind)| {
+        let mut w = wire(i);
+        f(w.kind.as_mut().unwrap());
+        bad.push((why, w));
+    };
+    edit("a malformed origin", 2, |k| {
+        if let Kind::Carried(f) = k {
+            f.origin.clear();
+        }
+    });
+    edit("two carried outcomes", 2, |k| {
+        if let Kind::Carried(f) = k {
+            f.error.get_or_insert_default().message = "failure".into();
+        }
+    });
+    edit("a carried outcome missing", 2, |k| {
+        if let Kind::Carried(f) = k {
+            f.output = None;
+        }
+    });
+    edit("a fork with a malformed target ID", 1, |k| {
+        if let Kind::Forked(f) = k {
+            f.to.get_or_insert_default().run_id.clear();
+        }
+    });
+    edit("a fork without its target step", 1, |k| {
+        if let Kind::Forked(f) = k {
+            f.step = None;
+        }
+    });
+    edit("a fork with a malformed source ID", 0, |k| {
+        if let Kind::Forked(f) = k {
+            f.from.get_or_insert_default().run_id.clear();
+        }
+    });
+    edit("a fork whose event ID is malformed", 0, |k| {
+        if let Kind::Forked(f) = k {
+            f.event_id = Some("bad".into());
+        }
+    });
+    edit("a fork whose event is lost", 0, |k| {
+        if let Kind::Forked(f) = k {
+            f.event_id = None;
+        }
+    });
+    edit("a fork without a source function", 0, |k| {
+        if let Kind::Forked(f) = k {
+            f.function = None;
+        }
+    });
+    edit("a fork without a source label", 0, |k| {
+        if let Kind::Forked(f) = k {
+            f.code = None;
+        }
+    });
+    edit("a source journal entry carrying a creation input", 1, |k| {
+        if let Kind::Forked(f) = k {
+            f.input = Some("null".into());
+        }
+    });
+    edit("a new fork with a second fork point", 0, |k| {
+        if let Kind::Forked(f) = k {
+            f.step = Some(77);
+        }
+    });
+    edit("a fork with both sides", 0, |k| {
+        if let Kind::Forked(f) = k {
+            f.to.get_or_insert_default().run_id = ID.into();
+        }
+    });
+    edit("a fork with neither side", 0, |k| {
+        if let Kind::Forked(f) = k {
+            f.from = None.into();
+        }
+    });
+    for (why, w) in bad {
+        // A page holding it does not decode either.
+        let page = wire::GetRunJournalResponse {
+            entries: vec![wire(0), w.clone()],
+            ..Default::default()
+        };
+        assert_eq!(RunJournal::try_from(page), Err(Undecodable), "{why}");
+        assert_eq!(JournalEntry::try_from(w), Err(Undecodable), "{why}");
     }
 }

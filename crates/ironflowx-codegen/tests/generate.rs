@@ -572,15 +572,25 @@ fn the_whole_proto_generates() {
     let filter = r#"\"code\":{\"type\":\"string\"},\"cursor\":{\"type\":\"string\"},\"event_id\":{\"type\":\"string\"}"#;
     assert!(runs.contains(filter), "{runs}");
     // A start's input is JSON text, and its key a string.
+    let fork = line("runs fork");
+    let (request, response) = fork.split_once(", output: ").unwrap();
+    assert!(request.contains(run_id), "{request}");
+    assert!(
+        response
+            .split_once(", example: ")
+            .unwrap()
+            .0
+            .contains(run_id),
+        "{response}"
+    );
     let start = line("runs start");
     assert!(
         start.contains(r#"\"idempotency_key\":{\"type\":\"string\"}"#),
         "{start}"
     );
-    // A journal entry is exactly one of its nine kinds, and the run it reads, and the event a
-    // creation names, by an ID.
+    // A journal entry has one of eleven kinds. The request names the run by ID.
     let journal = line("runs journal");
-    let kinds = r#"\"oneOf\":[{\"required\":[\"created\"]},{\"required\":[\"claimed\"]},{\"required\":[\"released\"]},{\"required\":[\"step_began\"]},{\"required\":[\"step_completed\"]},{\"required\":[\"step_failed\"]},{\"required\":[\"body_failed\"]},{\"required\":[\"completed\"]},{\"required\":[\"failed\"]}]"#;
+    let kinds = r#"\"oneOf\":[{\"required\":[\"created\"]},{\"required\":[\"claimed\"]},{\"required\":[\"released\"]},{\"required\":[\"step_began\"]},{\"required\":[\"step_completed\"]},{\"required\":[\"step_failed\"]},{\"required\":[\"body_failed\"]},{\"required\":[\"completed\"]},{\"required\":[\"failed\"]},{\"required\":[\"forked\"]},{\"required\":[\"carried\"]}]"#;
     assert!(journal.contains(kinds), "{journal}");
     assert!(journal.contains(run_id), "{journal}");
     assert!(journal.contains(&event_id), "{journal}");
@@ -598,8 +608,8 @@ fn the_whole_proto_generates() {
     ] {
         assert!(journal.contains(required), "{required}: {journal}");
     }
-    // One command per method of the proto: 9 of 0.3, 14 of 0.4 and the journal of 0.5.
-    assert_eq!(cli.matches("    Command { path: ").count(), 24);
+    // One command per method of the proto: 9 of 0.3, 14 of 0.4 and two of 0.5.
+    assert_eq!(cli.matches("    Command { path: ").count(), 25);
 }
 
 /// What a door sends of the embedder's call (D121): `Whoami`'s output still requires `key_id`,

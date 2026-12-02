@@ -19,6 +19,10 @@ use ironflowx_core::{
 
 use crate::{KeyStatus, OpError, RunStatus};
 
+#[allow(
+    clippy::wrong_self_convention,
+    reason = "generated getter for the wire field from_step"
+)]
 mod generated {
     include!(concat!(env!("OUT_DIR"), "/wire.rs"));
 }
@@ -28,11 +32,12 @@ pub use generated::ironflowx::v1::{
     CompleteRunRequest, CompleteRunResponse, CompleteStepRequest, CompleteStepResponse,
     CreateKeyRequest, CreateKeyResponse, EmitBatchItem, EmitBatchRequest, EmitBatchResponse,
     EmitRequest, EmitResponse, Ended, Environment, ErrorInfo, Event, FailRunRequest,
-    FailRunResponse, FailStepRequest, FailStepResponse, Function, GetEventRequest,
-    GetFunctionRequest, GetRunJournalRequest, GetRunJournalResponse, GetRunRequest,
-    HeartbeatRequest, HeartbeatResponse, HeartbeatResult, JournalBodyFailed, JournalClaimed,
-    JournalCompleted, JournalCreated, JournalEntry, JournalFailed, JournalReleased,
-    JournalStepBegan, JournalStepCompleted, JournalStepFailed, KeyInfo, ListEnvironmentsRequest,
+    FailRunResponse, FailStepRequest, FailStepResponse, ForkRunRequest, ForkRunResponse,
+    ForkSource, ForkTarget, Function, GetEventRequest, GetFunctionRequest, GetRunJournalRequest,
+    GetRunJournalResponse, GetRunRequest, HeartbeatRequest, HeartbeatResponse, HeartbeatResult,
+    JournalBodyFailed, JournalCarried, JournalClaimed, JournalCompleted, JournalCreated,
+    JournalEntry, JournalFailed, JournalForked, JournalReleased, JournalStepBegan,
+    JournalStepCompleted, JournalStepFailed, KeyInfo, ListEnvironmentsRequest,
     ListEnvironmentsResponse, ListEventsRequest, ListEventsResponse, ListFunctionsRequest,
     ListFunctionsResponse, ListKeysRequest, ListKeysResponse, ListRunsRequest, ListRunsResponse,
     ListedError, PutFunctionRequest, PutFunctionResponse, ReleaseRunRequest, ReleaseRunResponse,
@@ -754,6 +759,75 @@ impl TryFrom<Function> for crate::Function {
     }
 }
 
+impl TryFrom<ForkRunRequest> for crate::ForkRunRequest {
+    type Error = OpError;
+    fn try_from(r: ForkRunRequest) -> Result<Self, OpError> {
+        Ok(Self {
+            run_id: r.run_id,
+            from_step: r.from_step,
+            code: r.code,
+        })
+    }
+}
+
+impl From<crate::ForkRunRequest> for ForkRunRequest {
+    fn from(r: crate::ForkRunRequest) -> Self {
+        Self {
+            run_id: r.run_id,
+            from_step: r.from_step,
+            code: r.code,
+            ..Self::default()
+        }
+    }
+}
+
+impl From<crate::ForkRunResponse> for ForkRunResponse {
+    fn from(r: crate::ForkRunResponse) -> Self {
+        Self {
+            run_id: r.run_id.to_string(),
+            duplicate: r.duplicate,
+            ..Self::default()
+        }
+    }
+}
+
+impl TryFrom<ForkRunResponse> for crate::ForkRunResponse {
+    type Error = Undecodable;
+    fn try_from(r: ForkRunResponse) -> Result<Self, Undecodable> {
+        Ok(Self {
+            run_id: r.run_id.parse().map_err(|_| Undecodable)?,
+            duplicate: r.duplicate,
+        })
+    }
+}
+
+impl From<crate::ForkSource> for ForkSource {
+    fn from(s: crate::ForkSource) -> Self {
+        Self {
+            run_id: s.run_id.to_string(),
+            step: s.step,
+            ..Self::default()
+        }
+    }
+}
+
+fn read_fork_step(step: u32) -> Result<u32, Undecodable> {
+    (1..=ironflowx_core::limits::MAX_STEPS + 1)
+        .contains(&step)
+        .then_some(step)
+        .ok_or(Undecodable)
+}
+
+impl TryFrom<ForkSource> for crate::ForkSource {
+    type Error = Undecodable;
+    fn try_from(s: ForkSource) -> Result<Self, Undecodable> {
+        Ok(Self {
+            run_id: s.run_id.parse().map_err(|_| Undecodable)?,
+            step: read_fork_step(s.step)?,
+        })
+    }
+}
+
 impl TryFrom<StartRunRequest> for crate::StartRunRequest {
     type Error = OpError;
 
@@ -863,6 +937,47 @@ impl From<crate::JournalEntry> for JournalEntry {
         use crate::JournalKind as K;
         use journal_entry::Kind;
         let kind = match e.kind {
+            K::ForkTo { run, step } => Kind::from(JournalForked {
+                to: Some(ForkTarget {
+                    run_id: run.to_string(),
+                    ..Default::default()
+                })
+                .into(),
+                step: Some(step),
+                ..Default::default()
+            }),
+            K::ForkFrom {
+                function,
+                code,
+                input,
+                event_id,
+                source,
+            } => Kind::from(JournalForked {
+                from: Some(source.into()).into(),
+                function: Some(function),
+                code: Some(code),
+                input: input.map(stored_text),
+                event_id: event_id.map(|id| id.to_string()),
+                ..Default::default()
+            }),
+            K::Carried {
+                position,
+                name,
+                once,
+                input,
+                output,
+                error,
+                origin,
+            } => Kind::from(JournalCarried {
+                position,
+                name,
+                once,
+                input: input.map(stored_text),
+                output: output.map(stored_text),
+                error: error.map(run_error).into(),
+                origin: origin.to_string(),
+                ..Default::default()
+            }),
             K::Created {
                 function,
                 code,
@@ -982,6 +1097,48 @@ impl TryFrom<JournalEntry> for crate::JournalEntry {
         let error = |e: Option<RunError>| e.map(read_run_error).ok_or(Undecodable);
         let text = |t: Option<String>| t.map(String::into_bytes).ok_or(Undecodable);
         let kind = match e.kind.ok_or(Undecodable)? {
+            Kind::Forked(f) => match (f.from.into_option(), f.to.into_option()) {
+                (Some(source), None) if f.step.is_none() => {
+                    one_origin(f.event_id.as_ref(), f.input.as_ref())?;
+                    K::ForkFrom {
+                        source: source.try_into()?,
+                        function: f.function.ok_or(Undecodable)?,
+                        code: f.code.ok_or(Undecodable)?,
+                        input: f.input.map(String::into_bytes),
+                        event_id: f
+                            .event_id
+                            .map(|s| s.parse().map_err(|_| Undecodable))
+                            .transpose()?,
+                    }
+                }
+                (None, Some(target))
+                    if f.input.is_none()
+                        && f.event_id.is_none()
+                        && f.function.is_none()
+                        && f.code.is_none() =>
+                {
+                    K::ForkTo {
+                        run: target.run_id.parse().map_err(|_| Undecodable)?,
+                        step: read_fork_step(f.step.ok_or(Undecodable)?)?,
+                    }
+                }
+                _ => return Err(Undecodable),
+            },
+            Kind::Carried(c) => {
+                let error = c.error.into_option().map(read_run_error);
+                if c.output.is_some() == error.is_some() {
+                    return Err(Undecodable);
+                }
+                K::Carried {
+                    position: c.position,
+                    name: c.name,
+                    once: c.once,
+                    input: c.input.map(String::into_bytes),
+                    output: c.output.map(String::into_bytes),
+                    error,
+                    origin: c.origin.parse().map_err(|_| Undecodable)?,
+                }
+            }
             Kind::Created(c) => {
                 one_origin(c.event_id.as_ref(), c.input.as_ref())?;
                 K::Created {
@@ -1172,6 +1329,7 @@ impl TryFrom<RunSummary> for crate::RunSummary {
 impl From<crate::Run> for Run {
     fn from(r: crate::Run) -> Self {
         Self {
+            forked_from: r.forked_from.map(Into::into).into(),
             run_id: r.run_id.to_string(),
             function: r.function,
             code: r.code,
@@ -1208,9 +1366,15 @@ impl TryFrom<Run> for crate::Run {
     type Error = Undecodable;
 
     fn try_from(r: Run) -> Result<Self, Undecodable> {
+        let forked_from = r
+            .forked_from
+            .into_option()
+            .map(TryInto::try_into)
+            .transpose()?;
         let time = |t: Option<WireTime>| t.map(read_time).transpose();
         one_origin(r.event_id.as_ref(), r.input.as_ref())?;
         Ok(Self {
+            forked_from,
             run_id: r.run_id.parse().map_err(|_| Undecodable)?,
             function: r.function,
             code: r.code,

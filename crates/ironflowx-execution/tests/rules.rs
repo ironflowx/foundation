@@ -1,4 +1,5 @@
 //! Execution rules against an in-memory read store: `decide`, then `fold` of what it decided.
+use ironflowx_execution::ExecutionTables as _;
 
 use ironflowx_core::limits::{MAX_DATA_BYTES, MAX_IDEMPOTENCY_KEY_BYTES};
 use ironflowx_core::{Emitter, ErrorKind, EventId, Lease, RunId, SequencedTime, Timestamp};
@@ -19,6 +20,7 @@ struct Store {
     /// The event time of the ledger's open, which delays a claim of a running run (RUN-18).
     opened: i64,
     drawn: usize,
+    log: Vec<Entry>,
 }
 
 impl std::ops::Deref for Store {
@@ -86,6 +88,7 @@ impl Store {
             by,
         )
         .unwrap();
+        self.log.extend(entries);
         Ok(decision)
     }
 
@@ -2020,7 +2023,7 @@ impl ExecutionView for Failing<'_> {
     type Error = String;
 
     fn function(&self, name: &str) -> Result<Option<Function>, String> {
-        self.store.function(name)
+        self.fail("function", self.store.function(name))
     }
 
     fn triggered_by(&self, event: &str, other_than: &str) -> Result<u64, String> {
@@ -2058,6 +2061,10 @@ impl ExecutionView for Failing<'_> {
             .store
             .runs_before(function, code, status, event, before, limit);
         self.fail("runs_before", ok)
+    }
+
+    fn recorded_origin(&self, run: RunId, position: u32) -> Result<Option<RunId>, String> {
+        self.fail("recorded_origin", self.store.recorded_origin(run, position))
     }
 
     fn step(&self, run: RunId, position: u32) -> Result<Step, String> {
@@ -4310,4 +4317,342 @@ fn replay_begins_with_the_creation() {
     assert!(replay(id, entries[1..].to_vec()).is_none());
     let twice = [entries.clone(), entries].concat();
     assert!(replay(id, twice).is_none());
+}
+
+#[test]
+fn fork_checks_its_step_range_before_looking_up_the_source() {
+    let mut store = Store::default();
+    for from_step in [0, 1002] {
+        let refused = store
+            .outcome(
+                Command::Fork {
+                    run_id: "missing".into(),
+                    from_step,
+                    code: None,
+                },
+                &key(1),
+            )
+            .unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::Invalid);
+        assert_eq!(refused.reason(), Some("from_step_out_of_range"));
+        assert_eq!(refused.message(), "from_step must be between 1 and 1001");
+    }
+}
+
+#[test]
+fn a_fork_replays_a_carried_once_step_without_changing_the_source() {
+    let (mut store, lease) = claimed();
+    let source = lease.run;
+    let original = lease.to_string();
+    store
+        .outcome(begin_with(&original, 1, "reserve", true, None), &key(1))
+        .unwrap();
+    let bytes = br#"{"id":  9007199254740993}"#;
+    store
+        .outcome(complete_step(&original, 1, bytes), &key(1))
+        .unwrap();
+    let before = store.run(source).unwrap().unwrap();
+    let Outcome::RunStarted {
+        run,
+        duplicate: false,
+    } = store
+        .outcome(
+            Command::Fork {
+                run_id: source.to_string(),
+                from_step: 2,
+                code: Some("v2".into()),
+            },
+            &key(2),
+        )
+        .unwrap()
+    else {
+        panic!("new fork")
+    };
+    assert_ne!(run, source);
+    assert_eq!(store.run(source).unwrap(), Some(before));
+    let fork = store.run(run).unwrap().unwrap();
+    assert_eq!(
+        (fork.steps, fork.execution, fork.created_by),
+        (1, 0, key(2))
+    );
+    let Outcome::Claimed(Some(claimed)) = store.outcome(claim(&["charge@v2"]), &key(1)).unwrap()
+    else {
+        panic!("fork due at once")
+    };
+    let (answer, entries, events) = store
+        .run_cmd(begin(&claimed.lease.to_string(), 1, "reserve"), &key(1))
+        .unwrap()
+        .into_parts();
+    assert!(matches!(answer, Outcome::StepBegun(Begun::Completed { output }) if output == bytes));
+    assert!(entries.is_empty() && events.is_empty());
+}
+
+/// A fork through the normal decision and fold, with the source left running on its own label.
+fn fork_on(s: &mut Store, source: RunId, from_step: u32, code: &str) -> RunId {
+    let reply = s
+        .outcome(
+            Command::Fork {
+                run_id: source.to_string(),
+                from_step,
+                code: Some(code.into()),
+            },
+            &key(2),
+        )
+        .unwrap();
+    let Outcome::RunStarted {
+        run,
+        duplicate: false,
+    } = reply
+    else {
+        panic!("new fork")
+    };
+    run
+}
+
+#[test]
+fn forks_of_forks_return_generated_json_byte_for_byte() {
+    let mut seed = 20261202_u64;
+    for n in 0..64 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let padding = " ".repeat((seed % 31) as usize);
+        let output = format!(r#"[{padding}{seed}, {{"index":{n}}}, "☃"{padding}]"#);
+        let (mut s, lease) = claimed();
+        let run = lease.run;
+        let lease = lease.to_string();
+        s.outcome(begin(&lease, 1, "reserve"), &key(1)).unwrap();
+        s.outcome(complete_step(&lease, 1, output.as_bytes()), &key(1))
+            .unwrap();
+        let b = fork_on(&mut s, run, 2, "v2");
+        let c = fork_on(&mut s, b, 2, "v3");
+        let Outcome::Claimed(Some(claimed)) = s.outcome(claim(&["charge@v3"]), &key(1)).unwrap()
+        else {
+            panic!("fork ready")
+        };
+        assert_eq!(claimed.lease.run, c);
+        assert_eq!(s.recorded_origin(c, 1).unwrap(), Some(run));
+        assert_eq!(
+            s.outcome(begin(&claimed.lease.to_string(), 1, "reserve"), &key(1))
+                .unwrap(),
+            Outcome::StepBegun(Begun::Completed {
+                output: output.into_bytes()
+            })
+        );
+    }
+}
+
+#[test]
+fn a_full_fork_records_ranges_and_never_moves_a_steps_output() {
+    let (mut s, lease) = claimed();
+    let source = lease.run;
+    // Seed the read tables so this test materializes each half-MiB outcome exactly once.
+    let mut json = vec![b'a'; 512 * 1024];
+    json[0] = b'"';
+    *json.last_mut().unwrap() = b'"';
+    for position in 1..=1000 {
+        let step = Step {
+            position,
+            name: format!("step-{position}"),
+            once: false,
+            input: None,
+            execution: 1,
+            failures: 0,
+            output: None,
+            error: None,
+        };
+        s.tables.begin_step(source, &step).unwrap();
+        s.tables.complete_step(source, position, &json).unwrap();
+    }
+    let reads = s.step_reads.get();
+    let fork = fork_on(&mut s, source, 1001, "v2");
+    assert_eq!(s.step_reads.get(), reads);
+    assert_eq!(s.steps.len(), 1000, "only the original steps own outcomes");
+    assert_eq!(s.carried.len(), 1000);
+    let stored = s.log.last().unwrap().clone();
+    let Entry::RunForked(record) = &stored else {
+        panic!("fork record")
+    };
+    assert_eq!(
+        record.origins,
+        [ironflowx_execution::OriginRange {
+            through: 1000,
+            origin: source
+        }]
+    );
+    let mut bytes = Vec::new();
+    encode(&stored.clone().into(), &mut bytes);
+    assert!(bytes.len() < 24 * 1024);
+    assert_eq!(bytes[0], 21);
+    assert_eq!(s.run(fork).unwrap().unwrap().steps, 1000);
+    // A different originating run at every position is the largest legal range list.
+    let mut worst = record.clone();
+    worst.origins = (1..=1000)
+        .map(|through| ironflowx_execution::OriginRange {
+            through,
+            origin: format!("0190b5f0-0000-7000-8001-{through:012}")
+                .parse()
+                .unwrap(),
+        })
+        .collect();
+    let stored = Entry::RunForked(worst).into();
+    bytes.clear();
+    encode(&stored, &mut bytes);
+    assert!(bytes.len() < 24 * 1024);
+    let mut rest = bytes.as_slice();
+    assert_eq!(decode(&mut rest), Some(stored));
+    assert!(rest.is_empty());
+}
+
+#[test]
+fn forks_preserve_a_queued_source_before_and_during_retry() {
+    let (mut s, lease) = claimed();
+    let req = Command::Release {
+        lease: lease.to_string(),
+    };
+    s.outcome(req, &key(1)).unwrap();
+    let before = s.run(lease.run).unwrap();
+    fork_on(&mut s, lease.run, 1, "v2");
+    assert_eq!(s.run(lease.run).unwrap(), before);
+    let Outcome::Claimed(Some(reclaimed)) = s.outcome(claim(&["charge@v1"]), &key(1)).unwrap()
+    else {
+        panic!("released source")
+    };
+    let retry = Command::FailRun {
+        lease: reclaimed.lease.to_string(),
+        failed_step: None,
+        code: None,
+        message: Some("retry".into()),
+        final_failure: None,
+        retry_after_seconds: Some(2),
+    };
+    s.outcome(retry, &key(1)).unwrap();
+    let before = s.run(lease.run).unwrap().unwrap();
+    assert_eq!(before.status, Status::Queued);
+    fork_on(&mut s, lease.run, 1, "v3");
+    assert_eq!(s.run(lease.run).unwrap(), Some(before));
+}
+
+#[test]
+fn fork_validates_code_then_source_then_the_recorded_prefix() {
+    let (mut s, lease) = claimed();
+    s.outcome(begin(&lease.to_string(), 1, "open"), &key(1))
+        .unwrap();
+    for (id, code, kind, reason, hint) in [
+        (
+            "absent".to_string(),
+            Some("bad label"),
+            ErrorKind::Invalid,
+            None,
+            None,
+        ),
+        (
+            "absent".to_string(),
+            Some("v1"),
+            ErrorKind::NotFound,
+            None,
+            None,
+        ),
+        (
+            lease.run.to_string(),
+            None,
+            ErrorKind::Invalid,
+            Some("steps_not_recorded"),
+            Some("fork from step 1 or earlier"),
+        ),
+    ] {
+        let before = s.log.len();
+        let error = s
+            .outcome(
+                Command::Fork {
+                    run_id: id,
+                    from_step: 2,
+                    code: code.map(str::to_owned),
+                },
+                &key(1),
+            )
+            .unwrap_err();
+        assert_eq!(
+            (error.kind(), error.reason(), error.hint()),
+            (kind, reason, hint)
+        );
+        assert_eq!(s.log.len(), before);
+    }
+}
+
+#[test]
+fn fork_propagates_each_read_failure_before_drawing_an_id() {
+    let (mut store, lease) = claimed();
+    store
+        .outcome(begin(&lease.to_string(), 1, "s"), &key(1))
+        .unwrap();
+    store
+        .outcome(complete_step(&lease.to_string(), 1, b"1"), &key(1))
+        .unwrap();
+    let cmd = Command::Fork {
+        run_id: lease.run.to_string(),
+        from_step: 2,
+        code: None,
+    };
+    for read in ["run", "function", "recorded_origin", "last_run_sequence"] {
+        let view = Failing {
+            store: &store,
+            read,
+        };
+        let draws = Draws {
+            run_ids: &mut std::iter::empty(),
+            retry_jitter: &mut std::iter::empty(),
+        };
+        assert_eq!(
+            decide(&view, &cmd, &key(1), now(T), now(T), draws),
+            Err(Error::Store(format!("{read} failed")))
+        );
+    }
+    store
+        .tables
+        .runs
+        .get_mut(&lease.run.to_string())
+        .unwrap()
+        .sequence = u64::MAX;
+    assert_eq!(
+        store.outcome(cmd, &key(1)).unwrap_err().message(),
+        "run sequences are used up"
+    );
+}
+
+#[test]
+fn malformed_fork_records_never_decode_as_a_different_fork() {
+    let (mut s, lease) = claimed();
+    let source = lease.run;
+    let lease = lease.to_string();
+    s.outcome(begin(&lease, 1, "s"), &key(1)).unwrap();
+    s.outcome(complete_step(&lease, 1, b"1"), &key(1)).unwrap();
+    let child = fork_on(&mut s, source, 2, "v2");
+    let mut bytes = Vec::new();
+    encode(&s.log.last().unwrap().clone().into(), &mut bytes);
+    for n in 0..bytes.len() {
+        assert_eq!(decode(&mut &bytes[..n]), None, "truncated at {n}");
+    }
+    // Length-prefixed UTF-8 function and code follow kind, UUID and sequence.
+    for offset in [1 + 16 + 8 + 4, 1 + 16 + 8 + 4 + "charge".len() + 4] {
+        let mut bad = bytes.clone();
+        bad[offset] = 0xff;
+        assert_eq!(
+            decode(&mut bad.as_slice()),
+            None,
+            "invalid text at {offset}"
+        );
+    }
+    let mut bad = bytes.clone();
+    let end = bad.len();
+    bad[end - 16..].copy_from_slice(&child.to_bytes());
+    assert_eq!(
+        decode(&mut bad.as_slice()),
+        None,
+        "a child cannot own a carried outcome"
+    );
+    bad.copy_from_slice(&bytes);
+    // A range end is strictly after the previous end and before the fork point.
+    for through in [0_u32, 2, u32::MAX] {
+        bad[end - 20..end - 16].copy_from_slice(&through.to_le_bytes());
+        assert_eq!(decode(&mut bad.as_slice()), None);
+    }
 }

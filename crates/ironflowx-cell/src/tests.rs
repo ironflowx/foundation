@@ -3401,6 +3401,89 @@ async fn a_lost_event_of_a_run_fails_its_claim() {
     ledger.close().await;
 }
 
+#[tokio::test]
+async fn a_fork_with_contradictory_source_outcomes_appends_nothing() {
+    use ironflowx_execution::{Command, ExecutionView as _};
+    let dir = tempfile::tempdir().unwrap();
+    let env = new_env_ref();
+    let ledger = open(dir.path(), env).await;
+    execute(&ledger, put("charge", "v1", &[])).await.unwrap();
+    let run = started(&ledger, "charge").await;
+    let lease = claimed_lease(&ledger, 60).await.unwrap().to_string();
+    execute(
+        &ledger,
+        Command::BeginStep {
+            lease: lease.clone(),
+            position: 1,
+            name: "pay".into(),
+            once: false,
+            input: None,
+        },
+    )
+    .await
+    .unwrap();
+    execute(
+        &ledger,
+        Command::CompleteStep {
+            lease,
+            position: 1,
+            output: Some(b"1".to_vec()),
+        },
+    )
+    .await
+    .unwrap();
+    ledger.get_run(&run.to_string()).await.unwrap();
+    ledger.close().await;
+    let (_, watermark) = log_records(dir.path());
+    for damage in [
+        "UPDATE steps SET error_message='damaged'",
+        "UPDATE steps SET error_code='orphan'",
+        "UPDATE steps SET name=X'FF'",
+        "UPDATE steps SET once='text'",
+        "UPDATE steps SET execution=-1",
+        "UPDATE steps SET failures=-1",
+        "UPDATE steps SET input='text'",
+        "UPDATE steps SET output='text'",
+        "UPDATE steps SET error_message=X'FF'",
+        "UPDATE steps SET output=NULL, error_message='failed', error_step_position=-1",
+        "UPDATE steps SET output=NULL, error_message='failed', error_step_name=X'FF'",
+        "UPDATE steps SET output=NULL, error_message='failed', error_step_position=1",
+        "UPDATE steps SET output=NULL, error_message='failed', error_step_name='pay'",
+        "UPDATE steps SET output=NULL, error_message='failed', error_step_position=-1,
+                          error_step_name='pay'",
+    ] {
+        let ledger = open(dir.path(), env).await;
+        let journal_count = |db: &rusqlite::Connection| {
+            db.query_row(
+                "SELECT COUNT(*) FROM journal WHERE run_id=?1",
+                [run.to_string()],
+                |r| r.get::<_, u64>(0),
+            )
+            .unwrap()
+        };
+        let entries = {
+            let db = ledger.store.lock().unwrap();
+            assert_eq!(db.execute(damage, []).unwrap(), 1);
+            journal_count(&db)
+        };
+        let fork = Command::Fork {
+            run_id: run.to_string(),
+            from_step: 2,
+            code: None,
+        };
+        assert_eq!(execute(&ledger, fork).await, Err(SubmitError::Unavailable));
+        {
+            let db = ledger.store.lock().unwrap();
+            assert_eq!(ReadStore(&db).last_run_sequence().unwrap(), 1);
+            assert_eq!(journal_count(&db), entries);
+        }
+        ledger.close().await;
+        assert_eq!(log_records(dir.path()).1, watermark);
+        // Repeat against a clean projection of the same durable records.
+        std::fs::remove_file(dir.path().join("read.db")).unwrap();
+    }
+}
+
 /// A started run's row with no input and no event reads as neither: the read store has failed,
 /// and so has the ledger, rather than answer an empty input.
 #[tokio::test]
@@ -4256,6 +4339,7 @@ entry_kinds! {
     Entry::TerminalFailureReported { body: true, .. } => 17 at step 35,
     Entry::TerminalFailureReported { body: false, .. } => 18 at step 40,
     Entry::StartKey { .. } => 19 at step 41,
+    Entry::RunForked(_) => 21 at step 42,
 }
 
 /// The kinds of the entries of the log's last record, events as 0, in order.
@@ -4348,7 +4432,7 @@ async fn a_restart_after_a_record_of_each_entry_kind_keeps_or_rebuilds_its_read_
     // A third run, from step 22, leaves a once step open, so its next execution's begin fails
     // the step (step 27) and a begin under another name fails the run, naming the step (28).
     // Step 41 starts a run with a key.
-    for i in 0..42 {
+    for i in 0..43 {
         let step = match i {
             0 => Step::Emit("a"),
             1 => Step::Execute(put("charge", "v1", &["order.placed"])),
@@ -4413,6 +4497,11 @@ async fn a_restart_after_a_record_of_each_entry_kind_keeps_or_rebuilds_its_read_
                 message: None,
                 final_failure: None,
                 retry_after_seconds: None,
+            }),
+            42 => Step::Execute(Command::Fork {
+                run_id: runs[0].clone(),
+                from_step: 2,
+                code: None,
             }),
             41 => Step::Execute(start_with("charge", Some(b"{}"), Some("k-1"))),
             _ => {
@@ -5187,6 +5276,8 @@ async fn a_step_failure_survives_a_store_without_its_step_reference() {
         retry_after_seconds: None,
     };
     execute(&ledger, fail).await.unwrap();
+    // The writer acknowledges before folding. Wait for this failure before inspecting its row.
+    ledger.get_run(&run.to_string()).await.unwrap();
     let step = |ledger: &Ledger| {
         let conn = ledger.store.lock().unwrap();
         ReadStore(&conn).step(run, 1).unwrap().error.unwrap().step

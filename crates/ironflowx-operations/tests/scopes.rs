@@ -103,6 +103,17 @@ async fn call(engine: &Engine, op: Operation, cx: &Call, t: &Targets) -> Result<
             .list_functions(cx, ListFunctionsRequest::default())
             .await
             .map(drop),
+        Operation::ForkRun => engine
+            .fork_run(
+                cx,
+                ironflowx_proto::ForkRunRequest {
+                    run_id: t.run_id.clone(),
+                    from_step: 1,
+                    code: None,
+                },
+            )
+            .await
+            .map(drop),
         Operation::StartRun => {
             let req = StartRunRequest {
                 function: "charge".into(),

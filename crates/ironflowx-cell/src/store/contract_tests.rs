@@ -30,6 +30,8 @@ impl ExecutionTables for SqlTables {
 
     setters! {
         fn put_function(f: &Function);
+        fn create_fork(fork: &ironflowx_execution::RunForked, time: Timestamp, by: &Emitter);
+        fn carry_step(run: RunId, position: u32, origin: RunId);
         fn create_run(run: &Run);
         fn claim(run: RunId, execution: u32, lease_until: Timestamp, lease_seconds: u32, by: &Emitter);
         fn renew(run: RunId, lease_until: Timestamp);
@@ -71,6 +73,7 @@ impl ExecutionView for SqlTables {
         fn run_event(id: EventId) -> Event;
         fn last_run_sequence() -> u64;
         fn claimable(pairs: &[(String, String)], now: Timestamp, opened: Timestamp, skip: u32) -> Option<Run>;
+        fn recorded_origin(run: RunId, position: u32) -> Option<RunId>;
         fn journal_rows(run: RunId, after: u32, limit: u32) -> Vec<JournalRow>;
     }
 }
@@ -356,4 +359,175 @@ fn sql_a_refused_record_leaves_the_fold_unchanged() {
         step,
         "refused record preserves the open step"
     );
+}
+
+/// Every write of a fork belongs to the same fold. Refusing any one leaves neither half-journal
+/// nor a fork row. The caller receives SQLite's error for the write that failed.
+#[test]
+fn a_fork_fold_is_atomic_at_each_setter() {
+    use ironflowx_execution::{Entry, ForkSource, OriginRange, RunForked, fold};
+    for (table, guard) in [
+        ("runs", "1"),
+        ("journal", "NEW.kind='fork_to'"),
+        ("journal", "NEW.kind='fork_from'"),
+        ("carried_steps", "1"),
+        ("journal", "NEW.kind='carried'"),
+    ] {
+        let mut tables = SqlTables::empty();
+        let (source, _) = begin_first_step(&mut tables);
+        tables.complete_step(source, 1, b"[ 7 ]").unwrap();
+        let before = tables.journal_rows(source, 0, 100).unwrap();
+        let fork = run_id(2);
+        let entry = Entry::RunForked(RunForked {
+            run: fork,
+            sequence: 2,
+            function: "charge".into(),
+            code: "v2".into(),
+            source: ForkSource {
+                run_id: source,
+                step: 2,
+            },
+            origins: vec![OriginRange {
+                through: 1,
+                origin: source,
+            }],
+        });
+        tables.0.execute_batch(&format!("CREATE TRIGGER refuse BEFORE INSERT ON {table} WHEN {guard} BEGIN SELECT RAISE(ABORT,'refused fork write'); END")).unwrap();
+        let tx = tables.0.transaction().unwrap();
+        let result = fold(
+            &mut Tables(&tx),
+            &[entry.into()],
+            Timestamp::from_millis(42),
+            &emitter(),
+        );
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "refused fork write",
+            "{table} {guard}"
+        );
+        tx.rollback().unwrap();
+        assert_eq!(tables.run(fork).unwrap(), None);
+        assert_eq!(tables.journal_rows(source, 0, 100).unwrap(), before);
+    }
+}
+
+#[test]
+fn fork_reads_refuse_damaged_links_and_outcomes() {
+    use ironflowx_execution::{Entry, ForkSource, OriginRange, RunForked, fold};
+    let mut tables = SqlTables::empty();
+    let (source, step) = begin_first_step(&mut tables);
+    let error = RunError {
+        code: Some("declined".into()),
+        message: "declined".into(),
+        step: Some(StepRef {
+            position: 1,
+            name: step.name,
+        }),
+    };
+    tables.fail_step(source, 1, &error, true).unwrap();
+    let fork = run_id(2);
+    let entry = Entry::RunForked(RunForked {
+        run: fork,
+        sequence: 2,
+        function: "charge".into(),
+        code: "v2".into(),
+        source: ForkSource {
+            run_id: source,
+            step: 2,
+        },
+        origins: vec![OriginRange {
+            through: 1,
+            origin: source,
+        }],
+    });
+    fold(
+        &mut tables,
+        &[entry.into()],
+        Timestamp::from_millis(42),
+        &emitter(),
+    )
+    .unwrap();
+    assert!(tables.recorded_origin(source, 2).is_err());
+    for (run, sql) in [
+        (source, "UPDATE runs SET sequence='text' WHERE sequence=1"),
+        (source, "UPDATE runs SET function=X'FF' WHERE sequence=1"),
+        (source, "UPDATE journal SET code=NULL WHERE kind='created'"),
+        (
+            fork,
+            "UPDATE journal SET position=NULL WHERE kind='fork_from'",
+        ),
+        (
+            source,
+            "UPDATE journal SET position=NULL WHERE kind='fork_to'",
+        ),
+        (fork, "UPDATE journal SET code=NULL WHERE kind='fork_from'"),
+        (fork, "UPDATE runs SET function=X'FF' WHERE sequence=2"),
+        (fork, "UPDATE runs SET sequence='text' WHERE sequence=2"),
+        (
+            fork,
+            "UPDATE journal SET position=-1 WHERE kind='carried';
+                UPDATE steps SET position=-1",
+        ),
+        (
+            fork,
+            "UPDATE journal SET related_run=run_id WHERE kind='carried'",
+        ),
+        (fork, "UPDATE steps SET once='text'"),
+        (fork, "UPDATE steps SET name=X'FF'"),
+        (fork, "UPDATE steps SET input='text'"),
+        (
+            fork,
+            "UPDATE journal SET related_run='bad' WHERE kind='carried'",
+        ),
+        (
+            fork,
+            "UPDATE runs SET event_id='malformed' WHERE sequence=2",
+        ),
+        (
+            fork,
+            "UPDATE runs SET input='text', event_id='019a8f3c-7e21-7b4a-9c3d-000000000001'
+            WHERE sequence=2",
+        ),
+        (fork, "UPDATE steps SET error_step_name=X'FF'"),
+        (fork, "UPDATE steps SET error_code=X'FF'"),
+        (fork, "UPDATE steps SET output='text'"),
+        (fork, "UPDATE steps SET output=X'31'"),
+        (
+            fork,
+            "UPDATE steps SET output=X'31', error_message=NULL, error_code='orphan'",
+        ),
+        (
+            fork,
+            "UPDATE steps SET error_code=NULL, error_message=NULL,
+                                 error_step_position=NULL, error_step_name=NULL",
+        ),
+    ] {
+        tables.0.execute_batch("SAVEPOINT damage").unwrap();
+        tables.0.execute_batch(sql).unwrap();
+        assert!(
+            ironflowx_execution::get_run_journal(&tables, &run.to_string()).is_err(),
+            "{sql}"
+        );
+        tables
+            .0
+            .execute_batch("ROLLBACK TO damage; RELEASE damage")
+            .unwrap();
+    }
+    for sql in [
+        "UPDATE runs SET fork_source='bad' WHERE sequence=2",
+        "UPDATE runs SET fork_step='bad' WHERE sequence=2",
+    ] {
+        tables.0.execute_batch("SAVEPOINT damage").unwrap();
+        tables.0.execute_batch(sql).unwrap();
+        assert!(tables.run(fork).is_err(), "{sql}");
+        tables
+            .0
+            .execute_batch("ROLLBACK TO damage; RELEASE damage")
+            .unwrap();
+    }
+    tables
+        .0
+        .execute_batch("UPDATE carried_steps SET origin='bad'")
+        .unwrap();
+    assert!(tables.recorded_origin(fork, 1).is_err());
 }
