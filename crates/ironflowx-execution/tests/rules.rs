@@ -3351,8 +3351,8 @@ fn runs_list_by_code_label() {
     ] {
         match list_runs(&s.tables, token(1), &on(&code), None, None) {
             Err(Error::Refused(r)) => assert_eq!(
-                (r.kind(), r.message(), r.reason()),
-                (ErrorKind::Invalid, rule.as_str(), None),
+                (r.kind(), r.message(), r.hint(), r.reason()),
+                (ErrorKind::Invalid, rule.as_str(), None, None),
                 "{code:?}"
             ),
             other => panic!("expected invalid for {code:?}, got {other:?}"),

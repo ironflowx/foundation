@@ -2145,8 +2145,8 @@ async fn the_ledger_gets_an_event_and_lists_pages_of_its_own() {
     assert_eq!(rest.next, None);
 }
 
-/// A store written before an index existed gains it at open, with no rebuild: an event name's,
-/// and a code label's two (D143).
+/// A store written before an index existed gains it at open, with no rebuild, which a sentinel
+/// table left in the store shows: an event name's index, and a code label's two (D143).
 #[tokio::test]
 async fn reopening_an_existing_read_store_adds_the_later_indexes() {
     let dir = tempfile::tempdir().unwrap();
@@ -2159,7 +2159,8 @@ async fn reopening_an_existing_read_store_adds_the_later_indexes() {
     {
         let conn = rusqlite::Connection::open(&db).unwrap();
         conn.execute_batch(
-            "DROP INDEX events_by_name; DROP INDEX runs_by_code; DROP INDEX runs_by_code_status;",
+            "DROP INDEX events_by_name; DROP INDEX runs_by_code; DROP INDEX runs_by_code_status;
+             CREATE TABLE sentinel (x);",
         )
         .unwrap();
     }
@@ -2174,6 +2175,9 @@ async fn reopening_an_existing_read_store_adds_the_later_indexes() {
     ledger.close().await;
 
     let conn = rusqlite::Connection::open(&db).unwrap();
+    let sentinel = "SELECT count(*) FROM sqlite_master WHERE name = 'sentinel'";
+    let kept: u64 = conn.query_row(sentinel, [], |r| r.get(0)).unwrap();
+    assert_eq!(kept, 1, "the store was rebuilt");
     for (index, expected) in [
         ("events_by_name", &["name", "sequence"][..]),
         ("runs_by_code", &["code", "sequence"]),

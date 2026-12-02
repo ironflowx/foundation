@@ -11,8 +11,8 @@ use ironflowx_core::{ErrorKind, RunId, Timestamp};
 use ironflowx_doors::{Readiness, Slot, WaitingOn, router};
 use ironflowx_operations::Engine;
 use ironflowx_proto::{
-    Call, ClaimRunRequest, Client, GetRunRequest, ListRunsRequest, Operations, PutFunctionRequest,
-    RunStatus, StartRunRequest,
+    Call, ClaimRunRequest, Client, GetRunRequest, ListRunsRequest, OpError, Operations,
+    PutFunctionRequest, RunStatus, StartRunRequest,
 };
 use tokio::net::TcpListener;
 
@@ -41,15 +41,16 @@ async fn start(ops: &impl Operations, admin: &Call) -> RunId {
     ops.start_run(admin, start).await.unwrap().run_id
 }
 
-/// Every run the list names, page by page at `limit`, and how many pages it took.
+/// The runs of each page at `limit`, following `next` until a page has none: every page but the
+/// last has one.
 async fn listed(
     ops: &impl Operations,
     admin: &Call,
     code: &str,
     status: Option<RunStatus>,
     limit: u32,
-) -> (Vec<RunId>, usize) {
-    let (mut runs, mut pages, mut cursor) = (Vec::new(), 0, None);
+) -> Vec<Vec<RunId>> {
+    let (mut pages, mut cursor) = (Vec::new(), None);
     loop {
         let req = ListRunsRequest {
             code: Some(code.to_owned()),
@@ -59,14 +60,13 @@ async fn listed(
             ..Default::default()
         };
         let page = ops.list_runs(admin, req).await.unwrap();
-        pages += 1;
         for run in &page.runs {
             assert_eq!(run.code, code, "a run of another label");
         }
-        runs.extend(page.runs.iter().map(|r| r.run_id));
+        pages.push(page.runs.iter().map(|r| r.run_id).collect());
         cursor = page.next;
         if cursor.is_none() {
-            return (runs, pages);
+            return pages;
         }
     }
 }
@@ -98,22 +98,22 @@ async fn by_code(ops: &impl Operations, admin: &Call, adapter: &str) {
         .unwrap()
         .expect("a due run");
     assert_eq!(claimed.lease.run, v1[0], "{adapter}: the oldest is claimed");
-    let newest_first = |runs: &[RunId]| runs.iter().rev().copied().collect::<Vec<_>>();
     let cases = [
-        ("v1", None, 2, newest_first(&v1), 2),
-        ("v2", None, 20, newest_first(&v2), 1),
-        ("v1", Some(RunStatus::Queued), 1, newest_first(&v1[1..]), 2),
-        ("v1", Some(RunStatus::Running), 20, vec![v1[0]], 1),
-        ("v2", Some(RunStatus::Running), 20, vec![], 1),
-        ("v3", None, 20, vec![], 1),
+        ("v1", None, 2, vec![vec![v1[2], v1[1]], vec![v1[0]]]),
+        ("v2", None, 20, vec![vec![v2[1], v2[0]]]),
+        (
+            "v1",
+            Some(RunStatus::Queued),
+            1,
+            vec![vec![v1[2]], vec![v1[1]]],
+        ),
+        ("v1", Some(RunStatus::Running), 20, vec![vec![v1[0]]]),
+        ("v2", Some(RunStatus::Running), 20, vec![vec![]]),
+        ("v3", None, 20, vec![vec![]]),
     ];
-    for (code, status, limit, expected, pages) in cases {
+    for (code, status, limit, expected) in cases {
         let got = listed(ops, admin, code, status, limit).await;
-        assert_eq!(
-            got,
-            (expected, pages),
-            "{adapter}: {code} {status:?} by {limit}"
-        );
+        assert_eq!(got, expected, "{adapter}: {code} {status:?} by {limit}");
     }
     let message = format!("a code label is 1 to {MAX} bytes of letters, digits, '.', '_' and '-'");
     for code in ["", "v 1", "v@1", &"v".repeat(MAX + 1)] {
@@ -122,9 +122,13 @@ async fn by_code(ops: &impl Operations, admin: &Call, adapter: &str) {
             ..Default::default()
         };
         let err = ops.list_runs(admin, req).await.unwrap_err();
-        let expected = (ErrorKind::Invalid, message.as_str(), None);
-        let got = (err.kind, err.message.as_str(), err.reason.as_deref());
-        assert_eq!(got, expected, "{adapter}: {code:?}");
+        let expected = OpError {
+            kind: ErrorKind::Invalid,
+            message: message.clone(),
+            hint: None,
+            reason: None,
+        };
+        assert_eq!(err, expected, "{adapter}: {code:?}");
     }
     let longest = ListRunsRequest {
         code: Some("v".repeat(MAX)),
