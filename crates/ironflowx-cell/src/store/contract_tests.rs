@@ -138,8 +138,7 @@ fn known_step_and_run_failure_should_match_without_a_step_reference() {
 }
 
 #[test]
-#[ignore = "production bug ironflowx/foundation#309"]
-fn known_rebegin_should_refuse_a_missing_counted_step() {
+fn rebegin_refuses_a_missing_counted_step() {
     let mut t = SqlTables::empty();
     let (run, step) = begin_first_step(&mut t);
     t.0.execute("DELETE FROM steps WHERE run_id = ?1", [run.to_string()])
