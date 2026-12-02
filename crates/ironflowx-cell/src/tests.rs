@@ -4927,8 +4927,19 @@ async fn the_log_keeps_each_report_with_its_error_time_and_execution() {
     );
 }
 
+/// A code without its message, or an error's step position without its name or not a number.
 #[tokio::test]
-async fn an_error_code_without_a_message_is_a_store_failure() {
+async fn a_malformed_error_is_a_store_failure() {
+    for set in [
+        "error_code = 'missing_message'",
+        "error_message = 'm', error_step_position = 1",
+        "error_message = 'm', error_step_position = 'x', error_step_name = 'pay'",
+    ] {
+        malformed_error_fails_reads(set).await;
+    }
+}
+
+async fn malformed_error_fails_reads(set: &str) {
     use ironflowx_execution::{Command, ExecutionView as _};
 
     let dir = tempfile::tempdir().unwrap();
@@ -4955,13 +4966,10 @@ async fn an_error_code_without_a_message_is_a_store_failure() {
         let view = ReadStore(&conn);
         assert_eq!(view.run(run).unwrap().unwrap().error, None);
         assert_eq!(view.step(run, 1).unwrap().error, None);
-        conn.execute_batch(
-            "UPDATE runs SET error_code = 'missing_message';
-            UPDATE steps SET error_code = 'missing_message';",
-        )
-        .unwrap();
-        assert!(view.run(run).is_err());
-        assert!(view.step(run, 1).is_err());
+        conn.execute_batch(&format!("UPDATE runs SET {set}; UPDATE steps SET {set};"))
+            .unwrap();
+        assert!(view.run(run).is_err(), "{set}");
+        assert!(view.step(run, 1).is_err(), "{set}");
     }
     ledger.close().await;
 }

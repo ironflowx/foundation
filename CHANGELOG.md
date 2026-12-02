@@ -4,6 +4,8 @@ Each release lists what it adds and changes. All published crates share one vers
 
 ## Unreleased
 
+- **A step failure reads back as recorded** ([#308](https://github.com/ironflowx/foundation/issues/308)). `read.db`'s `steps` keeps the step its failure's error names, as the run's error does, so a step failure without a step reference no longer reads back naming its own step. A store written before is rebuilt at open (D137).
+
 - **Execution fold owns derived values** ([#306](https://github.com/ironflowx/foundation/issues/306)). **Breaking Rust API change.** Implementers of `ExecutionTables` take `counts: bool` in `fail_step` and `target: RetryTarget` in `retry` (D137). The fold supplies both. Stored entries keep their encoding.
 
 - **Machine-readable refusal reasons** ([#203](https://github.com/ironflowx/foundation/issues/203)). Optional stable codes distinguish event validation refusals and shared execution rules in-process and over the wire (D134). **Breaking Rust API change.** Add `reason: None` to existing `OpError` literals that have no reason, and update exhaustive patterns.
