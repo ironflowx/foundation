@@ -303,7 +303,7 @@ fn sql_a_refused_record_leaves_the_fold_unchanged() {
     let mut t = SqlTables::empty();
     let previous = Uuid::from_u128(1);
     t.0.execute(
-        "INSERT INTO meta VALUES (1, 'env', 'token', ?1, ?2)",
+        "INSERT INTO meta VALUES (1, 'env', 'token', ?1, ?2, 1)",
         params![FORMAT, previous.to_string()],
     )
     .unwrap();

@@ -4131,6 +4131,7 @@ fn a_lost_lease_is_on_the_claim_that_took_the_run_and_on_the_failure_it_caused()
             execution: 10,
             error: the_run(&s).error.unwrap(),
             lost_leases: Some(10),
+            body_failures: 0,
         }
     );
     assert_eq!(the_run(&s).lost_leases, 10);
@@ -4188,6 +4189,7 @@ fn a_final_body_failure_ends_the_journal_and_counts() {
             execution: 1,
             error: error("bug", None),
             lost_leases: None,
+            body_failures: 1,
         }
     );
     assert_eq!(the_run(&s).body_failures, 1);
@@ -4235,6 +4237,68 @@ fn a_journal_read_answers_not_found_and_its_first_page() {
     let entries = journal(&s);
     assert_eq!(entries.len(), 20);
     assert_eq!(entries.last().unwrap().number, 20);
+}
+
+/// OPR-1 over a mixed history: a 0.4 writer keeps a step failure's step in the log but not in
+/// the step's row, so a later `FailRun` naming the step ends the run with an error that names
+/// none, and counts no body failure. The journal replays to the run's count, not one the error
+/// suggests.
+#[test]
+fn a_run_failed_for_a_step_whose_error_names_none_replays() {
+    let (mut s, lease) = claimed();
+    let lease = lease.to_string();
+    s.outcome(begin(&lease, 1, "pay"), &key(1)).unwrap();
+    s.outcome(fail_step(&lease, 1, "declined", true), &key(1))
+        .unwrap();
+    let id = the_run(&s).id.to_string();
+    let row = s.tables.steps.get_mut(&(id, 1)).unwrap();
+    row.error.as_mut().unwrap().step = None;
+    let fail = Command::FailRun {
+        lease,
+        failed_step: Some(1),
+        code: None,
+        message: None,
+        final_failure: None,
+        retry_after_seconds: None,
+    };
+    s.outcome(fail, &key(1)).unwrap();
+    assert_eq!(the_run(&s).body_failures, 0);
+    let errors: Vec<_> = journal(&s)
+        .into_iter()
+        .filter_map(|e| match e.kind {
+            JournalKind::StepFailed { error, .. } | JournalKind::Failed { error, .. } => {
+                Some(error.step.map(|s| s.position))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(errors, [Some(1), None], "the log's step, the row's none");
+    assert_replays(&s);
+    // A run read that fails is the store's failure, not an unknown run.
+    let read = get_run_journal(
+        &Failing {
+            store: &s,
+            read: "run",
+        },
+        &the_run(&s).id.to_string(),
+    );
+    assert_eq!(read, Err(Error::Store("run failed".into())));
+}
+
+/// Entries whose run's row is gone are a store that lost it, not an unknown run.
+#[test]
+fn a_journal_without_its_run_is_the_stores_failure() {
+    let (s, _) = claimed();
+    let id = the_run(&s).id.to_string();
+    let mut t = s.tables;
+    t.runs.remove(&id);
+    let read = get_run_journal(&t, &id);
+    assert_eq!(read, Err(Error::Store(format!("run {id} is lost"))));
+    t.journals.remove(&id);
+    let Err(Error::Refused(r)) = get_run_journal(&t, &id) else {
+        panic!("a refusal")
+    };
+    assert_eq!(r.kind(), ErrorKind::NotFound);
 }
 
 /// `replay` needs the creation first, and only once.

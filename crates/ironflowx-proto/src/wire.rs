@@ -951,10 +951,12 @@ impl From<crate::JournalEntry> for JournalEntry {
                 execution,
                 error,
                 lost_leases,
+                body_failures,
             } => Kind::from(JournalFailed {
                 execution,
                 error: Some(run_error(error)).into(),
                 lost_leases,
+                body_failures: Some(body_failures),
                 ..JournalFailed::default()
             }),
         };
@@ -1045,6 +1047,7 @@ impl TryFrom<JournalEntry> for crate::JournalEntry {
                 execution: f.execution,
                 error: error(f.error.into_option())?,
                 lost_leases: f.lost_leases,
+                body_failures: f.body_failures.ok_or(Undecodable)?,
             },
         };
         Ok(Self {

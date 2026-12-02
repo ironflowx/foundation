@@ -288,4 +288,7 @@ message JournalFailed {
   RunError error = 2;
   // When the tenth lost lease in a row ended it.
   optional uint32 lost_leases = 3 [json_name = "lost_leases"];
+  // The run's failures outside any step, as it ended. Always set: an engine from before it
+  // omits it, which a client refuses rather than read as none.
+  optional uint32 body_failures = 4 [json_name = "body_failures"];
 }

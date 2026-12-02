@@ -443,6 +443,16 @@ async fn a_journal_survives_every_rebuild_and_its_read_appends_nothing() {
         Some("DROP TABLE journal"),
         // A column the read returns.
         Some("ALTER TABLE journal DROP COLUMN error_step_name"),
+        // Without the marker, and a journal it would show is behind: kept, it would read wrong.
+        Some(
+            "ALTER TABLE meta DROP COLUMN journaled;
+             DELETE FROM journal WHERE rowid = (SELECT MAX(rowid) FROM journal)",
+        ),
+        // A writer before the journal folded the last record: `applied` moved, the journal did not.
+        Some(
+            "DELETE FROM journal WHERE rowid = (SELECT MAX(rowid) FROM journal);
+             UPDATE meta SET journaled = journaled - 1",
+        ),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let env = new_env_ref();
@@ -507,7 +517,11 @@ async fn a_journal_survives_every_rebuild_and_its_read_appends_nothing() {
         );
         let db = dir.path().join("read.db");
         match damage {
-            None => {}
+            // An undamaged store is kept, not rebuilt: the sentinel survives the open.
+            None => rusqlite::Connection::open(&db)
+                .unwrap()
+                .execute_batch("CREATE TABLE sentinel (x)")
+                .unwrap(),
             Some("DELETE") => std::fs::remove_file(&db).unwrap(),
             Some(sql) => rusqlite::Connection::open(&db)
                 .unwrap()
@@ -518,6 +532,45 @@ async fn a_journal_survives_every_rebuild_and_its_read_appends_nothing() {
         for (run, journal) in runs.iter().zip(&journals) {
             let read = ledger.get_run_journal(run).await.unwrap();
             assert_eq!(&read, journal, "{damage:?}");
+        }
+        ledger.close().await;
+        let sentinel = "SELECT count(*) FROM sqlite_master WHERE name = 'sentinel'";
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let kept: u64 = conn.query_row(sentinel, [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, u64::from(damage.is_none()), "{damage:?}: kept");
+    }
+}
+
+/// A journal whose run's row is gone is a store that lost it: the read fails, not `NotFound`.
+/// With no entries either, the run is unknown. An entry that does not read fails the read too,
+/// rather than leaving the page short.
+#[tokio::test]
+async fn a_journal_without_its_run_fails_the_read() {
+    for (damage, lost) in [
+        ("UPDATE journal SET kind = 'lost'", true),
+        ("DELETE FROM runs", true),
+        ("DELETE FROM runs; DELETE FROM journal", false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let env = new_env_ref();
+        let ledger = open(dir.path(), env).await;
+        execute(&ledger, put("charge", "v1", &[])).await.unwrap();
+        let run = started(&ledger, "charge").await.to_string();
+        ledger.close().await;
+        let db = rusqlite::Connection::open(dir.path().join("read.db")).unwrap();
+        db.execute_batch(damage).unwrap();
+        drop(db);
+        let ledger = open(dir.path(), env).await;
+        let read = ledger.get_run_journal(&run).await;
+        if lost {
+            assert!(
+                matches!(read, Err(ReadError::Unavailable)),
+                "{damage}: {read:?}"
+            );
+        } else {
+            let not_found =
+                matches!(&read, Err(ReadError::Refused(r)) if r.kind() == ErrorKind::NotFound);
+            assert!(not_found, "{damage}: {read:?}");
         }
         ledger.close().await;
     }

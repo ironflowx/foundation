@@ -1017,6 +1017,8 @@ fn memory_tables_follow_the_contract() {
 fn journals(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: Debug>)) {
     let id = queued(1, 100).id;
     let other = queued(2, 100).id;
+    t.create_run(&queued(1, 100)).unwrap();
+    t.create_run(&queued(2, 100)).unwrap();
     let first = step(1);
     let kinds = [
         Recorded::Created {
@@ -1101,4 +1103,12 @@ fn journals(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: D
         [],
         "a run with no entry has an empty journal"
     );
+    // Entries whose run is gone are a store that lost its row; past them, nothing is read.
+    let lost = queued(4, 100).id;
+    t.journal(lost, at(1), &by(1), &kinds[0]).unwrap();
+    assert!(
+        t.journal_rows(lost, 0, 200).is_err(),
+        "entries without their run"
+    );
+    assert_eq!(t.journal_rows(lost, 1, 200).unwrap(), [], "none past them");
 }

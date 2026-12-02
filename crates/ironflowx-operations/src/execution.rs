@@ -417,10 +417,12 @@ pub(crate) fn journal_entry(e: execution::JournalEntry) -> JournalEntry {
             execution,
             error: e,
             lost_leases,
+            body_failures,
         } => JournalKind::Failed {
             execution,
             error: error(e),
             lost_leases,
+            body_failures,
         },
     };
     JournalEntry {

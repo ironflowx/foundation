@@ -345,11 +345,13 @@ pub fn journal() -> RunJournal {
             execution: 11,
             error: error(),
             lost_leases: Some(10),
+            body_failures: 0,
         },
         JournalKind::Failed {
             execution: 12,
             error: error(),
             lost_leases: None,
+            body_failures: u32::MAX,
         },
     ];
     let entries = kinds.into_iter().zip(1..).map(|(kind, n)| JournalEntry {

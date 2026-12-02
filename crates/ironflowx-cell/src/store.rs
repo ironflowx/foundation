@@ -77,7 +77,9 @@ CREATE TABLE events (
     content_type TEXT
 );
 CREATE TABLE idempotency (key TEXT PRIMARY KEY, event_id TEXT NOT NULL);
-CREATE TABLE meta (applied INTEGER NOT NULL, env_id TEXT NOT NULL, token TEXT NOT NULL, format INTEGER NOT NULL, record_id TEXT);
+-- `journaled`: the applied position as of the last fold that kept the journal. A writer before
+-- the journal advances `applied` alone, so the two disagree and the store is rebuilt (D143).
+CREATE TABLE meta (applied INTEGER NOT NULL, env_id TEXT NOT NULL, token TEXT NOT NULL, format INTEGER NOT NULL, record_id TEXT, journaled INTEGER NOT NULL);
 CREATE TABLE functions (
     name TEXT PRIMARY KEY,
     code TEXT NOT NULL,
@@ -216,7 +218,7 @@ fn create(path: &Path, env: EnvRef) -> rusqlite::Result<Connection> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.execute_batch(SCHEMA)?;
     conn.execute(
-        "INSERT INTO meta VALUES (0, ?1, ?2, ?3, NULL)",
+        "INSERT INTO meta VALUES (0, ?1, ?2, ?3, NULL, 0)",
         params![env.id().to_string(), env.token().to_string(), FORMAT],
     )?;
     Ok(conn)
@@ -267,8 +269,14 @@ fn existing(path: &Path, env: EnvRef, watermark: u64) -> Option<Connection> {
         // `run_id` too, which the step lookup reads beside the columns it returns.
         conn.prepare(&format!("SELECT run_id, {STEP_COLUMNS} LIMIT 0"))?;
         conn.prepare("SELECT key, run_id FROM start_keys LIMIT 0")?;
-        // A store from before 0.5 lacks the journal: rebuilt, it gains every run's (O19).
+        // A store from before 0.5 lacks the journal: rebuilt, it gains every run's (O19). So is
+        // one a writer before the journal has folded into since (D143).
         conn.prepare(&format!("SELECT run_id, {JOURNAL_COLUMNS} LIMIT 0"))?;
+        let journaled: bool =
+            conn.query_row("SELECT journaled = applied FROM meta", [], |r| r.get(0))?;
+        if !journaled {
+            return Ok(false);
+        }
         let check: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
         Ok(check == "ok")
     };
@@ -314,7 +322,7 @@ pub(crate) fn apply(
         });
     }
     tx.execute(
-        "UPDATE meta SET applied = ?1, record_id = ?2",
+        "UPDATE meta SET applied = ?1, record_id = ?2, journaled = ?1",
         params![position + 1, record.map(|(id, ..)| id.to_string())],
     )?;
     tx.commit()
@@ -1370,7 +1378,13 @@ impl ExecutionView for ReadStore<'_> {
         store_err((|| {
             let mut rows = self.0.prepare(&sql)?;
             let rows = rows.query_map(params![run.to_string(), after, limit], row_journal)?;
-            rows.collect()
+            let rows: Vec<_> = rows.collect::<rusqlite::Result<_>>()?;
+            // Entries without their run are a store that lost its row.
+            if !rows.is_empty() {
+                let sql = "SELECT 1 FROM runs WHERE id = ?1";
+                self.0.query_row(sql, [run.to_string()], |_| Ok(()))?;
+            }
+            Ok(rows)
         })())
     }
 

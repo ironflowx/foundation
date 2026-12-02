@@ -7,9 +7,10 @@ use ironflowx_core::{Clock as _, ErrorKind, RunId};
 use ironflowx_execution as execution;
 use ironflowx_proto::{
     BeginStepRequest, BeginStepResponse, Call, CompleteRunRequest, CompleteStepRequest,
-    FailRunRequest, FailStepRequest, FailStepResponse, GetRunJournalRequest, GetRunRequest,
-    HeartbeatRequest, JournalEntry, JournalKind, OpError, Operations, PutFunctionRequest, Run,
-    RunError, RunJournal, RunStatus, StartRunRequest, StepRef, WhoamiRequest,
+    FailRunRequest, FailRunResponse, FailStepRequest, FailStepResponse, GetRunJournalRequest,
+    GetRunRequest, HeartbeatRequest, JournalEntry, JournalKind, OpError, Operations,
+    PutFunctionRequest, Run, RunError, RunJournal, RunStatus, StartRunRequest, StepRef,
+    WhoamiRequest,
 };
 
 use super::{Runs, call, scopes};
@@ -79,11 +80,23 @@ impl Runs {
     }
 
     async fn fail(&mut self, position: u32, code: &str, final_failure: bool) -> FailStepResponse {
+        let message = format!("{code} failed");
+        self.fail_saying(position, code, &message, final_failure)
+            .await
+    }
+
+    async fn fail_saying(
+        &mut self,
+        position: u32,
+        code: &str,
+        message: &str,
+        final_failure: bool,
+    ) -> FailStepResponse {
         let req = FailStepRequest {
             lease: self.lease(),
             position,
             code: Some(code.into()),
-            message: format!("{code} failed"),
+            message: message.into(),
             final_failure,
             retry_after_seconds: None,
         };
@@ -191,10 +204,12 @@ fn rules_entry(e: &JournalEntry) -> execution::JournalEntry {
             execution,
             error: e,
             lost_leases,
+            body_failures,
         } => K::Failed {
             execution: *execution,
             error: error(e),
             lost_leases: *lost_leases,
+            body_failures: *body_failures,
         },
     };
     execution::JournalEntry {
@@ -500,6 +515,7 @@ async fn last_two_failed(w: &mut Runs) {
             execution: 1,
             error,
             lost_leases: None,
+            body_failures: 0,
         },
     ];
     assert_eq!(last_two, want);
@@ -722,4 +738,95 @@ fn read_stores(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
         }
     }
     found
+}
+
+#[given(
+    regex = r#"^(\d+) executions each failed step 1 "pay" with code "declined" and a message that names its number, the last for good$"#
+)]
+async fn failed_each(w: &mut Runs, n: u32) {
+    w.start().await;
+    w.claim_it().await;
+    for k in 1..=n {
+        if k > 1 {
+            w.retry_claimed().await;
+        }
+        w.begin_with(1, "pay", None).await;
+        let message = format!("declined, attempt {k}");
+        w.fail_saying(1, "declined", &message, k == n).await;
+    }
+}
+
+#[then(
+    regex = r"^it holds (\d+) step_began and (\d+) step_failed entries, the failures with attempts 1 to (\d+) and each its own message$"
+)]
+async fn every_failure(w: &mut Runs, began: usize, failed: usize, last: u32) {
+    let entries = w.entries();
+    let begun = entries
+        .iter()
+        .filter(|e| matches!(e.kind, JournalKind::StepBegan { .. }));
+    assert_eq!(begun.count(), began, "{entries:?}");
+    let failures: Vec<_> = entries
+        .iter()
+        .filter_map(|e| match &e.kind {
+            JournalKind::StepFailed { attempt, error, .. } => {
+                Some((*attempt, error.message.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    let expected: Vec<_> = (1..=last)
+        .map(|k| (k, format!("declined, attempt {k}")))
+        .collect();
+    assert_eq!(failures.len(), failed);
+    assert_eq!(failures, expected);
+}
+
+#[then(regex = r"^the last one is final$")]
+async fn last_final(w: &mut Runs) {
+    let last = w.entries().iter().rev().find_map(|e| match e.kind {
+        JournalKind::StepFailed { due_at, .. } => Some(due_at.is_none()),
+        _ => None,
+    });
+    assert_eq!(last, Some(true));
+}
+
+#[given(
+    regex = r#"^an execution completed step 1 "reserve", then failed the run with code "bug", to be retried$"#
+)]
+async fn body_failed(w: &mut Runs) {
+    w.start().await;
+    w.claim_it().await;
+    w.begin_with(1, "reserve", None).await;
+    w.complete_with(1, b"1").await;
+    let req = FailRunRequest {
+        lease: w.lease(),
+        code: Some("bug".into()),
+        message: Some("a bug".into()),
+        ..FailRunRequest::default()
+    };
+    let answer = w.ops().fail_run(&w.executor(), req).await.unwrap();
+    assert!(
+        matches!(answer, FailRunResponse::Retry { .. }),
+        "{answer:?}"
+    );
+}
+
+#[then(
+    regex = r#"^its last entry is body_failed, with execution 1, code "bug", attempt 1 and the time the run is due$"#
+)]
+async fn last_is_body_failed(w: &mut Runs) {
+    let due_at = w.run().await.due_at.expect("a retried run is due");
+    let last = &w.entries().last().unwrap().kind;
+    let error = RunError {
+        code: Some("bug".into()),
+        message: "a bug".into(),
+        step: None,
+    };
+    let want = JournalKind::BodyFailed {
+        execution: 1,
+        error,
+        attempt: 1,
+        due_at,
+    };
+    assert_eq!(last, &want);
 }
