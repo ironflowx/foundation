@@ -199,8 +199,6 @@ pub fn started() -> StartRunResponse {
     }
 }
 
-/// A started run's summary with each field at or near its edge and no two alike, one an event
-/// created whose error is a codeless body failure, `{}` on the wire, and one with no error.
 /// `run_page` with its second run on `v2`, between two on `v1`.
 pub fn mixed_run_page() -> RunPage {
     let mut page = run_page();
@@ -208,6 +206,8 @@ pub fn mixed_run_page() -> RunPage {
     page
 }
 
+/// A started run's summary with each field at or near its edge and no two alike, one an event
+/// created whose error is a codeless body failure, `{}` on the wire, and one with no error.
 pub fn run_page() -> RunPage {
     let started = RunSummary {
         run_id: run_id(),

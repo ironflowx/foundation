@@ -744,8 +744,8 @@ impl Operations for Client {
     /// an engine that ignores the code answers: one from before it ignores a field it lacks (D79,
     /// D143).
     async fn list_runs(&self, cx: &Call, req: ListRunsRequest) -> Result<RunPage, OpError> {
+        let req: wire::ListRunsRequest = fits(req.try_into()?)?;
         let code = req.code.clone();
-        let req = fits(req.try_into()?)?;
         let answer = self.runs.list_runs_with_options(req, self.options(cx));
         let answer = answer.await.map(UnaryResponse::into_owned);
         let page: RunPage = answered(Operation::ListRuns, None, answer)?;
