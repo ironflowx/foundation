@@ -740,8 +740,9 @@ impl Operations for Client {
     ///
     /// # Errors
     ///
-    /// As [`Client`]; `Unavailable` for a page by code label that holds a run on another label,
-    /// as an engine from before the filter answers, which ignores a field it lacks (D79, D143).
+    /// As [`Client`]; `Unavailable` for a page by code label that holds a run on another label, as
+    /// an engine that ignores the code answers: one from before it ignores a field it lacks (D79,
+    /// D143).
     async fn list_runs(&self, cx: &Call, req: ListRunsRequest) -> Result<RunPage, OpError> {
         let code = req.code.clone();
         let req = fits(req.try_into()?)?;
@@ -753,9 +754,9 @@ impl Operations for Client {
         {
             return Err(OpError {
                 kind: ErrorKind::Unavailable,
-                message: "the engine listed runs on other code labels: it predates the filter"
+                message: "the engine listed a run on another code label than the one asked for"
                     .into(),
-                hint: Some("upgrade the engine to list runs by code label".into()),
+                hint: Some("an engine from before ListRuns' code ignores it: upgrade it".into()),
                 reason: None,
             });
         }

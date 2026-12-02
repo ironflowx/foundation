@@ -1560,30 +1560,35 @@ async fn a_call_ends_by_its_timeout() {
     assert!(head.contains("\r\nconnect-timeout-ms: 250\r\n"), "{head}");
 }
 
-/// A run an event created, and its claim, cross whole too: the event's ID, or the whole event, in
-/// place of the input, which `each_operation_crosses_to_the_engine_and_back` carries.
-/// An engine from before `ListRuns`' code ignores the field (D79) and lists every label: the
-/// client refuses a page that holds a run on another label, and takes one that holds only the
-/// label asked for. The fake engine lists one run, on `v1`, whatever is asked.
+/// An engine that ignores `ListRuns`' code, as one from before it does (D79), lists every label:
+/// the client refuses a page by code label that holds a run on another, wherever it stands, and
+/// takes one that holds only the label asked for. The fake engine ignores the code: it lists
+/// three runs on `v1`, or, for the function `TRIGGERED`, `v1`, `v2` and `v1`.
 #[tokio::test]
 async fn a_page_by_code_label_with_another_label_is_refused() {
     let (addr, _operations) = serving(Ok(whoami())).await;
     let client = Client::new(&format!("http://{addr}")).unwrap();
     let cx = call(KEY);
-    let on = |code: &str| ListRunsRequest {
+    let on = |function: Option<&str>, code: &str| ListRunsRequest {
+        function: function.map(str::to_owned),
         code: Some(code.into()),
         ..ListRunsRequest::default()
     };
     let expected = OpError {
         kind: ErrorKind::Unavailable,
-        message: "the engine listed runs on other code labels: it predates the filter".into(),
-        hint: Some("upgrade the engine to list runs by code label".into()),
+        message: "the engine listed a run on another code label than the one asked for".into(),
+        hint: Some("an engine from before ListRuns' code ignores it: upgrade it".into()),
         reason: None,
     };
-    assert_eq!(client.list_runs(&cx, on("v2")).await, Err(expected));
-    assert_eq!(client.list_runs(&cx, on("v1")).await, Ok(run_page()));
+    for req in [on(None, "v2"), on(Some(TRIGGERED), "v1")] {
+        let got = client.list_runs(&cx, req.clone()).await;
+        assert_eq!(got, Err(expected.clone()), "{req:?}");
+    }
+    assert_eq!(client.list_runs(&cx, on(None, "v1")).await, Ok(run_page()));
 }
 
+/// A run an event created, and its claim, cross whole too: the event's ID, or the whole event, in
+/// place of the input, which `each_operation_crosses_to_the_engine_and_back` carries.
 #[tokio::test]
 async fn a_triggered_run_and_its_claim_cross_whole() {
     let (addr, _operations) = serving(Ok(whoami())).await;
