@@ -4467,6 +4467,14 @@ fn a_full_fork_records_ranges_and_never_moves_a_steps_output() {
     assert_eq!(s.step_reads.get(), reads);
     assert_eq!(s.steps.len(), 1000, "only the original steps own outcomes");
     assert_eq!(s.carried.len(), 1000);
+    let page = get_run_journal(&s.tables, &fork.to_string()).unwrap();
+    // Creation has a nonempty input, so five half-MiB outcomes fit beside it, and six do not.
+    assert_eq!(
+        page.len(),
+        6,
+        "large fork journal exceeds its payload budget"
+    );
+    assert_eq!(page.last().unwrap().number, 6);
     let stored = s.log.last().unwrap().clone();
     let Entry::RunForked(record) = &stored else {
         panic!("fork record")

@@ -1147,7 +1147,27 @@ fn forks(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: Debu
         }],
     };
     t.create_fork(&fork, at(20), &by(3)).unwrap();
+    t.journal(
+        fork.run,
+        at(20),
+        &by(3),
+        &Recorded::ForkFrom {
+            code: fork.code.clone(),
+            source: origin,
+        },
+    )
+    .unwrap();
     t.carry_step(fork.run, 1, source).unwrap();
+    t.journal(
+        fork.run,
+        at(20),
+        &by(3),
+        &Recorded::Carried {
+            position: 1,
+            origin: source,
+        },
+    )
+    .unwrap();
     let mut expected = queued(2, 20);
     expected.code = "v2".into();
     expected.steps = 1;

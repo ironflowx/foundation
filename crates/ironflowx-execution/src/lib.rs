@@ -2395,6 +2395,9 @@ pub fn get_run_journal<V: ExecutionView>(
     let mut step_failures = std::collections::BTreeMap::<u32, u32>::new();
     let mut body_failures = 0;
     let mut entries = Vec::with_capacity(rows.len());
+    // Limit the raw JSON in the prefix. The wire escapes it again, and each of the twenty
+    // entries also has bounded names, error text and envelope fields.
+    let mut remaining = 3 * 1024 * 1024_usize;
     for row in rows {
         let kind = match row.recorded {
             Recorded::ForkTo { run, step } => JournalKind::ForkTo { run, step },
@@ -2496,6 +2499,28 @@ pub fn get_run_journal<V: ExecutionView>(
                 body_failures: run.body_failures,
             },
         };
+        let bytes = match &kind {
+            JournalKind::Created {
+                origin: Origin::Input(input),
+                ..
+            }
+            | JournalKind::ForkFrom {
+                origin: Origin::Input(input),
+                ..
+            } => input.len(),
+            JournalKind::Carried { input, output, .. } => {
+                input.as_ref().map_or(0, Vec::len) + output.as_ref().map_or(0, Vec::len)
+            }
+            JournalKind::StepBegan { input, .. } => input.as_ref().map_or(0, Vec::len),
+            JournalKind::StepCompleted { output, .. } | JournalKind::Completed { output, .. } => {
+                output.len()
+            }
+            _ => 0,
+        };
+        let Some(left) = remaining.checked_sub(bytes) else {
+            break;
+        };
+        remaining = left;
         entries.push(JournalEntry {
             number: row.number,
             at: row.at,

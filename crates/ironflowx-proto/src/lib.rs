@@ -155,7 +155,7 @@ pub trait Operations: Send + Sync {
         req: ListRunsRequest,
     ) -> impl Future<Output = Result<RunPage, OpError>> + Send;
 
-    /// Reads a run's journal, oldest first: its first 20 entries.
+    /// Reads a run's journal, oldest first: up to 20 entries within the payload budget.
     fn get_run_journal(
         &self,
         cx: &Call,
@@ -776,7 +776,7 @@ pub struct GetRunJournalRequest {
     pub run_id: String,
 }
 
-/// A run's journal: its first 20 entries, oldest first.
+/// A run's journal: up to 20 entries within the payload budget, oldest first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunJournal {
     pub entries: Vec<JournalEntry>,

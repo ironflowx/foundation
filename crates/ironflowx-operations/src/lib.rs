@@ -609,7 +609,8 @@ impl Operations for Engine {
             .map_err(events::read_error)
     }
 
-    /// Reads a run's journal, oldest first: its first 20 entries. It appends nothing (OPR-3).
+    /// Reads a run's journal, oldest first: up to 20 entries within the payload budget.
+    /// It appends nothing (OPR-3).
     ///
     /// # Errors
     ///

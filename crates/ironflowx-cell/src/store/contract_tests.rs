@@ -371,6 +371,7 @@ fn a_fork_fold_is_atomic_at_each_setter() {
         ("journal", "NEW.kind='fork_to'"),
         ("journal", "NEW.kind='fork_from'"),
         ("carried_steps", "1"),
+        ("journal_links", "1"),
         ("journal", "NEW.kind='carried'"),
     ] {
         let mut tables = SqlTables::empty();
@@ -412,6 +413,25 @@ fn a_fork_fold_is_atomic_at_each_setter() {
 }
 
 #[test]
+fn the_pre_fork_journal_insert_still_works() {
+    let tables = SqlTables::empty();
+    // The previous writer supplies every column positionally, including nulls.
+    tables
+        .0
+        .execute(
+            "INSERT INTO journal VALUES (?1, 1, 42, ?2, 'created', 'charge', 'v1',
+             NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)",
+            params![run_id(1).to_string(), emitter().to_string()],
+        )
+        .unwrap();
+    let rows = tables.journal_rows(run_id(1), 0, 1).unwrap();
+    assert!(
+        matches!(&rows[0].recorded, Recorded::Created { function, code }
+        if function == "charge" && code == "v1")
+    );
+}
+
+#[test]
 fn fork_reads_refuse_damaged_links_and_outcomes() {
     use ironflowx_execution::{Entry, ForkSource, OriginRange, RunForked, fold};
     let mut tables = SqlTables::empty();
@@ -421,7 +441,7 @@ fn fork_reads_refuse_damaged_links_and_outcomes() {
         message: "declined".into(),
         step: Some(StepRef {
             position: 1,
-            name: step.name,
+            name: step.name.clone(),
         }),
     };
     tables.fail_step(source, 1, &error, true).unwrap();
@@ -447,6 +467,26 @@ fn fork_reads_refuse_damaged_links_and_outcomes() {
         &emitter(),
     )
     .unwrap();
+    // An unrelated run really owns an outcome at the same position.
+    let unrelated = queued(&mut tables, 3, "charge", 100);
+    tables.begin_step(unrelated, &step).unwrap();
+    tables.complete_step(unrelated, 1, b"3").unwrap();
+    tables.0.execute_batch("SAVEPOINT wrong_origin").unwrap();
+    tables
+        .0
+        .execute(
+            "UPDATE carried_steps SET origin=?1",
+            [unrelated.to_string()],
+        )
+        .unwrap();
+    assert!(
+        tables.recorded_origin(fork, 1).is_err(),
+        "wrong origin accepted before append"
+    );
+    tables
+        .0
+        .execute_batch("ROLLBACK TO wrong_origin; RELEASE wrong_origin")
+        .unwrap();
     assert!(tables.recorded_origin(source, 2).is_err());
     for (run, sql) in [
         (source, "UPDATE runs SET sequence='text' WHERE sequence=1"),
@@ -470,14 +510,14 @@ fn fork_reads_refuse_damaged_links_and_outcomes() {
         ),
         (
             fork,
-            "UPDATE journal SET related_run=run_id WHERE kind='carried'",
+            "UPDATE journal_links SET related_run=run_id WHERE number=2",
         ),
         (fork, "UPDATE steps SET once='text'"),
         (fork, "UPDATE steps SET name=X'FF'"),
         (fork, "UPDATE steps SET input='text'"),
         (
             fork,
-            "UPDATE journal SET related_run='bad' WHERE kind='carried'",
+            "UPDATE journal_links SET related_run='bad' WHERE number=2",
         ),
         (
             fork,

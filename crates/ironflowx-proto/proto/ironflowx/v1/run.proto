@@ -44,8 +44,8 @@ service RunService {
     option (ironflowx.v1.cli) = "runs journal";
     option (ironflowx.v1.summary) =
       "Read what a run did, oldest first: each creation, claim, release, step begun, output, "
-      "failure and end, numbered from 1 with its time and the key that made it. The first 20 "
-      "entries";
+      "failure and end, numbered from 1 with its time and the key that made it. The oldest "
+      "entries that fit the page";
     option (ironflowx.v1.example) = "{\"run_id\": \"0190b5f0-0000-7000-8000-000000000001\"}";
   }
 }
@@ -237,7 +237,7 @@ message GetRunJournalRequest {
 }
 
 message GetRunJournalResponse {
-  // Oldest first: the run's first 20 entries.
+  // Oldest first: up to 20 entries within the payload budget.
   repeated JournalEntry entries = 1;
 }
 

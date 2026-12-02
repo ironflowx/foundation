@@ -586,6 +586,8 @@ async fn a_read_store_without_an_execution_table_is_rebuilt() {
         "DROP TABLE triggers",
         "DROP TABLE runs",
         "DROP TABLE steps",
+        "DROP TABLE carried_steps",
+        "DROP TABLE journal_links",
         "DROP TABLE start_keys",
         // A column a lookup reads but does not return.
         "ALTER TABLE steps RENAME COLUMN run_id TO lost",

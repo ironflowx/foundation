@@ -180,7 +180,13 @@ CREATE TABLE journal (
     error_message TEXT,
     error_step_position INTEGER,
     error_step_name TEXT,
-    related_run TEXT,
+    PRIMARY KEY (run_id, number)
+);
+-- Keep the original journal insert shape readable and writable on rollback before the first fork.
+CREATE TABLE journal_links (
+    run_id TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    related_run TEXT NOT NULL,
     PRIMARY KEY (run_id, number)
 );
 ";
@@ -895,10 +901,10 @@ impl ExecutionTables for Tables<'_> {
                 }
             };
         let step = error.and_then(|e| e.step.as_ref());
-        self.0.execute(
+        let number: u32 = self.0.query_row(
             "INSERT INTO journal VALUES (?1,
              (SELECT COALESCE(MAX(number), 0) + 1 FROM journal WHERE run_id = ?1),
-             ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+             ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15) RETURNING number",
             params![
                 run.to_string(),
                 Millis(at),
@@ -915,9 +921,15 @@ impl ExecutionTables for Tables<'_> {
                 error.map(|e| &e.message),
                 step.map(|s| s.position),
                 step.map(|s| &s.name),
-                related.map(|id| id.to_string()),
             ],
+            |row| row.get(0),
         )?;
+        if let Some(related) = related {
+            self.0.execute(
+                "INSERT INTO journal_links VALUES (?1, ?2, ?3)",
+                params![run.to_string(), number, related.to_string()],
+            )?;
+        }
         Ok(())
     }
 }
@@ -1076,7 +1088,8 @@ const SUMMARY_COLUMNS: &str = "id, sequence, function, code, status, input IS NO
 
 const JOURNAL_COLUMNS: &str = "number, at, by, kind, function, code, execution, lease_until, \
      lost_leases, position, due_at, error_code, error_message, error_step_position, \
-     error_step_name, related_run FROM journal";
+     error_step_name, (SELECT related_run FROM journal_links l WHERE l.run_id=journal.run_id \
+     AND l.number=journal.number) FROM journal";
 
 fn row_journal(r: &rusqlite::Row<'_>) -> rusqlite::Result<JournalRow> {
     let kind: String = r.get(3)?;
@@ -1449,7 +1462,10 @@ impl ExecutionView for ReadStore<'_> {
         // even a large input or output stays in its row.
         let sql = format!(
             "SELECT run_id, name, once, typeof(input), typeof(output), error_code, error_message,
-                    error_step_position, error_step_name, execution, failures FROM steps {STEP_AT}"
+                    error_step_position, error_step_name, execution, failures FROM steps {STEP_AT}
+             AND run_id = COALESCE((
+                 SELECT l.related_run FROM journal_links l JOIN journal j USING (run_id, number)
+                 WHERE (l.run_id, l.number, j.kind, j.position) = (?1, ?2+1, 'carried', ?2)), ?1)"
         );
         store_err(
             self.0
