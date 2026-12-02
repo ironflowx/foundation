@@ -94,6 +94,7 @@ pub ironflowx_proto::JournalKind::Created::event_id: core::option::Option<ironfl
 pub ironflowx_proto::JournalKind::Created::function: alloc::string::String
 pub ironflowx_proto::JournalKind::Created::input: core::option::Option<alloc::vec::Vec<u8>>
 pub ironflowx_proto::JournalKind::Failed
+pub ironflowx_proto::JournalKind::Failed::body_failures: u32
 pub ironflowx_proto::JournalKind::Failed::error: ironflowx_proto::RunError
 pub ironflowx_proto::JournalKind::Failed::execution: u32
 pub ironflowx_proto::JournalKind::Failed::lost_leases: core::option::Option<u32>
