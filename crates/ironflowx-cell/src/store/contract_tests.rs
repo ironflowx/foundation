@@ -480,6 +480,10 @@ fn fork_reads_refuse_damaged_links_and_outcomes() {
         )
         .unwrap();
     assert!(
+        tables.step(fork, 1).is_err(),
+        "execution accepted the wrong origin"
+    );
+    assert!(
         tables.recorded_origin(fork, 1).is_err(),
         "wrong origin accepted before append"
     );

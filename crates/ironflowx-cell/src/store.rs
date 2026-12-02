@@ -1168,7 +1168,10 @@ const STEP_COLUMNS: &str = "position, name, once, input, execution, output, erro
 
 // Local steps and carried references both resolve to one recording run at this position.
 const STEP_AT: &str = "WHERE run_id = COALESCE(
-    (SELECT origin FROM carried_steps WHERE run_id=?1 AND position=?2), ?1) AND position = ?2";
+    (SELECT origin FROM carried_steps WHERE run_id=?1 AND position=?2), ?1) AND position = ?2
+    AND run_id = COALESCE((
+        SELECT l.related_run FROM journal_links l JOIN journal j USING (run_id, number)
+        WHERE (l.run_id, l.number, j.kind, j.position) = (?1, ?2+1, 'carried', ?2)), ?1)";
 
 /// A status as stored, which only `Status::as_str` writes.
 struct StoredStatus(Status);
@@ -1462,10 +1465,7 @@ impl ExecutionView for ReadStore<'_> {
         // even a large input or output stays in its row.
         let sql = format!(
             "SELECT run_id, name, once, typeof(input), typeof(output), error_code, error_message,
-                    error_step_position, error_step_name, execution, failures FROM steps {STEP_AT}
-             AND run_id = COALESCE((
-                 SELECT l.related_run FROM journal_links l JOIN journal j USING (run_id, number)
-                 WHERE (l.run_id, l.number, j.kind, j.position) = (?1, ?2+1, 'carried', ?2)), ?1)"
+                    error_step_position, error_step_name, execution, failures FROM steps {STEP_AT}"
         );
         store_err(
             self.0

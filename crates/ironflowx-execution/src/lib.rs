@@ -2397,7 +2397,14 @@ pub fn get_run_journal<V: ExecutionView>(
     let mut entries = Vec::with_capacity(rows.len());
     // Limit the raw JSON in the prefix. The wire escapes it again, and each of the twenty
     // entries also has bounded names, error text and envelope fields.
-    let mut remaining = 3 * 1024 * 1024_usize;
+    let has_carried = rows
+        .iter()
+        .any(|row| matches!(row.recorded, Recorded::Carried { .. }));
+    let mut remaining = if has_carried {
+        3 * 1024 * 1024
+    } else {
+        usize::MAX
+    };
     for row in rows {
         let kind = match row.recorded {
             Recorded::ForkTo { run, step } => JournalKind::ForkTo { run, step },

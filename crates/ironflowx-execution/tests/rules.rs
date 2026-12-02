@@ -4441,6 +4441,22 @@ fn forks_of_forks_return_generated_json_byte_for_byte() {
 }
 
 #[test]
+fn an_ordinary_journal_keeps_its_complete_first_page() {
+    let (mut s, lease) = claimed();
+    let run = lease.run;
+    let lease = lease.to_string();
+    let output = format!("{}0", " ".repeat(512 * 1024 - 1));
+    for position in 1..=8 {
+        s.outcome(begin(&lease, position, "pay"), &key(1)).unwrap();
+        s.outcome(complete_step(&lease, position, output.as_bytes()), &key(1))
+            .unwrap();
+    }
+    let page = get_run_journal(&s.tables, &run.to_string()).unwrap();
+    assert_eq!(page.len(), 18, "ordinary journal lost recorded steps");
+    assert_eq!(page.last().unwrap().number, 18);
+}
+
+#[test]
 fn a_full_fork_records_ranges_and_never_moves_a_steps_output() {
     let (mut s, lease) = claimed();
     let source = lease.run;
