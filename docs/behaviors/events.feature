@@ -222,6 +222,60 @@ Feature: Emitting events and reading them back
       | "data: a\u0000b"     | "event data contains NUL" |
       | built: the byte 0xFF | "event data is not UTF-8" |
 
+  # ---- Lookup by key and by name ----
+
+  @EVT-073 @release-0.5
+  Scenario: An event is found by the idempotency key it was emitted with
+    Given the client emitted event "order.placed" with data {"order_id": "o-7"} and idempotency key "ord-7:request"
+    When the client gets the event with idempotency key "ord-7:request"
+    Then it is that event, whole
+    When the client emits event "order.placed" with idempotency key "ord-7:request" again
+    Then the emit returns the original event ID
+
+  @EVT-074 @release-0.5
+  Scenario Outline: A key no event has is not found
+    Given the client emitted event "order.placed" with idempotency key "ord-7"
+    When the client gets the event with idempotency key <key>
+    Then the read is refused as not found with "event not found"
+
+    Examples:
+      | key                        |
+      | "ord-8"                    |
+      | "ORD-7"                    |
+      | a key of 257 ASCII letters |
+      | "ord-7\u0000"              |
+
+  @EVT-075 @release-0.5
+  Scenario: Events list by one exact name, newest first
+    Given the client emitted events "order.placed", "order.paid", "order.placed" and "order.placed.late" in that order
+    When the client lists events with name "order.placed"
+    Then the page holds the third event, then the first, and has no next page
+
+  @EVT-076 @release-0.5
+  Scenario Outline: A name is not a prefix, a part or a pattern
+    Given the client emitted event "order.placed"
+    When the client lists events with name <name>
+    Then the page holds 0 events and has no next page
+
+    Examples:
+      | name           |
+      | "order"        |
+      | "order."       |
+      | "placed"       |
+      | "order.*"      |
+      | "order.>"      |
+      | "ORDER.PLACED" |
+
+  @EVT-077 @release-0.5
+  Scenario: A list by name pages by cursor, and the cursor holds only a position
+    Given the client emitted 5 "order.placed" events, with an "order.paid" event after each
+    When the client lists events with name "order.placed" and a limit of 2
+    Then the page holds the 2 newest "order.placed" events and has a next page
+    When the client follows the next cursor with the same name
+    Then the page holds the other 3 "order.placed" events and has no next page
+    When the client follows the first page's cursor with no name
+    Then the page holds every event emitted before the first page's last, newest first
+
   # ---- Batch ----
 
   @EVT-020 @release-0.1

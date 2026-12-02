@@ -19,11 +19,11 @@ use ironflowx_operations::Engine;
 use ironflowx_proto::{
     BeginStepRequest, BeginStepResponse, Call, Claim, ClaimRunRequest, CompleteRunRequest,
     CompleteStepRequest, CompleteStepResponse, CreateKeyRequest, EmitBatchRequest, EmitRequest,
-    EmitResponse, Event, FailRunRequest, FailRunResponse, FailStepRequest, FailStepResponse,
-    GetFunctionRequest, GetRunRequest, HeartbeatRequest, HeartbeatResponse, ListEventsRequest,
-    ListFunctionsRequest, ListRunsRequest, OpError, Operations, PutFunctionRequest,
-    PutFunctionResponse, ReleaseRunRequest, Run, RunEnd, RunError, RunStatus, RunSummary,
-    StartRunRequest, StartRunResponse, StepRef, WhoamiRequest,
+    EmitResponse, Event, EventPage, FailRunRequest, FailRunResponse, FailStepRequest,
+    FailStepResponse, GetFunctionRequest, GetRunRequest, HeartbeatRequest, HeartbeatResponse,
+    ListEventsRequest, ListFunctionsRequest, ListRunsRequest, OpError, Operations,
+    PutFunctionRequest, PutFunctionResponse, ReleaseRunRequest, Run, RunEnd, RunError, RunStatus,
+    RunSummary, StartRunRequest, StartRunResponse, StepRef, WhoamiRequest,
 };
 use tempfile::TempDir;
 
@@ -33,7 +33,7 @@ use super::adapter::{Adapter, SERVED, selected};
 /// example; and how many are pending, on the engine and through the door.
 pub const FUNCTION_RUNS: (usize, usize) = (46, 46);
 pub const FUNCTION_PENDING: (usize, usize) = (0, 0);
-pub const EXECUTION_RUNS: (usize, usize) = (82, 68);
+pub const EXECUTION_RUNS: (usize, usize) = (83, 69);
 pub const EXECUTION_PENDING: (usize, usize) = (0, 0);
 
 const T: i64 = 1_800_000_000_000;
@@ -109,6 +109,8 @@ pub struct Runs {
     start: Option<StartRunResponse>,
     /// The runs of each listing, in order, every page of it in turn.
     listed: Vec<Vec<RunSummary>>,
+    /// What the last list of events answered.
+    events: Option<EventPage>,
 }
 
 impl fmt::Debug for Runs {
@@ -207,6 +209,7 @@ impl Runs {
             subject: "run",
             start: None,
             listed: Vec::new(),
+            events: None,
         }
     }
 
@@ -3235,5 +3238,35 @@ async fn second_run_is_due(w: &mut Runs) {
     assert_eq!(
         (Some(claim.lease.run.to_string()), claim.lease.execution),
         (w.other_run.clone(), 2)
+    );
+}
+
+// ---- Engine events by name ----
+
+#[given(regex = r#"^two runs of "charge", the first completed and the second failed$"#)]
+async fn completed_then_failed(w: &mut Runs) {
+    end_for_event(w, "completes".into()).await;
+    end_for_event(w, "fails, with a final failure".into()).await;
+}
+
+#[when(regex = r#"^the builder lists events with name "([^"]+)"$"#)]
+async fn builder_lists_by_name(w: &mut Runs, name: String) {
+    let builder = w.builder().await;
+    let req = ListEventsRequest {
+        name: Some(name),
+        ..ListEventsRequest::default()
+    };
+    w.events = Some(w.ops().list_events(&builder, req).await.unwrap());
+}
+
+#[then("the page holds one event, naming the second run")]
+fn one_naming_second(w: &mut Runs) {
+    let page = w.events.as_ref().expect("a list of events");
+    assert_eq!((page.events.len(), &page.next), (1, &None));
+    let event = &page.events[0];
+    let data: serde_json::Value = serde_json::from_slice(&event.data).unwrap();
+    assert_eq!(
+        (event.name.as_str(), &data["run_id"]),
+        ("ironflowx.run.failed", &serde_json::json!(w.started[1]))
     );
 }

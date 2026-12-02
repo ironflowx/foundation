@@ -6,10 +6,10 @@ What a client observes. Invariants that no single example can show are in [`../i
 
 | File | Scenarios | IDs |
 |---|---|---|
-| [`events.feature`](events.feature) | 44 | Emit EVT-001–009 · gates EVT-010–017, EVT-038–039 · content type EVT-070–072 · batch EVT-020–025 · idempotency EVT-030–037 · reading EVT-040–055 · read your writes EVT-060–062 |
+| [`events.feature`](events.feature) | 49 | Emit EVT-001–009 · gates EVT-010–017, EVT-038–039 · content type EVT-070–072 · lookup by key and by name EVT-073–077 · batch EVT-020–025 · idempotency EVT-030–037 · reading EVT-040–055 · read your writes EVT-060–062 |
 | [`tenancy.feature`](tenancy.feature) | 40 | Bootstrap and open ACC-001–018 · authentication ACC-020–024 · scopes ACC-030–032 · creating and listing keys ACC-040–047 · revoking and expiry ACC-050–054 · who emitted ACC-060–061 |
 | [`functions.feature`](functions.feature) | 19 | Definitions FUN-001–008 · triggers FUN-010–014 · starting a run FUN-020–025 |
-| [`execution.feature`](execution.feature) | 50 | Claiming EXE-001–008 · steps and replay EXE-010–019 · failure and retries EXE-020–028 · leases and the fence EXE-030–039 · the end of a run EXE-040–047 · reading runs EXE-050–051 · restarts and clocks EXE-052–054 |
+| [`execution.feature`](execution.feature) | 51 | Claiming EXE-001–008 · steps and replay EXE-010–019 · failure and retries EXE-020–028 · leases and the fence EXE-030–039 · the end of a run EXE-040–047 · reading runs EXE-050–051 · restarts and clocks EXE-052–054 · engine events by name EXE-055 |
 
 IDs missing from these ranges are unassigned, except EVT-005, which is retired. `serve.feature` and `cli.feature`, the `HOST-nnn` and `CLI-nnn` scenarios of the binary and its CLI, are in [`ironflowx/ironflow`](https://github.com/ironflowx/ironflow) (D85). The app suite also runs the vendored `events.feature` and `tenancy.feature` against the binary. Foundation runs `functions.feature` and `execution.feature` on the engine in process and through its HTTP door, with the `@local` cases run on the engine only. Foundation's `conformance` job runs the app suite against each foundation PR that is not only `docs/` and Markdown, at the app branch `ci/app-ref` names (D122).
 
@@ -39,7 +39,7 @@ The behavior runner and its feature files are workspace test inputs.
 
 ## Conventions
 
-- Each scenario has a stable ID (`@EVT-nnn`, `@ACC-nnn`, `@FUN-nnn` or `@EXE-nnn`) and the release tag that added it. The function and execution scenarios use `@release-0.4`. IDs are never reused.
+- Each scenario has a stable ID (`@EVT-nnn`, `@ACC-nnn`, `@FUN-nnn` or `@EXE-nnn`) and the release tag that added it. The function and execution scenarios use `@release-0.4`, but for EXE-055, which uses `@release-0.5`. IDs are never reused.
 - A quoted table cell is a JSON string literal after Gherkin unescaping. A data cell is the JSON sent, byte for byte.
 - A data or metadata cell that starts `built:` describes its input (`built: 128 nested arrays`, `built: a string holding the byte 0xFF`), and the step builds it: a feature file is UTF-8 and cannot hold an invalid byte itself. A description the step does not know fails the step; it is never sent as data.
 - Lengths count UTF-8 bytes. Sizes are the bytes of the JSON as sent. The size limits the scenarios name are the constants of `ironflowx_core::limits` (D120). `check_emit`, which answers as event rules answer an admitted emit, without a submit, is proven by a test in `ironflowx-operations` over each event rule's refusal (LED-3), not by a scenario.
@@ -53,6 +53,8 @@ The behavior runner and its feature files are workspace test inputs.
 ### Scenario details
 
 - EXE-036 compares the committed log before and after the repeated call through either adapter.
+- A cursor holds a position only; a list by name sends the name with each request, and a cursor followed without it lists every name from that position (EVT-077, D131). A wire `GetEvent` naming both an ID and a key, or neither, is not a scenario: the Rust request cannot express it, and `ironflowx-doors`' `get_event_refuses_both_selectors_or_neither` refuses it on each protocol.
+- EXE-055 lists `ironflowx.run.failed` by name, so `events.feature`, which `ironflowx/ironflow` runs vendored, needs no run steps.
 - EXE-052, EXE-053 and EXE-054 are `@local`. EXE-052 checks a retry one millisecond before and exactly at its due time after reopening. In EXE-053 the run is due at its start, stamped by the event clock an hour ahead of the clock that was set back. EXE-054 closes the engine, steps its clock 60 s and opens it again on the same root.
 - EXE-006 and EXE-007 wait in real time under either adapter. EXE-006 starts its run once the engine clock has signaled that the claim has been admitted and has read for due runs, so the claim has found nothing and waits.
 - FUN-010 and EXE-050 use `ListRuns` and read every page, two runs at a time. FUN-022 uses the same operation to check that no run of "refund" exists.
@@ -66,7 +68,7 @@ The behavior runner and its feature files are workspace test inputs.
 | Left out | Where |
 |---|---|
 | Emits attributed to a run, paging back toward newer events, event totals, listing distinct event names | After 0.4 |
-| The journal, explain, fork; step listing; moving a run to another code label; event filters | 0.5 |
+| The journal, explain, fork; step listing; moving a run to another code label; event filters other than one exact name | 0.5 |
 | Sleep, step and run timeouts, engine-fired timers | 0.6 |
 | Cancelling a run, waiting for an event, invoking a function from a step | 0.7 |
 | WASM FaaS containers and pure WASM plugins | 0.8 |
