@@ -58,6 +58,8 @@ struct Env {
     originals: Vec<EventId>,
     first_page: usize,
     cursor: Option<String>,
+    /// The name the last list by name sent.
+    list_name: Option<String>,
 }
 
 impl fmt::Debug for Env {
@@ -103,6 +105,7 @@ impl Env {
             originals: Vec::new(),
             first_page: 0,
             cursor: None,
+            list_name: None,
         }
     }
 
@@ -156,7 +159,7 @@ impl Env {
     }
 
     async fn list(&self, limit: Option<u32>, cursor: Option<String>) -> Result<EventPage, OpError> {
-        self.list_as(self.client(), limit, cursor).await
+        self.list_as(self.client(), limit, cursor, None).await
     }
 
     async fn list_as(
@@ -164,12 +167,13 @@ impl Env {
         cx: &Call,
         limit: Option<u32>,
         cursor: Option<String>,
+        name: Option<String>,
     ) -> Result<EventPage, OpError> {
         let limit = limit.map(|l| l.try_into().unwrap());
         let req = ListEventsRequest {
             limit,
             cursor,
-            name: None,
+            name,
         };
         self.ops().list_events(cx, req).await
     }
@@ -406,21 +410,30 @@ async fn another_client(w: &mut Env) {
 
 #[when(regex = r"^the client emits (event .*|an event with no name)$")]
 async fn emits(w: &mut Env, phrase: String) {
-    emitted(w, phrase, String::new()).await;
+    emit_phrase_times(w, &phrase).await;
 }
 
+/// A Given's emits set the scene, so each must succeed; a When's are what the scenario checks.
 #[given(regex = r"^the client emitted (event .*?)(?: (\d+) days ago)?$")]
 async fn emitted(w: &mut Env, phrase: String, days: String) {
-    let (req, times) = match phrase.strip_prefix("event ") {
-        Some(p) => emit_phrase(p),
-        None => (request(""), 1),
-    };
-    for _ in 0..times {
-        let _ = w.emit(req.clone()).await;
+    for r in emit_phrase_times(w, &phrase).await {
+        r.expect("a Given's emit succeeds");
     }
     if let Ok(days) = days.parse::<i64>() {
         w.clock.step(days * DAY);
     }
+}
+
+async fn emit_phrase_times(w: &mut Env, phrase: &str) -> Vec<Result<EmitResponse, OpError>> {
+    let (req, times) = match phrase.strip_prefix("event ") {
+        Some(p) => emit_phrase(p),
+        None => (request(""), 1),
+    };
+    let mut answers = Vec::new();
+    for _ in 0..times {
+        answers.push(w.emit(req.clone()).await);
+    }
+    answers
 }
 
 #[given(regex = r#"^the client emitted events (.*) in that order$"#)]
@@ -754,6 +767,101 @@ async fn foreign_cursor(w: &mut Env) {
     ledger.close().await;
 }
 
+// ---- Lookup by key and by name ----
+
+fn page_ids(w: &Env) -> Vec<EventId> {
+    w.page().events.iter().map(|e| e.event_id).collect()
+}
+
+#[when(regex = r"^the client gets the event with idempotency key (.*)$")]
+async fn gets_by_key(w: &mut Env, key: String) {
+    let req = GetEventRequest::IdempotencyKey(text(&key));
+    w.read = Some(w.ops().get_event(w.client(), req).await);
+}
+
+#[then("it is that event, whole")]
+async fn that_event_whole(w: &mut Env) {
+    let by_id = w.get(w.last_id().to_string()).await.unwrap();
+    assert_eq!(read(w), &by_id);
+}
+
+#[given(
+    regex = r#"^the client emitted (\d+) "([^"]+)" events, with an "([^"]+)" event after each$"#
+)]
+async fn emitted_interleaved(w: &mut Env, n: usize, name: String, after: String) {
+    for _ in 0..n {
+        let id = w.emit(request(&name)).await.unwrap().event_id;
+        w.originals.push(id);
+        w.emit(request(&after)).await.unwrap();
+    }
+}
+
+#[when(regex = r#"^the client lists events with name (".*?")(?: and a limit of (\d+))?$"#)]
+async fn lists_by_name(w: &mut Env, name: String, limit: String) {
+    let limit = (!limit.is_empty()).then(|| limit.parse().expect("a u32 limit"));
+    w.list_name = Some(text(&name));
+    w.page = Some(
+        w.list_as(w.client(), limit, None, w.list_name.clone())
+            .await,
+    );
+    w.first_page = w.page().events.len();
+    w.cursor = w.page().next.clone();
+}
+
+#[when("the client follows the next cursor with the same name")]
+async fn follows_by_name(w: &mut Env) {
+    let next = w.page().next.clone().expect("a next cursor");
+    w.page = Some(
+        w.list_as(w.client(), None, Some(next), w.list_name.clone())
+            .await,
+    );
+}
+
+#[when("the client follows the first page's cursor with no name")]
+async fn follows_first_unnamed(w: &mut Env) {
+    let cursor = w.cursor.clone().expect("the first page's cursor");
+    w.page = Some(w.list(None, Some(cursor)).await);
+}
+
+#[then("the page holds the third event, then the first, and has no next page")]
+fn third_then_first(w: &mut Env) {
+    assert_eq!(page_ids(w), [emit_id(w, 2), emit_id(w, 0)]);
+    assert_eq!(w.page().next, None);
+}
+
+#[then(
+    regex = r#"^the page holds the (\d+ newest|other \d+) "([^"]+)" events and has (a|no) next page$"#
+)]
+fn named_page(w: &mut Env, which: String, name: String, next: String) {
+    let (skip, n) = match which.split_once(' ') {
+        Some(("other", n)) => (w.first_page, n.parse().unwrap()),
+        Some((n, _)) => (0, n.parse().unwrap()),
+        None => unreachable!(),
+    };
+    let expected: Vec<_> = w
+        .originals
+        .iter()
+        .rev()
+        .skip(skip)
+        .take(n)
+        .copied()
+        .collect();
+    assert_eq!(expected.len(), n, "the scenario emitted that many");
+    assert_eq!(page_ids(w), expected);
+    assert!(w.page().events.iter().all(|e| e.name == name), "{name}");
+    assert_eq!(w.page().next.is_some(), next == "a");
+}
+
+#[then("the page holds every event emitted before the first page's last, newest first")]
+fn before_first_last(w: &mut Env) {
+    let last = w.originals[w.originals.len() - w.first_page];
+    let all: Vec<_> = (0..w.emits.len()).map(|i| emit_id(w, i)).collect();
+    let at = all.iter().position(|id| *id == last).unwrap();
+    let expected: Vec<_> = all[..at].iter().rev().copied().collect();
+    assert_eq!(page_ids(w), expected);
+    assert_eq!(w.page().next, None);
+}
+
 // ---- Read your writes ----
 
 #[then(regex = r"^(the other client )?reading that event by ID right away finds it$")]
@@ -766,7 +874,10 @@ async fn finds_it(w: &mut Env, other: String) {
 #[then(regex = r"^(the other client )?listing events right away includes it$")]
 async fn lists_it(w: &mut Env, other: String) {
     let id = w.last_id();
-    let page = w.list_as(w.reader(&other).await, None, None).await.unwrap();
+    let page = w
+        .list_as(w.reader(&other).await, None, None, None)
+        .await
+        .unwrap();
     assert!(page.events.iter().any(|e| e.event_id == id));
 }
 
@@ -859,15 +970,15 @@ fn cells(line: &str) -> String {
 
 /// How many scenarios of `events.feature` run on the engine, and through the door, an outline
 /// once per example, so no example goes unnoticed.
-const EVENT_RUNS: usize = 99;
-const EVENT_REMOTE_RUNS: usize = 97;
+const EVENT_RUNS: usize = 112;
+const EVENT_REMOTE_RUNS: usize = 110;
 
 /// Every feature file in `docs/behaviors/` and its scenario declarations.
 const SCENARIOS: &[(&str, usize)] = &[
-    ("events.feature", 44),
+    ("events.feature", 49),
     ("tenancy.feature", 40),
     ("functions.feature", 19),
-    ("execution.feature", 50),
+    ("execution.feature", 51),
 ];
 
 const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/behaviors");

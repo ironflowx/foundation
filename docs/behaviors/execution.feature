@@ -436,3 +436,9 @@ Feature: Running a function step by step
     And another executor claims without waiting
     Then its claim is empty
     And the first executor completes step 1 and the run, in execution 1
+
+  @EXE-055 @release-0.5
+  Scenario: The engine's own events list by name
+    Given two runs of "charge", the first completed and the second failed
+    When the builder lists events with name "ironflowx.run.failed"
+    Then the page holds one event, naming the second run
