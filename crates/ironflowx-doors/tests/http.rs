@@ -199,7 +199,7 @@ async fn an_operation_is_served_at_its_rpc() {
         "ListFunctionsRequest { limit: None, cursor: None }".to_owned(),
         r#"StartRunRequest { function: "", input: None, idempotency_key: None }"#.to_owned(),
         r#"GetRunRequest { run_id: "" }"#.to_owned(),
-        "ListRunsRequest { function: None, status: None, event_id: None, limit: None, cursor: None }"
+        "ListRunsRequest { function: None, code: None, status: None, event_id: None, limit: None, cursor: None }"
             .to_owned(),
         r#"GetRunJournalRequest { run_id: "" }"#.to_owned(),
         "ClaimRunRequest { functions: [], lease_seconds: None, wait_seconds: None }".to_owned(),
@@ -640,6 +640,7 @@ async fn record_run_operations(protocol: &str, addr: SocketAddr, recording: &Rec
                 list_runs_with_options,
                 api::ListRunsRequest {
                     function: Some("charge".into()),
+                    code: Some("v3".into()),
                     status: Some(api::RunStatus::Failed),
                     event_id: Some(common::event().event_id.to_string()),
                     limit: NonZeroU32::new(7),
@@ -647,6 +648,7 @@ async fn record_run_operations(protocol: &str, addr: SocketAddr, recording: &Rec
                 },
                 wire::ListRunsRequest {
                     function: Some("charge".into()),
+                    code: Some("v3".into()),
                     status: Some("failed".into()),
                     event_id: Some(common::event().event_id.to_string()),
                     limit: Some(7),

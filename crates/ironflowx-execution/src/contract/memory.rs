@@ -94,6 +94,7 @@ impl ExecutionView for MemoryTables {
     fn runs_before(
         &self,
         function: Option<&str>,
+        code: Option<&str>,
         status: Option<Status>,
         event: Option<EventId>,
         before: Option<u64>,
@@ -104,6 +105,7 @@ impl ExecutionView for MemoryTables {
             .values()
             .filter(|r| before.is_none_or(|b| r.sequence < b))
             .filter(|r| function.is_none_or(|f| r.function == f))
+            .filter(|r| code.is_none_or(|c| r.code == c))
             .filter(|r| status.is_none_or(|s| r.status == s))
             .filter(|r| event.is_none_or(|e| r.origin == Origin::Event(e)))
             .collect();

@@ -2048,6 +2048,7 @@ impl ExecutionView for Failing<'_> {
     fn runs_before(
         &self,
         function: Option<&str>,
+        code: Option<&str>,
         status: Option<Status>,
         event: Option<EventId>,
         before: Option<u64>,
@@ -2055,7 +2056,7 @@ impl ExecutionView for Failing<'_> {
     ) -> Result<Vec<RunSummary>, String> {
         let ok = self
             .store
-            .runs_before(function, status, event, before, limit);
+            .runs_before(function, code, status, event, before, limit);
         self.fail("runs_before", ok)
     }
 
@@ -3228,6 +3229,7 @@ fn runs_list_newest_first_by_function_status_and_event() {
         function: function.map(str::to_owned),
         status,
         event_id: event_id.clone(),
+        ..RunFilter::default()
     };
     let cases = [
         (filter(None, None, &None), vec![6, 5, 4, 3, 2, 1]),
@@ -3278,6 +3280,99 @@ fn runs_list_newest_first_by_function_status_and_event() {
     assert_eq!(triggered.event, Some(event_id(1)));
 }
 
+/// Runs list by the code label they are on now, alone and beside the other filters, newest first
+/// and paged; a label no run has lists none, and one outside a label's rules is `Invalid` before
+/// the store is read, as a put's is.
+#[test]
+fn runs_list_by_code_label() {
+    let mut s = listed_runs();
+    put_def(
+        &mut s,
+        Definition {
+            code: "v2".into(),
+            ..named_fn("charge", &[])
+        },
+    )
+    .unwrap();
+    for _ in 0..2 {
+        s.outcome(start_with("charge", None, None), &key(1))
+            .unwrap();
+    }
+    let on = |code: &str| RunFilter {
+        code: Some(code.into()),
+        ..RunFilter::default()
+    };
+    let cases = [
+        (on("v1"), vec![6, 5, 4, 3, 2, 1]),
+        (on("v2"), vec![8, 7]),
+        (on("v3"), vec![]),
+        (
+            RunFilter {
+                function: Some("refund".into()),
+                ..on("v1")
+            },
+            vec![6, 4, 2],
+        ),
+        (
+            RunFilter {
+                function: Some("refund".into()),
+                ..on("v2")
+            },
+            vec![],
+        ),
+        (
+            RunFilter {
+                status: Some(Status::Queued),
+                ..on("v1")
+            },
+            vec![6, 5, 4, 2],
+        ),
+        (
+            RunFilter {
+                event_id: Some(event_id(1).to_string()),
+                ..on("v1")
+            },
+            vec![2, 1],
+        ),
+        (
+            RunFilter {
+                event_id: Some(event_id(1).to_string()),
+                ..on("v2")
+            },
+            vec![],
+        ),
+    ];
+    for (f, expected) in cases {
+        let page = runs_page(&s, &f, None, None);
+        assert_eq!((sequences(&page), page.next), (expected, None), "{f:?}");
+    }
+    let first = runs_page(&s, &on("v1"), Some(4), None);
+    assert_eq!(sequences(&first), [6, 5, 4, 3]);
+    let second = runs_page(&s, &on("v1"), Some(4), first.next.as_deref());
+    assert_eq!((sequences(&second), second.next), (vec![2, 1], None));
+    let max = ironflowx_core::limits::MAX_FUNCTION_NAME_BYTES;
+    let rule = format!("a code label is 1 to {max} bytes of letters, digits, '.', '_' and '-'");
+    for code in [
+        String::new(),
+        "v 1".into(),
+        "v@1".into(),
+        "v".repeat(max + 1),
+    ] {
+        match list_runs(&s.tables, token(1), &on(&code), None, None) {
+            Err(Error::Refused(r)) => assert_eq!(
+                (r.kind(), r.message(), r.hint(), r.reason()),
+                (ErrorKind::Invalid, rule.as_str(), None, None),
+                "{code:?}"
+            ),
+            other => panic!("expected invalid for {code:?}, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        sequences(&runs_page(&s, &on(&"v".repeat(max)), None, None)),
+        [0u64; 0]
+    );
+}
+
 /// Runs page by page, the last page, full or not, without a cursor; a cursor names the last run's
 /// sequence, so runs created since are not listed on later pages.
 #[test]
@@ -3326,7 +3421,8 @@ fn the_run_page_limit_defaults_to_20_and_clamps_at_200() {
 }
 
 /// A runs cursor that does not decode, or names another incarnation, is `Invalid`, before any
-/// filter: an event ID that does not parse does not hide it.
+/// filter: an event ID that does not parse, or a code label outside a label's rules, does not hide
+/// it.
 #[test]
 fn a_run_cursor_that_does_not_decode_or_names_another_incarnation_is_invalid() {
     let s = listed_runs();
@@ -3357,13 +3453,18 @@ fn a_run_cursor_that_does_not_decode_or_names_another_incarnation_is_invalid() {
         event_id: Some("not-an-id".into()),
         ..RunFilter::default()
     };
+    // Nor does a code label outside a label's rules.
+    let bad_code = RunFilter {
+        code: Some("v 1".into()),
+        ..RunFilter::default()
+    };
     for cursor in &bad {
-        for filter in [&all, &unparsed] {
+        for filter in [&all, &unparsed, &bad_code] {
             match list_runs(&s.tables, token(1), filter, None, Some(cursor)) {
                 Err(Error::Refused(r)) => assert_eq!(
-                    (r.kind(), r.message()),
-                    (ErrorKind::Invalid, "invalid cursor"),
-                    "{cursor:?}"
+                    (r.kind(), r.message(), r.hint(), r.reason()),
+                    (ErrorKind::Invalid, "invalid cursor", None, None),
+                    "{cursor:?} {filter:?}"
                 ),
                 other => panic!("expected invalid for {cursor:?}, got {other:?}"),
             }

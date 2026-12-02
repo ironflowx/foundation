@@ -568,7 +568,8 @@ fn the_whole_proto_generates() {
     assert!(runs.contains(&event_id), "{runs}");
     let required = r#"\"required\":[\"run_id\",\"function\",\"code\",\"status\",\"created_at\",\"created_by\""#;
     assert!(runs.contains(required), "{runs}");
-    let filter = r#"\"cursor\":{\"type\":\"string\"},\"event_id\":{\"type\":\"string\"}"#;
+    // A code label filter is a string, as a put's label is: the rules refuse one outside them.
+    let filter = r#"\"code\":{\"type\":\"string\"},\"cursor\":{\"type\":\"string\"},\"event_id\":{\"type\":\"string\"}"#;
     assert!(runs.contains(filter), "{runs}");
     // A start's input is JSON text, and its key a string.
     let start = line("runs start");

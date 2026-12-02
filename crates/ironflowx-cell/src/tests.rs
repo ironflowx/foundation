@@ -2253,8 +2253,10 @@ async fn the_ledger_gets_an_event_and_lists_pages_of_its_own() {
     assert_eq!(rest.next, None);
 }
 
+/// A store written before an index existed gains it at open, with no rebuild, which a sentinel
+/// table left in the store shows: an event name's index, and a code label's two (D139).
 #[tokio::test]
-async fn reopening_an_existing_read_store_adds_the_event_name_index() {
+async fn reopening_an_existing_read_store_adds_the_later_indexes() {
     let dir = tempfile::tempdir().unwrap();
     let env = new_env_ref();
     let ledger = open(dir.path(), env).await;
@@ -2264,7 +2266,11 @@ async fn reopening_an_existing_read_store_adds_the_event_name_index() {
     let db = dir.path().join("read.db");
     {
         let conn = rusqlite::Connection::open(&db).unwrap();
-        conn.execute("DROP INDEX events_by_name", []).unwrap();
+        conn.execute_batch(
+            "DROP INDEX events_by_name; DROP INDEX runs_by_code; DROP INDEX runs_by_code_status;
+             CREATE TABLE sentinel (x);",
+        )
+        .unwrap();
     }
 
     let ledger = open(dir.path(), env).await;
@@ -2277,15 +2283,23 @@ async fn reopening_an_existing_read_store_adds_the_event_name_index() {
     ledger.close().await;
 
     let conn = rusqlite::Connection::open(&db).unwrap();
-    let mut cols = conn
-        .prepare("SELECT name FROM pragma_index_info('events_by_name') ORDER BY seqno")
-        .unwrap();
-    let cols = cols
-        .query_map([], |row| row.get::<_, String>(0))
-        .unwrap()
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .unwrap();
-    assert_eq!(cols, ["name", "sequence"]);
+    let sentinel = "SELECT count(*) FROM sqlite_master WHERE name = 'sentinel'";
+    let kept: u64 = conn.query_row(sentinel, [], |r| r.get(0)).unwrap();
+    assert_eq!(kept, 1, "the store was rebuilt");
+    for (index, expected) in [
+        ("events_by_name", &["name", "sequence"][..]),
+        ("runs_by_code", &["code", "sequence"]),
+        ("runs_by_code_status", &["code", "status", "sequence"]),
+    ] {
+        let sql = format!("SELECT name FROM pragma_index_info('{index}') ORDER BY seqno");
+        let mut cols = conn.prepare(&sql).unwrap();
+        let cols = cols
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(cols, expected, "{index}");
+    }
 }
 
 #[tokio::test]
@@ -3521,6 +3535,7 @@ fn run_filter(
         function: function.map(str::to_owned),
         status,
         event_id: event,
+        ..crate::RunFilter::default()
     }
 }
 
@@ -4589,19 +4604,25 @@ fn the_waiting_claims_query_scans_no_table() {
 }
 
 /// A list reads through the index of its most selective filters (an event ID; else a function,
-/// with its status if one is set; else a status), and the sequence's own index with none, each
-/// newest first with no sort of its own: with a status beside another filter, SQLite would
-/// otherwise read through `runs_by_status`, all of a status most runs share (Fable, review round
-/// 1), and a function's runs of a rare status are found through both (Astra, review round 2).
+/// with its status if one is set; else a code label, with its status if one is set; else a
+/// status), and the sequence's own index with none, each newest first with no sort of its own:
+/// with a status beside another filter, SQLite would otherwise read through `runs_by_status`, all
+/// of a status most runs share (Fable, review round 1), and a function's runs of a rare status are
+/// found through both (Astra, review round 2).
 #[test]
 fn a_list_of_runs_reads_through_its_most_selective_index() {
     let dir = tempfile::tempdir().unwrap();
     let ledger = Ledger::open_blocking(dir.path(), new_env_ref(), clock()).unwrap();
     let conn = ledger.store.lock().unwrap();
-    for bits in 0..16u8 {
-        let (function, status, event, before) =
-            (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0);
-        let sql = crate::store::runs_sql(function, status, event, before);
+    for bits in 0..32u8 {
+        let (function, status, event, before, code) = (
+            bits & 1 != 0,
+            bits & 2 != 0,
+            bits & 4 != 0,
+            bits & 8 != 0,
+            bits & 16 != 0,
+        );
+        let sql = crate::store::runs_sql(function, code, status, event, before);
         let mut plan = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
         let values: Vec<rusqlite::types::Value> =
             (0..plan.parameter_count()).map(|_| 1i64.into()).collect();
@@ -4610,12 +4631,14 @@ fn a_list_of_runs_reads_through_its_most_selective_index() {
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
-        let (index, columns): (_, &[&str]) = match (event, function, status) {
+        let (index, columns): (_, &[&str]) = match (event, function, code, status) {
             (true, ..) => ("runs_by_event", &["event_id"]),
-            (false, true, true) => ("runs_by_function_status", &["function", "status"]),
-            (false, true, false) => ("runs_by_function", &["function"]),
-            (false, false, true) => ("runs_by_status", &["status"]),
-            (false, false, false) => ("sqlite_autoindex_runs_2", &[]),
+            (false, true, _, true) => ("runs_by_function_status", &["function", "status"]),
+            (false, true, _, false) => ("runs_by_function", &["function"]),
+            (false, false, true, true) => ("runs_by_code_status", &["code", "status"]),
+            (false, false, true, false) => ("runs_by_code", &["code"]),
+            (false, false, false, true) => ("runs_by_status", &["status"]),
+            (false, false, false, false) => ("sqlite_autoindex_runs_2", &[]),
         };
         let mut terms: Vec<String> = columns.iter().map(|c| format!("{c}=?")).collect();
         if before {
@@ -5119,6 +5142,9 @@ async fn a_step_failure_survives_a_store_without_its_step_reference() {
         position: 1,
         name: "pay".into(),
     });
+    // A read first: it waits for every acknowledged record to be folded, which the store's own
+    // connection, read by `step`, does not.
+    ledger.get_run(&run.to_string()).await.unwrap();
     assert_eq!(step(&ledger), named);
     ledger.close().await;
     rusqlite::Connection::open(dir.path().join("read.db"))

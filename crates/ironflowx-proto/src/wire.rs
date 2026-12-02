@@ -1066,6 +1066,7 @@ impl TryFrom<ListRunsRequest> for crate::ListRunsRequest {
         });
         Ok(Self {
             function: r.function,
+            code: r.code,
             status: status.transpose()?,
             event_id: r.event_id,
             limit: read_limit(r.limit)?,
@@ -1080,6 +1081,7 @@ impl TryFrom<crate::ListRunsRequest> for ListRunsRequest {
     fn try_from(r: crate::ListRunsRequest) -> Result<Self, OpError> {
         Ok(Self {
             function: r.function,
+            code: r.code,
             status: r.status.map(|s| run_status(s).to_owned()),
             event_id: r.event_id,
             limit: r.limit.map(NonZeroU32::get),

@@ -607,8 +607,8 @@ impl Operations for Engine {
     ///
     /// # Errors
     ///
-    /// As [`Engine::whoami`]; `PermissionDenied` without `read`; `Invalid` for a bad cursor;
-    /// `Unavailable` if the ledger failed.
+    /// As [`Engine::whoami`]; `PermissionDenied` without `read`; `Invalid` for a bad cursor or a
+    /// code label outside a label's rules; `Unavailable` if the ledger failed.
     async fn list_runs(&self, cx: &Call, req: ListRunsRequest) -> Result<RunPage, OpError> {
         let a = self.admit(cx, Operation::ListRuns).await?;
         let page = self

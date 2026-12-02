@@ -65,7 +65,7 @@ impl ExecutionView for SqlTables {
         fn functions_after(after: Option<&str>, limit: u32) -> Vec<Function>;
         fn run(id: RunId) -> Option<Run>;
         fn started(key: &str) -> Option<(RunId, String)>;
-        fn runs_before(function: Option<&str>, status: Option<Status>, event: Option<EventId>, before: Option<u64>, limit: u32) -> Vec<RunSummary>;
+        fn runs_before(function: Option<&str>, code: Option<&str>, status: Option<Status>, event: Option<EventId>, before: Option<u64>, limit: u32) -> Vec<RunSummary>;
         fn step(run: RunId, position: u32) -> Step;
         fn triggered(event: &str) -> Vec<(String, String)>;
         fn run_event(id: EventId) -> Event;

@@ -204,6 +204,7 @@ async fn ask_one(client: &Client, cx: &Call, op: Operation) -> Result<String, Op
         Operation::ListRuns => {
             let request = ListRunsRequest {
                 function: Some("f".into()),
+                code: Some("v1".into()),
                 status: Some(RunStatus::Failed),
                 event_id: Some("no ID".into()),
                 limit: NonZeroU32::new(2),
@@ -351,7 +352,7 @@ async fn each_operation_crosses_to_the_engine_and_back() {
         r#"ListFunctionsRequest { limit: Some(2), cursor: Some("c") }"#.to_owned(),
         format!(r#"StartRunRequest {{ function: "f", input: Some({:?}), idempotency_key: Some("clé") }}"#, DATA.as_bytes()),
         r#"GetRunRequest { run_id: "no ID" }"#.to_owned(),
-        r#"ListRunsRequest { function: Some("f"), status: Some(Failed), event_id: Some("no ID"), limit: Some(2), cursor: Some("c") }"#.to_owned(),
+        r#"ListRunsRequest { function: Some("f"), code: Some("v1"), status: Some(Failed), event_id: Some("no ID"), limit: Some(2), cursor: Some("c") }"#.to_owned(),
         r#"GetRunJournalRequest { run_id: "no ID" }"#.to_owned(),
         r#"ClaimRunRequest { functions: ["f@v1"], lease_seconds: Some(10), wait_seconds: Some(0) }"#.to_owned(),
         format!(r#"BeginStepRequest {{ lease: "l", position: 2, name: "s", once: true, input: Some({:?}) }}"#, DATA.as_bytes()),
@@ -1573,6 +1574,33 @@ async fn a_call_ends_by_its_timeout() {
     let asked = tokio::time::timeout(late, asked).await;
     let (_open, head) = asked.expect("a call").unwrap();
     assert!(head.contains("\r\nconnect-timeout-ms: 250\r\n"), "{head}");
+}
+
+/// An engine that ignores `ListRuns`' code, as one from before it does (D79), lists every label:
+/// the client refuses a page by code label that holds a run on another, wherever it stands, and
+/// takes one that holds only the label asked for. The fake engine ignores the code: it lists
+/// three runs on `v1`, or, for the function `TRIGGERED`, `v1`, `v2` and `v1`.
+#[tokio::test]
+async fn a_page_by_code_label_with_another_label_is_refused() {
+    let (addr, _operations) = serving(Ok(whoami())).await;
+    let client = Client::new(&format!("http://{addr}")).unwrap();
+    let cx = call(KEY);
+    let on = |function: Option<&str>, code: &str| ListRunsRequest {
+        function: function.map(str::to_owned),
+        code: Some(code.into()),
+        ..ListRunsRequest::default()
+    };
+    let expected = OpError {
+        kind: ErrorKind::Unavailable,
+        message: "the engine listed a run on another code label than the one asked for".into(),
+        hint: Some("an engine from before ListRuns' code ignores it: upgrade it".into()),
+        reason: None,
+    };
+    for req in [on(None, "v2"), on(Some(TRIGGERED), "v1")] {
+        let got = client.list_runs(&cx, req.clone()).await;
+        assert_eq!(got, Err(expected.clone()), "{req:?}");
+    }
+    assert_eq!(client.list_runs(&cx, on(None, "v1")).await, Ok(run_page()));
 }
 
 /// A run an event created, and its claim, cross whole too: the event's ID, or the whole event, in

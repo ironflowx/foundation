@@ -28,7 +28,8 @@ service RunService {
     option idempotency_level = NO_SIDE_EFFECTS;
     option (ironflowx.v1.cli) = "runs list";
     option (ironflowx.v1.summary) =
-      "List a page of runs, newest first, by function, status or the event that created them, "
+      "List a page of runs, newest first, by function, code label, status or the event that "
+      "created them, "
       "without inputs or outputs. Only a page without next is the last";
     option (ironflowx.v1.example) = "{\"function\": \"refund\", \"limit\": 20}";
   }  // Reads a run's journal: what it did, oldest first.
@@ -73,6 +74,8 @@ message ListRunsRequest {
   optional uint32 limit = 4;
   // The `next` of the previous page. Absent: from the newest run.
   optional string cursor = 5;
+  // Only runs on this code label now. One outside a label's rules is refused.
+  optional string code = 6;
 }
 
 message ListRunsResponse {

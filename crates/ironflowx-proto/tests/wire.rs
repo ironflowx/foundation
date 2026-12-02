@@ -1142,8 +1142,10 @@ fn a_list_of_runs_request_crosses_whole() {
         RunStatus::Completed,
         RunStatus::Failed,
     ] {
+        // A code label crosses as sent: the rules refuse one outside them, not the mapping.
         let req = ListRunsRequest {
             function: Some("charge".into()),
+            code: Some("v 1".into()),
             status: Some(status),
             event_id: Some("not an ID".into()),
             limit: NonZeroU32::new(7),
