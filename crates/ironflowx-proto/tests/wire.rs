@@ -1748,5 +1748,72 @@ fn fork_journal_entries_validate_ancestry_and_recorded_outcomes() {
         };
         assert_eq!(RunJournal::try_from(page), Err(Undecodable), "{why}");
         assert_eq!(JournalEntry::try_from(w), Err(Undecodable), "{why}");
+
+/// An explanation crosses whole, every fact set and a reason this client does not know among
+/// them; a time, an ID, a status, a maker or a next that does not read spoils it.
+#[test]
+fn an_explanation_crosses_whole_or_does_not_decode() {
+    let at = |ms| Some(Timestamp::from_millis(ms));
+    let explained = ironflowx_proto::Explanation {
+        run_id: ID.parse().unwrap(),
+        status: ironflowx_proto::RunStatus::Running,
+        reason: "a_reason_from_a_later_release".into(),
+        code: "v1".into(),
+        since: at(1),
+        queued_because: Some("relabelled".into()),
+        function_code: Some("v2".into()),
+        leased_on_label: Some(u64::MAX),
+        due_at: at(2),
+        step: Some(ironflowx_proto::StepRef {
+            position: 3,
+            name: "pay".into(),
+        }),
+        attempt: Some(4),
+        max_attempts: Some(10),
+        error: None,
+        execution: Some(5),
+        held_by: Some("embedder:app".parse().unwrap()),
+        lease_until: at(6),
+        claimable_at: at(7),
+        lost_leases: Some(8),
+        max_lost_leases: Some(10),
+        ended_at: at(9),
+        next: vec![ironflowx_proto::Next {
+            operation: "RelabelRun".into(),
+            request: "{}".into(),
+            scope: Scope::Write,
+            effect: "moves it".into(),
+        }],
+    };
+    let sent = wire::Explanation::from(explained.clone());
+    assert_eq!(
+        ironflowx_proto::Explanation::try_from(sent),
+        Ok(explained.clone())
+    );
+    type Spoil = fn(&mut wire::Explanation);
+    let changes: [(&str, Spoil); 11] = [
+        ("run ID", |e| e.run_id = "x".into()),
+        ("status", |e| e.status = "done".into()),
+        ("since", |e| e.since.get_or_insert_default().nanos = 1),
+        ("due", |e| e.due_at.get_or_insert_default().nanos = 1),
+        ("lease", |e| e.lease_until.get_or_insert_default().nanos = 1),
+        ("claimable", |e| {
+            e.claimable_at.get_or_insert_default().nanos = 1
+        }),
+        ("end", |e| e.ended_at.get_or_insert_default().nanos = 1),
+        ("maker", |e| e.held_by = Some(ID.into())),
+        ("no request", |e| e.next[0].request = None),
+        ("scope", |e| e.next[0].scope = "everything".into()),
+        ("second next", |e| {
+            let mut bad = e.next[0].clone();
+            bad.request = None;
+            e.next.push(bad);
+        }),
+    ];
+    for (why, change) in changes {
+        let mut bad = wire::Explanation::from(explained.clone());
+        change(&mut bad);
+        let got = ironflowx_proto::Explanation::try_from(bad);
+        assert_eq!(got, Err(Undecodable), "{why}");
     }
 }
