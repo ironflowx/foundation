@@ -145,7 +145,10 @@ fn rebegin_refuses_a_missing_counted_step() {
         .unwrap();
     let before = t.run(run).unwrap().unwrap();
     assert_eq!(before.steps, 1);
-    assert!(t.step(run, 1).is_err());
+    assert!(matches!(
+        t.step(run, 1),
+        Err(StoreError(rusqlite::Error::QueryReturnedNoRows))
+    ));
     let replacement = Step {
         name: "another-step".into(),
         execution: 2,
@@ -159,7 +162,10 @@ fn rebegin_refuses_a_missing_counted_step() {
         "begin repaired a missing step"
     );
     assert_eq!(t.run(run).unwrap().unwrap(), before);
-    assert!(t.step(run, 1).is_err());
+    assert!(matches!(
+        t.step(run, 1),
+        Err(StoreError(rusqlite::Error::QueryReturnedNoRows))
+    ));
 }
 
 /// Waiting claims read the same due ranges without a `now` cap.
