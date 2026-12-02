@@ -594,7 +594,7 @@ fn the_whole_proto_generates() {
         r#"\"required\":[\"execution\",\"error\",\"attempt\",\"due_at\"]"#,
         r#"\"required\":[\"execution\",\"position\",\"output\"]"#,
         r#"\"required\":[\"execution\",\"output\"]"#,
-        r#"\"required\":[\"execution\",\"error\"]"#,
+        r#"\"required\":[\"execution\",\"error\",\"body_failures\"]"#,
     ] {
         assert!(journal.contains(required), "{required}: {journal}");
     }
