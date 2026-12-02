@@ -2069,7 +2069,7 @@ impl ExecutionView for Failing<'_> {
     }
 
     fn step(&self, run: RunId, position: u32) -> Result<Step, String> {
-        self.store.step(run, position)
+        self.fail("step", self.store.step(run, position))
     }
 
     fn triggered(&self, event: &str) -> Result<Vec<(String, String)>, String> {
@@ -5461,4 +5461,40 @@ fn an_unknown_run_is_not_found_and_explaining_changes_nothing() {
     let held = tables_of(&s);
     assert_eq!(explained(&s), explained(&s));
     assert_eq!(tables_of(&s), held);
+}
+
+/// A read an explanation makes that fails is the store's error, of a run in each state that makes
+/// it: waiting, its function, its label's leases and its journal; lapsed, its function and its
+/// label's leases; in a retry delay, its function and its step. A held run with no step open
+/// names none.
+#[test]
+fn a_failed_read_fails_the_explanation() {
+    let fails = |s: &Store, millis: i64, reads: &[&'static str]| {
+        let id = the_run(s).id.to_string();
+        for read in reads {
+            let view = Failing { store: s, read };
+            assert_eq!(
+                explain(&view, &id, now(millis), now(s.opened)),
+                Err(Error::Store(format!("{read} failed"))),
+                "{read}"
+            );
+        }
+    };
+    let (mut s, lease) = claimed();
+    let lease = lease.to_string();
+    let id = the_run(&s).id.to_string();
+    let Reason::Leased { step, .. } = explain_at(&s, &id, s.time).reason else {
+        panic!("held");
+    };
+    assert_eq!(step, None, "no step is open");
+    fails(&s, s.time + 10_000_000, &["function", "held"]);
+    s.outcome(release(&lease), &key(1)).unwrap();
+    fails(&s, s.time, &["function", "held", "queued_because"]);
+
+    let (mut s, lease) = claimed();
+    let lease = lease.to_string();
+    s.outcome(begin(&lease, 1, "pay"), &key(1)).unwrap();
+    s.outcome(fail_step(&lease, 1, "declined", false), &key(1))
+        .unwrap();
+    fails(&s, s.time, &["function", "step"]);
 }
