@@ -18,8 +18,8 @@ use claiming::{Claimed, Fixture, Probe, T, claim, fixture, log, receive, unavail
 use ironflowx_cell::HostClock;
 use ironflowx_core::{Clock, ErrorKind, Timestamp};
 use ironflowx_proto::{
-    EmitRequest, FailRunRequest, FailRunResponse, GetFunctionRequest, GetRunRequest, Operations,
-    PutFunctionRequest, RevokeKeyRequest, RunStatus, StartRunRequest,
+    EmitRequest, ExplainRunRequest, FailRunRequest, FailRunResponse, GetFunctionRequest,
+    GetRunRequest, Operations, PutFunctionRequest, RevokeKeyRequest, RunStatus, StartRunRequest,
 };
 
 /// RUN-15: 50 claims wait their whole 20 s for a run of a function nobody started. The log is
@@ -114,6 +114,40 @@ fn fifty_waiting(f: &Fixture, clock: &Probe) -> Vec<tokio::task::JoinHandle<(Cla
     // Each one's admission and read.
     receive(&readings, 100);
     claims
+}
+
+/// OPR-11: no waiting claim enters an explanation: a run of another function explains the same
+/// with 50 claims waiting as with none, at one time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fifty_waiting_claims_change_no_explanation() {
+    let clock = Probe::at(T);
+    let f = fixture(clock.clone()).await;
+    let put = PutFunctionRequest {
+        name: "refund".into(),
+        code: "v1".into(),
+        ..PutFunctionRequest::default()
+    };
+    f.engine.put_function(&f.admin, put).await.unwrap();
+    let req = StartRunRequest {
+        function: "refund".into(),
+        ..StartRunRequest::default()
+    };
+    let run_id = f.engine.start_run(&f.admin, req).await.unwrap().run_id;
+    let explain = || async {
+        let req = ExplainRunRequest {
+            run_id: run_id.to_string(),
+        };
+        f.engine.explain_run(&f.admin, req).await.unwrap()
+    };
+    let alone = explain().await;
+    assert_eq!(alone.reason, "waiting_for_claim");
+    let claims = fifty_waiting(&f, &clock);
+    assert_eq!(explain().await, alone);
+    f.engine.begin_drain();
+    for claim in claims {
+        assert!(unavailable(&claim.await.unwrap().0));
+    }
+    f.close().await;
 }
 
 /// RUN-15: a drain ends 50 waiting claims as `Unavailable` within 1 s, and a new claim at once.

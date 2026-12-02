@@ -1,4 +1,5 @@
-//! `functions.feature`, `execution.feature`, `journal.feature` and `relabel.feature`, on the engine
+//! `functions.feature`, `execution.feature`, `journal.feature`, `relabel.feature` and
+//! `explain.feature`, on the engine
 //! and, but for what is `@local`, through the door. A scenario tagged `@pending` is not built yet:
 //! it runs apart, is reported, and fails the run if it passes, so its tag is dropped when it can
 //! be.
@@ -30,6 +31,8 @@ use tempfile::TempDir;
 
 use super::adapter::{Adapter, SERVED, selected};
 
+#[path = "explain.rs"]
+mod explain;
 #[path = "journal.rs"]
 pub(super) mod journal;
 use super::adapter::Served;
@@ -44,9 +47,12 @@ pub const EXECUTION_RUNS: (usize, usize) = (83, 69);
 pub const EXECUTION_PENDING: (usize, usize) = (0, 0);
 pub const JOURNAL_RUNS: (usize, usize) = (14, 13);
 pub const JOURNAL_PENDING: (usize, usize) = (5, 4);
-/// `relabel.feature`; FRK-042 is pending until explain (#330).
-pub const RELABEL_RUNS: (usize, usize) = (14, 13);
-pub const RELABEL_PENDING: (usize, usize) = (1, 1);
+/// `relabel.feature`.
+pub const RELABEL_RUNS: (usize, usize) = (15, 14);
+pub const RELABEL_PENDING: (usize, usize) = (0, 0);
+/// What fails a run (#331) and forks one (#328) is pending.
+pub const EXPLAIN_RUNS: (usize, usize) = (17, 16);
+pub const EXPLAIN_PENDING: (usize, usize) = (16, 10);
 
 const T: i64 = 1_800_000_000_000;
 
@@ -129,6 +135,7 @@ pub struct Runs {
     /// The input and output a step sent, for its journal entries to match.
     journal_bytes: (Option<Vec<u8>>, Option<Vec<u8>>),
     relabel: relabel::State,
+    explain: explain::State,
 }
 
 impl Served for Runs {
@@ -242,6 +249,7 @@ impl Runs {
             journals: Vec::new(),
             journal_bytes: (None, None),
             relabel: relabel::State::default(),
+            explain: explain::State::default(),
         }
     }
 
