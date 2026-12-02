@@ -31,14 +31,14 @@ use ironflowx_execution::Command;
 use ironflowx_proto::{
     BeginStepRequest, BeginStepResponse, Call, Claim, ClaimRunRequest, CompleteRunRequest,
     CompleteStepRequest, CompleteStepResponse, CreateKeyRequest, CreatedKey, EmitBatchRequest,
-    EmitBatchResponse, EmitRequest, EmitResponse, Environment, Event, EventPage, FailRunRequest,
-    FailRunResponse, FailStepRequest, FailStepResponse, Function, FunctionPage, GetEventRequest,
-    GetFunctionRequest, GetRunJournalRequest, GetRunRequest, HeartbeatRequest, HeartbeatResponse,
-    KeyInfo, KeyPage, KeyStatus, ListEnvironmentsRequest, ListEventsRequest, ListFunctionsRequest,
-    ListKeysRequest, ListRunsRequest, OpError, Operation, Operations, PutFunctionRequest,
-    PutFunctionResponse, RelabelRunRequest, RelabelRunResponse, ReleaseRunRequest,
-    RevokeKeyRequest, Run, RunEnd, RunJournal, RunPage, StartRunRequest, StartRunResponse, Whoami,
-    WhoamiRequest,
+    EmitBatchResponse, EmitRequest, EmitResponse, Environment, Event, EventPage, ExplainRunRequest,
+    Explanation, FailRunRequest, FailRunResponse, FailStepRequest, FailStepResponse, Function,
+    FunctionPage, GetEventRequest, GetFunctionRequest, GetRunJournalRequest, GetRunRequest,
+    HeartbeatRequest, HeartbeatResponse, KeyInfo, KeyPage, KeyStatus, ListEnvironmentsRequest,
+    ListEventsRequest, ListFunctionsRequest, ListKeysRequest, ListRunsRequest, OpError, Operation,
+    Operations, PutFunctionRequest, PutFunctionResponse, RelabelRunRequest, RelabelRunResponse,
+    ReleaseRunRequest, RevokeKeyRequest, Run, RunEnd, RunJournal, RunPage, StartRunRequest,
+    StartRunResponse, Whoami, WhoamiRequest,
 };
 use ironflowx_store::{ControlPlane, EnvironmentRecord, KeyChangeError, KeyRow, NewKey};
 use tokio::sync::watch;
@@ -630,6 +630,21 @@ impl Operations for Engine {
         Ok(RunJournal {
             entries: entries.into_iter().map(execution::journal_entry).collect(),
         })
+    }
+
+    /// Says why a run is where it is, and what would move it, from the read store, the event
+    /// clock and this open's time alone (OPR-11). It appends nothing (OPR-3).
+    ///
+    /// # Errors
+    ///
+    /// As [`Engine::get_run`].
+    async fn explain_run(&self, cx: &Call, req: ExplainRunRequest) -> Result<Explanation, OpError> {
+        let a = self.admit(cx, Operation::ExplainRun).await?;
+        self.ledger(&a)
+            .explain(&req.run_id, self.clock.clone())
+            .await
+            .map(|(e, _)| execution::explanation(e))
+            .map_err(events::read_error)
     }
 
     /// Moves a run that has not ended to another code label, attributed to the calling key: a

@@ -30,13 +30,14 @@ use crate::wire::{
 use crate::{
     BeginStepRequest, BeginStepResponse, Call, Claim, ClaimRunRequest, CompleteRunRequest,
     CompleteStepRequest, CompleteStepResponse, CreateKeyRequest, CreatedKey, EmitBatchRequest,
-    EmitBatchResponse, EmitRequest, EmitResponse, Environment, Event, EventPage, FailRunRequest,
-    FailRunResponse, FailStepRequest, FailStepResponse, Function, FunctionPage, GetEventRequest,
-    GetFunctionRequest, GetRunJournalRequest, GetRunRequest, HeartbeatRequest, HeartbeatResponse,
-    KeyPage, ListEnvironmentsRequest, ListEventsRequest, ListFunctionsRequest, ListKeysRequest,
-    ListRunsRequest, OpError, Operation, Operations, PutFunctionRequest, PutFunctionResponse,
-    RelabelRunRequest, RelabelRunResponse, ReleaseRunRequest, RevokeKeyRequest, Run, RunEnd,
-    RunJournal, RunPage, StartRunRequest, StartRunResponse, Whoami, WhoamiRequest,
+    EmitBatchResponse, EmitRequest, EmitResponse, Environment, Event, EventPage, ExplainRunRequest,
+    Explanation, FailRunRequest, FailRunResponse, FailStepRequest, FailStepResponse, Function,
+    FunctionPage, GetEventRequest, GetFunctionRequest, GetRunJournalRequest, GetRunRequest,
+    HeartbeatRequest, HeartbeatResponse, KeyPage, ListEnvironmentsRequest, ListEventsRequest,
+    ListFunctionsRequest, ListKeysRequest, ListRunsRequest, OpError, Operation, Operations,
+    PutFunctionRequest, PutFunctionResponse, RelabelRunRequest, RelabelRunResponse,
+    ReleaseRunRequest, RevokeKeyRequest, Run, RunEnd, RunJournal, RunPage, StartRunRequest,
+    StartRunResponse, Whoami, WhoamiRequest,
 };
 
 /// [`Operations`] over the network. It holds no key: each call sends its [`Call`]'s as the Bearer
@@ -799,6 +800,18 @@ impl Operations for Client {
             .get_run_journal_with_options(req, self.options(cx));
         let answer = answer.await.map(UnaryResponse::into_owned);
         answered(Operation::GetRunJournal, None, answer)
+    }
+
+    /// Says why a run is where it is, and what would move it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client`].
+    async fn explain_run(&self, cx: &Call, req: ExplainRunRequest) -> Result<Explanation, OpError> {
+        let req = fits(req.try_into()?)?;
+        let answer = self.runs.explain_run_with_options(req, self.options(cx));
+        let answer = answer.await.map(UnaryResponse::into_owned);
+        answered(Operation::ExplainRun, None, answer)
     }
 
     /// Moves a run that has not ended to another code label.

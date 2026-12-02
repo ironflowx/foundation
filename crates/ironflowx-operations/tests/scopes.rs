@@ -9,11 +9,12 @@ use ironflowx_core::{ErrorKind, Scope, Secret, Timestamp};
 use ironflowx_operations::Engine;
 use ironflowx_proto::{
     BeginStepRequest, Call, ClaimRunRequest, CompleteRunRequest, CompleteStepRequest,
-    CreateKeyRequest, EmitBatchRequest, EmitRequest, FailRunRequest, FailStepRequest,
-    GetEventRequest, GetFunctionRequest, GetRunJournalRequest, GetRunRequest, HeartbeatRequest,
-    ListEnvironmentsRequest, ListEventsRequest, ListFunctionsRequest, ListKeysRequest,
-    ListRunsRequest, OpError, Operation, Operations, PutFunctionRequest, RelabelRunRequest,
-    ReleaseRunRequest, RevokeKeyRequest, StartRunRequest, WhoamiRequest, required_scope,
+    CreateKeyRequest, EmitBatchRequest, EmitRequest, ExplainRunRequest, FailRunRequest,
+    FailStepRequest, GetEventRequest, GetFunctionRequest, GetRunJournalRequest, GetRunRequest,
+    HeartbeatRequest, ListEnvironmentsRequest, ListEventsRequest, ListFunctionsRequest,
+    ListKeysRequest, ListRunsRequest, OpError, Operation, Operations, PutFunctionRequest,
+    RelabelRunRequest, ReleaseRunRequest, RevokeKeyRequest, StartRunRequest, WhoamiRequest,
+    required_scope,
 };
 
 fn emit() -> EmitRequest {
@@ -136,6 +137,12 @@ async fn call(engine: &Engine, op: Operation, cx: &Call, t: &Targets) -> Result<
                 run_id: t.run_id.clone(),
             };
             engine.get_run_journal(cx, req).await.map(drop)
+        }
+        Operation::ExplainRun => {
+            let req = ExplainRunRequest {
+                run_id: t.run_id.clone(),
+            };
+            engine.explain_run(cx, req).await.map(drop)
         }
         Operation::RelabelRun => {
             // To the label it has: admitted, it changes nothing the later calls rely on.

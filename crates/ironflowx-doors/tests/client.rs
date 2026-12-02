@@ -10,20 +10,20 @@ use std::time::Duration;
 
 use common::{
     CREATED, DATA, KEY, KINDS, METADATA, TRIGGERED, batch, begun, claim, created, emitted,
-    environments, event, event_page, function, function_page, journal, key_page, put, relabelled,
-    released, renewed, run, run_end, run_page, serve, serving, started, step_output,
+    environments, event, event_page, explained, function, function_page, journal, key_page, put,
+    relabelled, released, renewed, run, run_end, run_page, serve, serving, started, step_output,
     triggered_claim, triggered_run, whoami,
 };
 use ironflowx_core::{Address, ErrorKind, Scope, Secret, Timestamp};
 use ironflowx_doors::Slot;
 use ironflowx_proto::{
     BeginStepRequest, Call, ClaimRunRequest, Client, CompleteRunRequest, CompleteStepRequest,
-    CreateKeyRequest, EmitBatchRequest, EmitRequest, FailRunRequest, FailRunResponse,
-    FailStepRequest, FailStepResponse, GetEventRequest, GetFunctionRequest, GetRunJournalRequest,
-    GetRunRequest, HeartbeatRequest, ListEnvironmentsRequest, ListEventsRequest,
-    ListFunctionsRequest, ListKeysRequest, ListRunsRequest, OpError, Operation, Operations,
-    PutFunctionRequest, RelabelRunRequest, ReleaseRunRequest, RevokeKeyRequest, RunStatus,
-    StartRunRequest, Whoami, WhoamiRequest,
+    CreateKeyRequest, EmitBatchRequest, EmitRequest, ExplainRunRequest, FailRunRequest,
+    FailRunResponse, FailStepRequest, FailStepResponse, GetEventRequest, GetFunctionRequest,
+    GetRunJournalRequest, GetRunRequest, HeartbeatRequest, ListEnvironmentsRequest,
+    ListEventsRequest, ListFunctionsRequest, ListKeysRequest, ListRunsRequest, OpError, Operation,
+    Operations, PutFunctionRequest, RelabelRunRequest, ReleaseRunRequest, RevokeKeyRequest,
+    RunStatus, StartRunRequest, Whoami, WhoamiRequest,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
@@ -209,6 +209,13 @@ async fn ask_one(client: &Client, cx: &Call, op: Operation) -> Result<String, Op
             let answer = client.get_run_journal(cx, request).await;
             answer.map(|a| format!("{a:?}"))
         }
+        Operation::ExplainRun => {
+            let request = ExplainRunRequest {
+                run_id: "no ID".into(),
+            };
+            let answer = client.explain_run(cx, request).await;
+            answer.map(|a| format!("{a:?}"))
+        }
         Operation::RelabelRun => {
             let request = RelabelRunRequest {
                 run_id: "no ID".into(),
@@ -328,6 +335,7 @@ async fn each_operation_crosses_to_the_engine_and_back() {
         format!("{:?}", run()),
         format!("{:?}", run_page()),
         format!("{:?}", journal()),
+        format!("{:?}", explained()),
         format!("{:?}", relabelled()),
         format!("{:?}", claim()),
         format!("{:?}", begun()),
@@ -374,6 +382,7 @@ async fn each_operation_crosses_to_the_engine_and_back() {
         r#"GetRunRequest { run_id: "no ID" }"#.to_owned(),
         r#"ListRunsRequest { function: Some("f"), code: Some("v1"), status: Some(Failed), event_id: Some("no ID"), limit: Some(2), cursor: Some("c") }"#.to_owned(),
         r#"GetRunJournalRequest { run_id: "no ID" }"#.to_owned(),
+        r#"ExplainRunRequest { run_id: "no ID" }"#.to_owned(),
         r#"RelabelRunRequest { run_id: "no ID", code: "v2", if_unheld: true }"#.to_owned(),
         r#"ClaimRunRequest { functions: ["f@v1"], lease_seconds: Some(10), wait_seconds: Some(0) }"#.to_owned(),
         format!(r#"BeginStepRequest {{ lease: "l", position: 2, name: "s", once: true, input: Some({:?}) }}"#, DATA.as_bytes()),
@@ -654,6 +663,7 @@ async fn a_request_over_16_mib_is_not_sent() {
         cursor: Some(text(size)),
         label: None,
     };
+    let explain = |size: usize| ExplainRunRequest { run_id: text(size) };
     let relabel = |size: usize| RelabelRunRequest {
         run_id: text(size),
         ..RelabelRunRequest::default()
@@ -702,6 +712,7 @@ async fn a_request_over_16_mib_is_not_sent() {
         client.create_key(&cx, create(over)).await.unwrap_err(),
         client.list_keys(&cx, keys(over)).await.unwrap_err(),
         client.revoke_key(&cx, revoke(over)).await.unwrap_err(),
+        client.explain_run(&cx, explain(over)).await.unwrap_err(),
         client.relabel_run(&cx, relabel(over)).await.unwrap_err(),
     ] {
         assert_eq!(refused, too_large());
@@ -813,7 +824,8 @@ fn unanswered(op: Operation) -> (ErrorKind, Option<&'static str>) {
         | Operation::ListFunctions
         | Operation::GetRun
         | Operation::ListRuns
-        | Operation::GetRunJournal => (ErrorKind::Unavailable, None),
+        | Operation::GetRunJournal
+        | Operation::ExplainRun => (ErrorKind::Unavailable, None),
     }
 }
 

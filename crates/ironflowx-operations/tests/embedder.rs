@@ -12,9 +12,9 @@ use ironflowx_operations::Engine;
 use ironflowx_proto::{
     BeginStepRequest, BeginStepResponse, Call, ClaimRunRequest, CompleteRunRequest,
     CompleteStepRequest, CompleteStepResponse, CreateKeyRequest, EmitBatchRequest, EmitRequest,
-    FailRunRequest, FailRunResponse, FailStepRequest, FailStepResponse, GetEventRequest,
-    GetFunctionRequest, GetRunJournalRequest, GetRunRequest, HeartbeatRequest, JournalKind,
-    ListEnvironmentsRequest, ListEventsRequest, ListFunctionsRequest, ListKeysRequest,
+    ExplainRunRequest, FailRunRequest, FailRunResponse, FailStepRequest, FailStepResponse,
+    GetEventRequest, GetFunctionRequest, GetRunJournalRequest, GetRunRequest, HeartbeatRequest,
+    JournalKind, ListEnvironmentsRequest, ListEventsRequest, ListFunctionsRequest, ListKeysRequest,
     ListRunsRequest, OpError, Operation, Operations, PutFunctionRequest, RelabelRunRequest,
     ReleaseRunRequest, RevokeKeyRequest, RunStatus, StartRunRequest, WhoamiRequest,
 };
@@ -40,6 +40,7 @@ fn tested(op: Operation) -> fn() {
         Operation::GetRun => get_run_reads_any_run,
         Operation::ListRuns => list_runs_lists_every_run,
         Operation::GetRunJournal => a_journal_names_each_entrys_maker,
+        Operation::ExplainRun => a_run_the_embedder_holds_is_explained_as_held_by_it,
         Operation::RelabelRun => a_relabel_is_made_by_the_embedder,
         Operation::ClaimRun => a_claim_is_held_by_the_embedder,
         Operation::BeginStep | Operation::CompleteStep => the_embedder_steps_its_own_claim,
@@ -403,6 +404,21 @@ async fn a_journal_names_each_entrys_maker() {
         .unwrap();
     let makers: Vec<_> = journal.entries.iter().map(|e| (e.number, &e.by)).collect();
     assert_eq!(makers, [(1, &key), (2, &app())]);
+}
+
+/// TEN-6: the embedder may explain a run a key started, and a run the embedder claimed is
+/// explained as held by the embedder.
+#[tokio::test]
+async fn a_run_the_embedder_holds_is_explained_as_held_by_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, admin, app_call) = open(dir.path()).await;
+    let (run_id, _) = claimed(&engine, &admin, &app_call).await;
+    let req = ExplainRunRequest { run_id };
+    let explained = engine.explain_run(&app_call, req).await.unwrap();
+    assert_eq!(
+        (explained.reason.as_str(), explained.held_by),
+        ("leased", Some(app()))
+    );
 }
 
 /// TEN-6: a relabel's maker is its record's grant, the embedder, which may relabel a run a key

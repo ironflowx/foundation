@@ -379,6 +379,47 @@ pub fn journal() -> RunJournal {
     }
 }
 
+/// An explanation with every fact set, as no one reason sets them, and a reason from a later
+/// release: a client reads it as text, through its facts.
+pub fn explained() -> Explanation {
+    Explanation {
+        run_id: run_id(),
+        status: RunStatus::Running,
+        reason: "a_reason_from_a_later_release".into(),
+        code: "v2-hotfix".into(),
+        since: Some(Timestamp::from_millis(1_700_000_000_011)),
+        queued_because: Some("relabelled".into()),
+        function_code: Some("v3".into()),
+        leased_on_label: Some(u64::MAX),
+        due_at: Some(Timestamp::from_millis(1_700_000_000_012)),
+        step: error().step,
+        attempt: Some(u32::MAX - 4),
+        max_attempts: Some(100),
+        error: Some(error()),
+        execution: Some(u32::MAX),
+        held_by: Some("embedder:app".parse().unwrap()),
+        lease_until: Some(Timestamp::from_millis(1_700_000_000_013)),
+        claimable_at: Some(Timestamp::from_millis(1_700_000_000_014)),
+        lost_leases: Some(9),
+        max_lost_leases: Some(10),
+        ended_at: Some(Timestamp::from_millis(1_700_000_000_015)),
+        next: vec![
+            Next {
+                operation: "RelabelRun".into(),
+                request: DATA.into(),
+                scope: Scope::Write,
+                effect: "moves the run\u{1} ✗".into(),
+            },
+            Next {
+                operation: "AnOperationFromALaterRelease".into(),
+                request: METADATA.into(),
+                scope: Scope::Read,
+                effect: String::new(),
+            },
+        ],
+    }
+}
+
 /// A relabel's answer: [`run`], changed.
 pub fn relabelled() -> RelabelRunResponse {
     RelabelRunResponse {
@@ -688,6 +729,10 @@ mod answers {
         _: &GetRunJournalRequest,
     ) -> fn(Whoami) -> RunJournal {
         |_| journal()
+    }
+
+    pub(super) fn explain_run(_: &Recording, _: &ExplainRunRequest) -> fn(Whoami) -> Explanation {
+        |_| explained()
     }
 
     pub(super) fn relabel_run(

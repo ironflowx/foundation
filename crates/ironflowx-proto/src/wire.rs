@@ -31,21 +31,21 @@ pub use generated::ironflowx::v1::{
     BeginStepRequest, BeginStepResponse, Claim, ClaimRunRequest, ClaimRunResponse,
     CompleteRunRequest, CompleteRunResponse, CompleteStepRequest, CompleteStepResponse,
     CreateKeyRequest, CreateKeyResponse, EmitBatchItem, EmitBatchRequest, EmitBatchResponse,
-    EmitRequest, EmitResponse, Ended, Environment, ErrorInfo, Event, FailRunRequest,
-    FailRunResponse, FailStepRequest, FailStepResponse, ForkRunRequest, ForkRunResponse,
-    ForkSource, ForkTarget, Function, GetEventRequest, GetFunctionRequest, GetRunJournalRequest,
-    GetRunJournalResponse, GetRunRequest, HeartbeatRequest, HeartbeatResponse, HeartbeatResult,
-    JournalBodyFailed, JournalCarried, JournalClaimed, JournalCompleted, JournalCreated,
-    JournalEntry, JournalFailed, JournalForked, JournalRelabelled, JournalReleased,
-    JournalStepBegan, JournalStepCompleted, JournalStepFailed, KeyInfo, ListEnvironmentsRequest,
-    ListEnvironmentsResponse, ListEventsRequest, ListEventsResponse, ListFunctionsRequest,
-    ListFunctionsResponse, ListKeysRequest, ListKeysResponse, ListRunsRequest, ListRunsResponse,
-    ListedError, PutFunctionRequest, PutFunctionResponse, RelabelRunRequest, RelabelRunResponse,
-    ReleaseRunRequest, ReleaseRunResponse, Renewed, Retry, RevokeKeyRequest, RevokeKeyResponse,
-    Run, RunEnd, RunError, RunSummary, StartRunRequest, StartRunResponse, StepCompleted,
-    StepFailed, StepRef, StepRun, WhoamiRequest, WhoamiResponse, begin_step_response,
-    complete_step_response, emit_batch_item, fail_run_response, fail_step_response,
-    heartbeat_result, journal_entry,
+    EmitRequest, EmitResponse, Ended, Environment, ErrorInfo, Event, ExplainRunRequest,
+    Explanation, FailRunRequest, FailRunResponse, FailStepRequest, FailStepResponse,
+    ForkRunRequest, ForkRunResponse, ForkSource, ForkTarget, Function, GetEventRequest,
+    GetFunctionRequest, GetRunJournalRequest, GetRunJournalResponse, GetRunRequest,
+    HeartbeatRequest, HeartbeatResponse, HeartbeatResult, JournalBodyFailed, JournalCarried,
+    JournalClaimed, JournalCompleted, JournalCreated, JournalEntry, JournalFailed, JournalForked,
+    JournalRelabelled, JournalReleased, JournalStepBegan, JournalStepCompleted, JournalStepFailed,
+    KeyInfo, ListEnvironmentsRequest, ListEnvironmentsResponse, ListEventsRequest,
+    ListEventsResponse, ListFunctionsRequest, ListFunctionsResponse, ListKeysRequest,
+    ListKeysResponse, ListRunsRequest, ListRunsResponse, ListedError, Next, PutFunctionRequest,
+    PutFunctionResponse, RelabelRunRequest, RelabelRunResponse, ReleaseRunRequest,
+    ReleaseRunResponse, Renewed, Retry, RevokeKeyRequest, RevokeKeyResponse, Run, RunEnd, RunError,
+    RunSummary, StartRunRequest, StartRunResponse, StepCompleted, StepFailed, StepRef, StepRun,
+    WhoamiRequest, WhoamiResponse, begin_step_response, complete_step_response, emit_batch_item,
+    fail_run_response, fail_step_response, heartbeat_result, journal_entry,
 };
 #[cfg(feature = "server")]
 pub use generated::ironflowx::v1::{
@@ -909,6 +909,113 @@ impl TryFrom<crate::GetRunJournalRequest> for GetRunJournalRequest {
         Ok(Self {
             run_id: r.run_id,
             ..Self::default()
+        })
+    }
+}
+
+impl TryFrom<ExplainRunRequest> for crate::ExplainRunRequest {
+    type Error = OpError;
+
+    fn try_from(r: ExplainRunRequest) -> Result<Self, OpError> {
+        Ok(Self { run_id: r.run_id })
+    }
+}
+
+impl TryFrom<crate::ExplainRunRequest> for ExplainRunRequest {
+    type Error = OpError;
+
+    fn try_from(r: crate::ExplainRunRequest) -> Result<Self, OpError> {
+        Ok(Self {
+            run_id: r.run_id,
+            ..Self::default()
+        })
+    }
+}
+
+impl From<crate::Explanation> for Explanation {
+    fn from(e: crate::Explanation) -> Self {
+        let step = |s: crate::StepRef| StepRef {
+            position: s.position,
+            name: s.name,
+            ..StepRef::default()
+        };
+        let next = |n: crate::Next| Next {
+            operation: n.operation,
+            request: Some(n.request),
+            scope: n.scope.to_string(),
+            effect: n.effect,
+            ..Next::default()
+        };
+        Self {
+            run_id: e.run_id.to_string(),
+            status: run_status(e.status).to_owned(),
+            reason: e.reason,
+            code: e.code,
+            since: e.since.map(sent_time).into(),
+            queued_because: e.queued_because,
+            function_code: e.function_code,
+            leased_on_label: e.leased_on_label,
+            due_at: e.due_at.map(sent_time).into(),
+            step: e.step.map(step).into(),
+            attempt: e.attempt,
+            max_attempts: e.max_attempts,
+            error: e.error.map(run_error).into(),
+            execution: e.execution,
+            held_by: e.held_by.map(|by| by.to_string()),
+            lease_until: e.lease_until.map(sent_time).into(),
+            claimable_at: e.claimable_at.map(sent_time).into(),
+            lost_leases: e.lost_leases,
+            max_lost_leases: e.max_lost_leases,
+            ended_at: e.ended_at.map(sent_time).into(),
+            next: e.next.into_iter().map(next).collect(),
+            ..Self::default()
+        }
+    }
+}
+
+/// A reason is read as text, whatever it is: a later release adds reasons, and a client reads
+/// an unknown one through its facts.
+impl TryFrom<Explanation> for crate::Explanation {
+    type Error = Undecodable;
+
+    fn try_from(e: Explanation) -> Result<Self, Undecodable> {
+        let time = |t: Option<WireTime>| t.map(read_time).transpose();
+        let next = |n: Next| {
+            Ok(crate::Next {
+                operation: n.operation,
+                request: n.request.ok_or(Undecodable)?,
+                scope: n.scope.parse().map_err(|_| Undecodable)?,
+                effect: n.effect,
+            })
+        };
+        Ok(Self {
+            run_id: e.run_id.parse().map_err(|_| Undecodable)?,
+            status: read_run_status(&e.status)?,
+            reason: e.reason,
+            code: e.code,
+            since: time(e.since.into_option())?,
+            queued_because: e.queued_because,
+            function_code: e.function_code,
+            leased_on_label: e.leased_on_label,
+            due_at: time(e.due_at.into_option())?,
+            step: e.step.into_option().map(|s| crate::StepRef {
+                position: s.position,
+                name: s.name,
+            }),
+            attempt: e.attempt,
+            max_attempts: e.max_attempts,
+            error: e.error.into_option().map(read_run_error),
+            execution: e.execution,
+            held_by: e
+                .held_by
+                .map(|by| by.parse().map_err(|_| Undecodable))
+                .transpose()?,
+            lease_until: time(e.lease_until.into_option())?,
+            claimable_at: time(e.claimable_at.into_option())?,
+            lost_leases: e.lost_leases,
+            max_lost_leases: e.max_lost_leases,
+            ended_at: time(e.ended_at.into_option())?,
+            next: e.next.into_iter().map(next).collect::<Result<_, _>>()?,
         })
     }
 }

@@ -628,9 +628,21 @@ fn the_whole_proto_generates() {
         ),
         "{relabel}"
     );
-    // One command per method of the proto: 9 of 0.3, 14 of 0.4, and the journal, fork and relabel
-    // of 0.5.
-    assert_eq!(cli.matches("    Command { path: ").count(), 26);
+    // An explanation always prints its run, status, reason, label and nexts, and each fact only
+    // when it is set; its run ID is an ID, as its request's is, and its status one of a run's.
+    let explain = line("runs explain");
+    assert!(
+        explain.contains(r#"\"required\":[\"run_id\",\"status\",\"reason\",\"code\",\"next\"]"#),
+        "{explain}"
+    );
+    assert_eq!(explain.matches(run_id).count(), 2, "{explain}");
+    assert!(
+        explain.contains(r#"\"enum\":[\"queued\",\"running\",\"completed\",\"failed\"]"#),
+        "{explain}"
+    );
+    // One command per method of the proto: 9 of 0.3, 14 of 0.4, and the journal, fork, relabel
+    // and explain of 0.5.
+    assert_eq!(cli.matches("    Command { path: ").count(), 27);
 }
 
 /// What a door sends of the embedder's call (D121): `Whoami`'s output still requires `key_id`,

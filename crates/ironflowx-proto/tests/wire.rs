@@ -149,7 +149,7 @@ fn the_protos_methods_are_the_operations() {
 }
 
 /// D54: what the generator and a client read as JSON text: event data and metadata, and the
-/// inputs and outputs of runs and steps.
+/// inputs and outputs of runs and steps, and a next's request.
 #[test]
 fn every_json_value_is_json_text() {
     let pool = prost_reflect::DescriptorPool::decode(wire::FILE_DESCRIPTOR_SET).unwrap();
@@ -178,6 +178,7 @@ fn every_json_value_is_json_text() {
         "ironflowx.v1.JournalForked.input",
         "ironflowx.v1.JournalStepBegan.input",
         "ironflowx.v1.JournalStepCompleted.output",
+        "ironflowx.v1.Next.request",
         "ironflowx.v1.Run.input",
         "ironflowx.v1.Run.output",
         "ironflowx.v1.StartRunRequest.input",

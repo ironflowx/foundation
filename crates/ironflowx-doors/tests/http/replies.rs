@@ -165,6 +165,42 @@ pub fn functions() -> wire::ListFunctionsResponse {
     }
 }
 
+pub fn explained() -> wire::Explanation {
+    times!(wire::Explanation {
+        run_id: RUN.into(),
+        status: "running".into(),
+        reason: "a_reason_from_a_later_release".into(),
+        code: "v2-hotfix".into(),
+        queued_because: Some("relabelled".into()),
+        function_code: Some("v3".into()),
+        leased_on_label: Some(u64::MAX),
+        step: Some(step()).into(),
+        attempt: Some(u32::MAX - 4),
+        max_attempts: Some(100),
+        error: Some(error(true)).into(),
+        execution: Some(u32::MAX),
+        held_by: Some("embedder:app".into()),
+        lost_leases: Some(9),
+        max_lost_leases: Some(10),
+        next: vec![
+            wire::Next {
+                operation: "RelabelRun".into(),
+                request: Some(DATA.into()),
+                scope: "write".into(),
+                effect: "moves the run\u{1} ✗".into(),
+                ..Default::default()
+            },
+            wire::Next {
+                operation: "AnOperationFromALaterRelease".into(),
+                request: Some(METADATA.into()),
+                scope: "read".into(),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    }; since = 11, due_at = 12, lease_until = 13, claimable_at = 14, ended_at = 15)
+}
+
 pub fn relabelled() -> wire::RelabelRunResponse {
     wire::RelabelRunResponse {
         run: Some(run(false)).into(),
