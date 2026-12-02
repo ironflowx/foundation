@@ -22,7 +22,7 @@ Before you push: `ci/check.sh` (or `git config core.hooksPath .githooks`). Chang
 
 ## Review
 
-Writing or reviewing a change: apply `CODING_STANDARDS.md`; its red, stable and *run*/*read* evidence is the author's to produce. Diff against `origin/main` after `git fetch`; a local `main` may be stale. Each reviewer runs in its own worktree: `ci/red.sh` mutates source. The reviewers of a PR are the latest Fable and the latest Astra, both at high effort, each on every axis. When either one's usage is exhausted, Gemini 4 Neon at xhigh effort reviews in its place.
+Writing or reviewing a change: apply `CODING_STANDARDS.md`; its red, stable and *run*/*read* evidence is the author's to produce. Diff against `origin/main` after `git fetch`; a local `main` may be stale. Each reviewer runs in its own worktree: `ci/red.sh` mutates source. A PR has one review session: the latest Astra at high effort, on every axis. When its usage is exhausted, Gemini 4 Neon at xhigh effort reviews in its place.
 
 ## Retros
 
