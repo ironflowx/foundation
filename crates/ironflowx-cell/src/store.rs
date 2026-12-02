@@ -1166,9 +1166,14 @@ fn row_journal(r: &rusqlite::Row<'_>) -> rusqlite::Result<JournalRow> {
 
 const STEP_COLUMNS: &str = "position, name, once, input, execution, output, error_code, error_message, failures, error_step_position, error_step_name FROM steps";
 
-// Local steps and carried references both resolve to one recording run at this position.
+// A local step may still be open. A carried step needs one outcome and matching origins
+// before either BeginStep or ForkRun may use it.
 const STEP_AT: &str = "WHERE run_id = COALESCE(
     (SELECT origin FROM carried_steps WHERE run_id=?1 AND position=?2), ?1) AND position = ?2
+    AND (output IS NULL OR error_message IS NULL)
+    AND (run_id=?1 OR output IS NOT NULL OR error_message IS NOT NULL)
+    AND (error_step_position IS NULL) = (error_step_name IS NULL)
+    AND (error_step_position IS NULL OR error_message IS NOT NULL)
     AND run_id = COALESCE((
         SELECT l.related_run FROM journal_links l JOIN journal j USING (run_id, number)
         WHERE (l.run_id, l.number, j.kind, j.position) = (?1, ?2+1, 'carried', ?2)), ?1)";
@@ -1476,19 +1481,14 @@ impl ExecutionView for ReadStore<'_> {
                     let input_type: String = row.get(3)?;
                     let output_type: String = row.get(4)?;
                     let error = error_text(row, 5, 6)?;
-                    let position: Option<u32> = row.get(7)?;
-                    let name: Option<String> = row.get(8)?;
+                    row.get::<_, Option<u32>>(7)?;
+                    row.get::<_, Option<String>>(8)?;
                     row.get::<_, u32>(9)?;
                     row.get::<_, u32>(10)?;
                     if matches!(input_type.as_str(), "null" | "blob")
-                        && position.is_some() == name.is_some()
-                        && (error.is_some() || position.is_none())
+                        && matches!(output_type.as_str(), "null" | "blob")
                     {
-                        match (output_type.as_str(), error.is_some()) {
-                            ("blob", false) | ("null", true) => return Ok(Some(origin)),
-                            ("null", false) if origin == run => return Ok(None),
-                            _ => {}
-                        }
+                        return Ok((output_type == "blob" || error.is_some()).then_some(origin));
                     }
                     Err(rusqlite::Error::FromSqlConversionFailure(
                         4,

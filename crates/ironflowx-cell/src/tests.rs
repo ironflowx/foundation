@@ -3449,6 +3449,8 @@ async fn a_fork_with_contradictory_source_outcomes_appends_nothing() {
         "UPDATE steps SET error_message=X'FF'",
         "UPDATE steps SET output=NULL, error_message='failed', error_step_position=-1",
         "UPDATE steps SET output=NULL, error_message='failed', error_step_name=X'FF'",
+        "UPDATE steps SET output=NULL, error_message='failed', error_step_position=1,
+                          error_step_name=X'FF'",
         "UPDATE steps SET output=NULL, error_message='failed', error_step_position=1",
         "UPDATE steps SET output=NULL, error_message='failed', error_step_name='pay'",
         "UPDATE steps SET output=NULL, error_message='failed', error_step_position=-1,

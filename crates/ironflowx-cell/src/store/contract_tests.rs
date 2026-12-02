@@ -492,6 +492,25 @@ fn fork_reads_refuse_damaged_links_and_outcomes() {
         .execute_batch("ROLLBACK TO wrong_origin; RELEASE wrong_origin")
         .unwrap();
     assert!(tables.recorded_origin(source, 2).is_err());
+    for damage in [
+        "UPDATE steps SET error_message=NULL, error_code=NULL, error_step_position=NULL,
+             error_step_name=NULL, output=NULL",
+        "UPDATE steps SET output=X'3432'",
+        "UPDATE steps SET error_step_name=NULL",
+        "UPDATE steps SET error_step_position=NULL",
+        "UPDATE steps SET output=X'3432', error_message=NULL, error_code=NULL",
+    ] {
+        tables.0.execute_batch("SAVEPOINT outcome").unwrap();
+        tables.0.execute_batch(damage).unwrap();
+        assert!(
+            tables.step(fork, 1).is_err(),
+            "execution accepted damaged outcome: {damage}"
+        );
+        tables
+            .0
+            .execute_batch("ROLLBACK TO outcome; RELEASE outcome")
+            .unwrap();
+    }
     for (run, sql) in [
         (source, "UPDATE runs SET sequence='text' WHERE sequence=1"),
         (source, "UPDATE runs SET function=X'FF' WHERE sequence=1"),
