@@ -513,7 +513,11 @@ async fn a_journal_survives_every_rebuild_and_its_read_appends_nothing() {
         );
         let db = dir.path().join("read.db");
         match damage {
-            None => {}
+            // An undamaged store is kept, not rebuilt: the sentinel survives the open.
+            None => rusqlite::Connection::open(&db)
+                .unwrap()
+                .execute_batch("CREATE TABLE sentinel (x)")
+                .unwrap(),
             Some("DELETE") => std::fs::remove_file(&db).unwrap(),
             Some(sql) => rusqlite::Connection::open(&db)
                 .unwrap()
@@ -526,6 +530,10 @@ async fn a_journal_survives_every_rebuild_and_its_read_appends_nothing() {
             assert_eq!(&read, journal, "{damage:?}");
         }
         ledger.close().await;
+        let sentinel = "SELECT count(*) FROM sqlite_master WHERE name = 'sentinel'";
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let kept: u64 = conn.query_row(sentinel, [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, u64::from(damage.is_none()), "{damage:?}: kept");
     }
 }
 
