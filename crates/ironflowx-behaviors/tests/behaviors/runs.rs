@@ -1203,6 +1203,10 @@ async fn claims_pair(w: &mut Runs, pair: String) {
     w.claim = Some(w.claim(&w.executor(), &[&pair]).await);
 }
 
+/// Before a waiting claim's next 5 s reading, with 1 s to spare: a loaded CI runner has taken
+/// 2.27 s over a 1 s wait, so a tighter bound fails runs where nothing is wrong.
+const SOONER_THAN_A_READING: Duration = Duration::from_secs(4);
+
 #[then("its claim is empty")]
 async fn claim_empty(w: &mut Runs) {
     let claim = w.claim.as_ref().expect("a claim");
@@ -1212,9 +1216,12 @@ async fn claim_empty(w: &mut Runs) {
         assert_eq!(&w.run().await, before);
     }
     if let Some(took) = w.took {
-        // It waited what it asked for, and no longer.
+        // It waited what it asked for, and no longer: it ended before the next 5 s reading.
         let asked = Duration::from_secs(1);
-        assert!(asked <= took && took < asked * 2, "{took:?}");
+        assert!(
+            asked <= took && took < SOONER_THAN_A_READING,
+            "took {took:?}, asked {asked:?}"
+        );
     }
 }
 
@@ -1578,7 +1585,7 @@ async fn builder_starts(w: &mut Runs) {
     };
     // It returned on the commit, not at a later 5 s reading.
     let took = sent.elapsed();
-    assert!(took < Duration::from_secs(2), "{took:?}");
+    assert!(took < SOONER_THAN_A_READING, "{took:?}");
     w.run_id = Some(run_id);
     w.claim = Some(claim);
 }
