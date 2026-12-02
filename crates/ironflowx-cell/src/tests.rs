@@ -5034,6 +5034,9 @@ async fn a_step_failure_survives_a_store_without_its_step_reference() {
         position: 1,
         name: "pay".into(),
     });
+    // A read first: it waits for every acknowledged record to be folded, which the store's own
+    // connection, read by `step`, does not.
+    ledger.get_run(&run.to_string()).await.unwrap();
     assert_eq!(step(&ledger), named);
     ledger.close().await;
     rusqlite::Connection::open(dir.path().join("read.db"))
