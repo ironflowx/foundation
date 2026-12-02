@@ -415,6 +415,114 @@ async fn a_content_type_survives_the_log_and_every_rebuild() {
     }
 }
 
+/// OPR-2, OPR-3: runs in every 0.4 state keep their journals, entry for entry, through a store
+/// rebuilt from the log, deleted, or of the schema before the journal, which is rebuilt rather than
+/// read without it (O19); reading the journals appends nothing.
+#[tokio::test]
+async fn a_journal_survives_every_rebuild_and_its_read_appends_nothing() {
+    use ironflowx_execution::Command;
+    let lease = |run: ironflowx_core::RunId| format!("{run}.1");
+    let begin = |run, position, name: &str| Command::BeginStep {
+        lease: lease(run),
+        position,
+        name: name.into(),
+        once: false,
+        input: Some(b"[ 1 ]".to_vec()),
+    };
+    let fail = |run, final_failure| Command::FailStep {
+        lease: lease(run),
+        position: 1,
+        code: Some("declined".into()),
+        message: "declined".into(),
+        final_failure,
+        retry_after_seconds: None,
+    };
+    for damage in [
+        None,
+        Some("DELETE"),
+        Some("DROP TABLE journal"),
+        // A column the read returns.
+        Some("ALTER TABLE journal DROP COLUMN error_step_name"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let env = new_env_ref();
+        let ledger = open(dir.path(), env).await;
+        execute(&ledger, put("charge", "v1", &[])).await.unwrap();
+        let mut runs = Vec::new();
+        // Completed, failed, queued for a retry, running, and released.
+        for end in 0..5 {
+            let run = started(&ledger, "charge").await;
+            assert_eq!(claim_of(&ledger, &["charge@v1"]).await, Some(run));
+            execute(&ledger, begin(run, 1, "pay")).await.unwrap();
+            let cmds = match end {
+                0 => vec![
+                    Command::CompleteStep {
+                        lease: lease(run),
+                        position: 1,
+                        output: Some(br#"{"id":  7}"#.to_vec()),
+                    },
+                    Command::Complete {
+                        lease: lease(run),
+                        steps: 1,
+                        output: None,
+                    },
+                ],
+                1 => vec![
+                    fail(run, true),
+                    Command::FailRun {
+                        lease: lease(run),
+                        failed_step: Some(1),
+                        code: None,
+                        message: None,
+                        final_failure: None,
+                        retry_after_seconds: None,
+                    },
+                ],
+                2 => vec![fail(run, false)],
+                3 => vec![],
+                _ => vec![Command::Release { lease: lease(run) }],
+            };
+            for cmd in cmds {
+                execute(&ledger, cmd).await.unwrap();
+            }
+            runs.push(run.to_string());
+        }
+        let mut journals = Vec::new();
+        for run in &runs {
+            journals.push(ledger.get_run_journal(run).await.unwrap());
+        }
+        let lengths: Vec<usize> = journals.iter().map(Vec::len).collect();
+        assert_eq!(lengths, [5, 5, 4, 3, 4], "{damage:?}");
+        ledger.close().await;
+        let watermark = log_records(dir.path()).1;
+        let ledger = open(dir.path(), env).await;
+        for run in &runs {
+            ledger.get_run_journal(run).await.unwrap();
+        }
+        ledger.close().await;
+        assert_eq!(
+            log_records(dir.path()).1,
+            watermark,
+            "a journal read appends nothing"
+        );
+        let db = dir.path().join("read.db");
+        match damage {
+            None => {}
+            Some("DELETE") => std::fs::remove_file(&db).unwrap(),
+            Some(sql) => rusqlite::Connection::open(&db)
+                .unwrap()
+                .execute_batch(sql)
+                .unwrap(),
+        }
+        let ledger = open(dir.path(), env).await;
+        for (run, journal) in runs.iter().zip(&journals) {
+            let read = ledger.get_run_journal(run).await.unwrap();
+            assert_eq!(&read, journal, "{damage:?}");
+        }
+        ledger.close().await;
+    }
+}
+
 /// The same of each execution table: a store that lacks one, or a column one is read by, is
 /// rebuilt, and answers as before.
 #[tokio::test]

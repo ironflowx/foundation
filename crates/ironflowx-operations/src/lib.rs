@@ -33,11 +33,11 @@ use ironflowx_proto::{
     CompleteStepRequest, CompleteStepResponse, CreateKeyRequest, CreatedKey, EmitBatchRequest,
     EmitBatchResponse, EmitRequest, EmitResponse, Environment, Event, EventPage, FailRunRequest,
     FailRunResponse, FailStepRequest, FailStepResponse, Function, FunctionPage, GetEventRequest,
-    GetFunctionRequest, GetRunRequest, HeartbeatRequest, HeartbeatResponse, KeyInfo, KeyPage,
-    KeyStatus, ListEnvironmentsRequest, ListEventsRequest, ListFunctionsRequest, ListKeysRequest,
-    ListRunsRequest, OpError, Operation, Operations, PutFunctionRequest, PutFunctionResponse,
-    ReleaseRunRequest, RevokeKeyRequest, Run, RunEnd, RunPage, StartRunRequest, StartRunResponse,
-    Whoami, WhoamiRequest,
+    GetFunctionRequest, GetRunJournalRequest, GetRunRequest, HeartbeatRequest, HeartbeatResponse,
+    KeyInfo, KeyPage, KeyStatus, ListEnvironmentsRequest, ListEventsRequest, ListFunctionsRequest,
+    ListKeysRequest, ListRunsRequest, OpError, Operation, Operations, PutFunctionRequest,
+    PutFunctionResponse, ReleaseRunRequest, RevokeKeyRequest, Run, RunEnd, RunJournal, RunPage,
+    StartRunRequest, StartRunResponse, Whoami, WhoamiRequest,
 };
 use ironflowx_store::{ControlPlane, EnvironmentRecord, KeyChangeError, KeyRow, NewKey};
 use tokio::sync::watch;
@@ -580,6 +580,27 @@ impl Operations for Engine {
             .await
             .map(execution::run)
             .map_err(events::read_error)
+    }
+
+    /// Reads a run's journal, oldest first: its first 20 entries. It appends nothing (OPR-3).
+    ///
+    /// # Errors
+    ///
+    /// As [`Engine::get_function`], of a run ID.
+    async fn get_run_journal(
+        &self,
+        cx: &Call,
+        req: GetRunJournalRequest,
+    ) -> Result<RunJournal, OpError> {
+        let a = self.admit(cx, Operation::GetRunJournal).await?;
+        let entries = self
+            .ledger(&a)
+            .get_run_journal(&req.run_id)
+            .await
+            .map_err(events::read_error)?;
+        Ok(RunJournal {
+            entries: entries.into_iter().map(execution::journal_entry).collect(),
+        })
     }
 
     /// Lists a page of the key's environment's runs, newest first, without inputs or outputs.

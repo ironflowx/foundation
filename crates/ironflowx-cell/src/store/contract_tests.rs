@@ -43,6 +43,7 @@ impl ExecutionTables for SqlTables {
         fn complete_run(run: RunId, output: &[u8], at: Timestamp);
         fn fail_run(run: RunId, error: &RunError, at: Timestamp);
         fn start_key(key: &str, run: RunId);
+        fn journal(run: RunId, at: Timestamp, by: &Emitter, entry: &Recorded);
     }
 }
 
@@ -70,6 +71,7 @@ impl ExecutionView for SqlTables {
         fn run_event(id: EventId) -> Event;
         fn last_run_sequence() -> u64;
         fn claimable(pairs: &[(String, String)], now: Timestamp, opened: Timestamp, skip: u32) -> Option<Run>;
+        fn journal_rows(run: RunId, after: u32, limit: u32) -> Vec<JournalRow>;
     }
 }
 
@@ -99,7 +101,13 @@ fn queued(t: &mut SqlTables, sequence: u32, function: &str, due: i64) -> RunId {
         code: "v1".into(),
         origin: Origin::Input(b"null".to_vec()),
     };
-    fold(t, &created.into(), Timestamp::from_millis(due), &emitter()).unwrap();
+    fold(
+        t,
+        &[created.into()],
+        Timestamp::from_millis(due),
+        &emitter(),
+    )
+    .unwrap();
     run
 }
 

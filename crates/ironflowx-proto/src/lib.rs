@@ -148,6 +148,13 @@ pub trait Operations: Send + Sync {
         req: ListRunsRequest,
     ) -> impl Future<Output = Result<RunPage, OpError>> + Send;
 
+    /// Reads a run's journal, oldest first: its first 20 entries.
+    fn get_run_journal(
+        &self,
+        cx: &Call,
+        req: GetRunJournalRequest,
+    ) -> impl Future<Output = Result<RunJournal, OpError>> + Send;
+
     /// Claims one due run of the functions named, under a lease; `None` when none is due.
     fn claim_run(
         &self,
@@ -280,6 +287,9 @@ macro_rules! for_each_operation {
                     => Run | Run, scope Read, reads;
                 list_runs ListRuns: ListRunsRequest | wire::ListRunsRequest
                     => RunPage | ListRunsResponse, scope Read, reads;
+                get_run_journal GetRunJournal: GetRunJournalRequest
+                    | wire::GetRunJournalRequest
+                    => RunJournal | GetRunJournalResponse, scope Read, reads;
             }
             ExecutionService {
                 claim_run ClaimRun: ClaimRunRequest | wire::ClaimRunRequest
@@ -730,6 +740,90 @@ pub struct StartRunResponse {
 pub struct GetRunRequest {
     /// The ID as text; one that does not parse is answered `NotFound`.
     pub run_id: String,
+}
+
+/// Which run's journal to read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GetRunJournalRequest {
+    /// The ID as text; one that does not parse is answered `NotFound`.
+    pub run_id: String,
+}
+
+/// A run's journal: its first 20 entries, oldest first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunJournal {
+    pub entries: Vec<JournalEntry>,
+}
+
+/// One entry of a run's journal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JournalEntry {
+    /// From 1 in its run, with no gap.
+    pub number: u32,
+    /// The event-clock time of the record that made it.
+    pub at: Timestamp,
+    /// Who made it.
+    pub by: Emitter,
+    pub kind: JournalKind,
+}
+
+/// What a journal entry says happened, with that kind's fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JournalKind {
+    /// An event or a direct start created the run: it names its event or carries its input.
+    Created {
+        function: String,
+        code: String,
+        input: Option<Vec<u8>>,
+        event_id: Option<EventId>,
+    },
+    /// A claim took the run, until `lease_until` as the claim set it; `lost_leases`, counting
+    /// this one, when it took a running run.
+    Claimed {
+        execution: u32,
+        lease_until: Timestamp,
+        lost_leases: Option<u32>,
+    },
+    /// The executor gave the run back.
+    Released { execution: u32, due_at: Timestamp },
+    /// A step was begun, for the first time or again by a later execution.
+    StepBegan {
+        execution: u32,
+        position: u32,
+        name: String,
+        once: bool,
+        /// JSON text, if one was sent.
+        input: Option<Vec<u8>>,
+    },
+    /// A step's output was recorded, JSON text.
+    StepCompleted {
+        execution: u32,
+        position: u32,
+        output: Vec<u8>,
+    },
+    /// A step's failure: retried at `due_at`, or final without one.
+    StepFailed {
+        execution: u32,
+        position: u32,
+        error: RunError,
+        attempt: u32,
+        due_at: Option<Timestamp>,
+    },
+    /// A failure outside any step; the run is retried at `due_at`.
+    BodyFailed {
+        execution: u32,
+        error: RunError,
+        attempt: u32,
+        due_at: Timestamp,
+    },
+    /// The run ended with its output, JSON text.
+    Completed { execution: u32, output: Vec<u8> },
+    /// The run ended with an error; `lost_leases` when the tenth lost lease ended it.
+    Failed {
+        execution: u32,
+        error: RunError,
+        lost_leases: Option<u32>,
+    },
 }
 
 /// Which page of runs to list, and which runs: those that match each filter that is set.

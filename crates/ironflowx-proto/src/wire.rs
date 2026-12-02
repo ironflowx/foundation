@@ -29,15 +29,17 @@ pub use generated::ironflowx::v1::{
     CreateKeyRequest, CreateKeyResponse, EmitBatchItem, EmitBatchRequest, EmitBatchResponse,
     EmitRequest, EmitResponse, Ended, Environment, ErrorInfo, Event, FailRunRequest,
     FailRunResponse, FailStepRequest, FailStepResponse, Function, GetEventRequest,
-    GetFunctionRequest, GetRunRequest, HeartbeatRequest, HeartbeatResponse, HeartbeatResult,
-    KeyInfo, ListEnvironmentsRequest, ListEnvironmentsResponse, ListEventsRequest,
-    ListEventsResponse, ListFunctionsRequest, ListFunctionsResponse, ListKeysRequest,
-    ListKeysResponse, ListRunsRequest, ListRunsResponse, ListedError, PutFunctionRequest,
-    PutFunctionResponse, ReleaseRunRequest, ReleaseRunResponse, Renewed, Retry, RevokeKeyRequest,
-    RevokeKeyResponse, Run, RunEnd, RunError, RunSummary, StartRunRequest, StartRunResponse,
-    StepCompleted, StepFailed, StepRef, StepRun, WhoamiRequest, WhoamiResponse,
-    begin_step_response, complete_step_response, emit_batch_item, fail_run_response,
-    fail_step_response, heartbeat_result,
+    GetFunctionRequest, GetRunJournalRequest, GetRunJournalResponse, GetRunRequest,
+    HeartbeatRequest, HeartbeatResponse, HeartbeatResult, JournalBodyFailed, JournalClaimed,
+    JournalCompleted, JournalCreated, JournalEntry, JournalFailed, JournalReleased,
+    JournalStepBegan, JournalStepCompleted, JournalStepFailed, KeyInfo, ListEnvironmentsRequest,
+    ListEnvironmentsResponse, ListEventsRequest, ListEventsResponse, ListFunctionsRequest,
+    ListFunctionsResponse, ListKeysRequest, ListKeysResponse, ListRunsRequest, ListRunsResponse,
+    ListedError, PutFunctionRequest, PutFunctionResponse, ReleaseRunRequest, ReleaseRunResponse,
+    Renewed, Retry, RevokeKeyRequest, RevokeKeyResponse, Run, RunEnd, RunError, RunSummary,
+    StartRunRequest, StartRunResponse, StepCompleted, StepFailed, StepRef, StepRun, WhoamiRequest,
+    WhoamiResponse, begin_step_response, complete_step_response, emit_batch_item,
+    fail_run_response, fail_step_response, heartbeat_result, journal_entry,
 };
 #[cfg(feature = "server")]
 pub use generated::ironflowx::v1::{
@@ -813,6 +815,243 @@ impl TryFrom<crate::GetRunRequest> for GetRunRequest {
         Ok(Self {
             run_id: r.run_id,
             ..Self::default()
+        })
+    }
+}
+
+impl TryFrom<GetRunJournalRequest> for crate::GetRunJournalRequest {
+    type Error = OpError;
+
+    fn try_from(r: GetRunJournalRequest) -> Result<Self, OpError> {
+        Ok(Self { run_id: r.run_id })
+    }
+}
+
+impl TryFrom<crate::GetRunJournalRequest> for GetRunJournalRequest {
+    type Error = OpError;
+
+    fn try_from(r: crate::GetRunJournalRequest) -> Result<Self, OpError> {
+        Ok(Self {
+            run_id: r.run_id,
+            ..Self::default()
+        })
+    }
+}
+
+impl From<crate::RunJournal> for GetRunJournalResponse {
+    fn from(a: crate::RunJournal) -> Self {
+        Self {
+            entries: a.entries.into_iter().map(JournalEntry::from).collect(),
+            ..Self::default()
+        }
+    }
+}
+
+impl TryFrom<GetRunJournalResponse> for crate::RunJournal {
+    type Error = Undecodable;
+
+    fn try_from(a: GetRunJournalResponse) -> Result<Self, Undecodable> {
+        let entries = a.entries.into_iter().map(TryInto::try_into);
+        Ok(Self {
+            entries: entries.collect::<Result<_, _>>()?,
+        })
+    }
+}
+
+impl From<crate::JournalEntry> for JournalEntry {
+    fn from(e: crate::JournalEntry) -> Self {
+        use crate::JournalKind as K;
+        use journal_entry::Kind;
+        let kind = match e.kind {
+            K::Created {
+                function,
+                code,
+                input,
+                event_id,
+            } => Kind::from(JournalCreated {
+                function,
+                code,
+                input: input.map(stored_text),
+                event_id: event_id.map(|id| id.to_string()),
+                ..JournalCreated::default()
+            }),
+            K::Claimed {
+                execution,
+                lease_until,
+                lost_leases,
+            } => Kind::from(JournalClaimed {
+                execution,
+                lease_until: Some(sent_time(lease_until)).into(),
+                lost_lease: lost_leases.is_some(),
+                lost_leases,
+                ..JournalClaimed::default()
+            }),
+            K::Released { execution, due_at } => Kind::from(JournalReleased {
+                execution,
+                due_at: Some(sent_time(due_at)).into(),
+                ..JournalReleased::default()
+            }),
+            K::StepBegan {
+                execution,
+                position,
+                name,
+                once,
+                input,
+            } => Kind::from(JournalStepBegan {
+                execution,
+                position,
+                name,
+                once,
+                input: input.map(stored_text),
+                ..JournalStepBegan::default()
+            }),
+            K::StepCompleted {
+                execution,
+                position,
+                output,
+            } => Kind::from(JournalStepCompleted {
+                execution,
+                position,
+                output: Some(stored_text(output)),
+                ..JournalStepCompleted::default()
+            }),
+            K::StepFailed {
+                execution,
+                position,
+                error,
+                attempt,
+                due_at,
+            } => Kind::from(JournalStepFailed {
+                execution,
+                position,
+                error: Some(run_error(error)).into(),
+                attempt,
+                r#final: due_at.is_none(),
+                due_at: due_at.map(sent_time).into(),
+                ..JournalStepFailed::default()
+            }),
+            K::BodyFailed {
+                execution,
+                error,
+                attempt,
+                due_at,
+            } => Kind::from(JournalBodyFailed {
+                execution,
+                error: Some(run_error(error)).into(),
+                attempt,
+                due_at: Some(sent_time(due_at)).into(),
+                ..JournalBodyFailed::default()
+            }),
+            K::Completed { execution, output } => Kind::from(JournalCompleted {
+                execution,
+                output: Some(stored_text(output)),
+                ..JournalCompleted::default()
+            }),
+            K::Failed {
+                execution,
+                error,
+                lost_leases,
+            } => Kind::from(JournalFailed {
+                execution,
+                error: Some(run_error(error)).into(),
+                lost_leases,
+                ..JournalFailed::default()
+            }),
+        };
+        Self {
+            number: e.number,
+            at: Some(sent_time(e.at)).into(),
+            by: e.by.to_string(),
+            kind: Some(kind),
+            ..Self::default()
+        }
+    }
+}
+
+/// Exactly one kind, with every field that kind always has, and the flags that repeat another
+/// field agreeing with it.
+impl TryFrom<JournalEntry> for crate::JournalEntry {
+    type Error = Undecodable;
+
+    fn try_from(e: JournalEntry) -> Result<Self, Undecodable> {
+        use crate::JournalKind as K;
+        use journal_entry::Kind;
+        let time = |t: Option<WireTime>| read_time(t.ok_or(Undecodable)?);
+        let error = |e: Option<RunError>| e.map(read_run_error).ok_or(Undecodable);
+        let text = |t: Option<String>| t.map(String::into_bytes).ok_or(Undecodable);
+        let kind = match e.kind.ok_or(Undecodable)? {
+            Kind::Created(c) => {
+                one_origin(c.event_id.as_ref(), c.input.as_ref())?;
+                K::Created {
+                    function: c.function,
+                    code: c.code,
+                    input: c.input.map(String::into_bytes),
+                    event_id: c
+                        .event_id
+                        .map(|id| id.parse().map_err(|_| Undecodable))
+                        .transpose()?,
+                }
+            }
+            Kind::Claimed(c) => {
+                if c.lost_lease != c.lost_leases.is_some() {
+                    return Err(Undecodable);
+                }
+                K::Claimed {
+                    execution: c.execution,
+                    lease_until: time(c.lease_until.into_option())?,
+                    lost_leases: c.lost_leases,
+                }
+            }
+            Kind::Released(r) => K::Released {
+                execution: r.execution,
+                due_at: time(r.due_at.into_option())?,
+            },
+            Kind::StepBegan(b) => K::StepBegan {
+                execution: b.execution,
+                position: b.position,
+                name: b.name,
+                once: b.once,
+                input: b.input.map(String::into_bytes),
+            },
+            Kind::StepCompleted(c) => K::StepCompleted {
+                execution: c.execution,
+                position: c.position,
+                output: text(c.output)?,
+            },
+            Kind::StepFailed(f) => {
+                let due_at = f.due_at.into_option().map(read_time).transpose()?;
+                if f.r#final == due_at.is_some() {
+                    return Err(Undecodable);
+                }
+                K::StepFailed {
+                    execution: f.execution,
+                    position: f.position,
+                    error: error(f.error.into_option())?,
+                    attempt: f.attempt,
+                    due_at,
+                }
+            }
+            Kind::BodyFailed(f) => K::BodyFailed {
+                execution: f.execution,
+                error: error(f.error.into_option())?,
+                attempt: f.attempt,
+                due_at: time(f.due_at.into_option())?,
+            },
+            Kind::Completed(c) => K::Completed {
+                execution: c.execution,
+                output: text(c.output)?,
+            },
+            Kind::Failed(f) => K::Failed {
+                execution: f.execution,
+                error: error(f.error.into_option())?,
+                lost_leases: f.lost_leases,
+            },
+        };
+        Ok(Self {
+            number: e.number,
+            at: time(e.at.into_option())?,
+            by: e.by.parse().map_err(|_| Undecodable)?,
+            kind,
         })
     }
 }

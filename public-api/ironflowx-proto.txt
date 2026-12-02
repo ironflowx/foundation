@@ -75,6 +75,56 @@ pub fn ironflowx_proto::GetEventRequest::default() -> Self
 impl core::fmt::Debug for ironflowx_proto::GetEventRequest
 pub fn ironflowx_proto::GetEventRequest::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for ironflowx_proto::GetEventRequest
+pub enum ironflowx_proto::JournalKind
+pub ironflowx_proto::JournalKind::BodyFailed
+pub ironflowx_proto::JournalKind::BodyFailed::attempt: u32
+pub ironflowx_proto::JournalKind::BodyFailed::due_at: ironflowx_core::time::Timestamp
+pub ironflowx_proto::JournalKind::BodyFailed::error: ironflowx_proto::RunError
+pub ironflowx_proto::JournalKind::BodyFailed::execution: u32
+pub ironflowx_proto::JournalKind::Claimed
+pub ironflowx_proto::JournalKind::Claimed::execution: u32
+pub ironflowx_proto::JournalKind::Claimed::lease_until: ironflowx_core::time::Timestamp
+pub ironflowx_proto::JournalKind::Claimed::lost_leases: core::option::Option<u32>
+pub ironflowx_proto::JournalKind::Completed
+pub ironflowx_proto::JournalKind::Completed::execution: u32
+pub ironflowx_proto::JournalKind::Completed::output: alloc::vec::Vec<u8>
+pub ironflowx_proto::JournalKind::Created
+pub ironflowx_proto::JournalKind::Created::code: alloc::string::String
+pub ironflowx_proto::JournalKind::Created::event_id: core::option::Option<ironflowx_core::id::EventId>
+pub ironflowx_proto::JournalKind::Created::function: alloc::string::String
+pub ironflowx_proto::JournalKind::Created::input: core::option::Option<alloc::vec::Vec<u8>>
+pub ironflowx_proto::JournalKind::Failed
+pub ironflowx_proto::JournalKind::Failed::error: ironflowx_proto::RunError
+pub ironflowx_proto::JournalKind::Failed::execution: u32
+pub ironflowx_proto::JournalKind::Failed::lost_leases: core::option::Option<u32>
+pub ironflowx_proto::JournalKind::Released
+pub ironflowx_proto::JournalKind::Released::due_at: ironflowx_core::time::Timestamp
+pub ironflowx_proto::JournalKind::Released::execution: u32
+pub ironflowx_proto::JournalKind::StepBegan
+pub ironflowx_proto::JournalKind::StepBegan::execution: u32
+pub ironflowx_proto::JournalKind::StepBegan::input: core::option::Option<alloc::vec::Vec<u8>>
+pub ironflowx_proto::JournalKind::StepBegan::name: alloc::string::String
+pub ironflowx_proto::JournalKind::StepBegan::once: bool
+pub ironflowx_proto::JournalKind::StepBegan::position: u32
+pub ironflowx_proto::JournalKind::StepCompleted
+pub ironflowx_proto::JournalKind::StepCompleted::execution: u32
+pub ironflowx_proto::JournalKind::StepCompleted::output: alloc::vec::Vec<u8>
+pub ironflowx_proto::JournalKind::StepCompleted::position: u32
+pub ironflowx_proto::JournalKind::StepFailed
+pub ironflowx_proto::JournalKind::StepFailed::attempt: u32
+pub ironflowx_proto::JournalKind::StepFailed::due_at: core::option::Option<ironflowx_core::time::Timestamp>
+pub ironflowx_proto::JournalKind::StepFailed::error: ironflowx_proto::RunError
+pub ironflowx_proto::JournalKind::StepFailed::execution: u32
+pub ironflowx_proto::JournalKind::StepFailed::position: u32
+impl core::clone::Clone for ironflowx_proto::JournalKind
+pub fn ironflowx_proto::JournalKind::clone(&self) -> Self
+impl core::cmp::Eq for ironflowx_proto::JournalKind
+pub fn ironflowx_proto::JournalKind::assert_fields_are_eq(&self)
+impl core::cmp::PartialEq for ironflowx_proto::JournalKind
+pub fn ironflowx_proto::JournalKind::eq(&self, &Self) -> bool
+impl core::fmt::Debug for ironflowx_proto::JournalKind
+pub fn ironflowx_proto::JournalKind::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for ironflowx_proto::JournalKind
 pub enum ironflowx_proto::KeyStatus
 pub ironflowx_proto::KeyStatus::Active
 pub ironflowx_proto::KeyStatus::Expired
@@ -104,6 +154,7 @@ pub ironflowx_proto::Operation::FailStep
 pub ironflowx_proto::Operation::GetEvent
 pub ironflowx_proto::Operation::GetFunction
 pub ironflowx_proto::Operation::GetRun
+pub ironflowx_proto::Operation::GetRunJournal
 pub ironflowx_proto::Operation::Heartbeat
 pub ironflowx_proto::Operation::ListEnvironments
 pub ironflowx_proto::Operation::ListEvents
@@ -225,6 +276,7 @@ pub async fn ironflowx_proto::Client::fail_step(&self, &ironflowx_proto::Call, i
 pub async fn ironflowx_proto::Client::get_event(&self, &ironflowx_proto::Call, ironflowx_proto::GetEventRequest) -> core::result::Result<ironflowx_proto::Event, ironflowx_proto::OpError>
 pub async fn ironflowx_proto::Client::get_function(&self, &ironflowx_proto::Call, ironflowx_proto::GetFunctionRequest) -> core::result::Result<ironflowx_proto::Function, ironflowx_proto::OpError>
 pub async fn ironflowx_proto::Client::get_run(&self, &ironflowx_proto::Call, ironflowx_proto::GetRunRequest) -> core::result::Result<ironflowx_proto::Run, ironflowx_proto::OpError>
+pub async fn ironflowx_proto::Client::get_run_journal(&self, &ironflowx_proto::Call, ironflowx_proto::GetRunJournalRequest) -> core::result::Result<ironflowx_proto::RunJournal, ironflowx_proto::OpError>
 pub async fn ironflowx_proto::Client::heartbeat(&self, &ironflowx_proto::Call, ironflowx_proto::HeartbeatRequest) -> core::result::Result<ironflowx_proto::HeartbeatResponse, ironflowx_proto::OpError>
 pub async fn ironflowx_proto::Client::list_environments(&self, &ironflowx_proto::Call, ironflowx_proto::ListEnvironmentsRequest) -> core::result::Result<alloc::vec::Vec<ironflowx_proto::Environment>, ironflowx_proto::OpError>
 pub async fn ironflowx_proto::Client::list_events(&self, &ironflowx_proto::Call, ironflowx_proto::ListEventsRequest) -> core::result::Result<ironflowx_proto::EventPage, ironflowx_proto::OpError>
@@ -466,6 +518,19 @@ pub fn ironflowx_proto::GetFunctionRequest::default() -> Self
 impl core::fmt::Debug for ironflowx_proto::GetFunctionRequest
 pub fn ironflowx_proto::GetFunctionRequest::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for ironflowx_proto::GetFunctionRequest
+pub struct ironflowx_proto::GetRunJournalRequest
+pub ironflowx_proto::GetRunJournalRequest::run_id: alloc::string::String
+impl core::clone::Clone for ironflowx_proto::GetRunJournalRequest
+pub fn ironflowx_proto::GetRunJournalRequest::clone(&self) -> Self
+impl core::cmp::Eq for ironflowx_proto::GetRunJournalRequest
+pub fn ironflowx_proto::GetRunJournalRequest::assert_fields_are_eq(&self)
+impl core::cmp::PartialEq for ironflowx_proto::GetRunJournalRequest
+pub fn ironflowx_proto::GetRunJournalRequest::eq(&self, &Self) -> bool
+impl core::default::Default for ironflowx_proto::GetRunJournalRequest
+pub fn ironflowx_proto::GetRunJournalRequest::default() -> Self
+impl core::fmt::Debug for ironflowx_proto::GetRunJournalRequest
+pub fn ironflowx_proto::GetRunJournalRequest::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for ironflowx_proto::GetRunJournalRequest
 pub struct ironflowx_proto::GetRunRequest
 pub ironflowx_proto::GetRunRequest::run_id: alloc::string::String
 impl core::clone::Clone for ironflowx_proto::GetRunRequest
@@ -515,6 +580,20 @@ pub fn ironflowx_proto::InvalidUrl::fmt(&self, &mut core::fmt::Formatter<'_>) ->
 impl core::fmt::Display for ironflowx_proto::InvalidUrl
 pub fn ironflowx_proto::InvalidUrl::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for ironflowx_proto::InvalidUrl
+pub struct ironflowx_proto::JournalEntry
+pub ironflowx_proto::JournalEntry::at: ironflowx_core::time::Timestamp
+pub ironflowx_proto::JournalEntry::by: ironflowx_core::who::Emitter
+pub ironflowx_proto::JournalEntry::kind: ironflowx_proto::JournalKind
+pub ironflowx_proto::JournalEntry::number: u32
+impl core::clone::Clone for ironflowx_proto::JournalEntry
+pub fn ironflowx_proto::JournalEntry::clone(&self) -> Self
+impl core::cmp::Eq for ironflowx_proto::JournalEntry
+pub fn ironflowx_proto::JournalEntry::assert_fields_are_eq(&self)
+impl core::cmp::PartialEq for ironflowx_proto::JournalEntry
+pub fn ironflowx_proto::JournalEntry::eq(&self, &Self) -> bool
+impl core::fmt::Debug for ironflowx_proto::JournalEntry
+pub fn ironflowx_proto::JournalEntry::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for ironflowx_proto::JournalEntry
 pub struct ironflowx_proto::KeyInfo
 pub ironflowx_proto::KeyInfo::created_at: ironflowx_core::time::Timestamp
 pub ironflowx_proto::KeyInfo::created_by: core::option::Option<ironflowx_core::who::Emitter>
@@ -757,6 +836,17 @@ pub fn ironflowx_proto::RunError::eq(&self, &Self) -> bool
 impl core::fmt::Debug for ironflowx_proto::RunError
 pub fn ironflowx_proto::RunError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for ironflowx_proto::RunError
+pub struct ironflowx_proto::RunJournal
+pub ironflowx_proto::RunJournal::entries: alloc::vec::Vec<ironflowx_proto::JournalEntry>
+impl core::clone::Clone for ironflowx_proto::RunJournal
+pub fn ironflowx_proto::RunJournal::clone(&self) -> Self
+impl core::cmp::Eq for ironflowx_proto::RunJournal
+pub fn ironflowx_proto::RunJournal::assert_fields_are_eq(&self)
+impl core::cmp::PartialEq for ironflowx_proto::RunJournal
+pub fn ironflowx_proto::RunJournal::eq(&self, &Self) -> bool
+impl core::fmt::Debug for ironflowx_proto::RunJournal
+pub fn ironflowx_proto::RunJournal::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for ironflowx_proto::RunJournal
 pub struct ironflowx_proto::RunPage
 pub ironflowx_proto::RunPage::next: core::option::Option<alloc::string::String>
 pub ironflowx_proto::RunPage::runs: alloc::vec::Vec<ironflowx_proto::RunSummary>
@@ -872,6 +962,7 @@ pub fn ironflowx_proto::Operations::fail_step(&self, &ironflowx_proto::Call, iro
 pub fn ironflowx_proto::Operations::get_event(&self, &ironflowx_proto::Call, ironflowx_proto::GetEventRequest) -> impl core::future::future::Future<Output = core::result::Result<ironflowx_proto::Event, ironflowx_proto::OpError>> + core::marker::Send
 pub fn ironflowx_proto::Operations::get_function(&self, &ironflowx_proto::Call, ironflowx_proto::GetFunctionRequest) -> impl core::future::future::Future<Output = core::result::Result<ironflowx_proto::Function, ironflowx_proto::OpError>> + core::marker::Send
 pub fn ironflowx_proto::Operations::get_run(&self, &ironflowx_proto::Call, ironflowx_proto::GetRunRequest) -> impl core::future::future::Future<Output = core::result::Result<ironflowx_proto::Run, ironflowx_proto::OpError>> + core::marker::Send
+pub fn ironflowx_proto::Operations::get_run_journal(&self, &ironflowx_proto::Call, ironflowx_proto::GetRunJournalRequest) -> impl core::future::future::Future<Output = core::result::Result<ironflowx_proto::RunJournal, ironflowx_proto::OpError>> + core::marker::Send
 pub fn ironflowx_proto::Operations::heartbeat(&self, &ironflowx_proto::Call, ironflowx_proto::HeartbeatRequest) -> impl core::future::future::Future<Output = core::result::Result<ironflowx_proto::HeartbeatResponse, ironflowx_proto::OpError>> + core::marker::Send
 pub fn ironflowx_proto::Operations::list_environments(&self, &ironflowx_proto::Call, ironflowx_proto::ListEnvironmentsRequest) -> impl core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<ironflowx_proto::Environment>, ironflowx_proto::OpError>> + core::marker::Send
 pub fn ironflowx_proto::Operations::list_events(&self, &ironflowx_proto::Call, ironflowx_proto::ListEventsRequest) -> impl core::future::future::Future<Output = core::result::Result<ironflowx_proto::EventPage, ironflowx_proto::OpError>> + core::marker::Send
@@ -896,6 +987,7 @@ pub async fn ironflowx_proto::Client::fail_step(&self, &ironflowx_proto::Call, i
 pub async fn ironflowx_proto::Client::get_event(&self, &ironflowx_proto::Call, ironflowx_proto::GetEventRequest) -> core::result::Result<ironflowx_proto::Event, ironflowx_proto::OpError>
 pub async fn ironflowx_proto::Client::get_function(&self, &ironflowx_proto::Call, ironflowx_proto::GetFunctionRequest) -> core::result::Result<ironflowx_proto::Function, ironflowx_proto::OpError>
 pub async fn ironflowx_proto::Client::get_run(&self, &ironflowx_proto::Call, ironflowx_proto::GetRunRequest) -> core::result::Result<ironflowx_proto::Run, ironflowx_proto::OpError>
+pub async fn ironflowx_proto::Client::get_run_journal(&self, &ironflowx_proto::Call, ironflowx_proto::GetRunJournalRequest) -> core::result::Result<ironflowx_proto::RunJournal, ironflowx_proto::OpError>
 pub async fn ironflowx_proto::Client::heartbeat(&self, &ironflowx_proto::Call, ironflowx_proto::HeartbeatRequest) -> core::result::Result<ironflowx_proto::HeartbeatResponse, ironflowx_proto::OpError>
 pub async fn ironflowx_proto::Client::list_environments(&self, &ironflowx_proto::Call, ironflowx_proto::ListEnvironmentsRequest) -> core::result::Result<alloc::vec::Vec<ironflowx_proto::Environment>, ironflowx_proto::OpError>
 pub async fn ironflowx_proto::Client::list_events(&self, &ironflowx_proto::Call, ironflowx_proto::ListEventsRequest) -> core::result::Result<ironflowx_proto::EventPage, ironflowx_proto::OpError>

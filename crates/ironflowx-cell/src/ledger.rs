@@ -12,7 +12,9 @@ use std::time::Duration;
 
 use ironflowx_core::{Clock, Emitter, EnvRef, EventId, RunId, SequencedTime, SubmitAs, Timestamp};
 use ironflowx_events::{Error, Event, EventPage, ItemOutcome, Record, Refusal};
-use ironflowx_execution::{Command, Draws, Function, FunctionPage, Run, RunFilter, RunPage};
+use ironflowx_execution::{
+    Command, Draws, Function, FunctionPage, JournalEntry, Run, RunFilter, RunPage,
+};
 use rusqlite::Connection;
 use segment_log_core::{
     AppendError, CommitError, ExpectedRevision, NewRecord, Options, SegmentLog, Submit,
@@ -477,6 +479,23 @@ impl Ledger {
     pub async fn get_run(&self, id: &str) -> Result<Run, ReadError> {
         let id = id.to_owned();
         self.read(move |v| ironflowx_execution::get_run(v, &id))
+            .await
+    }
+
+    /// The first page of the run's journal, oldest first, once the read store holds every write
+    /// acknowledged before this call. It appends nothing (OPR-3).
+    ///
+    /// # Errors
+    ///
+    /// `Refused` with `NotFound` for an unknown or malformed ID; `Unavailable` if the ledger
+    /// failed.
+    ///
+    /// # Panics
+    ///
+    /// Outside a tokio runtime.
+    pub async fn get_run_journal(&self, id: &str) -> Result<Vec<JournalEntry>, ReadError> {
+        let id = id.to_owned();
+        self.read(move |v| ironflowx_execution::get_run_journal(v, &id))
             .await
     }
 

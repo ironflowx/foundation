@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use ironflowx_core::{Emitter, EventId, RunId, Timestamp};
 
 use crate::{
-    Event, ExecutionTables, ExecutionView, Function, ListedError, Origin, RetryTarget, Run,
-    RunError, RunSummary, Status, Step,
+    Event, ExecutionTables, ExecutionView, Function, JournalRow, ListedError, Origin, Recorded,
+    RetryTarget, Run, RunError, RunSummary, Status, Step,
 };
 
 /// In-memory execution tables for this repository's tests.
@@ -16,6 +16,8 @@ pub struct MemoryTables {
     pub runs: BTreeMap<String, Run>,
     pub steps: BTreeMap<(String, u32), Step>,
     pub start_keys: BTreeMap<String, RunId>,
+    /// Each run's journal, in number order.
+    pub journals: BTreeMap<String, Vec<JournalRow>>,
     pub run_reads: Cell<usize>,
     pub step_reads: Cell<usize>,
 }
@@ -162,6 +164,12 @@ impl ExecutionView for MemoryTables {
             .collect();
         due.sort_by_key(|r| (due_at(r), r.sequence));
         Ok(due.into_iter().nth(skip as usize).cloned())
+    }
+
+    fn journal_rows(&self, run: RunId, after: u32, limit: u32) -> Result<Vec<JournalRow>, String> {
+        let rows = self.journals.get(&run.to_string()).into_iter().flatten();
+        let rows = rows.filter(|row| row.number > after).take(limit as usize);
+        Ok(rows.cloned().collect())
     }
 }
 
@@ -374,5 +382,23 @@ impl ExecutionTables for MemoryTables {
                 Ok(())
             }
         }
+    }
+
+    fn journal(
+        &mut self,
+        run: RunId,
+        at: Timestamp,
+        by: &Emitter,
+        entry: &Recorded,
+    ) -> Result<(), String> {
+        let rows = self.journals.entry(run.to_string()).or_default();
+        let number = u32::try_from(rows.len() + 1).map_err(|e| e.to_string())?;
+        rows.push(JournalRow {
+            number,
+            at,
+            by: by.clone(),
+            recorded: entry.clone(),
+        });
+        Ok(())
     }
 }

@@ -1256,6 +1256,7 @@ dependencies = [
  "ironflowx-core",
  "ironflowx-doors",
  "ironflowx-events",
+ "ironflowx-execution",
  "ironflowx-operations",
  "ironflowx-proto",
  "serde_json",

@@ -438,6 +438,129 @@ impl PartialEq<Entry> for Stored {
     }
 }
 
+/// A journal entry as the read store keeps it: what [`fold`] works out from an entry and its
+/// record (D137). Inputs and outputs stay in the step and run rows it points at (O1). The
+/// execution an entry belongs to and a failure's attempt follow from the entries before it, so
+/// [`get_run_journal`] works them out as it reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Recorded {
+    Created {
+        function: String,
+        code: String,
+    },
+    /// `lost_leases` when the claim took a running run.
+    Claimed {
+        execution: u32,
+        lease_until: Timestamp,
+        lost_leases: Option<u32>,
+    },
+    /// Due at the entry's time.
+    Released,
+    StepBegan {
+        position: u32,
+    },
+    StepCompleted {
+        position: u32,
+    },
+    /// `due_at` when it is retried; final without one.
+    StepFailed {
+        position: u32,
+        error: RunError,
+        due_at: Option<Timestamp>,
+    },
+    BodyFailed {
+        error: RunError,
+        due_at: Timestamp,
+    },
+    Completed,
+    /// `lost_leases` when the tenth lost lease ended it.
+    Failed {
+        error: RunError,
+        lost_leases: Option<u32>,
+    },
+}
+
+/// A stored journal entry: its number in its run, from 1, and its record's time and attribution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JournalRow {
+    pub number: u32,
+    pub at: Timestamp,
+    pub by: Emitter,
+    pub recorded: Recorded,
+}
+
+/// One line of a run's journal, as [`get_run_journal`] reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JournalEntry {
+    /// From 1 in its run, dense.
+    pub number: u32,
+    /// The event-clock time of its record.
+    pub at: Timestamp,
+    /// Who made its record.
+    pub by: Emitter,
+    pub kind: JournalKind,
+}
+
+/// What a journal entry says happened, with that kind's fields (architecture.md, "The journal").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JournalKind {
+    /// An event or a direct start created the run.
+    Created {
+        function: String,
+        code: String,
+        origin: Origin,
+    },
+    /// A claim took the run; `lost_leases` when it took a running run.
+    Claimed {
+        execution: u32,
+        lease_until: Timestamp,
+        lost_leases: Option<u32>,
+    },
+    /// The executor gave the run back.
+    Released {
+        execution: u32,
+        due_at: Timestamp,
+    },
+    /// A step was begun, for the first time or again by a later execution.
+    StepBegan {
+        execution: u32,
+        position: u32,
+        name: String,
+        once: bool,
+        input: Option<Vec<u8>>,
+    },
+    StepCompleted {
+        execution: u32,
+        position: u32,
+        output: Vec<u8>,
+    },
+    /// A step's failure: retried at `due_at`, or final without one.
+    StepFailed {
+        execution: u32,
+        position: u32,
+        error: RunError,
+        attempt: u32,
+        due_at: Option<Timestamp>,
+    },
+    /// A failure outside any step, retried at `due_at`.
+    BodyFailed {
+        execution: u32,
+        error: RunError,
+        attempt: u32,
+        due_at: Timestamp,
+    },
+    Completed {
+        execution: u32,
+        output: Vec<u8>,
+    },
+    /// The run ended with an error; `lost_leases` when the tenth lost lease ended it.
+    Failed {
+        execution: u32,
+        error: RunError,
+        lost_leases: Option<u32>,
+    },
+}
+
 /// What a claim answers when it took a run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Claim {
@@ -580,6 +703,13 @@ pub trait ExecutionView {
         opened: Timestamp,
         skip: u32,
     ) -> Result<Option<Run>, Self::Error>;
+    /// Up to `limit` of the run's journal entries numbered above `after`, in number order.
+    fn journal_rows(
+        &self,
+        run: RunId,
+        after: u32,
+        limit: u32,
+    ) -> Result<Vec<JournalRow>, Self::Error>;
 }
 
 /// The read store, as `fold` writes it.
@@ -643,6 +773,14 @@ pub trait ExecutionTables {
     fn fail_run(&mut self, run: RunId, error: &RunError, at: Timestamp) -> Result<(), Self::Error>;
     /// The start key `key` names `run`. A key already taken is a store that has failed.
     fn start_key(&mut self, key: &str, run: RunId) -> Result<(), Self::Error>;
+    /// Appends `entry` to the run's journal, numbered one past the run's last entry, from 1.
+    fn journal(
+        &mut self,
+        run: RunId,
+        at: Timestamp,
+        by: &Emitter,
+        entry: &Recorded,
+    ) -> Result<(), Self::Error>;
 }
 
 fn refused<E>(r: Refusal) -> Error<E> {
@@ -1739,14 +1877,114 @@ pub fn trigger<V: ExecutionView>(
     Ok(entries)
 }
 
-/// Applies one appended entry to the read store. `time` and `by` are its record's.
+/// Applies a record's entries, in order, to the read store, with the journal entry each one
+/// makes (O1). `time` and `by` are the record's. A lease renewal makes no journal entry (O2).
 ///
 /// # Errors
 ///
 /// The tables' error.
 pub fn fold<T: ExecutionTables>(
     tables: &mut T,
-    Stored(entry): &Stored,
+    entries: &[Stored],
+    time: Timestamp,
+    by: &Emitter,
+) -> Result<(), T::Error> {
+    for (i, Stored(entry)) in entries.iter().enumerate() {
+        apply(tables, entry, time, by)?;
+        // A claim of a running run, or the failure its tenth lost lease is, follows the
+        // `LeaseLost` of the same run in its record.
+        let lost_leases = match i.checked_sub(1).map(|j| &entries[j].0) {
+            Some(Entry::LeaseLost { run, lost_leases }) if Some(*run) == entry_run(entry) => {
+                Some(*lost_leases)
+            }
+            _ => None,
+        };
+        if let Some((run, recorded)) = journal_entry(entry, lost_leases) {
+            tables.journal(run, time, by, &recorded)?;
+        }
+    }
+    Ok(())
+}
+
+/// The run an entry is about, if any.
+const fn entry_run(entry: &Entry) -> Option<RunId> {
+    match entry {
+        Entry::FunctionPut(_) | Entry::StartKey { .. } => None,
+        Entry::RunCreated { run, .. }
+        | Entry::Claimed { run, .. }
+        | Entry::LeaseRenewed { run, .. }
+        | Entry::LeaseLost { run, .. }
+        | Entry::Released { run }
+        | Entry::StepBegan { run, .. }
+        | Entry::StepCompleted { run, .. }
+        | Entry::StepFailed { run, .. }
+        | Entry::RetryScheduled { run, .. }
+        | Entry::TerminalFailureReported { run, .. } => Some(*run),
+        Entry::RunCompleted(c) => Some(c.run),
+        Entry::RunFailed(f) => Some(f.run),
+    }
+}
+
+/// The journal entry an entry makes, and its run: none for a renewal, a lost lease (its claim
+/// or failure holds it), a report's bookkeeping, a put or a start key.
+fn journal_entry(entry: &Entry, lost_leases: Option<u32>) -> Option<(RunId, Recorded)> {
+    let recorded = match entry {
+        Entry::FunctionPut(_)
+        | Entry::StartKey { .. }
+        | Entry::LeaseRenewed { .. }
+        | Entry::LeaseLost { .. }
+        | Entry::TerminalFailureReported { .. } => return None,
+        Entry::RunCreated { function, code, .. } => Recorded::Created {
+            function: function.clone(),
+            code: code.clone(),
+        },
+        Entry::Claimed {
+            execution,
+            lease_until,
+            ..
+        } => Recorded::Claimed {
+            execution: *execution,
+            lease_until: *lease_until,
+            lost_leases,
+        },
+        Entry::Released { .. } => Recorded::Released,
+        Entry::StepBegan { position, .. } => Recorded::StepBegan {
+            position: *position,
+        },
+        Entry::StepCompleted { position, .. } => Recorded::StepCompleted {
+            position: *position,
+        },
+        Entry::StepFailed {
+            position, error, ..
+        } => Recorded::StepFailed {
+            position: *position,
+            error: error.clone(),
+            due_at: None,
+        },
+        Entry::RetryScheduled { error, due_at, .. } => match &error.step {
+            Some(step) => Recorded::StepFailed {
+                position: step.position,
+                error: error.clone(),
+                due_at: Some(*due_at),
+            },
+            None => Recorded::BodyFailed {
+                error: error.clone(),
+                due_at: *due_at,
+            },
+        },
+        Entry::RunCompleted(_) => Recorded::Completed,
+        Entry::RunFailed(failed) => Recorded::Failed {
+            error: failed.error.clone(),
+            lost_leases,
+        },
+    };
+    Some((entry_run(entry)?, recorded))
+}
+
+/// Applies one entry to the run tables.
+fn apply<T: ExecutionTables>(
+    tables: &mut T,
+    entry: &Entry,
     time: Timestamp,
     by: &Emitter,
 ) -> Result<(), T::Error> {
@@ -1919,6 +2157,240 @@ pub fn get_run<V: ExecutionView>(view: &V, id: &str) -> Result<Run, Error<V::Err
     let not_found = || refused(Refusal::not_found("run not found"));
     let id = id.parse().map_err(|_| not_found())?;
     view.run(id).map_err(Error::Store)?.ok_or_else(not_found)
+}
+
+/// The first page of a run's journal, oldest first: up to 20 entries (#325 adds the rest). Each
+/// entry's execution is that of the latest claim at or before it, and a failure's attempt counts
+/// the failures before it of the same step that count, or of the body. An unknown ID, or one that
+/// does not parse, is `NotFound`.
+///
+/// # Errors
+///
+/// `NotFound`, or the view's error.
+///
+/// # Panics
+///
+/// If the store holds a completion without its output.
+pub fn get_run_journal<V: ExecutionView>(
+    view: &V,
+    id: &str,
+) -> Result<Vec<JournalEntry>, Error<V::Error>> {
+    let run = get_run(view, id)?;
+    let rows = view
+        .journal_rows(run.id, 0, DEFAULT_PAGE)
+        .map_err(Error::Store)?;
+    let mut execution = 0;
+    let mut step_failures = std::collections::BTreeMap::<u32, u32>::new();
+    let mut body_failures = 0;
+    let mut entries = Vec::with_capacity(rows.len());
+    for row in rows {
+        let kind = match row.recorded {
+            Recorded::Created { function, code } => JournalKind::Created {
+                function,
+                code,
+                origin: run.origin.clone(),
+            },
+            Recorded::Claimed {
+                execution: claimed,
+                lease_until,
+                lost_leases,
+            } => {
+                execution = claimed;
+                JournalKind::Claimed {
+                    execution,
+                    lease_until,
+                    lost_leases,
+                }
+            }
+            Recorded::Released => JournalKind::Released {
+                execution,
+                due_at: row.at,
+            },
+            Recorded::StepBegan { position } => {
+                let step = view.step(run.id, position).map_err(Error::Store)?;
+                JournalKind::StepBegan {
+                    execution,
+                    position,
+                    name: step.name,
+                    once: step.once,
+                    input: step.input,
+                }
+            }
+            Recorded::StepCompleted { position } => {
+                let step = view.step(run.id, position).map_err(Error::Store)?;
+                JournalKind::StepCompleted {
+                    execution,
+                    position,
+                    output: step.output.expect("a completed step has its output"),
+                }
+            }
+            Recorded::StepFailed {
+                position,
+                error,
+                due_at,
+            } => {
+                // As `fold` counts it: an engine's failure of a step is no attempt of its own.
+                let failures = step_failures.entry(position).or_default();
+                let attempt = *failures + 1;
+                if !error.code.as_deref().is_some_and(is_engine_code) {
+                    *failures += 1;
+                }
+                JournalKind::StepFailed {
+                    execution,
+                    position,
+                    error,
+                    attempt,
+                    due_at,
+                }
+            }
+            Recorded::BodyFailed { error, due_at } => {
+                body_failures += 1;
+                JournalKind::BodyFailed {
+                    execution,
+                    error,
+                    attempt: body_failures,
+                    due_at,
+                }
+            }
+            Recorded::Completed => JournalKind::Completed {
+                execution,
+                output: run.output.clone().expect("a completed run has its output"),
+            },
+            Recorded::Failed { error, lost_leases } => JournalKind::Failed {
+                execution,
+                error,
+                lost_leases,
+            },
+        };
+        entries.push(JournalEntry {
+            number: row.number,
+            at: row.at,
+            by: row.by,
+            kind,
+        });
+    }
+    Ok(entries)
+}
+
+/// The run a journal adds up to: what [`get_run`] reads, but for the lease's deadline after a
+/// renewal, which no entry holds (OPR-1), and the run's sequence, which none holds either: 0.
+/// `None` for entries that do not begin with the run's creation. It works from the entries alone
+/// and shares no code with [`fold`]'s run tables.
+pub fn replay(run: RunId, entries: impl IntoIterator<Item = JournalEntry>) -> Option<Run> {
+    let mut entries = entries.into_iter();
+    let JournalEntry {
+        at,
+        by,
+        kind:
+            JournalKind::Created {
+                function,
+                code,
+                origin,
+            },
+        ..
+    } = entries.next()?
+    else {
+        return None;
+    };
+    let mut r = Run {
+        id: run,
+        sequence: 0,
+        function,
+        code,
+        status: Status::Queued,
+        origin,
+        created_at: at,
+        created_by: by,
+        due_at: Some(at),
+        execution: 0,
+        lease_until: None,
+        lease_seconds: 0,
+        claimed_by: None,
+        lost_leases: 0,
+        body_failures: 0,
+        retry: None,
+        steps: 0,
+        step: None,
+        output: None,
+        error: None,
+        ended_at: None,
+    };
+    for JournalEntry { at, by, kind, .. } in entries {
+        match kind {
+            JournalKind::Created { .. } => return None,
+            JournalKind::Claimed {
+                execution,
+                lease_until,
+                lost_leases,
+            } => {
+                r.status = Status::Running;
+                (r.execution, r.lease_until, r.claimed_by) =
+                    (execution, Some(lease_until), Some(by));
+                // Whole seconds from the claim's time, within the lengths a claim takes.
+                let millis = lease_until
+                    .as_millis()
+                    .saturating_sub(at.as_millis())
+                    .max(0);
+                r.lease_seconds = u32::try_from(millis.saturating_add(999) / 1_000)
+                    .unwrap_or(u32::MAX)
+                    .clamp(*LEASE_SECONDS.start(), *LEASE_SECONDS.end());
+                (r.due_at, r.retry) = (None, None);
+                r.lost_leases = lost_leases.unwrap_or(r.lost_leases);
+            }
+            JournalKind::Released { due_at, .. } => {
+                (r.status, r.due_at, r.lease_until) = (Status::Queued, Some(due_at), None);
+            }
+            JournalKind::StepBegan { position, name, .. } => {
+                (r.steps, r.step) = (position, Some(name));
+            }
+            JournalKind::StepCompleted { .. } => (r.step, r.lost_leases) = (None, 0),
+            JournalKind::StepFailed {
+                position,
+                error,
+                due_at,
+                ..
+            } => {
+                (r.error, r.lost_leases) = (Some(error), 0);
+                match due_at {
+                    // A retried step stays open.
+                    Some(due_at) => {
+                        r.status = Status::Queued;
+                        (r.due_at, r.lease_until) = (Some(due_at), None);
+                        r.retry = Some(RetryTarget::Step(position));
+                    }
+                    None => r.step = None,
+                }
+            }
+            JournalKind::BodyFailed { error, due_at, .. } => {
+                (r.status, r.due_at, r.lease_until) = (Status::Queued, Some(due_at), None);
+                (r.error, r.lost_leases, r.retry) = (Some(error), 0, Some(RetryTarget::Body));
+                r.body_failures += 1;
+            }
+            JournalKind::Completed { output, .. } => {
+                (r.status, r.output) = (Status::Completed, Some(output));
+                (r.ended_at, r.lease_until) = (Some(at), None);
+            }
+            JournalKind::Failed {
+                error, lost_leases, ..
+            } => {
+                // An executor's report, unlike the engine's own failures, ends its losing streak,
+                // and one outside any step counts against the body. The engine fails a run itself
+                // only for its tenth lost lease, step order, or too many steps.
+                let engine = lost_leases.is_some()
+                    || matches!(error.code.as_deref(), Some(STEP_ORDER | TOO_MANY_STEPS));
+                if let Some(lost) = lost_leases {
+                    r.lost_leases = lost;
+                }
+                if !engine {
+                    r.lost_leases = 0;
+                    r.body_failures += u32::from(error.step.is_none());
+                }
+                (r.status, r.error) = (Status::Failed, Some(error));
+                (r.ended_at, r.lease_until) = (Some(at), None);
+            }
+        }
+    }
+    Some(r)
 }
 
 /// A run as a list shows it: without its input or output, and its error without its message.

@@ -262,6 +262,111 @@ pub fn run_page() -> RunPage {
     }
 }
 
+/// A journal with every kind of entry, each field at or near its edge.
+pub fn journal() -> RunJournal {
+    let t = |ms| Timestamp::from_millis(1_700_000_000_000 + ms);
+    let kinds = [
+        JournalKind::Created {
+            function: "charge".into(),
+            code: "v1".into(),
+            input: Some(DATA.into()),
+            event_id: None,
+        },
+        JournalKind::Created {
+            function: "charge".into(),
+            code: "v2".into(),
+            input: None,
+            event_id: Some(EVENT_ID.parse().unwrap()),
+        },
+        JournalKind::Claimed {
+            execution: u32::MAX,
+            lease_until: t(3),
+            lost_leases: None,
+        },
+        JournalKind::Claimed {
+            execution: 2,
+            lease_until: t(4),
+            lost_leases: Some(u32::MAX - 1),
+        },
+        JournalKind::Released {
+            execution: 3,
+            due_at: t(5),
+        },
+        JournalKind::StepBegan {
+            execution: 4,
+            position: u32::MAX - 3,
+            name: "réserve\u{1}".into(),
+            once: true,
+            input: Some(METADATA.into()),
+        },
+        JournalKind::StepBegan {
+            execution: 5,
+            position: 1,
+            name: "pay".into(),
+            once: false,
+            input: None,
+        },
+        JournalKind::StepCompleted {
+            execution: 6,
+            position: 2,
+            output: DATA.into(),
+        },
+        JournalKind::StepFailed {
+            execution: 7,
+            position: 3,
+            error: error(),
+            attempt: u32::MAX - 2,
+            due_at: Some(t(6)),
+        },
+        JournalKind::StepFailed {
+            execution: 8,
+            position: 4,
+            error: RunError {
+                code: None,
+                ..error()
+            },
+            attempt: 1,
+            due_at: None,
+        },
+        JournalKind::BodyFailed {
+            execution: 9,
+            error: RunError {
+                step: None,
+                ..error()
+            },
+            attempt: 2,
+            due_at: t(7),
+        },
+        JournalKind::Completed {
+            execution: 10,
+            output: METADATA.into(),
+        },
+        JournalKind::Failed {
+            execution: 11,
+            error: error(),
+            lost_leases: Some(10),
+        },
+        JournalKind::Failed {
+            execution: 12,
+            error: error(),
+            lost_leases: None,
+        },
+    ];
+    let entries = kinds.into_iter().zip(1..).map(|(kind, n)| JournalEntry {
+        number: if n == 14 { u32::MAX } else { n },
+        at: t(i64::from(n) * 10),
+        by: if n % 2 == 0 {
+            "embedder:app".parse().unwrap()
+        } else {
+            format!("key:{}", &KEY[4..40]).parse().unwrap()
+        },
+        kind,
+    });
+    RunJournal {
+        entries: entries.collect(),
+    }
+}
+
 /// Each field at or near its edge, and no two alike.
 pub fn run() -> Run {
     Run {
@@ -551,6 +656,13 @@ mod answers {
             run_page()
         };
         move |_| answer
+    }
+
+    pub(super) fn get_run_journal(
+        _: &Recording,
+        _: &GetRunJournalRequest,
+    ) -> fn(Whoami) -> RunJournal {
+        |_| journal()
     }
 
     pub(super) fn claim_run(
