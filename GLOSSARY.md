@@ -261,7 +261,7 @@ Which of six situations a run is in: `waiting_for_claim`, `retry_delay`, `leased
 _Avoid_: refusal reason, which says why a call was refused
 
 **Next** (of an explanation):
-An operation that would move the run, ready to send: its whole request as JSON text, the scope it needs and its effect in one sentence. A relabel's always sets `if_unheld`.
+An operation that would move the run, ready to send: its whole request as JSON text, the scope it needs and its effect in one sentence. A relabel's always sets `if_unheld`. A failed run's is a fork from the first step its error makes untrustworthy.
 
 **Leased on label** (`leased_on_label`):
 How many runs of the same function and code label an execution holds at that moment. It counts leases, not executors: zero means most likely no executor serves the label.

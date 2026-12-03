@@ -1069,9 +1069,7 @@ fn forks(e: &crate::Explanation, n: &crate::Next) -> bool {
     let fields = object_keys(&n.request).is_some_and(|k| k == ["from_step", "run_id"]);
     let request = serde_json::from_str::<ForkRunRequest>(&n.request).ok();
     let wanted = request.is_some_and(|r| {
-        r.run_id == e.run_id.to_string()
-            && (1..=MAX_STEPS + 1).contains(&r.from_step)
-            && r.code.is_none()
+        r.run_id == e.run_id.to_string() && (1..=MAX_STEPS + 1).contains(&r.from_step)
     });
     failed && fields && wanted && n.scope == Scope::Write
 }
