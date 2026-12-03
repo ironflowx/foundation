@@ -425,7 +425,12 @@ fn a_journal_insert_from_before_the_relabel_never_reaches_this_store() {
     );
     assert!(old.is_err(), "{old:?}");
     // So it never gets the chance: it reads `meta` at open, finds none, and rebuilds (D153).
-    assert!(tables.0.prepare("SELECT applied FROM meta LIMIT 0").is_err());
+    assert!(
+        tables
+            .0
+            .prepare("SELECT applied FROM meta LIMIT 0")
+            .is_err()
+    );
 }
 
 #[test]
