@@ -936,6 +936,15 @@ async fn step_limit(m: &mut Model) {
         ),
     )
     .await;
+    // A fork that carries all 1,000 steps, whose body then fails for good: its explanation offers
+    // the fork from step 1,001, and the failed run's the fork from step 1, both sent (OPR-5).
+    let carried = m.fork(1, id, 1_001, None, None).await.unwrap();
+    let lease = m.claim(0, &["limit@v2"]).await.unwrap();
+    assert_eq!(lease.run, carried);
+    let body = run_error(Some("body"), "body could not finish", None);
+    m.failed(0, &lease, fail_body(&lease.to_string(), true), body)
+        .await;
+    m.send_nexts().await;
 }
 
 fn setting(name: &str) -> Option<u64> {

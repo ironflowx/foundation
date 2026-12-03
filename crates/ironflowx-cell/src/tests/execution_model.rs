@@ -506,8 +506,20 @@ impl Model {
     }
 
     /// The `next`s the model expects of a run's explanation at `now`: the relabel to its
-    /// function's label, `if_unheld`, for a run a claim may take on another label (O17).
+    /// function's label, `if_unheld`, for a run a claim may take on another label (O17), and the
+    /// fork of a failed run, from `fork_from` (D161).
     fn nexts(&self, run: &Run, now: Timestamp) -> Vec<(&'static str, String, Command)> {
+        if run.status == Status::Failed {
+            let from_step = self.fork_from(run);
+            let request = format!(r#"{{"run_id":"{}","from_step":{from_step}}}"#, run.id);
+            let cmd = Command::Fork {
+                run_id: run.id.to_string(),
+                from_step,
+                code: None,
+                idempotency_key: None,
+            };
+            return vec![("ForkRun", request, cmd)];
+        }
         let claimable = Self::due(run, self.opened).is_some_and(|due| due <= now);
         let code = &self.functions[&run.function].definition.code;
         if claimable && *code != run.code {
@@ -519,6 +531,24 @@ impl Model {
         } else {
             Vec::new()
         }
+    }
+
+    /// The step a failed run's fork starts at: 1 after too many steps, else the step its error
+    /// names, else its last step if that has no outcome, else the one after its last.
+    fn fork_from(&self, run: &Run) -> u32 {
+        let error = run.error.as_ref().unwrap();
+        if error.code.as_deref() == Some("ironflowx.too_many_steps") {
+            return 1;
+        }
+        if let Some(step) = &error.step {
+            return step.position;
+        }
+        let n = run.steps;
+        let open = n > 0 && {
+            let step = &self.steps[&(run.id, n)];
+            step.output.is_none() && step.error.is_none()
+        };
+        if open { n } else { n + 1 }
     }
 
     /// Sends every `next` of every run's explanation, which `sweep` found to be the model's, and
@@ -533,11 +563,16 @@ impl Model {
                     .into_iter()
                     .find(|(_, request, _)| *request == next.request)
                     .unwrap_or_else(|| panic!("OPR-5 an unexpected next {next:?}"));
-                let result = self.send(0, cmd.clone()).await;
-                match cmd {
+                match &cmd {
                     Command::Relabel {
                         code, if_unheld, ..
-                    } => self.relabelled(0, id, &code, if_unheld, result).await,
+                    } => {
+                        let result = self.send(0, cmd.clone()).await;
+                        self.relabelled(0, id, code, *if_unheld, result).await;
+                    }
+                    Command::Fork { from_step, .. } => {
+                        self.fork(0, id, *from_step, None, None).await;
+                    }
                     other => panic!("no model for the next {other:?}"),
                 }
             }
