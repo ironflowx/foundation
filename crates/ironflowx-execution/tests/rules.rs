@@ -5933,13 +5933,14 @@ fn sends_the_fork(s: &mut Store, from_step: u32, once: Option<&str>) -> String {
     };
     let fork = s.runs[&run.to_string()].clone();
     assert_eq!(
-        (fork.status, fork.forked_from),
+        (fork.status, fork.forked_from, &fork.origin),
         (
             Status::Queued,
             Some(ForkSource {
                 run_id: id,
                 step: from_step
-            })
+            }),
+            &s.runs[&id.to_string()].origin
         )
     );
     next.effect.clone()
@@ -5982,6 +5983,29 @@ fn a_run_failed_at_a_step_forks_from_that_step() {
         "makes a new run from step 2, on the function's code label, with this run's input and \
          its outcome of step 1"
     );
+
+    // A 0.4 writer's row keeps a step failure without its step, so a `FailRun` naming the step
+    // ends the run with an error that names none: the fork still starts at that step, not past
+    // it, where it would carry the failure.
+    let (mut s, lease) = claimed();
+    let lease = lease.to_string();
+    s.outcome(begin(&lease, 1, "pay"), &key(1)).unwrap();
+    s.outcome(fail_step(&lease, 1, "declined", true), &key(1))
+        .unwrap();
+    let id = the_run(&s).id.to_string();
+    let row = s.tables.steps.get_mut(&(id, 1)).unwrap();
+    row.error.as_mut().unwrap().step = None;
+    let cmd = Command::FailRun {
+        lease,
+        failed_step: Some(1),
+        code: None,
+        message: None,
+        final_failure: None,
+        retry_after_seconds: None,
+    };
+    s.outcome(cmd, &key(1)).unwrap();
+    assert_eq!(the_run(&s).error.unwrap().step, None);
+    sends_the_fork(&mut s, 1, None);
 }
 
 /// XPL-009 and the 0.4 amendment, OPR-5: a step-order failure forks from the step it names,
@@ -6060,7 +6084,40 @@ fn a_run_whose_body_failed_forks_from_past_its_last_step() {
     let error = the_run(&s).error.unwrap();
     assert_eq!((error.code.as_deref(), error.step), (Some("bug"), None));
     let effect = sends_the_fork(&mut s, 3, None);
-    assert!(effect.ends_with("its outcomes of steps 1 to 2"), "{effect}");
+    assert_eq!(
+        effect,
+        "makes a new run from step 3, on the function's code label, with this run's input and \
+         its outcomes of steps 1 to 2"
+    );
+
+    // Before its first step: from step 1, carrying nothing.
+    let (mut s, lease) = claimed();
+    s.outcome(fail_body(&lease.to_string(), true), &key(1))
+        .unwrap();
+    let effect = sends_the_fork(&mut s, 1, None);
+    assert_eq!(
+        effect,
+        "makes a new run from step 1, on the function's code label, with this run's input"
+    );
+
+    // A run an event created: the fork keeps the event, and says so.
+    let mut s = Store {
+        time: T,
+        ..Store::default()
+    };
+    put_def(&mut s, named_fn("charge", &["order.placed"])).unwrap();
+    let new = stored_event(&mut s, 7, "order.placed");
+    s.trigger(&[new], &key(2)).unwrap();
+    let Outcome::Claimed(Some(claim)) = s.outcome(claim(&["charge@v1"]), &key(1)).unwrap() else {
+        panic!("a claim");
+    };
+    s.outcome(fail_body(&claim.lease.to_string(), true), &key(1))
+        .unwrap();
+    let effect = sends_the_fork(&mut s, 1, None);
+    assert_eq!(
+        effect,
+        "makes a new run from step 1, on the function's code label, with this run's event"
+    );
 
     let (mut s, lease) = two_steps();
     s.outcome(begin_with(&lease, 3, "ship", true, None), &key(1))
@@ -6076,9 +6133,10 @@ fn a_run_whose_body_failed_forks_from_past_its_last_step() {
     }
     s.outcome(fail_body(&lease, true), &key(1)).unwrap();
     let effect = sends_the_fork(&mut s, 1_001, None);
-    assert!(
-        effect.ends_with("its outcomes of steps 1 to 1000"),
-        "{effect}"
+    assert_eq!(
+        effect,
+        "makes a new run from step 1001, on the function's code label, with this run's input \
+         and its outcomes of steps 1 to 1000"
     );
 }
 

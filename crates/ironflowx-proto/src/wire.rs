@@ -1061,16 +1061,25 @@ fn offered(e: &crate::Explanation, n: &crate::Next) -> bool {
     reason && label && fields && wanted && n.scope == Scope::Write
 }
 
-/// A fork as the engine offers it: a write that forks this run, failed, from a step in 1–1,001,
-/// on the function's label; its request decodes as a door decodes one, a field once, and holds
-/// nothing more.
+/// A fork as the engine offers it (D159): a write that forks this run, failed, from the step
+/// its error names, from 1 after `ironflowx.too_many_steps`, and else from a step in 1–1,001, on
+/// the function's label; its request decodes as a door decodes one, a field once, and holds
+/// nothing more. A reason of a later release on a failed run may offer one too.
 fn forks(e: &crate::Explanation, n: &crate::Next) -> bool {
-    // A `failed` reason on another status does not decode (`has_its_facts`).
-    let failed = e.reason == "failed";
+    let named = e.error.as_ref().and_then(|error| {
+        if error.code.as_deref() == Some("ironflowx.too_many_steps") {
+            Some(1)
+        } else {
+            error.step.as_ref().map(|s| s.position)
+        }
+    });
+    let failed = e.status == RunStatus::Failed;
     let fields = object_keys(&n.request).is_some_and(|k| k == ["from_step", "run_id"]);
     let request = serde_json::from_str::<ForkRunRequest>(&n.request).ok();
     let wanted = request.is_some_and(|r| {
-        r.run_id == e.run_id.to_string() && (1..=MAX_STEPS + 1).contains(&r.from_step)
+        r.run_id == e.run_id.to_string()
+            && (1..=MAX_STEPS + 1).contains(&r.from_step)
+            && named.is_none_or(|p| p == r.from_step)
     });
     failed && fields && wanted && n.scope == Scope::Write
 }

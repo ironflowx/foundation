@@ -4,8 +4,8 @@
 use ironflowx_core::{Emitter, RunId, Scope, SequencedTime, Timestamp};
 
 use crate::{
-    DEFAULT_MAX_ATTEMPTS, Error, ExecutionView, ForkSource, Function, MAX_LOST_LEASES, Refusal,
-    RetryTarget, Run, RunError, Status, StepRef, TOO_MANY_STEPS, lapses_at, refused,
+    DEFAULT_MAX_ATTEMPTS, Error, ExecutionView, ForkSource, Function, MAX_LOST_LEASES, Origin,
+    Refusal, RetryTarget, Run, RunError, Status, StepRef, TOO_MANY_STEPS, lapses_at, refused,
 };
 
 /// The entry that last left a run queued, as a waiting run's `queued_because` names it.
@@ -253,10 +253,12 @@ fn relabel_next(run: &Run, function_code: Option<&str>) -> Option<Next> {
 
 /// The step a failed run's fork starts at (architecture.md, "Explain"): 1 after
 /// `ironflowx.too_many_steps`; else the step the error names, of a step's final failure, a step
-/// order or an unknown outcome; else the step left open, as `ironflowx.executor_lost` or a body
-/// failure may leave one; else one past the last step, which has an outcome. Only the last step
-/// begun can be open, so every step before the one returned has an outcome, and the fork is not
-/// refused for want of one (OPR-5).
+/// order or an unknown outcome; else the last step begun, when it is open, as
+/// `ironflowx.executor_lost` or a body failure may leave it, or when its final failure is the
+/// run's error, which a `FailRun` naming it copies without its step from a 0.4 writer's row;
+/// else one past the last step, which has an outcome. Only the last step begun can be open, so
+/// every step before the one returned has an outcome, and the fork is not refused for want of
+/// one (OPR-5).
 fn fork_from<V: ExecutionView>(
     view: &V,
     run: &Run,
@@ -269,8 +271,12 @@ fn fork_from<V: ExecutionView>(
         return Ok(step.position);
     }
     let n = run.steps;
-    if n > 0 && !view.step(run.id, n).map_err(Error::Store)?.resolved() {
-        return Ok(n);
+    if n > 0 {
+        let last = view.step(run.id, n).map_err(Error::Store)?;
+        let failed_for_it = last.output.is_none() && last.error.as_ref() == Some(error);
+        if !last.resolved() || failed_for_it {
+            return Ok(n);
+        }
     }
     Ok(n + 1)
 }
@@ -285,8 +291,12 @@ fn fork_next<V: ExecutionView>(
     let from = fork_from(view, run, error)?;
     // A run ID holds nothing JSON escapes.
     let request = format!(r#"{{"run_id":"{}","from_step":{from}}}"#, run.id);
+    let given = match run.origin {
+        Origin::Event(_) => "event",
+        Origin::Input(_) => "input",
+    };
     let mut effect = format!(
-        "makes a new run from step {from}, on the function's code label, with this run's input"
+        "makes a new run from step {from}, on the function's code label, with this run's {given}"
     );
     match from {
         1 => {}

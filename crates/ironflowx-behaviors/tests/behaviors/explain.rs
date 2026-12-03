@@ -180,7 +180,9 @@ fn relabel_request(next: &Next) -> RelabelRunRequest {
     }
 }
 
-/// A `ForkRun` next's request, read as the CLI's `--json` reads it: exactly its fields.
+/// A `ForkRun` next's request, read as the CLI's `--json` reads it: exactly its fields, each once,
+/// byte for byte as the engine writes them, so a field twice, which a `Value` would read as one,
+/// fails here.
 fn fork_request(next: &Next) -> ForkRunRequest {
     let rpc = Operation::ForkRun.rpc();
     assert!(rpc.ends_with(&format!("/{}", next.operation)), "{next:?}");
@@ -189,11 +191,17 @@ fn fork_request(next: &Next) -> ForkRunRequest {
     let mut names: Vec<&str> = fields.keys().map(String::as_str).collect();
     names.sort_unstable();
     assert_eq!(names, ["from_step", "run_id"], "the whole request");
-    ForkRunRequest {
+    let req = ForkRunRequest {
         run_id: fields["run_id"].as_str().unwrap().into(),
         from_step: u32::try_from(fields["from_step"].as_u64().unwrap()).unwrap(),
         code: None,
-    }
+    };
+    let text = format!(
+        r#"{{"run_id":"{}","from_step":{}}}"#,
+        req.run_id, req.from_step
+    );
+    assert_eq!(next.request, text, "each field once");
+    req
 }
 
 fn pay() -> Option<StepRef> {
@@ -468,13 +476,14 @@ async fn xpl_019(w: &mut Runs) {
     assert_eq!(code.as_deref(), Some("ironflowx.too_many_steps"));
 }
 
+/// Each step's output is its position, so a replay of the wrong step answers other bytes.
 #[given(r#"an execution completed 1,000 steps, then failed the run for good with code "bug""#)]
 #[given("the run of XPL-020")]
 async fn xpl_020(w: &mut Runs) {
     w.start().await;
     w.claim_it().await;
     for p in 1..=1_000 {
-        w.completes(p, "s", b"1").await;
+        w.completes(p, "s", p.to_string().as_bytes()).await;
     }
     w.fail_run(None).await;
 }
@@ -920,7 +929,7 @@ fn begins_once_again(w: &mut Runs, name: String) {
 #[then("the engine answers completed, with the source's output")]
 fn answers_source_output(w: &mut Runs) {
     let begun = w.begun.as_ref().expect("a begin");
-    let output = b"1".to_vec();
+    let output = b"1000".to_vec();
     assert_eq!(begun, &BeginStepResponse::Completed { output });
 }
 

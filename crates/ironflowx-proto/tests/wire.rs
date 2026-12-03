@@ -1792,9 +1792,10 @@ fn fork_journal_entries_validate_ancestry_and_recorded_outcomes() {
     }
 }
 
-/// A failed run's fork crosses as the engine offers it (#331): `ForkRun` of this run, failed, from
-/// a step in 1–1,001 and on the function's label, a write, its two fields once each and nothing
-/// more. Any other does not decode: it could not be acted on.
+/// A failed run's fork crosses as the engine offers it (#331, D159): `ForkRun` of this run, failed,
+/// a write, its two fields once each and nothing more, from the step its error names, from 1
+/// after `ironflowx.too_many_steps`, and else from a step in 1–1,001. Any other does not decode:
+/// it could not be acted on.
 #[test]
 fn a_fork_crosses_only_as_the_engine_offers_it() {
     let at = |ms| Some(Timestamp::from_millis(ms));
@@ -1804,19 +1805,20 @@ fn a_fork_crosses_only_as_the_engine_offers_it() {
         scope: Scope::Write,
         effect: "makes a new run".into(),
     };
+    let error = |code: &str, step: Option<u32>| ironflowx_proto::RunError {
+        code: Some(code.into()),
+        message: "failed".into(),
+        step: step.map(|position| ironflowx_proto::StepRef {
+            position,
+            name: "pay".into(),
+        }),
+    };
     let failed = ironflowx_proto::Explanation {
         run_id: ID.parse().unwrap(),
         status: ironflowx_proto::RunStatus::Failed,
         reason: "failed".into(),
         code: "v1".into(),
-        error: Some(ironflowx_proto::RunError {
-            code: Some("declined".into()),
-            message: "declined".into(),
-            step: Some(ironflowx_proto::StepRef {
-                position: 2,
-                name: "pay".into(),
-            }),
-        }),
+        error: Some(error("declined", Some(2))),
         execution: Some(1),
         ended_at: at(9),
         since: None,
@@ -1835,31 +1837,52 @@ fn a_fork_crosses_only_as_the_engine_offers_it() {
         forked_from: None,
         next: vec![fork(2)],
     };
-    for from_step in [1, 2, 1_001] {
-        let whole = ironflowx_proto::Explanation {
-            next: vec![fork(from_step)],
-            ..failed.clone()
+    // Which steps each error lets a fork start from, of 0, 1, 2, 3, 1,001 and 1,002.
+    let errors = [
+        (
+            "a step's failure",
+            Some(error("declined", Some(2))),
+            [false, false, true, false, false, false],
+        ),
+        (
+            "a body failure",
+            Some(error("bug", None)),
+            [false, true, true, true, true, false],
+        ),
+        (
+            "too many steps",
+            Some(error("ironflowx.too_many_steps", None)),
+            [false, true, false, false, false, false],
+        ),
+        // A reason of a later release on a failed run need not carry the error.
+        ("no error", None, [false, true, true, true, true, false]),
+    ];
+    for (why, error, allowed) in errors {
+        let reason = if error.is_some() {
+            "failed"
+        } else {
+            "a_reason_from_a_later_release"
         };
-        let sent = wire::Explanation::from(whole.clone());
-        assert_eq!(
-            ironflowx_proto::Explanation::try_from(sent),
-            Ok(whole),
-            "{from_step}"
-        );
+        for (from_step, allowed) in [0, 1, 2, 3, 1_001, 1_002].into_iter().zip(allowed) {
+            let whole = ironflowx_proto::Explanation {
+                reason: reason.into(),
+                error: error.clone(),
+                next: vec![fork(from_step)],
+                ..failed.clone()
+            };
+            let got =
+                ironflowx_proto::Explanation::try_from(wire::Explanation::from(whole.clone()));
+            let want = if allowed { Ok(whole) } else { Err(Undecodable) };
+            assert_eq!(got, want, "{why}, from step {from_step}");
+        }
     }
     type Spoil = fn(&mut wire::Explanation);
     fn request(e: &mut wire::Explanation, request: &str) {
         e.next[0].request = Some(request.replace("ID", ID));
     }
-    let changes: [(&str, Spoil); 13] = [
+    let changes: [(&str, Spoil); 10] = [
         ("read", |e| e.next[0].scope = "read".into()),
         ("empty", |e| request(e, "{}")),
-        ("from step 0", |e| {
-            request(e, r#"{"run_id":"ID","from_step":0}"#)
-        }),
-        ("from step 1,002", |e| {
-            request(e, r#"{"run_id":"ID","from_step":1002}"#)
-        }),
         ("no step", |e| request(e, r#"{"run_id":"ID"}"#)),
         ("elsewhere", |e| {
             request(
@@ -1889,12 +1912,9 @@ fn a_fork_crosses_only_as_the_engine_offers_it() {
             e.queued_because = Some("created".into());
             e.leased_on_label = Some(0);
         }),
-        ("of a completed run", |e| {
-            e.reason = "completed".into();
+        ("of a reason from a later release on a completed run", |e| {
+            e.reason = "a_reason_from_a_later_release".into();
             e.status = "completed".into();
-        }),
-        ("of a reason from a later release", |e| {
-            e.reason = "a_reason_from_a_later_release".into()
         }),
     ];
     for (why, change) in changes {
