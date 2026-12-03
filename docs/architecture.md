@@ -676,7 +676,7 @@ Exactly one row matches any run. The set is open on the wire: `reason` is text, 
 
 | Reason | Facts | `next` |
 |---|---|---|
-| `waiting_for_claim` | `since` (its due time); `queued_because`: `created`, `released`, `retried` or `relabelled`; `code`; `function_code` when the function's label differs; `leased_on_label` | `RelabelRun` to the function's label, with `if_unheld`, when it differs |
+| `waiting_for_claim` | `since` (its due time); `queued_because`: `created`, `released`, `retried`, `relabelled` or `forked`; `code`; `function_code` when the function's label differs; `leased_on_label` | `RelabelRun` to the function's label, with `if_unheld`, when it differs |
 | `retry_delay` | `due_at`; `step`, or none for the body; `attempt` of `max_attempts` (the policy's, else 10); `error`, the failure being retried | None |
 | `leased` | `execution`, `held_by`, `lease_until`; the open `step`, if any | None: an execution holds the run |
 | `lease_lapsed` | `lease_until`, `claimable_at`, `lost_leases` of `max_lost_leases` (10), `code`, `function_code`, `leased_on_label`; the open `step`, if any | `RelabelRun`, as above |
@@ -685,7 +685,7 @@ Exactly one row matches any run. The set is open on the wire: `reason` is text, 
 
 `queued_because` names the last thing that left the run queued: the kind of the latest such entry in its journal (`created`, `forked` for a fork's `forked` entry, `released`, `relabelled`, or `retried` for a `body_failed` or a retried `step_failed`). So a run relabelled during a retry delay reads `relabelled` once it is due, and a fork that was released reads `released`. Every reason of a fork carries `forked_from`, the run it was made from and the first step it may perform again, as `GetRun` reads it.
 
-**A `next` is ready to send** (D157, OPR-5). It names the operation, its whole request as JSON text, the same through every door, the scope it needs and its effect in one sentence. Sent as it stands while the run is as the explanation saw it, it is not refused. A key that can only read still learns what would help. A relabel's next always sets `if_unheld`, so one sent after a claim took the run is refused, `run_held` (D152); a client refuses an explanation whose relabel does not, or that names another run or label, or reads as a read (D154).
+**A `next` is ready to send** (D157, OPR-5). It names the operation, its whole request as JSON text, the same through every door, the scope it needs and its effect in one sentence. Sent as it stands while the run is as the explanation saw it, it is not refused. A key that can only read still learns what would help. A relabel's next always sets `if_unheld`, so one sent after a claim took the run is refused, `run_held` (D152); a client refuses an explanation whose relabel does not, names another run or label, reads as a read, holds a field twice or more than these, or comes with a reason that offers none (D154).
 
 **`leased_on_label` counts leases, not executors** (D156). It is how many runs of the same function and code label are `running` with a lease a claim may not take. An idle executor of the label takes a waiting run within moments, so a run that still waits has at most busy executors, and each holds a run. More than zero: a lease on the label is live. Zero: most likely nobody serves the label. An executor that died counts until its lease lapses.
 

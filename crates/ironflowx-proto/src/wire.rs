@@ -14,7 +14,7 @@ use connectrpc::ConnectError;
 use connectrpc::{ErrorCode, ErrorDetail};
 use ironflowx_core::{
     Address, ContentType, Emitter, ErrorKind, KeyId, KeyOrigin, ParseError, Scope, Secret,
-    Timestamp,
+    Timestamp, limits::MAX_FUNCTION_NAME_BYTES,
 };
 
 use crate::{KeyStatus, OpError, RunStatus};
@@ -1024,16 +1024,30 @@ fn has_its_facts(e: &crate::Explanation) -> bool {
     }
 }
 
-/// A relabel as the engine offers it (D157): a write that moves this run to its function's label,
-/// only while no claim holds it.
+/// A relabel as the engine offers it (D157): a write that moves a run waiting for a claim, or
+/// whose lease lapsed, to its function's label, another valid one, only while no claim holds it;
+/// its request decodes as a door decodes one, a field once, and holds nothing more.
 fn offered(e: &crate::Explanation, n: &crate::Next) -> bool {
+    let Some(code) = e.function_code.as_deref() else {
+        return false;
+    };
+    let reason = !matches!(
+        e.reason.as_str(),
+        "retry_delay" | "leased" | "completed" | "failed"
+    );
+    let label = (1..=MAX_FUNCTION_NAME_BYTES).contains(&code.len())
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        && code != e.code;
+    let decodes = serde_json::from_str::<RelabelRunRequest>(&n.request).is_ok();
     let request = serde_json::from_str::<serde_json::Value>(&n.request).ok();
     let wanted = serde_json::json!({
         "run_id": e.run_id.to_string(),
-        "code": e.function_code,
+        "code": code,
         "if_unheld": true,
     });
-    n.scope == Scope::Write && e.function_code.is_some() && request == Some(wanted)
+    reason && label && decodes && n.scope == Scope::Write && request == Some(wanted)
 }
 
 /// A reason is read as text, whatever it is: a later release adds reasons, and a client reads

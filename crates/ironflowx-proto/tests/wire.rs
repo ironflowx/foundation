@@ -1787,7 +1787,7 @@ fn an_explanation_crosses_whole_or_does_not_decode() {
         next: vec![
             ironflowx_proto::Next {
                 operation: "RelabelRun".into(),
-                request: format!(r#" {{"if_unheld": true, "code":"v2" ,"run_id":"{ID}"}}"#),
+                request: format!(r#" {{"if_unheld": true, "code":"\u00762" ,"run_id":"{ID}"}}"#),
                 scope: Scope::Write,
                 effect: "moves it".into(),
             },
@@ -1808,7 +1808,7 @@ fn an_explanation_crosses_whole_or_does_not_decode() {
     fn relabel(e: &mut wire::Explanation, request: String) {
         e.next[0].request = Some(request);
     }
-    let changes: [(&str, Spoil); 24] = [
+    let changes: [(&str, Spoil); 29] = [
         ("run ID", |e| e.run_id = "x".into()),
         ("status", |e| e.status = "done".into()),
         ("since", |e| e.since.get_or_insert_default().nanos = 1),
@@ -1854,6 +1854,39 @@ fn an_explanation_crosses_whole_or_does_not_decode() {
             relabel(
                 e,
                 format!(r#"{{"run_id":"{ID}","code":"v1","if_unheld":true}}"#),
+            )
+        }),
+        ("relabel guard twice", |e| {
+            relabel(
+                e,
+                format!(r#"{{"run_id":"{ID}","code":"v2","if_unheld":false,"if_unheld":true}}"#),
+            )
+        }),
+        ("relabel more", |e| {
+            relabel(
+                e,
+                format!(r#"{{"run_id":"{ID}","code":"v2","if_unheld":true,"x":1}}"#),
+            )
+        }),
+        ("relabel to its own label", |e| {
+            e.function_code = Some("v1".into());
+            relabel(
+                e,
+                format!(r#"{{"run_id":"{ID}","code":"v1","if_unheld":true}}"#),
+            )
+        }),
+        ("relabel to no label", |e| {
+            e.function_code = Some(String::new());
+            relabel(
+                e,
+                format!(r#"{{"run_id":"{ID}","code":"","if_unheld":true}}"#),
+            )
+        }),
+        ("relabel to a label outside the rules", |e| {
+            e.function_code = Some("v 2".into());
+            relabel(
+                e,
+                format!(r#"{{"run_id":"{ID}","code":"v 2","if_unheld":true}}"#),
             )
         }),
         ("second next", |e| {
@@ -1937,11 +1970,19 @@ fn an_explanation_crosses_whole_or_does_not_decode() {
             "completed" => Completed,
             _ => Failed,
         };
-        let whole = ironflowx_proto::Explanation {
+        // A relabel is offered only to a run a claim would take on its function's label.
+        let offers_relabel = matches!(reason, "waiting_for_claim" | "lease_lapsed");
+        let mut whole = ironflowx_proto::Explanation {
             reason: reason.into(),
             status,
             ..with_error.clone()
         };
+        if !offers_relabel {
+            let got =
+                ironflowx_proto::Explanation::try_from(wire::Explanation::from(whole.clone()));
+            assert_eq!(got, Err(Undecodable), "{reason} offering a relabel");
+            whole.next.remove(0);
+        }
         let sent = wire::Explanation::from(whole.clone());
         assert_eq!(
             ironflowx_proto::Explanation::try_from(sent),

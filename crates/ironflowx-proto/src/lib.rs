@@ -848,10 +848,10 @@ pub struct Explanation {
     pub max_lost_leases: Option<u32>,
     /// `completed`, `failed`: when it ended.
     pub ended_at: Option<Timestamp>,
-    /// What would move the run.
     /// Every reason: the run a fork was made from and the first step it may perform again;
     /// `None` for a run that is not a fork.
     pub forked_from: Option<ForkSource>,
+    /// What would move the run.
     pub next: Vec<Next>,
 }
 
