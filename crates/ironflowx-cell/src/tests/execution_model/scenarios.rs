@@ -170,6 +170,8 @@ async fn creation(m: &mut Model, rng: &mut Seed) {
     m.emit(order_event(Some("shared-key"), input.clone())).await;
     m.emit(order_event(Some("shared-key"), rng.bytes())).await;
     m.put(def("charge", "v2", &[])).await;
+    // The waiting `charge@v1` run is offered the relabel to v2, sent at once (OPR-5).
+    m.send_nexts().await;
     let id = m.start("charge", &input, Some("shared-key")).await;
     m.start("charge", &rng.bytes(), Some("shared-key")).await;
     m.refused(
@@ -192,7 +194,7 @@ async fn creation(m: &mut Model, rng: &mut Seed) {
         .await;
     assert!(m.claim(1, &["notify@v2", "audit@v1"]).await.is_none());
     for _ in 0..2 {
-        let lease = m.claim(1, &["notify@v1", "charge@v1"]).await.unwrap();
+        let lease = m.claim(1, &["notify@v1", "charge@v2"]).await.unwrap();
         m.finished(1, &lease, &rng.bytes()).await;
     }
     assert_eq!(m.claim(2, &["charge@v2"]).await.unwrap().run, id);
@@ -751,11 +753,21 @@ async fn relabel_race(mut m: Model, rng: &mut Seed) -> Model {
     for round in 0..6 {
         let (old, new) = (format!("r{round}"), format!("r{}", round + 1));
         let (old_pair, new_pair) = (format!("race@{old}"), format!("race@{new}"));
+        // Every other subject is a fork of a run that completed, carrying its step 1.
         let id = m.start("race", &rng.bytes(), None).await;
+        let (id, step) = if round % 2 == 0 {
+            let lease = m.claim(0, &[&old_pair]).await.unwrap();
+            m.open_step(0, &lease, 1, false, &rng.bytes()).await;
+            m.record_output(0, &lease, 1, &rng.bytes()).await;
+            m.finished(0, &lease, &rng.bytes()).await;
+            (m.fork(1, id, 2, None, None).await.unwrap(), 2)
+        } else {
+            (id, 1)
+        };
         let lease = m.claim(0, &[&old_pair]).await.unwrap();
         assert_eq!(lease.run, id);
-        m.open_step(0, &lease, 1, false, &rng.bytes()).await;
-        m.record_output(0, &lease, 1, &rng.bytes()).await;
+        m.open_step(0, &lease, step, false, &rng.bytes()).await;
+        m.record_output(0, &lease, step, &rng.bytes()).await;
         // A lost lease, which the relabel sets back to 0 (RUN-9).
         m.clock.set(Model::due(m.run(id), m.opened).unwrap());
         let lease = m.claim(0, &[&old_pair]).await.unwrap();

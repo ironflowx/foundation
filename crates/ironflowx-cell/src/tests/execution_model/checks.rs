@@ -184,6 +184,7 @@ impl Model {
 
     pub(super) async fn reopen(mut self, rebuild: bool) -> Self {
         self.opened = self.now();
+        self.journals.get_mut().clear();
         self.ledger.close().await;
         if rebuild {
             std::fs::remove_file(self.dir.path().join("read.db")).unwrap();

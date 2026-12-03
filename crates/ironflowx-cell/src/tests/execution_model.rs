@@ -147,14 +147,16 @@ struct Model {
     keys: BTreeMap<String, RunId>,
     events: Vec<Event>,
     records: Vec<Recorded>,
-    /// Each run's journal as far as the sweeps have read it. An entry never changes (OPR-2, which
-    /// the rebuild checks entry for entry), so a sweep reads only the entries after these.
+    /// Each run's journal as the last sweep read it. A sweep reads a journal of fewer than 200
+    /// entries, or an ended run's, whole; a longer one from its last 20 entries, so the step
+    /// limit's 1000 steps are not each read 1000 times. A reopen forgets them.
     journals: std::cell::RefCell<HashMap<RunId, Vec<JournalEntry>>>,
-    /// The `next` requests `send_nexts` has sent.
+    /// The fork requests `send_nexts` has sent.
     sent: std::collections::HashSet<String>,
-    /// The model time, record count and open time of the last sweep: a sweep again with all three
-    /// unchanged would read the same state at the same times.
-    swept: std::cell::Cell<Option<(Timestamp, usize, Timestamp)>>,
+    /// The store's applied records, model time and open time of the last sweep: a sweep with all
+    /// three unchanged would read the same state at the same times. The count is the store's, so
+    /// a refused command a defect commits gets its own sweep.
+    swept: std::cell::Cell<Option<(u64, Timestamp, Timestamp)>>,
     dir: tempfile::TempDir,
 }
 
@@ -661,8 +663,9 @@ impl Model {
                 self.run(id).sequence,
             );
             for (_, request, cmd) in expected {
-                // Each next once: a failed run offers the same fork every time it is explained.
-                if !self.sent.insert(request) {
+                // A failed run offers the same fork every time it is explained: each fork is sent
+                // once. A relabel moves its run, so one offered again is offered anew.
+                if matches!(cmd, Command::Fork { .. }) && !self.sent.insert(request) {
                     continue;
                 }
                 match &cmd {
@@ -722,11 +725,12 @@ impl Model {
     fn sweep(&self) {
         use ironflowx_execution::{Draws, Error, decide, explain, get_run, replay};
 
-        let mark = Some((self.now(), self.records.len(), self.opened));
+        let conn = self.ledger.store.lock().unwrap();
+        let applied = crate::store::applied(&conn).unwrap();
+        let mark = Some((applied, self.now(), self.opened));
         if self.swept.replace(mark) == mark {
             return;
         }
-        let conn = self.ledger.store.lock().unwrap();
         let view = ReadStore(&conn);
         let now = self.now();
         let (at, open) = (
@@ -740,7 +744,17 @@ impl Model {
             assert_eq!(found.as_ref(), Some(run), "GetRun of sequence {sequence}");
             let mut journals = self.journals.borrow_mut();
             let entries = journals.entry(run.id).or_default();
+            let kept = if entries.len() < 200 || run.ended_at.is_some() {
+                0
+            } else {
+                entries.len() - 20
+            };
+            let read = entries.split_off(kept);
             journal_after(&view, run.id, entries);
+            assert!(
+                entries.len() >= kept + read.len() && entries[kept..kept + read.len()] == read,
+                "OPR-2 the journal of sequence {sequence} keeps the entries it had",
+            );
             let replayed = replay(run.id, entries.iter().cloned()).unwrap();
             drop(journals);
             // No entry holds the sequence, which replay leaves 0, or a renewed deadline.
@@ -776,6 +790,13 @@ impl Model {
                 "OPR-4 sequence {sequence} is explained as a claim would find it",
             );
             let nexts = self.nexts(run, now);
+            assert!(
+                explanation
+                    .next
+                    .iter()
+                    .all(|next| next.scope == ironflowx_core::Scope::Write),
+                "OPR-5 each next of sequence {sequence} needs write",
+            );
             assert_eq!(
                 explanation
                     .next
@@ -996,31 +1017,41 @@ fn journal(view: &ReadStore<'_>, run: RunId) -> Vec<JournalEntry> {
     entries
 }
 
-/// Appends to `entries`, a run's journal up to its last entry, every entry after it, page by
-/// page, from a cursor as `GetRunJournal` writes one.
+/// Appends to `entries`, a run's journal up to some entry, every entry after it, 200 to a page
+/// from a cursor as `GetRunJournal` writes one, its numbers checked dense from 1 (OPR-2).
 fn journal_after(view: &ReadStore<'_>, run: RunId, entries: &mut Vec<JournalEntry>) {
     let token = "00000000000000000000000000000001".parse().unwrap();
     let mut cursor = entries
         .last()
         .map(|last| ironflowx_core::cursor::write(token, format_args!("{run}.{}", last.number)));
     loop {
-        let read = ironflowx_execution::get_run_journal;
-        let limit = std::num::NonZeroU32::new(200);
-        let page = read(
-            view,
-            token,
-            &run.to_string(),
-            None,
-            limit,
-            cursor.as_deref(),
-        )
-        .unwrap();
-        entries.extend(page.entries);
-        match page.next {
+        let (page, next) = journal_page(view, run, cursor.as_deref());
+        for entry in page {
+            let number = u32::try_from(entries.len()).unwrap() + 1;
+            assert_eq!(
+                entry.number, number,
+                "OPR-2 journal numbers are dense from 1"
+            );
+            entries.push(entry);
+        }
+        match next {
             Some(next) => cursor = Some(next),
             None => return,
         }
     }
+}
+
+/// One page of 200 of a run's journal after `cursor`, and the cursor after it.
+fn journal_page(
+    view: &ReadStore<'_>,
+    run: RunId,
+    cursor: Option<&str>,
+) -> (Vec<JournalEntry>, Option<String>) {
+    let token = "00000000000000000000000000000001".parse().unwrap();
+    let limit = std::num::NonZeroU32::new(200);
+    let read = ironflowx_execution::get_run_journal;
+    let page = read(view, token, &run.to_string(), None, limit, cursor).unwrap();
+    (page.entries, page.next)
 }
 
 fn release(lease: &str) -> Command {
