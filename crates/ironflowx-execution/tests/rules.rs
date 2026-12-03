@@ -1,7 +1,7 @@
 //! Execution rules against an in-memory read store: `decide`, then `fold` of what it decided.
 use ironflowx_execution::ExecutionTables as _;
 
-use ironflowx_core::limits::{MAX_DATA_BYTES, MAX_IDEMPOTENCY_KEY_BYTES};
+use ironflowx_core::limits::{MAX_DATA_BYTES, MAX_FUNCTION_NAME_BYTES, MAX_IDEMPOTENCY_KEY_BYTES};
 use ironflowx_core::{Emitter, ErrorKind, EventId, Lease, RunId, Scope, SequencedTime, Timestamp};
 use ironflowx_execution::contract::{MemoryTables, summary};
 use ironflowx_execution::{
@@ -4862,8 +4862,11 @@ fn a_full_fork_records_ranges_and_never_moves_a_steps_output() {
     assert!(bytes.len() < 24 * 1024);
     assert_eq!(bytes[0], 21);
     assert_eq!(s.run(fork).unwrap().unwrap().steps, 1000);
-    // A different originating run at every position is the largest legal range list.
+    // A different originating run at every position is the largest legal range list, and the
+    // longest names are the largest legal function and code.
     let mut worst = record.clone();
+    worst.function = "f".repeat(MAX_FUNCTION_NAME_BYTES);
+    worst.code = "c".repeat(MAX_FUNCTION_NAME_BYTES);
     worst.origins = (1..=1000)
         .map(|through| ironflowx_execution::OriginRange {
             through,
@@ -4885,7 +4888,9 @@ fn a_full_fork_records_ranges_and_never_moves_a_steps_output() {
         run: fork,
     };
     encode(&key.into(), &mut bytes);
-    assert!(bytes.len() < 24 * 1024, "{}", bytes.len());
+    // The record's envelope (token, ID, an emitter of at most 137 bytes, time, count) takes under
+    // 300 bytes, so 1 KiB is left for it.
+    assert!(bytes.len() < 23 * 1024, "{}", bytes.len());
 }
 
 #[test]
