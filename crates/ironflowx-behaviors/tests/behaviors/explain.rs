@@ -195,6 +195,7 @@ fn fork_request(next: &Next) -> ForkRunRequest {
         run_id: fields["run_id"].as_str().unwrap().into(),
         from_step: u32::try_from(fields["from_step"].as_u64().unwrap()).unwrap(),
         code: None,
+        idempotency_key: None,
     };
     let text = format!(
         r#"{{"run_id":"{}","from_step":{}}}"#,

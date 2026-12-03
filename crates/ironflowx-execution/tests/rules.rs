@@ -5923,6 +5923,7 @@ fn sends_the_fork(s: &mut Store, from_step: u32, once: Option<&str>) -> String {
         run_id: id.to_string(),
         from_step,
         code: None,
+        idempotency_key: None,
     };
     let Outcome::RunStarted {
         run,
