@@ -147,10 +147,11 @@ struct Model {
     keys: BTreeMap<String, RunId>,
     events: Vec<Event>,
     records: Vec<Recorded>,
-    /// Each run's journal as the last sweep read it. A sweep reads a journal of fewer than 200
-    /// entries, or an ended run's, whole; a longer one from its last 20 entries, so the step
-    /// limit's 1000 steps are not each read 1000 times. A reopen forgets them.
-    journals: std::cell::RefCell<HashMap<RunId, Vec<JournalEntry>>>,
+    /// Each run's journal as the last sweep read it, with the cursor `GetRunJournal` gave after
+    /// each full page. A sweep rereads a journal from the start of its last full page, and the
+    /// whole of it from page one when the run has ended or the journal reaches a new page, so the
+    /// step limit's 1,000 steps are not each read whole. A reopen forgets them.
+    journals: std::cell::RefCell<HashMap<RunId, Journal>>,
     /// The fork requests `send_nexts` has sent.
     sent: std::collections::HashSet<String>,
     /// The store's applied records, model time and open time of the last sweep: a sweep with all
@@ -702,6 +703,22 @@ impl Model {
         );
         let (explanation, now) = explained.unwrap();
         assert_eq!(now, self.now(), "OPR-4 an explanation's now is the claim's");
+        {
+            // The sweep checked the rule's explanation, reason and scopes included, at this time.
+            let conn = self.ledger.store.lock().unwrap();
+            let (at, open) = (
+                SequencedTime::from_event_clock(now),
+                SequencedTime::from_event_clock(self.opened),
+            );
+            let checked =
+                ironflowx_execution::explain(&ReadStore(&conn), &id.to_string(), at, open);
+            assert_eq!(
+                Some(&explanation),
+                checked.ok().as_ref(),
+                "OPR-4/5 ExplainRun of sequence {} answers as the swept explanation",
+                self.run(id).sequence,
+            );
+        }
         let observed: Vec<_> = explanation
             .next
             .iter()
@@ -743,19 +760,12 @@ impl Model {
             let found = get_run(&view, &id).ok();
             assert_eq!(found.as_ref(), Some(run), "GetRun of sequence {sequence}");
             let mut journals = self.journals.borrow_mut();
-            let entries = journals.entry(run.id).or_default();
-            let kept = if entries.len() < 200 || run.ended_at.is_some() {
-                0
-            } else {
-                entries.len() - 20
-            };
-            let read = entries.split_off(kept);
-            journal_after(&view, run.id, entries);
-            assert!(
-                entries.len() >= kept + read.len() && entries[kept..kept + read.len()] == read,
-                "OPR-2 the journal of sequence {sequence} keeps the entries it had",
-            );
-            let replayed = replay(run.id, entries.iter().cloned()).unwrap();
+            let journal = journals.entry(run.id).or_default();
+            let whole = run.ended_at.is_some();
+            if journal.reread(&view, run.id, whole, sequence) && !whole {
+                journal.reread(&view, run.id, true, sequence);
+            }
+            let replayed = replay(run.id, journal.entries.iter().cloned()).unwrap();
             drop(journals);
             // No entry holds the sequence, which replay leaves 0, or a renewed deadline.
             assert_eq!(
@@ -1012,32 +1022,60 @@ fn relabel_cmd(run: RunId, code: &str, if_unheld: bool) -> Command {
 
 /// Every entry of a run's journal, page by page, through the rule `GetRunJournal` calls.
 fn journal(view: &ReadStore<'_>, run: RunId) -> Vec<JournalEntry> {
-    let mut entries = Vec::new();
-    journal_after(view, run, &mut entries);
-    entries
+    let mut journal = Journal::default();
+    journal.pages(view, run, None);
+    journal.entries
 }
 
-/// Appends to `entries`, a run's journal up to some entry, every entry after it, 200 to a page
-/// from a cursor as `GetRunJournal` writes one, its numbers checked dense from 1 (OPR-2).
-fn journal_after(view: &ReadStore<'_>, run: RunId, entries: &mut Vec<JournalEntry>) {
-    let token = "00000000000000000000000000000001".parse().unwrap();
-    let mut cursor = entries
-        .last()
-        .map(|last| ironflowx_core::cursor::write(token, format_args!("{run}.{}", last.number)));
-    loop {
-        let (page, next) = journal_page(view, run, cursor.as_deref());
-        for entry in page {
-            let number = u32::try_from(entries.len()).unwrap() + 1;
-            assert_eq!(
-                entry.number, number,
-                "OPR-2 journal numbers are dense from 1"
-            );
-            entries.push(entry);
+/// A run's journal as read, and after each full page the entry count and the cursor
+/// `GetRunJournal` gave.
+#[derive(Default)]
+struct Journal {
+    entries: Vec<JournalEntry>,
+    pages: Vec<(usize, String)>,
+}
+
+impl Journal {
+    /// Reads every page after `cursor`, following the cursors the reader gives, 200 entries to a
+    /// page, each number checked to follow the one before from 1 (OPR-2).
+    fn pages(&mut self, view: &ReadStore<'_>, run: RunId, mut cursor: Option<String>) {
+        loop {
+            let (page, next) = journal_page(view, run, cursor.as_deref());
+            for entry in page {
+                let number = u32::try_from(self.entries.len()).unwrap() + 1;
+                assert_eq!(
+                    entry.number, number,
+                    "OPR-2 journal numbers are dense from 1"
+                );
+                self.entries.push(entry);
+            }
+            match next {
+                Some(next) => self.pages.push((self.entries.len(), next.clone())),
+                None => return,
+            }
+            cursor = self.pages.last().map(|(_, next)| next.clone());
         }
-        match next {
-            Some(next) => cursor = Some(next),
-            None => return,
-        }
+    }
+
+    /// Reads the journal again, from page one when `whole`, otherwise from its last full page,
+    /// checks the entries it had are unchanged, and answers whether it reached a new page.
+    fn reread(&mut self, view: &ReadStore<'_>, run: RunId, whole: bool, sequence: u64) -> bool {
+        let pages = self.pages.len();
+        let from = if whole {
+            None
+        } else {
+            self.pages.last().cloned()
+        };
+        let (kept, cursor) = from.map_or((0, None), |(count, next)| (count, Some(next)));
+        self.pages.retain(|(count, _)| *count <= kept);
+        let read = self.entries.split_off(kept);
+        self.pages(view, run, cursor);
+        let entries = &self.entries;
+        assert!(
+            entries.len() >= kept + read.len() && entries[kept..kept + read.len()] == read,
+            "OPR-2 the journal of sequence {sequence} keeps the entries it had",
+        );
+        self.pages.len() > pages
     }
 }
 

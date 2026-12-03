@@ -942,6 +942,9 @@ async fn successive_forks(m: &mut Model, rng: &mut Seed) {
         assert_eq!(m.run(source).status, status);
         let carried = 1 + u32::try_from(rng.pick(u64::from(count))).unwrap();
         let label = format!("v{generation}");
+        // The function moves to the fork's label first: a fork on another label waiting for its
+        // claim would be offered a relabel the claim below would take away unsent (OPR-5).
+        m.put(def("forks", &label, &[])).await;
         // A start of another function holds this key: the fork is refused and appends nothing.
         let other = m.fork(1, source, carried + 1, Some(&label), Some("other-key"));
         assert_eq!(other.await, None);
@@ -1092,6 +1095,7 @@ async fn execution_model_zero_failed_step() {
     let stale = m.claim(owner, &pair).await.unwrap();
     m.released(owner, &stale).await;
     let after_release = m.send(owner, fail_from_step(&stale.to_string(), 0)).await;
+    m.settle().await;
     let live = m.claim(owner, &pair).await.unwrap();
     let live_text = live.to_string();
     let stale_text = stale.to_string();
@@ -1105,9 +1109,11 @@ async fn execution_model_zero_failed_step() {
     ];
     for (label, who, lease) in cases {
         outcomes.push((label, m.send(who, fail_from_step(lease, 0)).await));
+        m.settle().await;
     }
     m.finished(owner, &live, &rng.bytes()).await;
     outcomes.push(("ended", m.send(owner, fail_from_step(&live_text, 0)).await));
+    m.settle().await;
     m.verify().await;
     for (label, outcome) in &outcomes {
         assert_eq!(
