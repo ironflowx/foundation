@@ -153,7 +153,8 @@ pub struct Run {
     /// Creation order: a number per environment from 1.
     pub sequence: u64,
     pub function: String,
-    /// The function's code label when the run was created; it never changes (RUN-7).
+    /// The run's code label: the function's, or one a fork selected, when the run was created;
+    /// changed only by a relabel (RUN-7).
     pub code: String,
     pub status: Status,
     pub origin: Origin,
@@ -186,6 +187,9 @@ pub struct Run {
     /// The last error, once one is recorded.
     pub error: Option<RunError>,
     pub ended_at: Option<Timestamp>,
+    /// A relabel ended the current execution: until the next claim, its `ReleaseRun` is
+    /// `Conflict` (O14).
+    pub relabelled: bool,
 }
 
 /// A run's error. A code that begins with `ironflowx.` is the engine's own (D111).
@@ -309,12 +313,19 @@ pub enum Command {
     Release {
         lease: String,
     },
+    /// `RelabelRun`: the run, which has not ended, moves to the code label `code`. With
+    /// `if_unheld`, a change of label is refused while an execution holds the run.
+    Relabel {
+        run: String,
+        code: String,
+        if_unheld: bool,
+    },
 }
 
 /// One entry of a record. It carries every value [`decide`] computed. [`fold`] derives table
 /// values from the entry and its record using fixed rules. Retry policy is read during
-/// [`decide`]. Time and attribution come from the record. Only run creation and fork entries
-/// carry code labels (RUN-7).
+/// [`decide`]. Time and attribution come from the record. Of the run entries, only creation, fork
+/// and relabel carry code labels (RUN-7); `FunctionPut` carries the function's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Entry {
     FunctionPut(Definition),
@@ -385,6 +396,15 @@ pub enum Entry {
     StartKey {
         key: String,
         run: RunId,
+    },
+    /// The run moved from the code label `from` to `to` and has lost no lease in a row. `ended`:
+    /// it was running, and its execution is over, queued due at the record's time with nothing
+    /// counted.
+    RunRelabelled {
+        run: RunId,
+        from: String,
+        to: String,
+        ended: bool,
     },
 }
 
@@ -515,6 +535,13 @@ pub enum Recorded {
         error: RunError,
         due_at: Timestamp,
     },
+    /// The run's code label changed from `from` to `to`; `ended`: the run was running, and the
+    /// relabel ended its execution.
+    Relabelled {
+        from: String,
+        to: String,
+        ended: bool,
+    },
     Completed,
     /// `lost_leases` when the tenth lost lease ended it.
     Failed {
@@ -611,6 +638,13 @@ pub enum JournalKind {
         attempt: u32,
         due_at: Timestamp,
     },
+    /// The run's code label changed from `from` to `to`; `execution`: the one the relabel ended,
+    /// when the run was running.
+    Relabelled {
+        from: String,
+        to: String,
+        execution: Option<u32>,
+    },
     Completed {
         execution: u32,
         output: Vec<u8>,
@@ -692,6 +726,11 @@ pub enum Outcome {
     /// `ReleaseRun`: when the run is due.
     Released {
         due_at: Timestamp,
+    },
+    /// `RelabelRun`: the run as it is after, and whether the relabel changed it.
+    Relabelled {
+        run: Run,
+        changed: bool,
     },
 }
 
@@ -796,7 +835,7 @@ pub trait ExecutionTables {
     /// Stores a reference to a recorded step without moving its outcome.
     fn carry_step(&mut self, run: RunId, position: u32, origin: RunId) -> Result<(), Self::Error>;
     /// The run is running under `execution` until `lease_until`, a lease of `lease_seconds`, held
-    /// by `by`.
+    /// by `by`; no relabel ended its execution.
     fn claim(
         &mut self,
         run: RunId,
@@ -850,6 +889,15 @@ pub trait ExecutionTables {
     fn fail_run(&mut self, run: RunId, error: &RunError, at: Timestamp) -> Result<(), Self::Error>;
     /// The start key `key` names `run`. A key already taken is a store that has failed.
     fn start_key(&mut self, key: &str, run: RunId) -> Result<(), Self::Error>;
+    /// The run is on the code label `code` and has lost no lease in a row. With `ended`, its
+    /// running execution is over, ended by a relabel ([`Run::relabelled`]): the run is queued, due
+    /// then, with no lease deadline. A run that does not exist is the store's error.
+    fn relabel(
+        &mut self,
+        run: RunId,
+        code: &str,
+        ended: Option<Timestamp>,
+    ) -> Result<(), Self::Error>;
     /// Appends `entry` to the run's journal, numbered one past the run's last entry, from 1.
     fn journal(
         &mut self,
@@ -1024,13 +1072,19 @@ pub fn decide<V: ExecutionView>(
                     let entry = Entry::Released { run: run.id };
                     answer(Outcome::Released { due_at: now }, vec![entry])
                 }
-                Status::Queued if run.retry.is_none() => {
+                // A relabel ended it: its release must not read as success (O14).
+                Status::Queued if run.retry.is_none() && !run.relabelled => {
                     let due_at = run.due_at.expect("a queued run is due");
                     answer(Outcome::Released { due_at }, Vec::new())
                 }
                 Status::Queued | Status::Completed | Status::Failed => Err(over()),
             }
         }
+        Command::Relabel {
+            run,
+            code,
+            if_unheld,
+        } => relabel(view, run, code, *if_unheld, now, opened.timestamp()),
     }
 }
 
@@ -1108,6 +1162,77 @@ fn fork_run<V: ExecutionView>(
             origins,
         })],
     )
+}
+
+/// When a claim may take a running run: once its lease's deadline, and `opened` plus the lease's
+/// length, have both been reached (RUN-18). The claim rule's predicate, which the memory adapter's
+/// `claimable` and a relabel with `if_unheld` share; the SQL adapter writes it as a query.
+pub fn lapses_at(run: &Run, opened: Timestamp) -> Option<Timestamp> {
+    let length = i64::from(run.lease_seconds) * 1_000;
+    let protected = Timestamp::from_millis(opened.as_millis().saturating_add(length));
+    run.lease_until.map(|deadline| deadline.max(protected))
+}
+
+/// `RelabelRun`, checked in its order: the label's rules, the run exists, it has not ended, it is
+/// not on that label already, and with `if_unheld`, no execution holds it (architecture.md,
+/// "Relabel"). This decision is the one that writes, so no claim or renewal lands between the
+/// read of the run and the append (OPR-13).
+fn relabel<V: ExecutionView>(
+    view: &V,
+    id: &str,
+    code: &str,
+    if_unheld: bool,
+    now: Timestamp,
+    opened: Timestamp,
+) -> Result<Decision, Error<V::Error>> {
+    label("a code label", code)?;
+    let not_found = || refused(Refusal::not_found("run not found"));
+    let id: RunId = id.parse().map_err(|_| not_found())?;
+    let run = view.run(id).map_err(Error::Store)?.ok_or_else(not_found)?;
+    if matches!(run.status, Status::Completed | Status::Failed) {
+        let r = Refusal::conflict("the run has ended")
+            .with_hint("this run has ended: fork it")
+            .with_reason("run_ended");
+        return Err(refused(r));
+    }
+    if run.code == code {
+        return answer(
+            Outcome::Relabelled {
+                run,
+                changed: false,
+            },
+            Vec::new(),
+        );
+    }
+    let ended = run.status == Status::Running;
+    if if_unheld && ended && lapses_at(&run, opened).is_none_or(|at| at > now) {
+        let r = Refusal::conflict("an execution holds the run")
+            .with_hint("an execution holds this run")
+            .with_reason("run_held");
+        return Err(refused(r));
+    }
+    let entry = Entry::RunRelabelled {
+        run: run.id,
+        from: run.code.clone(),
+        to: code.to_owned(),
+        ended,
+    };
+    let mut after = Run {
+        code: code.to_owned(),
+        lost_leases: 0,
+        ..run
+    };
+    if ended {
+        after.status = Status::Queued;
+        after.due_at = Some(now);
+        after.lease_until = None;
+        after.relabelled = true;
+    }
+    let outcome = Outcome::Relabelled {
+        run: after,
+        changed: true,
+    };
+    answer(outcome, vec![entry])
 }
 
 /// `StartRun`: every rule, then the function exists, then the key (architecture.md, "Creating
@@ -2078,7 +2203,8 @@ const fn entry_run(entry: &Entry) -> Option<RunId> {
         | Entry::StepCompleted { run, .. }
         | Entry::StepFailed { run, .. }
         | Entry::RetryScheduled { run, .. }
-        | Entry::TerminalFailureReported { run, .. } => Some(*run),
+        | Entry::TerminalFailureReported { run, .. }
+        | Entry::RunRelabelled { run, .. } => Some(*run),
         Entry::RunCompleted(c) => Some(c.run),
         Entry::RunFailed(f) => Some(f.run),
     }
@@ -2131,6 +2257,13 @@ fn journal_entry(entry: &Entry, lost_leases: Option<u32>) -> Option<(RunId, Reco
                 error: error.clone(),
                 due_at: *due_at,
             },
+        },
+        Entry::RunRelabelled {
+            from, to, ended, ..
+        } => Recorded::Relabelled {
+            from: from.clone(),
+            to: to.clone(),
+            ended: *ended,
         },
         Entry::RunCompleted(_) => Recorded::Completed,
         Entry::RunFailed(failed) => Recorded::Failed {
@@ -2228,6 +2361,7 @@ fn apply<T: ExecutionTables>(
             output: None,
             error: None,
             ended_at: None,
+            relabelled: false,
         }),
         Entry::Claimed {
             run,
@@ -2300,6 +2434,9 @@ fn apply<T: ExecutionTables>(
         }
         Entry::RunFailed(failed) => tables.fail_run(failed.run, &failed.error, time),
         Entry::StartKey { key, run } => tables.start_key(key, *run),
+        Entry::RunRelabelled { run, to, ended, .. } => {
+            tables.relabel(*run, to, ended.then_some(time))
+        }
     }
 }
 
@@ -2493,6 +2630,11 @@ pub fn get_run_journal<V: ExecutionView>(
                     due_at,
                 }
             }
+            Recorded::Relabelled { from, to, ended } => JournalKind::Relabelled {
+                from,
+                to,
+                execution: ended.then_some(execution),
+            },
             Recorded::Completed => JournalKind::Completed {
                 execution,
                 output: run.output.clone().expect("a completed run has its output"),
@@ -2582,6 +2724,7 @@ pub fn replay(run: RunId, entries: impl IntoIterator<Item = JournalEntry>) -> Op
         output: None,
         error: None,
         ended_at: None,
+        relabelled: false,
     };
     for JournalEntry { at, by, kind, .. } in entries {
         match kind {
@@ -2604,7 +2747,7 @@ pub fn replay(run: RunId, entries: impl IntoIterator<Item = JournalEntry>) -> Op
                 r.lease_seconds = u32::try_from(millis.saturating_add(999) / 1_000)
                     .unwrap_or(u32::MAX)
                     .clamp(*LEASE_SECONDS.start(), *LEASE_SECONDS.end());
-                (r.due_at, r.retry) = (None, None);
+                (r.due_at, r.retry, r.relabelled) = (None, None, false);
                 r.lost_leases = lost_leases.unwrap_or(r.lost_leases);
             }
             JournalKind::Released { due_at, .. } => {
@@ -2635,6 +2778,13 @@ pub fn replay(run: RunId, entries: impl IntoIterator<Item = JournalEntry>) -> Op
                 (r.status, r.due_at, r.lease_until) = (Status::Queued, Some(due_at), None);
                 (r.error, r.lost_leases, r.retry) = (Some(error), 0, Some(RetryTarget::Body));
                 r.body_failures += 1;
+            }
+            JournalKind::Relabelled { to, execution, .. } => {
+                (r.code, r.lost_leases) = (to, 0);
+                if execution.is_some() {
+                    (r.status, r.due_at, r.lease_until) = (Status::Queued, Some(at), None);
+                    r.relabelled = true;
+                }
             }
             JournalKind::Completed { output, .. } => {
                 (r.status, r.output) = (Status::Completed, Some(output));

@@ -348,7 +348,7 @@ async fn a_read_store_with_damaged_tables_is_rebuilt() {
     for damage in [
         "DROP TABLE events; UPDATE meta SET applied = 1",
         "DROP TABLE events",
-        "DROP TABLE idempotency",
+        "DROP TABLE event_idempotency",
     ] {
         let dir = tempfile::tempdir().unwrap();
         let env = new_env_ref();
@@ -589,6 +589,12 @@ async fn a_read_store_without_an_execution_table_is_rebuilt() {
         "DROP TABLE carried_steps",
         "DROP TABLE journal_links",
         "DROP TABLE start_keys",
+        // A store made before the relabel: its runs lack the mark, its journal a relabel's fields.
+        "ALTER TABLE runs DROP COLUMN relabelled",
+        "ALTER TABLE journal DROP COLUMN from_code",
+        "ALTER TABLE journal DROP COLUMN ended",
+        // One a writer before the relabel made, with `idempotency`.
+        "ALTER TABLE event_idempotency RENAME TO idempotency",
         // A column a lookup reads but does not return.
         "ALTER TABLE steps RENAME COLUMN run_id TO lost",
         "ALTER TABLE start_keys RENAME COLUMN run_id TO lost",
@@ -1213,17 +1219,27 @@ async fn a_read_store_that_cannot_be_trusted_is_rebuilt() {
     }
 }
 
-/// The read store proves the log lost durable records: refused, not rebuilt over.
+/// The read store proves the log lost durable records: refused, not rebuilt over. So is one a
+/// writer from before the relabel made, which this one would otherwise rebuild (D153).
 #[tokio::test]
 async fn a_log_behind_its_read_store_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
-    let env = new_env_ref();
-    two_events(dir.path(), env).await;
-    let conn = rusqlite::Connection::open(dir.path().join("read.db")).unwrap();
-    conn.execute_batch("UPDATE meta SET applied = 999").unwrap();
-    drop(conn);
-    let err = Ledger::open(dir.path(), env, clock()).await.err();
-    assert!(matches!(err, Some(OpenError::Corrupt)), "{err:?}");
+    for older in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let env = new_env_ref();
+        two_events(dir.path(), env).await;
+        let conn = rusqlite::Connection::open(dir.path().join("read.db")).unwrap();
+        conn.execute_batch("UPDATE meta SET applied = 999").unwrap();
+        if older {
+            conn.execute_batch("ALTER TABLE event_idempotency RENAME TO idempotency")
+                .unwrap();
+        }
+        drop(conn);
+        let err = Ledger::open(dir.path(), env, clock()).await.err();
+        assert!(
+            matches!(err, Some(OpenError::Corrupt)),
+            "older {older}: {err:?}"
+        );
+    }
 }
 
 /// A bad byte in an acknowledged record of the unsealed newest segment, after a clean close: a
@@ -2809,6 +2825,154 @@ async fn a_claim_takes_a_run_of_a_pair_it_names_whole() {
     ledger.close().await;
 }
 
+/// A relabel's mark and fields read as stored, or fail the read: a damaged one never reads as a
+/// default, a run that was not relabelled or a journal entry with an empty label, nor a flag but 0
+/// or 1 as set.
+#[tokio::test]
+async fn a_damaged_relabel_column_fails_its_read() {
+    use ironflowx_execution::{Command, ExecutionView};
+    let dir = tempfile::tempdir().unwrap();
+    let env = new_env_ref();
+    let ledger = open(dir.path(), env).await;
+    execute(&ledger, put("charge", "v1", &[])).await.unwrap();
+    let run = started(&ledger, "charge").await;
+    assert_eq!(claim_of(&ledger, &["charge@v1"]).await, Some(run));
+    let relabel = Command::Relabel {
+        run: run.to_string(),
+        code: "v2".into(),
+        if_unheld: false,
+    };
+    execute(&ledger, relabel).await.unwrap();
+    // So the relabel is not the last record, which a writer checks at open.
+    emit(&ledger, named("after")).await.unwrap();
+    ledger.close().await;
+    // Every format-3 writer from before the relabel probes `idempotency` at open, which this store
+    // lacks: it rebuilds from the log and stops at the relabel, rather than reuse runs whose mark
+    // it ignores. It reads `meta` first, so a log shorter than the store is still `Corrupt` to it.
+    let conn = rusqlite::Connection::open(dir.path().join("read.db")).unwrap();
+    let probe = conn.prepare("SELECT key, event_id FROM idempotency LIMIT 0");
+    assert!(probe.is_err());
+    let meta: (u64, String, String, u16) = conn
+        .query_row("SELECT applied, env_id, token, format FROM meta", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .unwrap();
+    let expected = (
+        log_records(dir.path()).1,
+        env.id().to_string(),
+        env.token().to_string(),
+        crate::record::FORMAT,
+    );
+    assert_eq!(meta, expected);
+    let reads = |damage: &str| {
+        let db = tempfile::NamedTempFile::new().unwrap();
+        std::fs::copy(dir.path().join("read.db"), db.path()).unwrap();
+        let conn = rusqlite::Connection::open(db.path()).unwrap();
+        conn.execute_batch(damage).unwrap();
+        let view = ReadStore(&conn);
+        (
+            view.run(run).is_ok(),
+            view.journal_rows(run, 0, u32::MAX).is_ok(),
+        )
+    };
+    assert_eq!(reads(""), (true, true), "the undamaged store reads");
+    for (damage, read) in [
+        ("UPDATE runs SET relabelled = X'FF'", (false, true)),
+        (
+            "UPDATE journal SET from_code = NULL WHERE kind = 'relabelled'",
+            (true, false),
+        ),
+        (
+            "UPDATE journal SET from_code = X'FF' WHERE kind = 'relabelled'",
+            (true, false),
+        ),
+        (
+            "UPDATE journal SET code = X'FF' WHERE kind = 'relabelled'",
+            (true, false),
+        ),
+        (
+            "UPDATE journal SET ended = X'FF' WHERE kind = 'relabelled'",
+            (true, false),
+        ),
+        ("UPDATE runs SET relabelled = 2", (false, true)),
+        ("UPDATE runs SET relabelled = -1", (false, true)),
+        (
+            "UPDATE journal SET ended = 2 WHERE kind = 'relabelled'",
+            (true, false),
+        ),
+        (
+            "UPDATE journal SET ended = -1 WHERE kind = 'relabelled'",
+            (true, false),
+        ),
+    ] {
+        assert_eq!(reads(damage), read, "{damage}");
+    }
+}
+
+/// OPR-13 on the ledger: a relabel sent with `if_unheld` and a claim of the run's pair, sent at
+/// once, are decided one after the other by the writer, so exactly one of them takes the run: the
+/// relabel moves it before the claim looks, or the claim holds it and the relabel is refused.
+#[tokio::test]
+async fn a_relabel_if_unheld_racing_a_claim_never_ends_its_execution() {
+    use ironflowx_execution::{Command, Outcome as Answer};
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = open(dir.path(), new_env_ref()).await;
+    execute(&ledger, put("charge", "v1", &[])).await.unwrap();
+    let claim = || Command::Claim {
+        functions: vec!["charge@v1".into()],
+        lease_seconds: None,
+        wait_seconds: Some(0),
+    };
+    let relabel_of = |run: ironflowx_core::RunId| Command::Relabel {
+        run: run.to_string(),
+        code: "v2".into(),
+        if_unheld: true,
+    };
+    // Each order alone: a relabel first moves the run where the claim does not look; a claim
+    // first holds it, and the relabel is refused.
+    let first = started(&ledger, "charge").await;
+    let moved = execute(&ledger, relabel_of(first)).await.unwrap();
+    assert!(
+        matches!(moved, Answer::Relabelled { changed: true, .. }),
+        "{moved:?}"
+    );
+    assert_eq!(
+        execute(&ledger, claim()).await.unwrap(),
+        Answer::Claimed(None)
+    );
+    let second = started(&ledger, "charge").await;
+    assert_eq!(claim_of(&ledger, &["charge@v1"]).await, Some(second));
+    let held = execute(&ledger, relabel_of(second)).await.unwrap_err();
+    assert!(
+        matches!(&held, SubmitError::Refused(r) if r.reason() == Some("run_held")),
+        "{held:?}"
+    );
+    for _ in 0..50 {
+        let run = started(&ledger, "charge").await;
+        let relabel = Command::Relabel {
+            run: run.to_string(),
+            code: "v2".into(),
+            if_unheld: true,
+        };
+        // No wait: a claim that finds nothing answers at once.
+        let claim = Command::Claim {
+            functions: vec!["charge@v1".into()],
+            lease_seconds: None,
+            wait_seconds: Some(0),
+        };
+        let (claimed, relabelled) =
+            tokio::join!(execute(&ledger, claim), execute(&ledger, relabel));
+        match (claimed.unwrap(), relabelled) {
+            (Answer::Claimed(None), Ok(Answer::Relabelled { changed: true, .. })) => {}
+            (Answer::Claimed(Some(c)), Err(SubmitError::Refused(r))) => {
+                assert_eq!((c.lease.run, r.reason()), (run, Some("run_held")));
+            }
+            other => panic!("both or neither took the run: {other:?}"),
+        }
+    }
+    ledger.close().await;
+}
+
 /// A put that changes a function replaces its triggers whole, on the read store and after a
 /// rebuild.
 #[tokio::test]
@@ -4344,6 +4508,7 @@ entry_kinds! {
     Entry::TerminalFailureReported { body: false, .. } => 18 at step 40,
     Entry::StartKey { .. } => 19 at step 41,
     Entry::RunForked(_) => 21 at step 42,
+    Entry::RunRelabelled { .. } => 22 at step 43,
 }
 
 /// The kinds of the entries of the log's last record, events as 0, in order.
@@ -4435,8 +4600,8 @@ async fn a_restart_after_a_record_of_each_entry_kind_keeps_or_rebuilds_its_read_
     // The triggered run is claimed at step 11, then loses ten 10 s leases, the tenth failing it.
     // A third run, from step 22, leaves a once step open, so its next execution's begin fails
     // the step (step 27) and a begin under another name fails the run, naming the step (28).
-    // Step 41 starts a run with a key.
-    for i in 0..43 {
+    // Step 41 starts a run with a key, step 42 forks the first run, and step 43 relabels the fork.
+    for i in 0..44 {
         let step = match i {
             0 => Step::Emit("a"),
             1 => Step::Execute(put("charge", "v1", &["order.placed"])),
@@ -4508,6 +4673,11 @@ async fn a_restart_after_a_record_of_each_entry_kind_keeps_or_rebuilds_its_read_
                 code: None,
             }),
             41 => Step::Execute(start_with("charge", Some(b"{}"), Some("k-1"))),
+            43 => Step::Execute(Command::Relabel {
+                run: runs.last().unwrap().clone(),
+                code: "v2".into(),
+                if_unheld: false,
+            }),
             _ => {
                 if i > 11 {
                     clock.step(10_000);

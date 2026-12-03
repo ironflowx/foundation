@@ -262,6 +262,7 @@ impl Model {
             output: None,
             error: None,
             ended_at: None,
+            relabelled: false,
         });
     }
 

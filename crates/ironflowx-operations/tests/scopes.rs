@@ -12,8 +12,8 @@ use ironflowx_proto::{
     CreateKeyRequest, EmitBatchRequest, EmitRequest, FailRunRequest, FailStepRequest,
     GetEventRequest, GetFunctionRequest, GetRunJournalRequest, GetRunRequest, HeartbeatRequest,
     ListEnvironmentsRequest, ListEventsRequest, ListFunctionsRequest, ListKeysRequest,
-    ListRunsRequest, OpError, Operation, Operations, PutFunctionRequest, ReleaseRunRequest,
-    RevokeKeyRequest, StartRunRequest, WhoamiRequest, required_scope,
+    ListRunsRequest, OpError, Operation, Operations, PutFunctionRequest, RelabelRunRequest,
+    ReleaseRunRequest, RevokeKeyRequest, StartRunRequest, WhoamiRequest, required_scope,
 };
 
 fn emit() -> EmitRequest {
@@ -136,6 +136,15 @@ async fn call(engine: &Engine, op: Operation, cx: &Call, t: &Targets) -> Result<
                 run_id: t.run_id.clone(),
             };
             engine.get_run_journal(cx, req).await.map(drop)
+        }
+        Operation::RelabelRun => {
+            // To the label it has: admitted, it changes nothing the later calls rely on.
+            let req = RelabelRunRequest {
+                run_id: t.run_id.clone(),
+                code: "v1".into(),
+                if_unheld: false,
+            };
+            engine.relabel_run(cx, req).await.map(drop)
         }
         Operation::ClaimRun => engine.claim_run(cx, claim()).await.map(drop),
         Operation::BeginStep => {

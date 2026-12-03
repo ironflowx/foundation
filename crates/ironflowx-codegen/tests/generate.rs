@@ -588,9 +588,9 @@ fn the_whole_proto_generates() {
         start.contains(r#"\"idempotency_key\":{\"type\":\"string\"}"#),
         "{start}"
     );
-    // A journal entry has one of eleven kinds. The request names the run by ID.
+    // A journal entry has one of twelve kinds. The request names the run by ID.
     let journal = line("runs journal");
-    let kinds = r#"\"oneOf\":[{\"required\":[\"created\"]},{\"required\":[\"claimed\"]},{\"required\":[\"released\"]},{\"required\":[\"step_began\"]},{\"required\":[\"step_completed\"]},{\"required\":[\"step_failed\"]},{\"required\":[\"body_failed\"]},{\"required\":[\"completed\"]},{\"required\":[\"failed\"]},{\"required\":[\"forked\"]},{\"required\":[\"carried\"]}]"#;
+    let kinds = r#"\"oneOf\":[{\"required\":[\"created\"]},{\"required\":[\"claimed\"]},{\"required\":[\"released\"]},{\"required\":[\"step_began\"]},{\"required\":[\"step_completed\"]},{\"required\":[\"step_failed\"]},{\"required\":[\"body_failed\"]},{\"required\":[\"completed\"]},{\"required\":[\"failed\"]},{\"required\":[\"forked\"]},{\"required\":[\"carried\"]},{\"required\":[\"relabelled\"]}]"#;
     assert!(journal.contains(kinds), "{journal}");
     assert!(journal.contains(run_id), "{journal}");
     assert!(journal.contains(&event_id), "{journal}");
@@ -605,11 +605,32 @@ fn the_whole_proto_generates() {
         r#"\"required\":[\"execution\",\"position\",\"output\"]"#,
         r#"\"required\":[\"execution\",\"output\"]"#,
         r#"\"required\":[\"execution\",\"error\",\"body_failures\"]"#,
+        r#"\"required\":[\"from\",\"to\"]"#,
     ] {
         assert!(journal.contains(required), "{required}: {journal}");
     }
-    // One command per method of the proto: 9 of 0.3, 14 of 0.4 and two of 0.5.
-    assert_eq!(cli.matches("    Command { path: ").count(), 25);
+    // A relabel prints the run it answers and whether it changed; its request's run ID is an ID,
+    // as `GetRun`'s is, and `if_unheld` a bare flag.
+    let relabel = line("runs relabel");
+    assert!(
+        relabel.contains(r#"\"required\":[\"run\",\"changed\"]"#),
+        "{relabel}"
+    );
+    let input = &relabel[relabel.find(", input: ").unwrap()..relabel.find(", output: ").unwrap()];
+    assert!(input.contains(run_id), "{input}");
+    assert!(
+        input.contains(r#"\"if_unheld\":{\"type\":\"boolean\"}"#),
+        "{input}"
+    );
+    assert!(
+        relabel.contains(
+            r#"Field { name: "if_unheld", kind: Kind::Bool, list: false, default: Some("false") }"#
+        ),
+        "{relabel}"
+    );
+    // One command per method of the proto: 9 of 0.3, 14 of 0.4, and the journal, fork and relabel
+    // of 0.5.
+    assert_eq!(cli.matches("    Command { path: ").count(), 26);
 }
 
 /// What a door sends of the embedder's call (D121): `Whoami`'s output still requires `key_id`,

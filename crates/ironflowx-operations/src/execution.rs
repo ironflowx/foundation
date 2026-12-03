@@ -10,8 +10,9 @@ use ironflowx_proto::{
     BeginStepRequest, BeginStepResponse, Claim, ClaimRunRequest, CompleteRunRequest,
     CompleteStepRequest, CompleteStepResponse, FailRunRequest, FailRunResponse, FailStepRequest,
     FailStepResponse, Function, HeartbeatRequest, HeartbeatResponse, JournalEntry, JournalKind,
-    ListRunsRequest, ListedError, PutFunctionRequest, PutFunctionResponse, ReleaseRunRequest, Run,
-    RunEnd, RunError, RunStatus, RunSummary, StartRunRequest, StartRunResponse, StepRef,
+    ListRunsRequest, ListedError, PutFunctionRequest, PutFunctionResponse, RelabelRunRequest,
+    RelabelRunResponse, ReleaseRunRequest, Run, RunEnd, RunError, RunStatus, RunSummary,
+    StartRunRequest, StartRunResponse, StepRef,
 };
 
 use crate::events::refused;
@@ -25,6 +26,8 @@ pub(crate) const START_IF_UNKNOWN: &str = "reopen the engine, then check first w
      without an idempotency key starts a second run";
 pub(crate) const CLAIM_IF_UNKNOWN: &str =
     "reopen the engine, then claim again: the run of a lost claim waits for its lease's deadline";
+pub(crate) const RELABEL_IF_UNKNOWN: &str =
+    "reopen the engine and read the run before relabelling again: the relabel may have landed";
 pub(crate) const LEASE_IF_UNKNOWN: &str =
     "reopen the engine, then send the same call again with the same lease: it repeats no work";
 
@@ -44,6 +47,14 @@ pub(crate) fn start(req: StartRunRequest) -> Command {
         function: req.function,
         input: req.input,
         idempotency_key: req.idempotency_key,
+    }
+}
+
+pub(crate) fn relabel(req: RelabelRunRequest) -> Command {
+    Command::Relabel {
+        run: req.run_id,
+        code: req.code,
+        if_unheld: req.if_unheld,
     }
 }
 
@@ -241,6 +252,16 @@ pub(crate) fn release_answer(o: execution::Outcome) -> Timestamp {
     due_at
 }
 
+pub(crate) fn relabel_answer(o: execution::Outcome) -> RelabelRunResponse {
+    let execution::Outcome::Relabelled { run, changed } = o else {
+        unreachable!("a relabel answers Relabelled: {o:?}")
+    };
+    RelabelRunResponse {
+        run: self::run(run),
+        changed,
+    }
+}
+
 fn end(end: execution::RunEnd) -> RunEnd {
     RunEnd {
         run_id: end.run,
@@ -410,6 +431,15 @@ pub(crate) fn journal_entry(e: execution::JournalEntry) -> JournalEntry {
             lost_leases,
         },
         K::Released { execution, due_at } => JournalKind::Released { execution, due_at },
+        K::Relabelled {
+            from,
+            to,
+            execution,
+        } => JournalKind::Relabelled {
+            from,
+            to,
+            execution,
+        },
         K::StepBegan {
             execution,
             position,

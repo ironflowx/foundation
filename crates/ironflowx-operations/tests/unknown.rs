@@ -187,6 +187,7 @@ async fn an_unknown_execution_calls_hint_says_what_a_retry_does() {
         "start",
         "start-keyed",
         "fork",
+        "relabel",
         "claim",
         "begin-step",
         "complete-step",
@@ -211,7 +212,7 @@ async fn an_unknown_execution_calls_hint_says_what_a_retry_does() {
         };
         // Each step call needs what the one before it recorded.
         let mut lease_text = String::new();
-        if !["put", "start", "start-keyed", "fork", "claim"].contains(&call) {
+        if !["put", "start", "start-keyed", "fork", "relabel", "claim"].contains(&call) {
             let claimed = engine.claim_run(&cx, claim()).await.unwrap();
             lease_text = claimed.unwrap().lease.to_string();
         }
@@ -264,6 +265,18 @@ async fn an_unknown_execution_calls_hint_says_what_a_retry_does() {
                     engine.start_run(&cx, keyed).await.map(drop),
                     "reopen the engine, then start again with the same idempotency key: it \
                      answers the run that landed, if one did",
+                )
+            }
+            "relabel" => {
+                let req = ironflowx_proto::RelabelRunRequest {
+                    run_id: source.to_string(),
+                    code: "v2".into(),
+                    if_unheld: false,
+                };
+                (
+                    engine.relabel_run(&cx, req).await.map(drop),
+                    "reopen the engine and read the run before relabelling again: the relabel may have \
+                     landed",
                 )
             }
             "claim" => (

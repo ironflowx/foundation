@@ -37,7 +37,7 @@ service FunctionService {
 message PutFunctionRequest {
   // 1 to 128 bytes of letters, digits, '.', '_' and '-'.
   string name = 1;
-  // The code label, likewise: a run keeps the label it was created with.
+  // The code label, likewise: a run keeps the label it was created with until a relabel.
   string code = 2;
   // At most 10 exact event names the engine does not own, none repeated. None: no event starts a
   // run.

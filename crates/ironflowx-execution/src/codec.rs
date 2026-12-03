@@ -32,6 +32,9 @@ const STEP_FAILURE_REPORTED: u8 = 18;
 /// A start's idempotency key and the run it names.
 const START_KEY: u8 = 19;
 const RUN_FORKED: u8 = 21;
+/// A relabel: the run, its label before and after, and whether it ended an execution. Kind 21 is
+/// the fork's (O19).
+const RUN_RELABELLED: u8 = 22;
 
 /// Appends `entry` to `out`, led by its kind byte.
 pub fn encode(Stored(entry): &Stored, out: &mut Vec<u8>) {
@@ -199,6 +202,18 @@ pub fn encode(Stored(entry): &Stored, out: &mut Vec<u8>) {
             e.byte(START_KEY);
             e.bytes(key.as_bytes());
             e.run(*run);
+        }
+        Entry::RunRelabelled {
+            run,
+            from,
+            to,
+            ended,
+        } => {
+            e.byte(RUN_RELABELLED);
+            e.run(*run);
+            e.bytes(from.as_bytes());
+            e.bytes(to.as_bytes());
+            e.byte(u8::from(*ended));
         }
     }
 }
@@ -409,6 +424,16 @@ pub fn decode(bytes: &mut &[u8]) -> Option<Stored> {
         START_KEY => Entry::StartKey {
             key: d.text()?,
             run: d.run()?,
+        },
+        RUN_RELABELLED => Entry::RunRelabelled {
+            run: d.run()?,
+            from: d.text()?,
+            to: d.text()?,
+            ended: match d.byte()? {
+                0 => false,
+                1 => true,
+                _ => return None,
+            },
         },
         _ => return None,
     };

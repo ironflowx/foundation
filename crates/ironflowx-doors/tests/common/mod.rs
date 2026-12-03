@@ -353,6 +353,16 @@ pub fn journal() -> RunJournal {
             lost_leases: None,
             body_failures: u32::MAX,
         },
+        JournalKind::Relabelled {
+            from: "v1".into(),
+            to: "v2-hotfix".into(),
+            execution: Some(u32::MAX),
+        },
+        JournalKind::Relabelled {
+            from: "v2-hotfix".into(),
+            to: "v3".into(),
+            execution: None,
+        },
     ];
     let entries = kinds.into_iter().zip(1..).map(|(kind, n)| JournalEntry {
         number: if n == 14 { u32::MAX } else { n },
@@ -366,6 +376,14 @@ pub fn journal() -> RunJournal {
     });
     RunJournal {
         entries: entries.collect(),
+    }
+}
+
+/// A relabel's answer: [`run`], changed.
+pub fn relabelled() -> RelabelRunResponse {
+    RelabelRunResponse {
+        run: run(),
+        changed: true,
     }
 }
 
@@ -670,6 +688,13 @@ mod answers {
         _: &GetRunJournalRequest,
     ) -> fn(Whoami) -> RunJournal {
         |_| journal()
+    }
+
+    pub(super) fn relabel_run(
+        _: &Recording,
+        _: &RelabelRunRequest,
+    ) -> fn(Whoami) -> RelabelRunResponse {
+        |_| relabelled()
     }
 
     pub(super) fn claim_run(

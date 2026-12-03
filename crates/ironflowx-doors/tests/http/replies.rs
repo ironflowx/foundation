@@ -165,6 +165,14 @@ pub fn functions() -> wire::ListFunctionsResponse {
     }
 }
 
+pub fn relabelled() -> wire::RelabelRunResponse {
+    wire::RelabelRunResponse {
+        run: Some(run(false)).into(),
+        changed: true,
+        ..Default::default()
+    }
+}
+
 pub fn started() -> wire::StartRunResponse {
     wire::StartRunResponse {
         run_id: RUN.into(),
@@ -313,6 +321,19 @@ pub fn journal() -> wire::GetRunJournalResponse {
             execution: 12,
             error: Some(error(true)).into(),
             body_failures: Some(u32::MAX),
+            ..Default::default()
+        }
+        .into(),
+        wire::JournalRelabelled {
+            from: "v1".into(),
+            to: "v2-hotfix".into(),
+            execution: Some(u32::MAX),
+            ..Default::default()
+        }
+        .into(),
+        wire::JournalRelabelled {
+            from: "v2-hotfix".into(),
+            to: "v3".into(),
             ..Default::default()
         }
         .into(),

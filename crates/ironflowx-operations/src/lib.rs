@@ -36,8 +36,9 @@ use ironflowx_proto::{
     GetFunctionRequest, GetRunJournalRequest, GetRunRequest, HeartbeatRequest, HeartbeatResponse,
     KeyInfo, KeyPage, KeyStatus, ListEnvironmentsRequest, ListEventsRequest, ListFunctionsRequest,
     ListKeysRequest, ListRunsRequest, OpError, Operation, Operations, PutFunctionRequest,
-    PutFunctionResponse, ReleaseRunRequest, RevokeKeyRequest, Run, RunEnd, RunJournal, RunPage,
-    StartRunRequest, StartRunResponse, Whoami, WhoamiRequest,
+    PutFunctionResponse, RelabelRunRequest, RelabelRunResponse, ReleaseRunRequest,
+    RevokeKeyRequest, Run, RunEnd, RunJournal, RunPage, StartRunRequest, StartRunResponse, Whoami,
+    WhoamiRequest,
 };
 use ironflowx_store::{ControlPlane, EnvironmentRecord, KeyChangeError, KeyRow, NewKey};
 use tokio::sync::watch;
@@ -629,6 +630,29 @@ impl Operations for Engine {
         Ok(RunJournal {
             entries: entries.into_iter().map(execution::journal_entry).collect(),
         })
+    }
+
+    /// Moves a run that has not ended to another code label, attributed to the calling key: a
+    /// queued run keeps its due time; a running run's execution ends, with nothing counted, and
+    /// the run is queued, due now. Either way it has lost no lease in a row. A run on that label
+    /// already appends nothing and answers `changed: false`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Engine::put_function`]; `Invalid` for a code label outside a put's rules; `NotFound`
+    /// for an unknown run; `Conflict` for a run that has ended (`run_ended`), and with
+    /// `if_unheld` for one an execution holds (`run_held`).
+    async fn relabel_run(
+        &self,
+        cx: &Call,
+        req: RelabelRunRequest,
+    ) -> Result<RelabelRunResponse, OpError> {
+        let cmd = execution::relabel(req);
+        let op = Operation::RelabelRun;
+        let outcome = self
+            .execute(cx, op, cmd, execution::RELABEL_IF_UNKNOWN)
+            .await?;
+        Ok(execution::relabel_answer(outcome))
     }
 
     /// Lists a page of the key's environment's runs, newest first, without inputs or outputs.

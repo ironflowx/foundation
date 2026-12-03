@@ -45,6 +45,7 @@ impl ExecutionTables for SqlTables {
         fn complete_run(run: RunId, output: &[u8], at: Timestamp);
         fn fail_run(run: RunId, error: &RunError, at: Timestamp);
         fn start_key(key: &str, run: RunId);
+        fn relabel(run: RunId, code: &str, ended: Option<Timestamp>);
         fn journal(run: RunId, at: Timestamp, by: &Emitter, entry: &Recorded);
     }
 }
@@ -413,21 +414,21 @@ fn a_fork_fold_is_atomic_at_each_setter() {
 }
 
 #[test]
-fn the_pre_fork_journal_insert_still_works() {
+fn a_journal_insert_from_before_the_relabel_never_reaches_this_store() {
     let mut tables = SqlTables::empty();
     let run = queued(&mut tables, 1, "charge", 42);
-    let expected = tables.journal_rows(run, 0, 1).unwrap();
-    tables.0.execute("DELETE FROM journal", []).unwrap();
-    // The previous writer supplies every column positionally, including nulls.
-    tables
+    // A writer from before the relabel supplies its 16 columns positionally: this table has more.
+    let old = tables.0.execute(
+        "INSERT INTO journal VALUES (?1, 2, 42, ?2, 'created', 'charge', 'v1',
+         NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)",
+        params![run.to_string(), emitter().to_string()],
+    );
+    assert!(old.is_err(), "{old:?}");
+    // So it never gets the chance: its open probes `idempotency`, finds none, and rebuilds (D153).
+    let probe = tables
         .0
-        .execute(
-            "INSERT INTO journal VALUES (?1, 1, 42, ?2, 'created', 'charge', 'v1',
-             NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)",
-            params![run.to_string(), emitter().to_string()],
-        )
-        .unwrap();
-    assert_eq!(tables.journal_rows(run, 0, 1).unwrap(), expected);
+        .prepare("SELECT key, event_id FROM idempotency LIMIT 0");
+    assert!(probe.is_err());
 }
 
 #[test]

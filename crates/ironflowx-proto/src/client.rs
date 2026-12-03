@@ -35,8 +35,8 @@ use crate::{
     GetFunctionRequest, GetRunJournalRequest, GetRunRequest, HeartbeatRequest, HeartbeatResponse,
     KeyPage, ListEnvironmentsRequest, ListEventsRequest, ListFunctionsRequest, ListKeysRequest,
     ListRunsRequest, OpError, Operation, Operations, PutFunctionRequest, PutFunctionResponse,
-    ReleaseRunRequest, RevokeKeyRequest, Run, RunEnd, RunJournal, RunPage, StartRunRequest,
-    StartRunResponse, Whoami, WhoamiRequest,
+    RelabelRunRequest, RelabelRunResponse, ReleaseRunRequest, RevokeKeyRequest, Run, RunEnd,
+    RunJournal, RunPage, StartRunRequest, StartRunResponse, Whoami, WhoamiRequest,
 };
 
 /// [`Operations`] over the network. It holds no key: each call sends its [`Call`]'s as the Bearer
@@ -401,6 +401,8 @@ const RETRY_START_KEYED: &str =
     "retry with the same idempotency key: it answers the run that landed, if one did";
 const RETRY_START: &str =
     "check first what landed: a retry without an idempotency key starts a second run";
+const RETRY_RELABEL: &str =
+    "check the run first: the relabel may have landed, and the run moved again since";
 const RETRY_CLAIM: &str = "claim again: the run of a lost claim waits for its lease's deadline";
 const RETRY_LEASE: &str = "send the same call again, with the same lease: it repeats no work";
 
@@ -797,6 +799,22 @@ impl Operations for Client {
             .get_run_journal_with_options(req, self.options(cx));
         let answer = answer.await.map(UnaryResponse::into_owned);
         answered(Operation::GetRunJournal, None, answer)
+    }
+
+    /// Moves a run that has not ended to another code label.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client`].
+    async fn relabel_run(
+        &self,
+        cx: &Call,
+        req: RelabelRunRequest,
+    ) -> Result<RelabelRunResponse, OpError> {
+        let req = fits(req.try_into()?)?;
+        let answer = self.runs.relabel_run_with_options(req, self.options(cx));
+        let answer = answer.await.map(UnaryResponse::into_owned);
+        answered(Operation::RelabelRun, Some(RETRY_RELABEL), answer)
     }
 
     /// Claims one due run of the functions named, under a lease; `None` when none is due.
