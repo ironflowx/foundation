@@ -183,6 +183,7 @@ async fn ask_one(client: &Client, cx: &Call, op: Operation) -> Result<String, Op
                 run_id: "source".into(),
                 from_step: 2,
                 code: Some("v2".into()),
+                idempotency_key: Some("clé".into()),
             };
             client.fork_run(cx, req).await.map(|a| format!("{a:?}"))
         }
@@ -381,7 +382,7 @@ async fn each_operation_crosses_to_the_engine_and_back() {
         r#"PutFunctionRequest { name: "charge", code: "v1", triggers: ["a", "b"], max_attempts: Some(0), first_delay_seconds: Some(4294967295), max_delay_seconds: None }"#.to_owned(),
         r#"GetFunctionRequest { name: "f" }"#.to_owned(),
         r#"ListFunctionsRequest { limit: Some(2), cursor: Some("c") }"#.to_owned(),
-        r#"ForkRunRequest { run_id: "source", from_step: 2, code: Some("v2") }"#.to_owned(),
+        r#"ForkRunRequest { run_id: "source", from_step: 2, code: Some("v2"), idempotency_key: Some("clé") }"#.to_owned(),
         format!(r#"StartRunRequest {{ function: "f", input: Some({:?}), idempotency_key: Some("clé") }}"#, DATA.as_bytes()),
         r#"GetRunRequest { run_id: "no ID" }"#.to_owned(),
         r#"ListRunsRequest { function: Some("f"), code: Some("v1"), status: Some(Failed), event_id: Some("no ID"), limit: Some(2), cursor: Some("c") }"#.to_owned(),
@@ -519,6 +520,52 @@ async fn a_start_s_input_and_hint() {
             idempotency_key: key.clone(),
         };
         let e = client.start_run(&call(KEY), start).await.unwrap_err();
+        assert_eq!(
+            (e.kind, e.hint.as_deref()),
+            (ErrorKind::Unknown, Some(hint)),
+            "{key:?}"
+        );
+    }
+}
+
+/// A fork's key at its limit, and one past it, reach the engine whole; a fork whose answer is
+/// lost says whether a retry is safe, by whether it had a key.
+#[tokio::test]
+async fn a_fork_s_key_and_hint() {
+    let (addr, operations) = serving(Ok(whoami())).await;
+    let client = Client::new(&format!("http://{addr}")).unwrap();
+    for len in [256, 257] {
+        let fork = ironflowx_proto::ForkRunRequest {
+            run_id: "source".into(),
+            from_step: 1,
+            code: None,
+            idempotency_key: Some("k".repeat(len)),
+        };
+        client.fork_run(&call(KEY), fork.clone()).await.unwrap();
+        assert_eq!(operations.take_requests(), [format!("{fork:?}")], "{len}");
+    }
+    operations.take();
+    let stub = Stub::new().await;
+    for (key, hint) in [
+        (
+            Some("k".to_owned()),
+            "retry with the same idempotency key only if both attempts reach an engine that \
+             takes fork keys: it then answers the run that landed, if one did; else check first \
+             what landed",
+        ),
+        (
+            None,
+            "check first what landed: a retry without an idempotency key forks again",
+        ),
+    ] {
+        let client = stub.answering(Vec::new());
+        let fork = ironflowx_proto::ForkRunRequest {
+            run_id: "source".into(),
+            from_step: 1,
+            code: None,
+            idempotency_key: key.clone(),
+        };
+        let e = client.fork_run(&call(KEY), fork).await.unwrap_err();
         assert_eq!(
             (e.kind, e.hint.as_deref()),
             (ErrorKind::Unknown, Some(hint)),
@@ -705,6 +752,7 @@ async fn a_request_over_16_mib_is_not_sent() {
                     run_id: text(over),
                     from_step: 1,
                     code: None,
+                    idempotency_key: None,
                 },
             )
             .await
@@ -795,7 +843,11 @@ fn unanswered(op: Operation) -> (ErrorKind, Option<&'static str>) {
         ),
         Operation::ForkRun => (
             ErrorKind::Unknown,
-            Some("the fork may have committed. Retrying may create another run"),
+            Some(
+                "retry with the same idempotency key only if both attempts reach an engine that \
+                 takes fork keys: it then answers the run that landed, if one did; else check \
+                 first what landed",
+            ),
         ),
         Operation::StartRun => (
             ErrorKind::Unknown,

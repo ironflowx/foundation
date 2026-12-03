@@ -551,6 +551,7 @@ impl core::marker::StructuralPartialEq for ironflowx_proto::FailStepRequest
 pub struct ironflowx_proto::ForkRunRequest
 pub ironflowx_proto::ForkRunRequest::code: core::option::Option<alloc::string::String>
 pub ironflowx_proto::ForkRunRequest::from_step: u32
+pub ironflowx_proto::ForkRunRequest::idempotency_key: core::option::Option<alloc::string::String>
 pub ironflowx_proto::ForkRunRequest::run_id: alloc::string::String
 impl core::clone::Clone for ironflowx_proto::ForkRunRequest
 pub fn ironflowx_proto::ForkRunRequest::clone(&self) -> Self
@@ -558,6 +559,8 @@ impl core::cmp::Eq for ironflowx_proto::ForkRunRequest
 pub fn ironflowx_proto::ForkRunRequest::assert_fields_are_eq(&self)
 impl core::cmp::PartialEq for ironflowx_proto::ForkRunRequest
 pub fn ironflowx_proto::ForkRunRequest::eq(&self, &Self) -> bool
+impl core::default::Default for ironflowx_proto::ForkRunRequest
+pub fn ironflowx_proto::ForkRunRequest::default() -> Self
 impl core::fmt::Debug for ironflowx_proto::ForkRunRequest
 pub fn ironflowx_proto::ForkRunRequest::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for ironflowx_proto::ForkRunRequest

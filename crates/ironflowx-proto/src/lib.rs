@@ -749,20 +749,26 @@ pub struct StartRunRequest {
     pub function: String,
     /// The run's input, JSON text under event data's rules; `None`: `null`.
     pub input: Option<Vec<u8>>,
-    /// 1 to 256 bytes, no NUL. A start again with it answers the run it started, of the same
-    /// function; of another function it is `Conflict`. Start keys do not meet events' keys.
+    /// 1 to 256 bytes, no NUL. A start again with it answers the run it started or a fork made,
+    /// of the same function; of another function it is `Conflict`. Start keys do not meet
+    /// events' keys.
     pub idempotency_key: Option<String>,
 }
 
 /// A fork uses the source run's input and the outcomes before `from_step`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ForkRunRequest {
     pub run_id: String,
     pub from_step: u32,
     pub code: Option<String>,
+    /// 1 to 256 bytes, no NUL, in start keys' space (D102): a fork again with it that passes the
+    /// request's rules and the source's recorded steps answers the run it made, whatever
+    /// `from_step` and `code`, as does a start of the same function; a key that started or
+    /// forked a run of another function is `Conflict`.
+    pub idempotency_key: Option<String>,
 }
 
-/// The ID of the new run.
+/// The fork's run, or the run its key already made: a start's answer.
 pub type ForkRunResponse = StartRunResponse;
 
 /// The immediate source of a fork and the first step it may perform again.
@@ -772,11 +778,12 @@ pub struct ForkSource {
     pub step: u32,
 }
 
-/// The answer to a start.
+/// The answer to a start or a fork.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartRunResponse {
     pub run_id: RunId,
-    /// True when the start's idempotency key had started this run already: nothing was appended.
+    /// True when the idempotency key had started or forked this run already: nothing was
+    /// appended.
     pub duplicate: bool,
 }
 

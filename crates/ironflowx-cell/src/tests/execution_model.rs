@@ -299,19 +299,33 @@ impl Model {
         run
     }
 
-    async fn fork(&mut self, who: usize, source: RunId, from_step: u32, code: &str) -> RunId {
+    /// A fork of `source`, with `key` when given: a key a start or a fork of the source's
+    /// function holds answers that run, and appends nothing (D102).
+    async fn fork(
+        &mut self,
+        who: usize,
+        source: RunId,
+        from_step: u32,
+        code: &str,
+        key: Option<&str>,
+    ) -> RunId {
         let parent = self.run(source).clone();
-        let answer = self
-            .send(
-                who,
-                Command::Fork {
-                    run_id: source.to_string(),
-                    from_step,
-                    code: Some(code.to_owned()),
-                },
-            )
-            .await
-            .unwrap();
+        let cmd = Command::Fork {
+            run_id: source.to_string(),
+            from_step,
+            code: Some(code.to_owned()),
+            idempotency_key: key.map(str::to_owned),
+        };
+        if let Some(&run) = key.and_then(|key| self.keys.get(key)) {
+            assert_eq!(self.run(run).function, parent.function, "{cmd:?}");
+            let duplicate = Answer::RunStarted {
+                run,
+                duplicate: true,
+            };
+            self.answered(who, cmd, duplicate).await;
+            return run;
+        }
+        let answer = self.send(who, cmd).await.unwrap();
         let Answer::RunStarted {
             run,
             duplicate: false,
@@ -331,7 +345,12 @@ impl Model {
             let original = self.steps[&(source, position)].clone();
             self.steps.insert((run, position), original);
         }
-        self.committed(who, &[Kind::RunForked], vec![]);
+        if let Some(key) = key {
+            self.keys.insert(key.into(), run);
+            self.committed(who, &[Kind::RunForked, Kind::StartKey], vec![]);
+        } else {
+            self.committed(who, &[Kind::RunForked], vec![]);
+        }
         self.check_run(source).await;
         self.check_run(run).await;
         run

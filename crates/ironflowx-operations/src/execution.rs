@@ -22,6 +22,11 @@ pub(crate) const PUT_IF_UNKNOWN: &str = "reopen the engine, then put again only 
      one: another put may have landed since";
 pub(crate) const START_KEYED_IF_UNKNOWN: &str = "reopen the engine, then start again with the same \
      idempotency key: it answers the run that landed, if one did";
+pub(crate) const FORK_KEYED_IF_UNKNOWN: &str = "reopen the engine, then fork again with the same \
+     idempotency key: an engine that takes fork keys answers the run that landed, if one did; one \
+     reopened on a build before fork keys ignores the key, so check first what landed";
+pub(crate) const FORK_IF_UNKNOWN: &str = "reopen the engine, then check first what landed: a retry \
+     without an idempotency key forks again";
 pub(crate) const START_IF_UNKNOWN: &str = "reopen the engine, then check first what landed: a retry \
      without an idempotency key starts a second run";
 pub(crate) const CLAIM_IF_UNKNOWN: &str =

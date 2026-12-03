@@ -174,7 +174,7 @@ async fn creation(m: &mut Model, rng: &mut Seed) {
         0,
         start_with("notify", Some(&input), Some("shared-key")),
         ErrorKind::Conflict,
-        Some("a start key names one function: start this one with another key"),
+        Some("use another key"),
     )
     .await;
     m.refused(
@@ -706,6 +706,8 @@ async fn walk(m: &mut Model, rng: &mut Seed) {
 
 async fn successive_forks(m: &mut Model, rng: &mut Seed) {
     m.put(def("forks", "base", &[])).await;
+    m.put(def("other", "v1", &[])).await;
+    m.start("other", b"null", Some("other-key")).await;
     let mut source = m.start("forks", &rng.bytes(), None).await;
     let mut lease = m.claim(0, &["forks@base"]).await.unwrap();
     let mut count = 0;
@@ -742,7 +744,27 @@ async fn successive_forks(m: &mut Model, rng: &mut Seed) {
         assert_eq!(m.run(source).status, status);
         let carried = 1 + u32::try_from(rng.pick(u64::from(count))).unwrap();
         let label = format!("v{generation}");
-        source = m.fork(1, source, carried + 1, &label).await;
+        // A start of another function holds this key: the fork is refused and appends nothing.
+        let other = Command::Fork {
+            run_id: source.to_string(),
+            from_step: carried + 1,
+            code: Some(label.clone()),
+            idempotency_key: Some("other-key".into()),
+        };
+        m.refused(1, other, ErrorKind::Conflict, Some("use another key"))
+            .await;
+        let key = (rng.pick(2) == 0).then(|| format!("fork-{generation}"));
+        let parent = source;
+        source = m.fork(1, parent, carried + 1, &label, key.as_deref()).await;
+        if let Some(key) = key.as_deref() {
+            // A repeat from another step, and a start of the same function, answer the fork; a
+            // start of another function is refused.
+            assert_eq!(m.fork(1, parent, 1, "again", Some(key)).await, source);
+            assert_eq!(m.start("forks", b"null", Some(key)).await, source);
+            let start = start_with("other", None, Some(key));
+            m.refused(0, start, ErrorKind::Conflict, Some("use another key"))
+                .await;
+        }
         lease = m.claim(0, &[&format!("forks@{label}")]).await.unwrap();
         assert_eq!(lease.run, source);
         for position in 1..=carried {

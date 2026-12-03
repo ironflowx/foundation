@@ -1066,7 +1066,7 @@ async fn main() {
                 runs::EXECUTION_PENDING,
             ),
             ("journal.feature", runs::JOURNAL_RUNS, runs::JOURNAL_PENDING),
-            ("fork.feature", (19, 19), (4, 4)),
+            ("fork.feature", (23, 23), (0, 0)),
             ("relabel.feature", runs::RELABEL_RUNS, runs::RELABEL_PENDING),
             ("explain.feature", runs::EXPLAIN_RUNS, runs::EXPLAIN_PENDING),
         ] {

@@ -125,7 +125,7 @@ The `seeded_execution_model` test in `ironflowx-cell` checks RUN-1 through RUN-1
 the ledger. Each history runs both a generated walk and cases that reach the Steps and fence
 tables. It checks every expected commit against the decoded log, checks the original and
 rebuilt `GetRun` and paged `ListRuns` answers against the model, by each filter and by code label alone, with a status and with a function. It also checks recorded steps,
-start keys, and claim queries with the same open and query times on both stores. Separate cases exercise step 1,001 and position zero in a failure report.
+start keys, a keyed fork's included, and claim queries with the same open and query times on both stores. Its successive forks sometimes take a key: a repeat from step 1 and a start of the same function answer the fork's run, and a start or a fork of another function with a key it holds is `Conflict`. Separate cases exercise step 1,001 and position zero in a failure report.
 `execution_model_fences_admitted_keys` complements the ledger test with admitted execute keys.
 
 The test job runs 8 seeded histories per platform, and the soak runs 128 (D123). The first

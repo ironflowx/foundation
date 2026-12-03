@@ -111,6 +111,7 @@ async fn call(engine: &Engine, op: Operation, cx: &Call, t: &Targets) -> Result<
                     run_id: t.run_id.clone(),
                     from_step: 1,
                     code: None,
+                    idempotency_key: None,
                 },
             )
             .await

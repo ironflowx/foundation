@@ -2,6 +2,7 @@
 use super::*;
 use ironflowx_proto::{
     EmitRequest, ForkRunRequest, ForkRunResponse, ForkSource, ListEventsRequest, ListRunsRequest,
+    StartRunResponse,
 };
 
 #[derive(Default)]
@@ -12,9 +13,25 @@ pub(super) struct Fork {
     journal_before_begin: Vec<JournalEntry>,
     once_answers: Vec<BeginStepResponse>,
     event: Option<ironflowx_proto::Event>,
+    /// The answer to the first of two keyed forks.
+    first: Option<ForkRunResponse>,
+    /// A run started with a key, and the answer to a keyed start.
+    keyed: Option<String>,
+    start: Option<Result<StartRunResponse, OpError>>,
 }
 
 async fn fork(w: &mut ForkWorld, source: String, step: u32, code: Option<String>, cx: Call) {
+    fork_keyed(w, source, step, code, None, cx).await;
+}
+
+async fn fork_keyed(
+    w: &mut ForkWorld,
+    source: String,
+    step: u32,
+    code: Option<String>,
+    key: Option<String>,
+    cx: Call,
+) {
     w.tick();
     w.fork.reply = Some(
         w.ops()
@@ -24,6 +41,7 @@ async fn fork(w: &mut ForkWorld, source: String, step: u32, code: Option<String>
                     run_id: source,
                     from_step: step,
                     code,
+                    idempotency_key: key,
                 },
             )
             .await,
@@ -35,14 +53,24 @@ async fn fork(w: &mut ForkWorld, source: String, step: u32, code: Option<String>
 }
 
 async fn fork_source(w: &mut ForkWorld, step: u32, code: Option<String>) {
+    fork_source_keyed(w, step, code, None).await;
+}
+
+async fn fork_source_keyed(
+    w: &mut ForkWorld,
+    step: u32,
+    code: Option<String>,
+    key: Option<String>,
+) {
     if w.fork.source.is_none() {
         w.fork.source = Some(w.get().await);
     }
-    fork(
+    fork_keyed(
         w,
         w.fork.source.as_ref().unwrap().run_id.to_string(),
         step,
         code,
+        key,
         w.operator(),
     )
     .await;
@@ -85,14 +113,151 @@ async fn failed(w: &mut ForkWorld) {
 }
 
 #[given(
-    regex = r#"^the source of FRK-001(, (?:whose step 1 "reserve" was completed with output .+|with step 1 recorded and step 2 failed for good|on code "v1"|and the operator forked it from step 2))?$"#
+    regex = r#"^the source of FRK-001(, (?:whose step 1 "reserve" was completed with output .+|with step 1 recorded and step 2 failed for good|on code "v1"|and the operator forked it from step 2(?: with key "[^"]+")?))?$"#
 )]
 async fn source(w: &mut ForkWorld, detail: String) {
     with_input(w, r#"{"order": 7}"#.into()).await;
     failed_source(w, detail.split_once("with output ").map_or("1", |(_, o)| o)).await;
     if detail.contains("operator forked") {
-        fork_source(w, 2, None).await;
+        let key = detail.split('"').nth(1).map(str::to_owned);
+        fork_source_keyed(w, 2, None, key).await;
+        w.fork.reply.as_ref().unwrap().as_ref().unwrap();
     }
+}
+
+// ---- Keys ----
+
+#[when(
+    regex = r#"^the operator forks it from step 2 with key "([^"]+)", twice, the second time from step 1$"#
+)]
+async fn fork_twice(w: &mut ForkWorld, key: String) {
+    fork_source_keyed(w, 2, None, Some(key.clone())).await;
+    w.fork.first = Some(w.fork.reply.take().unwrap().unwrap());
+    fork_source_keyed(w, 1, None, Some(key)).await;
+}
+
+#[then("both answers name one run, the second as a duplicate")]
+fn one_run(w: &mut ForkWorld) {
+    let first = w.fork.first.as_ref().unwrap();
+    let second = w.fork.reply.as_ref().unwrap().as_ref().unwrap();
+    assert!(!first.duplicate);
+    assert!(second.duplicate);
+    assert_eq!(second.run_id, first.run_id);
+    assert_ne!(first.run_id, w.fork.source.as_ref().unwrap().run_id);
+}
+
+#[then(regex = r"^that run has (\d+) steps?$")]
+async fn that_run_has(w: &mut ForkWorld, steps: u32) {
+    let first = w.fork.first.as_ref().unwrap().run_id.to_string();
+    let r = w
+        .ops()
+        .get_run(&w.operator(), GetRunRequest { run_id: first })
+        .await
+        .unwrap();
+    assert_eq!(r.steps, steps);
+}
+
+async fn start_keyed(w: &mut ForkWorld, function: &str, key: &str) {
+    w.tick();
+    let req = StartRunRequest {
+        function: function.into(),
+        idempotency_key: Some(key.into()),
+        ..Default::default()
+    };
+    w.fork.start = Some(w.ops().start_run(&w.operator(), req).await);
+}
+
+#[given(
+    regex = r#"^function "refund" with code "v1"(?:, and a run of "refund" started with key "([^"]+)")?$"#
+)]
+async fn refund(w: &mut ForkWorld, key: String) {
+    w.put("refund").await;
+    if !key.is_empty() {
+        start_keyed(w, "refund", &key).await;
+        w.fork.start.take().unwrap().unwrap();
+    }
+}
+
+#[given(regex = r#"^a run of "charge" was started with key "([^"]+)"$"#)]
+async fn charge_keyed(w: &mut ForkWorld, key: String) {
+    start_keyed(w, "charge", &key).await;
+    let reply = w.fork.start.take().unwrap().unwrap();
+    assert!(!reply.duplicate);
+    w.fork.keyed = Some(reply.run_id.to_string());
+}
+
+#[when(regex = r#"^the operator forks the source with key "([^"]+)"$"#)]
+async fn fork_with_key(w: &mut ForkWorld, key: String) {
+    fork_source_keyed(w, 2, None, Some(key)).await;
+}
+
+#[when(regex = r#"^the operator forks it from step (\d+) with key "([^"]+)"$"#)]
+async fn fork_at_with_key(w: &mut ForkWorld, n: u32, key: String) {
+    fork_source_keyed(w, n, None, Some(key)).await;
+}
+
+/// The refusal of a key another function's run holds: one reason, message and hint for a start
+/// and a fork (O18).
+fn other_function(err: &OpError) {
+    assert_eq!(
+        (
+            err.kind,
+            err.reason.as_deref(),
+            err.message.as_str(),
+            err.hint.as_deref()
+        ),
+        (
+            ErrorKind::Conflict,
+            Some("idempotency_key_other_function"),
+            "this key made a run of another function",
+            Some("use another key"),
+        )
+    );
+}
+
+#[then("the fork is refused as a conflict, with the reason idempotency_key_other_function")]
+fn fork_conflict(w: &mut ForkWorld) {
+    other_function(w.fork.reply.as_ref().unwrap().as_ref().unwrap_err());
+}
+
+#[then("the answer is that started run, as a duplicate")]
+fn started_run(w: &mut ForkWorld) {
+    let reply = w.fork.reply.as_ref().unwrap().as_ref().unwrap();
+    assert_eq!(Some(reply.run_id.to_string()), w.fork.keyed);
+    assert!(reply.duplicate);
+}
+
+#[when(regex = r#"^the operator starts a run of "refund" with key "([^"]+)"$"#)]
+async fn start_refund(w: &mut ForkWorld, key: String) {
+    start_keyed(w, "refund", &key).await;
+}
+
+#[then(
+    r#"the start is refused as a conflict, with the reason idempotency_key_other_function, the message "this key made a run of another function" and the hint "use another key""#
+)]
+fn start_conflict(w: &mut ForkWorld) {
+    other_function(w.fork.start.as_ref().unwrap().as_ref().unwrap_err());
+}
+
+#[then(regex = r#"^no run of "refund" exists$"#)]
+async fn no_refund(w: &mut ForkWorld) {
+    let req = ListRunsRequest {
+        function: Some("refund".into()),
+        ..Default::default()
+    };
+    let page = w.ops().list_runs(&w.operator(), req).await.unwrap();
+    assert_eq!(page.runs, []);
+}
+
+#[then("the source's journal holds one forked entry")]
+async fn one_forked(w: &mut ForkWorld) {
+    let source = w.fork.source.as_ref().unwrap().run_id.to_string();
+    let entries = w.journal_as(&w.operator(), source).await.unwrap();
+    let forked = entries
+        .iter()
+        .filter(|e| matches!(e.kind, JournalKind::ForkTo { .. }))
+        .count();
+    assert_eq!(forked, 1);
 }
 
 #[given(regex = r"^the operator forked (?:it|that run) from step (\d+)$")]

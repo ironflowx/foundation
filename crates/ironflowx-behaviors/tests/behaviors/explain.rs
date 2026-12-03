@@ -102,6 +102,7 @@ impl Runs {
             run_id: self.run_id(),
             from_step: 2,
             code: None,
+            idempotency_key: None,
         };
         let fork = self.ops().fork_run(&operator, req).await.unwrap();
         self.explain.forked_from = Some(ForkSource {

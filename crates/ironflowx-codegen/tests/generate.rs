@@ -588,6 +588,11 @@ fn the_whole_proto_generates() {
         start.contains(r#"\"idempotency_key\":{\"type\":\"string\"}"#),
         "{start}"
     );
+    // A fork's key is a string too, in the start's key space.
+    assert!(
+        request.contains(r#"\"idempotency_key\":{\"type\":\"string\"}"#),
+        "{request}"
+    );
     // A journal entry has one of twelve kinds. The request names the run by ID.
     let journal = line("runs journal");
     let kinds = r#"\"oneOf\":[{\"required\":[\"created\"]},{\"required\":[\"claimed\"]},{\"required\":[\"released\"]},{\"required\":[\"step_began\"]},{\"required\":[\"step_completed\"]},{\"required\":[\"step_failed\"]},{\"required\":[\"body_failed\"]},{\"required\":[\"completed\"]},{\"required\":[\"failed\"]},{\"required\":[\"forked\"]},{\"required\":[\"carried\"]},{\"required\":[\"relabelled\"]}]"#;

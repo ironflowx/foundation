@@ -175,13 +175,13 @@ One durable invocation of a function, created by an event, started directly, or 
 What created it: an event, which the run names by ID and its claim carries whole, or a direct start, whose input it holds.
 
 **Fork**:
-A new run of the source's function with the same input or event ID. Its `forked_from` names the source run and the step from which work can begin again.
+A new run of the source's function with the same input or event ID. Its `forked_from` names the source run and the step from which work can begin again. A fork may carry a start key, so a retried fork answers the run the first one made.
 
 **Carried step**:
 A step before the fork point. It names its origin, the run that first recorded its outcome. An executor receives that outcome when it asks for the step by its recorded name.
 
 **Start key**:
-A direct start's idempotency key. Start keys are a space of their own, beside events' keys, and each names one run of one function for as long as the run lasts: a start again with it answers that run as a duplicate, and a start of another function with it is a conflict.
+A direct start's or a fork's idempotency key. Start keys are a space of their own, beside events' keys, shared by starts and forks, and each names one run of one function for as long as the run lasts: a start or a fork of that function again with it answers that run as a duplicate, and a start or a fork of another function with it is a conflict (`idempotency_key_other_function`).
 
 **Run summary**:
 A run as a list shows it: without its input, its output or its error's message.

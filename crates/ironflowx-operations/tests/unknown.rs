@@ -188,6 +188,7 @@ async fn an_unknown_execution_calls_hint_says_what_a_retry_does() {
         "start-keyed",
         "fork",
         "relabel",
+        "fork-keyed",
         "claim",
         "begin-step",
         "complete-step",
@@ -212,7 +213,17 @@ async fn an_unknown_execution_calls_hint_says_what_a_retry_does() {
         };
         // Each step call needs what the one before it recorded.
         let mut lease_text = String::new();
-        if !["put", "start", "start-keyed", "fork", "relabel", "claim"].contains(&call) {
+        if ![
+            "put",
+            "start",
+            "start-keyed",
+            "fork",
+            "fork-keyed",
+            "relabel",
+            "claim",
+        ]
+        .contains(&call)
+        {
             let claimed = engine.claim_run(&cx, claim()).await.unwrap();
             lease_text = claimed.unwrap().lease.to_string();
         }
@@ -242,20 +253,23 @@ async fn an_unknown_execution_calls_hint_says_what_a_retry_does() {
                 "reopen the engine, then check first what landed: a retry without an idempotency \
                  key starts a second run",
             ),
-            "fork" => (
-                engine
-                    .fork_run(
-                        &cx,
-                        ironflowx_proto::ForkRunRequest {
-                            run_id: source.to_string(),
-                            from_step: 1,
-                            code: None,
-                        },
-                    )
-                    .await
-                    .map(drop),
-                "the fork may have committed. Retrying may create another run",
-            ),
+            "fork" | "fork-keyed" => {
+                let fork = ironflowx_proto::ForkRunRequest {
+                    run_id: source.to_string(),
+                    from_step: 1,
+                    code: None,
+                    idempotency_key: (call == "fork-keyed").then(|| "k-1".into()),
+                };
+                let hint = if call == "fork" {
+                    "reopen the engine, then check first what landed: a retry without an \
+                     idempotency key forks again"
+                } else {
+                    "reopen the engine, then fork again with the same idempotency key: an engine \
+                     that takes fork keys answers the run that landed, if one did; one reopened \
+                     on a build before fork keys ignores the key, so check first what landed"
+                };
+                (engine.fork_run(&cx, fork).await.map(drop), hint)
+            }
             "start-keyed" => {
                 let keyed = StartRunRequest {
                     idempotency_key: Some("k-1".into()),

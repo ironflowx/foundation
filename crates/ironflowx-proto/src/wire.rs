@@ -767,6 +767,7 @@ impl TryFrom<ForkRunRequest> for crate::ForkRunRequest {
             run_id: r.run_id,
             from_step: r.from_step,
             code: r.code,
+            idempotency_key: r.idempotency_key,
         })
     }
 }
@@ -777,6 +778,7 @@ impl From<crate::ForkRunRequest> for ForkRunRequest {
             run_id: r.run_id,
             from_step: r.from_step,
             code: r.code,
+            idempotency_key: r.idempotency_key,
             ..Self::default()
         }
     }

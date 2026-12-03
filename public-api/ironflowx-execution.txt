@@ -58,6 +58,7 @@ pub ironflowx_execution::Command::FailStep::retry_after_seconds: core::option::O
 pub ironflowx_execution::Command::Fork
 pub ironflowx_execution::Command::Fork::code: core::option::Option<alloc::string::String>
 pub ironflowx_execution::Command::Fork::from_step: u32
+pub ironflowx_execution::Command::Fork::idempotency_key: core::option::Option<alloc::string::String>
 pub ironflowx_execution::Command::Fork::run_id: alloc::string::String
 pub ironflowx_execution::Command::Heartbeat
 pub ironflowx_execution::Command::Heartbeat::leases: alloc::vec::Vec<alloc::string::String>

@@ -197,7 +197,7 @@ async fn an_operation_is_served_at_its_rpc() {
         r#"PutFunctionRequest { name: "", code: "", triggers: [], max_attempts: None, first_delay_seconds: None, max_delay_seconds: None }"#.to_owned(),
         r#"GetFunctionRequest { name: "" }"#.to_owned(),
         "ListFunctionsRequest { limit: None, cursor: None }".to_owned(),
-        r#"ForkRunRequest { run_id: "", from_step: 0, code: None }"#.to_owned(),
+        r#"ForkRunRequest { run_id: "", from_step: 0, code: None, idempotency_key: None }"#.to_owned(),
         r#"StartRunRequest { function: "", input: None, idempotency_key: None }"#.to_owned(),
         r#"GetRunRequest { run_id: "" }"#.to_owned(),
         "ListRunsRequest { function: None, code: None, status: None, event_id: None, limit: None, cursor: None }"
@@ -600,12 +600,14 @@ async fn record_run_operations(protocol: &str, addr: SocketAddr, recording: &Rec
                 api::ForkRunRequest {
                     run_id: "source".into(),
                     from_step: 2,
-                    code: Some("v2".into())
+                    code: Some("v2".into()),
+                    idempotency_key: Some("fork:clé".into()),
                 },
                 wire::ForkRunRequest {
                     run_id: "source".into(),
                     from_step: 2,
                     code: Some("v2".into()),
+                    idempotency_key: Some("fork:clé".into()),
                     ..Default::default()
                 },
                 wire::ForkRunResponse {

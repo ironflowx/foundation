@@ -1,7 +1,7 @@
 //! Execution rules against an in-memory read store: `decide`, then `fold` of what it decided.
 use ironflowx_execution::ExecutionTables as _;
 
-use ironflowx_core::limits::{MAX_DATA_BYTES, MAX_IDEMPOTENCY_KEY_BYTES};
+use ironflowx_core::limits::{MAX_DATA_BYTES, MAX_FUNCTION_NAME_BYTES, MAX_IDEMPOTENCY_KEY_BYTES};
 use ironflowx_core::{Emitter, ErrorKind, EventId, Lease, RunId, Scope, SequencedTime, Timestamp};
 use ironflowx_execution::contract::{MemoryTables, summary};
 use ironflowx_execution::{
@@ -3009,11 +3009,17 @@ fn a_start_key_answers_its_first_run_and_names_one_function() {
         .outcome(start_with("refund", Some(b"1"), Some("k-1")), &key(1))
         .unwrap_err();
     assert_eq!(
-        (refused.kind(), refused.message(), refused.hint()),
+        (
+            refused.kind(),
+            refused.reason(),
+            refused.message(),
+            refused.hint()
+        ),
         (
             ErrorKind::Conflict,
-            "the idempotency key started a run of another function",
-            Some("a start key names one function: start this one with another key"),
+            Some("idempotency_key_other_function"),
+            "this key made a run of another function",
+            Some("use another key"),
         )
     );
     assert_eq!((s.runs.clone(), s.start_keys.clone()), before);
@@ -4426,6 +4432,7 @@ fn fork_checks_its_step_range_before_looking_up_the_source() {
                     run_id: "missing".into(),
                     from_step,
                     code: None,
+                    idempotency_key: None,
                 },
                 &key(1),
             )
@@ -4458,6 +4465,7 @@ fn a_fork_replays_a_carried_once_step_without_changing_the_source() {
                 run_id: source.to_string(),
                 from_step: 2,
                 code: Some("v2".into()),
+                idempotency_key: None,
             },
             &key(2),
         )
@@ -4492,6 +4500,7 @@ fn fork_on(s: &mut Store, source: RunId, from_step: u32, code: &str) -> RunId {
                 run_id: source.to_string(),
                 from_step,
                 code: Some(code.into()),
+                idempotency_key: None,
             },
             &key(2),
         )
@@ -4504,6 +4513,237 @@ fn fork_on(s: &mut Store, source: RunId, from_step: u32, code: &str) -> RunId {
         panic!("new fork")
     };
     run
+}
+
+/// A fork of `source` from `from_step`, with `key` when given and the function's label.
+fn fork_with(source: RunId, from_step: u32, key: Option<&str>) -> Command {
+    fork_of(&source.to_string(), from_step, None, key)
+}
+
+fn fork_of(run_id: &str, from_step: u32, code: Option<&str>, key: Option<&str>) -> Command {
+    Command::Fork {
+        run_id: run_id.into(),
+        from_step,
+        code: code.map(str::to_owned),
+        idempotency_key: key.map(str::to_owned),
+    }
+}
+
+/// A claimed run of "charge" with step 1 recorded, and "refund" put beside it.
+fn keyed_source() -> (Store, RunId) {
+    let (mut s, lease) = claimed();
+    let lease = lease.to_string();
+    s.outcome(begin(&lease, 1, "reserve"), &key(1)).unwrap();
+    s.outcome(complete_step(&lease, 1, b"1"), &key(1)).unwrap();
+    put_def(&mut s, named_fn("refund", &[])).unwrap();
+    let source = s.runs.values().next().unwrap().id;
+    (s, source)
+}
+
+/// A keyed fork writes its run, then its key, in one decision, and the key is a start key: a
+/// repeat answers the fork's run whatever its `from_step`, appending and drawing nothing, as does
+/// a start of the same function; a start of another function is `Conflict` (D102, O10, O18).
+#[test]
+fn a_fork_key_is_a_start_key() {
+    let (mut s, source) = keyed_source();
+    let (outcome, entries, _) = s
+        .run_cmd(fork_with(source, 2, Some("retry-1")), &key(2))
+        .unwrap()
+        .into_parts();
+    let (fork, duplicate) = started(outcome);
+    assert!(!duplicate);
+    let [Entry::RunForked(forked), Entry::StartKey { key: k, run }] = entries.as_slice() else {
+        panic!("the fork, then its key: {entries:?}");
+    };
+    assert_eq!((forked.run, k.as_str(), *run), (fork, "retry-1", fork));
+    // Another run of the function: a key names a run of a function, not a source.
+    let (other, _) = started(s.outcome(start(), &key(1)).unwrap());
+    let drawn = s.drawn;
+    let runs = s.runs.len();
+    for cmd in [
+        fork_with(source, 1, Some("retry-1")),
+        fork_with(other, 1, Some("retry-1")),
+        fork_of(&source.to_string(), 2, Some("v2"), Some("retry-1")),
+        start_with("charge", Some(b"2"), Some("retry-1")),
+    ] {
+        let (outcome, entries, _) = s.run_cmd(cmd.clone(), &key(1)).unwrap().into_parts();
+        assert_eq!(started(outcome), (fork, true), "{cmd:?}");
+        assert!(entries.is_empty(), "a duplicate appends nothing: {cmd:?}");
+    }
+    let refused = s
+        .outcome(start_with("refund", None, Some("retry-1")), &key(1))
+        .unwrap_err();
+    assert_eq!(
+        (
+            refused.kind(),
+            refused.reason(),
+            refused.message(),
+            refused.hint()
+        ),
+        (
+            ErrorKind::Conflict,
+            Some("idempotency_key_other_function"),
+            "this key made a run of another function",
+            Some("use another key"),
+        )
+    );
+    assert_eq!((s.drawn, s.runs.len()), (drawn, runs));
+}
+
+/// A fork with a key a start took answers that start's run when it is of the source's function,
+/// whatever the source, and is `Conflict` when it is of another; the fork appends nothing.
+#[test]
+fn a_fork_with_a_start_key_answers_its_run_or_is_refused() {
+    let (mut s, source) = keyed_source();
+    let (refund, _) = started(
+        s.outcome(start_with("refund", None, Some("k-1")), &key(1))
+            .unwrap(),
+    );
+    let (charge, _) = started(
+        s.outcome(start_with("charge", None, Some("k-2")), &key(1))
+            .unwrap(),
+    );
+    let drawn = s.drawn;
+    let before = (s.runs.clone(), s.start_keys.clone());
+    let refused = s
+        .outcome(fork_with(source, 2, Some("k-1")), &key(2))
+        .unwrap_err();
+    assert_eq!(
+        (
+            refused.kind(),
+            refused.reason(),
+            refused.message(),
+            refused.hint()
+        ),
+        (
+            ErrorKind::Conflict,
+            Some("idempotency_key_other_function"),
+            "this key made a run of another function",
+            Some("use another key"),
+        )
+    );
+    assert_ne!(refund, charge);
+    // The started run is not the source: the key names the run, not a source.
+    let (outcome, entries, _) = s
+        .run_cmd(fork_with(source, 2, Some("k-2")), &key(2))
+        .unwrap()
+        .into_parts();
+    assert_eq!(started(outcome), (charge, true));
+    assert!(entries.is_empty());
+    assert_eq!((s.runs.clone(), s.start_keys.clone()), before);
+    assert_eq!(s.drawn, drawn);
+}
+
+/// A fork checks its rules, then the source, then its recorded steps, then the key: a repeat
+/// whose `from_step` or key breaks a rule, or the source does not allow, is refused as such.
+#[test]
+fn a_fork_checks_its_rules_then_the_source_then_the_key() {
+    let (mut s, source) = keyed_source();
+    let first = fork_with(source, 2, Some("retry-2"));
+    let (fork, _) = started(s.outcome(first, &key(2)).unwrap());
+    s.outcome(start_with("refund", None, Some("k-1")), &key(1))
+        .unwrap();
+    let drawn = s.drawn;
+    let runs = s.runs.len();
+    let missing = "0190b5f0-0000-7000-8000-000000000999";
+    let cases = [
+        (
+            fork_with(source, 1002, Some("retry-2")),
+            ErrorKind::Invalid,
+            Some("from_step_out_of_range"),
+        ),
+        (
+            fork_with(source, 0, Some("k-1")),
+            ErrorKind::Invalid,
+            Some("from_step_out_of_range"),
+        ),
+        (
+            fork_with(source, 3, Some("retry-2")),
+            ErrorKind::Invalid,
+            Some("steps_not_recorded"),
+        ),
+        (
+            fork_with(source, 3, Some("k-1")),
+            ErrorKind::Invalid,
+            Some("steps_not_recorded"),
+        ),
+        (
+            fork_of(&source.to_string(), 2, Some(""), Some("retry-2")),
+            ErrorKind::Invalid,
+            None,
+        ),
+        (
+            fork_with(source, 2, Some("")),
+            ErrorKind::Invalid,
+            Some("invalid_idempotency_key"),
+        ),
+        (
+            fork_of(missing, 2, None, Some("retry-2")),
+            ErrorKind::NotFound,
+            None,
+        ),
+        // The rules before the source: a bad key or step of a source that does not exist.
+        (
+            fork_of(missing, 2, None, Some("")),
+            ErrorKind::Invalid,
+            Some("invalid_idempotency_key"),
+        ),
+        (
+            fork_of(missing, 1002, None, Some("retry-2")),
+            ErrorKind::Invalid,
+            Some("from_step_out_of_range"),
+        ),
+        (
+            fork_with(source, 2, Some("k-1")),
+            ErrorKind::Conflict,
+            Some("idempotency_key_other_function"),
+        ),
+    ];
+    for (cmd, kind, reason) in cases {
+        let refused = s.outcome(cmd.clone(), &key(2)).unwrap_err();
+        assert_eq!(
+            (refused.kind(), refused.reason()),
+            (kind, reason),
+            "{cmd:?}"
+        );
+    }
+    assert_eq!((s.drawn, s.runs.len()), (drawn, runs));
+    assert!(s.runs.contains_key(&fork.to_string()));
+}
+
+/// A fork's key follows a start key's rules: 1 to 256 bytes, no NUL.
+#[test]
+fn the_edges_of_a_fork_key() {
+    let (mut s, source) = keyed_source();
+    // Bytes, not characters: 128 two-byte characters fit.
+    let taken = [
+        "k".repeat(MAX_IDEMPOTENCY_KEY_BYTES),
+        "k".into(),
+        "é".repeat(128),
+    ];
+    for k in &taken {
+        let (_, duplicate) = started(s.outcome(fork_with(source, 2, Some(k)), &key(2)).unwrap());
+        assert!(!duplicate, "{k:?}");
+    }
+    let refused_keys = [
+        "k".repeat(MAX_IDEMPOTENCY_KEY_BYTES + 1),
+        String::new(),
+        "a\0b".into(),
+    ];
+    for k in refused_keys {
+        let refused = s
+            .outcome(fork_with(source, 2, Some(&k)), &key(2))
+            .unwrap_err();
+        assert_eq!(
+            (refused.kind(), refused.reason(), refused.message()),
+            (
+                ErrorKind::Invalid,
+                Some("invalid_idempotency_key"),
+                "a fork's idempotency key must be 1 to 256 bytes with no NUL"
+            ),
+            "{k:?}"
+        );
+    }
 }
 
 #[test]
@@ -4622,8 +4862,11 @@ fn a_full_fork_records_ranges_and_never_moves_a_steps_output() {
     assert!(bytes.len() < 24 * 1024);
     assert_eq!(bytes[0], 21);
     assert_eq!(s.run(fork).unwrap().unwrap().steps, 1000);
-    // A different originating run at every position is the largest legal range list.
+    // A different originating run at every position is the largest legal range list, and the
+    // longest names are the largest legal function and code.
     let mut worst = record.clone();
+    worst.function = "f".repeat(MAX_FUNCTION_NAME_BYTES);
+    worst.code = "c".repeat(MAX_FUNCTION_NAME_BYTES);
     worst.origins = (1..=1000)
         .map(|through| ironflowx_execution::OriginRange {
             through,
@@ -4639,6 +4882,15 @@ fn a_full_fork_records_ranges_and_never_moves_a_steps_output() {
     let mut rest = bytes.as_slice();
     assert_eq!(decode(&mut rest), Some(stored));
     assert!(rest.is_empty());
+    // A keyed fork's record also holds its key, at most 256 bytes.
+    let key = Entry::StartKey {
+        key: "k".repeat(MAX_IDEMPOTENCY_KEY_BYTES),
+        run: fork,
+    };
+    encode(&key.into(), &mut bytes);
+    // The record's envelope (token, ID, an emitter of at most 137 bytes, time, count) takes under
+    // 300 bytes, so 1 KiB is left for it.
+    assert!(bytes.len() < 23 * 1024, "{}", bytes.len());
 }
 
 #[test]
@@ -4705,6 +4957,7 @@ fn fork_validates_code_then_source_then_the_recorded_prefix() {
                     run_id: id,
                     from_step: 2,
                     code: code.map(str::to_owned),
+                    idempotency_key: None,
                 },
                 &key(1),
             )
@@ -4730,8 +4983,15 @@ fn fork_propagates_each_read_failure_before_drawing_an_id() {
         run_id: lease.run.to_string(),
         from_step: 2,
         code: None,
+        idempotency_key: Some("k".into()),
     };
-    for read in ["run", "function", "recorded_origin", "last_run_sequence"] {
+    for read in [
+        "run",
+        "function",
+        "recorded_origin",
+        "started",
+        "last_run_sequence",
+    ] {
         let view = Failing {
             store: &store,
             read,

@@ -691,6 +691,7 @@ async fn a_fork_is_created_by_the_embedder() {
         run_id: source.to_string(),
         from_step: 1,
         code: None,
+        idempotency_key: None,
     };
     let fork = engine.fork_run(&app_call, req).await.unwrap();
     assert_eq!(
