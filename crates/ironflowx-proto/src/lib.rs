@@ -817,8 +817,8 @@ pub struct Explanation {
     pub code: String,
     /// `waiting_for_claim`: its due time.
     pub since: Option<Timestamp>,
-    /// `waiting_for_claim`: `created`, `released`, `retried` or `relabelled`, the last thing
-    /// that left the run queued.
+    /// `waiting_for_claim`: `created`, `forked`, `released`, `retried` or `relabelled`, the last
+    /// thing that left the run queued.
     pub queued_because: Option<String>,
     /// `waiting_for_claim`, `lease_lapsed`: the function's code label, when it differs.
     pub function_code: Option<String>,
@@ -849,6 +849,9 @@ pub struct Explanation {
     /// `completed`, `failed`: when it ended.
     pub ended_at: Option<Timestamp>,
     /// What would move the run.
+    /// Every reason: the run a fork was made from and the first step it may perform again;
+    /// `None` for a run that is not a fork.
+    pub forked_from: Option<ForkSource>,
     pub next: Vec<Next>,
 }
 

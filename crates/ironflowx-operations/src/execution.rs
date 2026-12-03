@@ -390,6 +390,10 @@ pub(crate) fn explanation(e: execution::Explanation) -> Explanation {
         lost_leases: None,
         max_lost_leases: None,
         ended_at: None,
+        forked_from: e.forked_from.map(|s| ironflowx_proto::ForkSource {
+            run_id: s.run_id,
+            step: s.step,
+        }),
         next: e
             .next
             .into_iter()

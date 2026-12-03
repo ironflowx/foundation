@@ -264,7 +264,7 @@ An operation that would move the run, ready to send: its whole request as JSON t
 How many runs of the same function and code label an execution holds at that moment. It counts leases, not executors: zero means most likely no executor serves the label.
 
 **Queued because** (`queued_because`):
-The last thing that left a waiting run queued: `created`, `released`, `retried` or `relabelled`, the latest such entry of its journal.
+The last thing that left a waiting run queued: `created`, `forked`, `released`, `retried` or `relabelled`, the latest such entry of its journal.
 
 ### Packaging
 

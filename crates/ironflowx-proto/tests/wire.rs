@@ -1748,6 +1748,8 @@ fn fork_journal_entries_validate_ancestry_and_recorded_outcomes() {
         };
         assert_eq!(RunJournal::try_from(page), Err(Undecodable), "{why}");
         assert_eq!(JournalEntry::try_from(w), Err(Undecodable), "{why}");
+    }
+}
 
 /// An explanation crosses whole, every fact set and a reason this client does not know among
 /// them; a time, an ID, a status, a maker or a next that does not read spoils it.
@@ -1778,6 +1780,10 @@ fn an_explanation_crosses_whole_or_does_not_decode() {
         lost_leases: Some(8),
         max_lost_leases: Some(10),
         ended_at: at(9),
+        forked_from: Some(ironflowx_proto::ForkSource {
+            run_id: ID.parse().unwrap(),
+            step: 2,
+        }),
         next: vec![ironflowx_proto::Next {
             operation: "RelabelRun".into(),
             request: "{}".into(),
@@ -1791,7 +1797,7 @@ fn an_explanation_crosses_whole_or_does_not_decode() {
         Ok(explained.clone())
     );
     type Spoil = fn(&mut wire::Explanation);
-    let changes: [(&str, Spoil); 13] = [
+    let changes: [(&str, Spoil); 14] = [
         ("run ID", |e| e.run_id = "x".into()),
         ("status", |e| e.status = "done".into()),
         ("since", |e| e.since.get_or_insert_default().nanos = 1),
@@ -1807,6 +1813,9 @@ fn an_explanation_crosses_whole_or_does_not_decode() {
         ("request not JSON", |e| e.next[0].request = Some("{".into())),
         ("request not an object", |e| {
             e.next[0].request = Some("[]".into())
+        }),
+        ("fork source", |e| {
+            e.forked_from.get_or_insert_default().run_id = "x".into()
         }),
         ("second next", |e| {
             let mut bad = e.next[0].clone();

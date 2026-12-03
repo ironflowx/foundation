@@ -403,6 +403,10 @@ pub fn explained() -> Explanation {
         lost_leases: Some(9),
         max_lost_leases: Some(10),
         ended_at: Some(Timestamp::from_millis(1_700_000_000_015)),
+        forked_from: Some(ForkSource {
+            run_id: run_id(),
+            step: 1000,
+        }),
         next: vec![
             Next {
                 operation: "RelabelRun".into(),

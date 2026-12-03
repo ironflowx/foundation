@@ -661,7 +661,7 @@ Every entry has `at`, the event-clock time of its record, and `by`, who made it,
 
 ### Explain
 
-`ExplainRun` answers which of six situations a run is in (D148). The reason follows from the run's status and the two times a claim reads, the event time now and the ledger's open time, by the claim's own predicate (`lapses_at`), so an explanation and a claim cannot disagree (D152, OPR-4):
+`ExplainRun` answers which of six situations a run is in (D154). The reason follows from the run's status and the two times a claim reads, the event time now and the ledger's open time, by the claim's own predicate (`lapses_at`), so an explanation and a claim cannot disagree (D158, OPR-4):
 
 | Status | And | Reason |
 |---|---|---|
@@ -681,13 +681,13 @@ Exactly one row matches any run. The set is open on the wire: `reason` is text, 
 | `leased` | `execution`, `held_by`, `lease_until`; the open `step`, if any | None: an execution holds the run |
 | `lease_lapsed` | `lease_until`, `claimable_at`, `lost_leases` of `max_lost_leases` (10), `code`, `function_code`, `leased_on_label`; the open `step`, if any | `RelabelRun`, as above |
 | `completed` | `ended_at`, `execution` | None |
-| `failed` | `ended_at`, `error` with its step, `execution` (D149) | None yet: the fork to send comes with [#331](https://github.com/ironflowx/foundation/issues/331) |
+| `failed` | `ended_at`, `error` with its step, `execution` (D155) | None yet: the fork to send comes with [#331](https://github.com/ironflowx/foundation/issues/331) |
 
-`queued_because` names the last thing that left the run queued: the kind of the latest such entry in its journal (`created`, `released`, `relabelled`, or `retried` for a `body_failed` or a retried `step_failed`). So a run relabelled during a retry delay reads `relabelled` once it is due. A fork's `forked` and `forked_from` come with the fork ([#328](https://github.com/ironflowx/foundation/issues/328)).
+`queued_because` names the last thing that left the run queued: the kind of the latest such entry in its journal (`created`, `forked` for a fork's `forked` entry, `released`, `relabelled`, or `retried` for a `body_failed` or a retried `step_failed`). So a run relabelled during a retry delay reads `relabelled` once it is due, and a fork that was released reads `released`. Every reason of a fork carries `forked_from`, the run it was made from and the first step it may perform again, as `GetRun` reads it.
 
-**A `next` is ready to send** (D151, OPR-5). It names the operation, its whole request as JSON text, the same through every door, the scope it needs and its effect in one sentence. Sent as it stands while the run is as the explanation saw it, it is not refused. A key that can only read still learns what would help. A relabel's next always sets `if_unheld`, so one sent after a claim took the run is refused, `run_held` (D146).
+**A `next` is ready to send** (D157, OPR-5). It names the operation, its whole request as JSON text, the same through every door, the scope it needs and its effect in one sentence. Sent as it stands while the run is as the explanation saw it, it is not refused. A key that can only read still learns what would help. A relabel's next always sets `if_unheld`, so one sent after a claim took the run is refused, `run_held` (D152).
 
-**`leased_on_label` counts leases, not executors** (D150). It is how many runs of the same function and code label are `running` with a lease a claim may not take. An idle executor of the label takes a waiting run within moments, so a run that still waits has at most busy executors, and each holds a run. More than zero: a lease on the label is live. Zero: most likely nobody serves the label. An executor that died counts until its lease lapses.
+**`leased_on_label` counts leases, not executors** (D156). It is how many runs of the same function and code label are `running` with a lease a claim may not take. An idle executor of the label takes a waiting run within moments, so a run that still waits has at most busy executors, and each holds a run. More than zero: a lease on the label is live. Zero: most likely nobody serves the label. An executor that died counts until its lease lapses.
 
 **An explanation is committed state** (OPR-11). It reads one snapshot of the read store, the event time and the open time, nothing else the engine holds in memory: no waiting claim, no connection. Asked twice with nothing committed between, at one time, it answers the same, and it appends nothing (OPR-3). A reopen starts every lease's length again (RUN-18), so a run that read `lease_lapsed` before a restart reads `leased` after it, as a claim would find.
 

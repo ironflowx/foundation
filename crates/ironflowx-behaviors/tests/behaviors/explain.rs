@@ -1,12 +1,12 @@
-//! `explain.feature`, and FRK-042 of `fork.feature`, on the scenario's `Runs`. "The operator" is
+//! `explain.feature`, and FRK-042 of `relabel.feature`, on the scenario's `Runs`. "The operator" is
 //! the builder's key. A next is sent as it stands: its request's JSON, field for field.
 
 use cucumber::{given, then, when};
 use ironflowx_core::{Clock, ErrorKind, Scope};
 use ironflowx_proto::{
     BeginStepRequest, ExplainRunRequest, Explanation, FailRunRequest, FailStepRequest,
-    HeartbeatRequest, Next, OpError, Operation, Operations, PutFunctionRequest, RelabelRunRequest,
-    RunStatus, StepRef,
+    ForkRunRequest, HeartbeatRequest, Next, OpError, Operation, Operations, PutFunctionRequest,
+    RelabelRunRequest, RunStatus, StepRef,
 };
 
 use super::{Call, Runs, call, scopes};
@@ -75,6 +75,33 @@ impl Runs {
         let deadline = self.run().await.lease_until.expect("a lease");
         self.clock
             .step(deadline.as_millis() - self.clock.now().as_millis() + 1);
+    }
+
+    /// FRK-001's source, which completed step 1 "reserve" and failed for good, forked from step
+    /// 2: the fork is the scenario's run from then on.
+    async fn fork_of_frk_001(&mut self) {
+        self.start().await;
+        self.claim_it().await;
+        self.completes(1, "reserve", b"1").await;
+        self.tick();
+        let req = FailRunRequest {
+            lease: self.lease(),
+            failed_step: None,
+            code: Some("declined".into()),
+            message: Some("declined for good".into()),
+            final_failure: Some(true),
+            retry_after_seconds: None,
+        };
+        self.report_run(req).await;
+        self.tick();
+        let operator = self.builder().await;
+        let req = ForkRunRequest {
+            run_id: self.run_id(),
+            from_step: 2,
+            code: None,
+        };
+        let fork = self.ops().fork_run(&operator, req).await.unwrap();
+        self.run_id = Some(fork.run_id.to_string());
     }
 
     /// The executor claims the run and begins step 1 "pay".
@@ -172,24 +199,17 @@ async fn retried_then_relabelled(w: &mut Runs) {
     w.relabel(w.run_id(), "v2", false).await;
 }
 
-#[given(
-    regex = r#"^an execution completed step 1 "reserve", then failed the run with code "(\w+)", to be retried$"#
-)]
-async fn body_retried(w: &mut Runs, code: String) {
-    w.start().await;
+#[given("the source of FRK-001, forked from step 2: the fork")]
+async fn a_fork(w: &mut Runs) {
+    w.fork_of_frk_001().await;
+}
+
+#[given("the source of FRK-001, forked from step 2: the fork, claimed and released")]
+async fn a_fork_released(w: &mut Runs) {
+    w.fork_of_frk_001().await;
     w.claim_it().await;
-    w.completes(1, "reserve", b"1").await;
     w.tick();
-    let req = FailRunRequest {
-        lease: w.lease(),
-        failed_step: None,
-        code: Some(code.clone()),
-        message: Some(format!("{code} failed")),
-        final_failure: Some(false),
-        retry_after_seconds: Some(2),
-    };
-    w.report_run(req).await;
-    w.relabel.due = Some(w.retry_due());
+    w.release(&w.executor(), &w.lease()).await.unwrap();
 }
 
 #[given("an execution completed the run")]
@@ -446,7 +466,8 @@ fn retry_of_step(w: &mut Runs, code: String) {
 #[then(
     regex = r#"^the reason is retry_delay, of the body, with attempt 1 of 10, the error "(\w+)" and the due time$"#
 )]
-fn retry_of_body(w: &mut Runs, code: String) {
+async fn retry_of_body(w: &mut Runs, code: String) {
+    let due = w.run().await.due_at;
     let e = w.explained();
     assert_eq!(
         (
@@ -456,7 +477,7 @@ fn retry_of_body(w: &mut Runs, code: String) {
             e.max_attempts,
             e.due_at
         ),
-        ("retry_delay", &None, Some(1), Some(10), w.relabel.due)
+        ("retry_delay", &None, Some(1), Some(10), due)
     );
     let error = e.error.as_ref().expect("the error retried");
     assert_eq!(
@@ -575,4 +596,10 @@ async fn then_waiting(w: &mut Runs) {
 async fn queued_on(w: &mut Runs, code: String) {
     let run = w.run().await;
     assert_eq!((run.status, run.code), (RunStatus::Queued, code));
+}
+
+#[then("the run is as it was, and the execution's completion of step 1 is accepted")]
+async fn as_it_was_and_completes(w: &mut Runs) {
+    assert_eq!(Some(w.run().await), w.before);
+    w.complete_as(w.lease(), 1).await.unwrap();
 }

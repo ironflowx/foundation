@@ -50,9 +50,9 @@ pub const JOURNAL_PENDING: (usize, usize) = (5, 4);
 /// `relabel.feature`.
 pub const RELABEL_RUNS: (usize, usize) = (15, 14);
 pub const RELABEL_PENDING: (usize, usize) = (0, 0);
-/// What fails a run (#331) and forks one (#328) is pending.
-pub const EXPLAIN_RUNS: (usize, usize) = (17, 16);
-pub const EXPLAIN_PENDING: (usize, usize) = (16, 10);
+/// What fails a run and forks it (#331) is pending.
+pub const EXPLAIN_RUNS: (usize, usize) = (19, 18);
+pub const EXPLAIN_PENDING: (usize, usize) = (14, 8);
 
 const T: i64 = 1_800_000_000_000;
 

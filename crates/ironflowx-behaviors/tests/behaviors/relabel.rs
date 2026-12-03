@@ -174,7 +174,11 @@ impl Runs {
         self.relabel.step = Some(answer.map(Answer::Begun));
     }
 
-    async fn complete_as(&mut self, lease: String, position: u32) -> Result<(), OpError> {
+    pub(super) async fn complete_as(
+        &mut self,
+        lease: String,
+        position: u32,
+    ) -> Result<(), OpError> {
         self.tick();
         let req = CompleteStepRequest {
             lease,

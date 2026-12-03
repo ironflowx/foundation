@@ -488,6 +488,7 @@ pub ironflowx_proto::Explanation::due_at: core::option::Option<ironflowx_core::t
 pub ironflowx_proto::Explanation::ended_at: core::option::Option<ironflowx_core::time::Timestamp>
 pub ironflowx_proto::Explanation::error: core::option::Option<ironflowx_proto::RunError>
 pub ironflowx_proto::Explanation::execution: core::option::Option<u32>
+pub ironflowx_proto::Explanation::forked_from: core::option::Option<ironflowx_proto::ForkSource>
 pub ironflowx_proto::Explanation::function_code: core::option::Option<alloc::string::String>
 pub ironflowx_proto::Explanation::held_by: core::option::Option<ironflowx_core::who::Emitter>
 pub ironflowx_proto::Explanation::lease_until: core::option::Option<ironflowx_core::time::Timestamp>

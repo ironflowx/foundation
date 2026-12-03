@@ -1321,12 +1321,36 @@ fn explain_reads(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Err
             QueuedBecause::Created,
         ),
         (
+            Recorded::ForkFrom {
+                code: "v1".into(),
+                source: crate::ForkSource {
+                    run_id: queued(1, 100).id,
+                    step: 2,
+                },
+            },
+            QueuedBecause::Forked,
+        ),
+        (
+            Recorded::Carried {
+                position: 1,
+                origin: queued(1, 100).id,
+            },
+            QueuedBecause::Forked,
+        ),
+        (
+            Recorded::ForkTo {
+                run: queued(7, 100).id,
+                step: 2,
+            },
+            QueuedBecause::Forked,
+        ),
+        (
             Recorded::Claimed {
                 execution: 1,
                 lease_until: at(900),
                 lost_leases: None,
             },
-            QueuedBecause::Created,
+            QueuedBecause::Forked,
         ),
         (Recorded::Released, QueuedBecause::Released),
         (Recorded::StepBegan { position: 1 }, QueuedBecause::Released),

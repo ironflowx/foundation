@@ -182,6 +182,12 @@ pub fn explained() -> wire::Explanation {
         held_by: Some("embedder:app".into()),
         lost_leases: Some(9),
         max_lost_leases: Some(10),
+        forked_from: Some(wire::ForkSource {
+            run_id: RUN.into(),
+            step: 1000,
+            ..Default::default()
+        })
+        .into(),
         next: vec![
             wire::Next {
                 operation: "RelabelRun".into(),

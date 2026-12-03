@@ -75,7 +75,8 @@ message ExplainRunRequest {
 }
 
 // Why a run is where it is, and what would move it, from committed state, the event clock and
-// the time the engine opened, which a claim reads too. Each fact is set for the reasons the comment names, and absent for the others.
+// the time the engine opened, which a claim reads too. Each fact is set for the reasons the
+// comment names, and absent for the others.
 message Explanation {
   string run_id = 1 [json_name = "run_id"];
   // "queued", "running", "completed", "failed".
@@ -87,7 +88,7 @@ message Explanation {
   // The run's code label.
   string code = 4;
   // waiting_for_claim: its due time, and the last thing that left it queued: "created",
-  // "released", "retried" or "relabelled".
+  // "forked", "released", "retried" or "relabelled".
   optional google.protobuf.Timestamp since = 5;
   optional string queued_because = 6 [json_name = "queued_because"];
   // waiting_for_claim, lease_lapsed: the function's code label, when it differs from the run's.
@@ -119,6 +120,9 @@ message Explanation {
   optional google.protobuf.Timestamp ended_at = 20 [json_name = "ended_at"];
   // What would move the run; empty when nothing an operator sends would.
   repeated Next next = 21;
+  // Every reason: the run a fork was made from and the first step it may perform again; absent
+  // for a run that is not a fork.
+  ForkSource forked_from = 22 [json_name = "forked_from"];
 }
 
 // An operation that would move a run, ready to send as it stands.

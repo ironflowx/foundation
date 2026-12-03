@@ -218,11 +218,14 @@ impl ExecutionView for MemoryTables {
                 Recorded::Created { .. } => Some(QueuedBecause::Created),
                 Recorded::Released => Some(QueuedBecause::Released),
                 Recorded::Relabelled { .. } => Some(QueuedBecause::Relabelled),
+                Recorded::ForkFrom { .. } => Some(QueuedBecause::Forked),
                 Recorded::BodyFailed { .. }
                 | Recorded::StepFailed {
                     due_at: Some(_), ..
                 } => Some(QueuedBecause::Retried),
-                Recorded::Claimed { .. }
+                Recorded::ForkTo { .. }
+                | Recorded::Carried { .. }
+                | Recorded::Claimed { .. }
                 | Recorded::StepBegan { .. }
                 | Recorded::StepCompleted { .. }
                 | Recorded::StepFailed { due_at: None, .. }

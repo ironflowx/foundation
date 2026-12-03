@@ -967,6 +967,7 @@ impl From<crate::Explanation> for Explanation {
             lost_leases: e.lost_leases,
             max_lost_leases: e.max_lost_leases,
             ended_at: e.ended_at.map(sent_time).into(),
+            forked_from: e.forked_from.map(Into::into).into(),
             next: e.next.into_iter().map(next).collect(),
             ..Self::default()
         }
@@ -1048,6 +1049,11 @@ impl TryFrom<Explanation> for crate::Explanation {
             lost_leases: e.lost_leases,
             max_lost_leases: e.max_lost_leases,
             ended_at: time(e.ended_at.into_option())?,
+            forked_from: e
+                .forked_from
+                .into_option()
+                .map(TryInto::try_into)
+                .transpose()?,
             next: e.next.into_iter().map(next).collect::<Result<_, _>>()?,
         };
         has_its_facts(&explained)

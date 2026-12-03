@@ -4,8 +4,8 @@
 use ironflowx_core::{Emitter, RunId, Scope, SequencedTime, Timestamp};
 
 use crate::{
-    DEFAULT_MAX_ATTEMPTS, Error, ExecutionView, MAX_LOST_LEASES, Refusal, RetryTarget, Run,
-    RunError, Status, StepRef, lapses_at, refused,
+    DEFAULT_MAX_ATTEMPTS, Error, ExecutionView, ForkSource, MAX_LOST_LEASES, Refusal, RetryTarget,
+    Run, RunError, Status, StepRef, lapses_at, refused,
 };
 
 /// The entry that last left a run queued, as a waiting run's `queued_because` names it.
@@ -16,6 +16,8 @@ pub enum QueuedBecause {
     /// A step's or the body's failure, to be retried.
     Retried,
     Relabelled,
+    /// The run is a fork, created queued.
+    Forked,
 }
 
 impl QueuedBecause {
@@ -26,6 +28,7 @@ impl QueuedBecause {
             Self::Released => "released",
             Self::Retried => "retried",
             Self::Relabelled => "relabelled",
+            Self::Forked => "forked",
         }
     }
 }
@@ -112,6 +115,9 @@ pub struct Explanation {
     /// The run's code label.
     pub code: String,
     pub reason: Reason,
+    /// The run a fork was made from and the first step it may perform again, whatever its reason;
+    /// `None` for a run that is not a fork.
+    pub forked_from: Option<ForkSource>,
     pub next: Vec<Next>,
 }
 
@@ -193,6 +199,7 @@ pub fn explain<V: ExecutionView>(
     Ok(Explanation {
         run: run.id,
         status: run.status,
+        forked_from: run.forked_from,
         code: run.code,
         reason,
         next,

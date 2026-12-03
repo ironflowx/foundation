@@ -6,10 +6,10 @@ use ironflowx_core::{Emitter, ErrorKind, EventId, Lease, RunId, Scope, Sequenced
 use ironflowx_execution::contract::{MemoryTables, summary};
 use ironflowx_execution::{
     Begun, Command, Decision, Definition, Draws, Entry, Error, Event, ExecutionView, Explanation,
-    Function, JournalEntry, JournalKind, JournalRow, Next, Origin, Outcome, QueuedBecause, Reason,
-    Refusal, Run, RunEnd, RunError, RunFilter, RunPage, RunSummary, Status, Step, StepRef, Stored,
-    claim_pairs, decide, decode, encode, explain, fold, get_run, get_run_journal, list_runs,
-    replay,
+    ForkSource, Function, JournalEntry, JournalKind, JournalRow, Next, Origin, Outcome,
+    QueuedBecause, Reason, Refusal, Run, RunEnd, RunError, RunFilter, RunPage, RunSummary, Status,
+    Step, StepRef, Stored, claim_pairs, decide, decode, encode, explain, fold, get_run,
+    get_run_journal, list_runs, replay,
 };
 
 const T: i64 = 1_800_000_000_000;
@@ -5136,6 +5136,43 @@ fn a_relabel_is_kind_22() {
 
 // ---- Explain (O4, O6, O7, O16) ----
 
+/// XPL-021, O4: a fork waits queued because it was forked, and every reason carries its source;
+/// its source carries none, and its fork leaves it queued because of what queued it before.
+#[test]
+fn a_fork_says_where_it_came_from_whatever_its_reason() {
+    let (mut s, lease) = claimed();
+    let release = |lease: &Lease| Command::Release {
+        lease: lease.to_string(),
+    };
+    s.outcome(release(&lease), &key(1)).unwrap();
+    let fork = fork_on(&mut s, lease.run, 1, "v2").to_string();
+    let source = Some(ForkSource {
+        run_id: lease.run,
+        step: 1,
+    });
+    let waiting = |s: &Store, id: &str| match explain_at(s, id, s.time) {
+        Explanation {
+            reason: Reason::WaitingForClaim { queued_because, .. },
+            forked_from,
+            ..
+        } => (queued_because, forked_from),
+        other => panic!("waiting: {other:?}"),
+    };
+    assert_eq!(waiting(&s, &fork), (QueuedBecause::Forked, source));
+    assert_eq!(
+        waiting(&s, &lease.run.to_string()),
+        (QueuedBecause::Released, None)
+    );
+    let Outcome::Claimed(Some(claim)) = s.outcome(claim(&["charge@v2"]), &key(1)).unwrap() else {
+        panic!("the fork is claimed");
+    };
+    let leased = explain_at(&s, &fork, s.time);
+    assert!(matches!(leased.reason, Reason::Leased { .. }), "{leased:?}");
+    assert_eq!(leased.forked_from, source);
+    s.outcome(release(&claim.lease), &key(1)).unwrap();
+    assert_eq!(waiting(&s, &fork), (QueuedBecause::Released, source));
+}
+
 /// Explains the store's one run at the store's time and open, as the ledger's read does.
 fn explained(s: &Store) -> Explanation {
     explain_at(s, &the_run(s).id.to_string(), s.time)
@@ -5189,6 +5226,7 @@ fn a_run_nobody_claimed_waits_for_a_claim() {
             status: Status::Queued,
             code: "v1".into(),
             reason: waiting(1, None),
+            forked_from: None,
             next: Vec::new(),
         },
         "the first run's lease is live on the label"

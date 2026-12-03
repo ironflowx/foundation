@@ -629,13 +629,14 @@ fn the_whole_proto_generates() {
         "{relabel}"
     );
     // An explanation always prints its run, status, reason, label and nexts, and each fact only
-    // when it is set; its run ID is an ID, as its request's is, and its status one of a run's.
+    // when it is set; its run ID is an ID, as its request's and its fork source's are, and its
+    // status one of a run's.
     let explain = line("runs explain");
     assert!(
         explain.contains(r#"\"required\":[\"run_id\",\"status\",\"reason\",\"code\",\"next\"]"#),
         "{explain}"
     );
-    assert_eq!(explain.matches(run_id).count(), 2, "{explain}");
+    assert_eq!(explain.matches(run_id).count(), 3, "{explain}");
     assert!(
         explain.contains(r#"\"enum\":[\"queued\",\"running\",\"completed\",\"failed\"]"#),
         "{explain}"

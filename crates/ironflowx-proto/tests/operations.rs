@@ -189,6 +189,7 @@ impl Fixed {
             lost_leases: None,
             max_lost_leases: None,
             ended_at: None,
+            forked_from: None,
             next: Vec::new(),
         }
     }

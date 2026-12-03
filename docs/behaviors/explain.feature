@@ -214,7 +214,7 @@ Feature: Asking why a run is where it is
       | an execution began step 1 "pay", and the operator relabelled the run to "v2"        | relabelled |
       | an execution failed step 1 "pay", to be retried, and the run was relabelled to "v2" | relabelled |
 
-  @XPL-021 @release-0.5 @pending
+  @XPL-021 @release-0.5
   Scenario Outline: A waiting fork says the last thing that left it queued
     Given <history>
     When the run is due and the operator asks for an explanation of it
