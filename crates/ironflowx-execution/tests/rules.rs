@@ -5320,11 +5320,11 @@ fn a_run_between_attempts_is_in_a_retry_delay_until_due() {
         };
         s.outcome(release(&first.lease.to_string()), &key(1))
             .unwrap();
-        let Outcome::Claimed(Some(claim)) = s.outcome(claim(&["charge@v1"]), &key(1)).unwrap()
+        let Outcome::Claimed(Some(second)) = s.outcome(claim(&["charge@v1"]), &key(1)).unwrap()
         else {
             panic!("a second claim");
         };
-        let lease = claim.lease.to_string();
+        let lease = second.lease.to_string();
         s.outcome(begin(&lease, 1, "pay"), &key(1)).unwrap();
         let failed = if body {
             fail_body(&lease, false)
@@ -5366,6 +5366,26 @@ fn a_run_between_attempts_is_in_a_retry_delay_until_due() {
                 leased_on_label: 0,
             },
             "body {body}"
+        );
+        // Claimed when due and failed alike again: the second attempt.
+        s.time = due.as_millis();
+        let Outcome::Claimed(Some(third)) = s.outcome(claim(&["charge@v1"]), &key(1)).unwrap()
+        else {
+            panic!("a claim when due");
+        };
+        let lease = third.lease.to_string();
+        s.outcome(begin(&lease, 1, "pay"), &key(1)).unwrap();
+        let failed = if body {
+            fail_body(&lease, false)
+        } else {
+            fail_step(&lease, 1, "declined", false)
+        };
+        s.outcome(failed, &key(1)).unwrap();
+        let again = the_run(&s).due_at.unwrap();
+        let e = explain_at(&s, &id, again.as_millis() - 1);
+        assert!(
+            matches!(e.reason, Reason::RetryDelay { attempt: 2, .. }),
+            "body {body}: {e:?}"
         );
     }
 }

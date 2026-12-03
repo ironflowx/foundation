@@ -6,7 +6,7 @@ use std::fs::File;
 use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -37,9 +37,8 @@ pub struct Ledger {
     pub(crate) store: Arc<Mutex<Connection>>,
     /// The event time of this open: a claim's read delays a running run by it, as the writer does.
     opened: Timestamp,
-    /// The clock the ledger was opened with, which the writer owns, so it drops as the writer ends:
-    /// an explanation reads the time from it.
-    clock: Weak<Mutex<Box<dyn Clock + Send>>>,
+    /// The clock the ledger was opened with, the writer's: an explanation reads the time from it.
+    clock: SharedClock,
     /// Set by `Drop`: the writer takes no further submission.
     stopping: Arc<AtomicBool>,
     #[cfg(any(test, feature = "__fault-points"))]
@@ -48,12 +47,14 @@ pub struct Ledger {
     _directory_lock: DirectoryLock,
 }
 
-/// One clock, the writer's and an explanation's.
-type SharedClock = Arc<Mutex<Box<dyn Clock + Send>>>;
+/// One clock, the writer's and an explanation's. The writer takes it out as it ends, so it drops
+/// on the writer's thread whatever read still holds the handle.
+type SharedClock = Arc<Mutex<Option<Box<dyn Clock + Send>>>>;
 
-/// The clock's time; a clock that panicked once still reads.
-fn read_clock(clock: &SharedClock) -> Timestamp {
-    clock.lock().unwrap_or_else(PoisonError::into_inner).now()
+/// The clock's time, or `None` once the writer has ended; a clock that panicked once still reads.
+fn read_clock(clock: &SharedClock) -> Option<Timestamp> {
+    let clock = clock.lock().unwrap_or_else(PoisonError::into_inner);
+    clock.as_ref().map(|c| c.now())
 }
 
 /// What a caller asks the ledger to commit, of either rule module (D112).
@@ -299,7 +300,7 @@ impl Ledger {
         let faults = Arc::<faults::Faults>::default();
         let (jobs, queue) = mpsc::channel(QUEUE_CAPACITY);
         let stopping = Arc::<AtomicBool>::default();
-        let clock: SharedClock = Arc::new(Mutex::new(Box::new(clock)));
+        let clock: SharedClock = Arc::new(Mutex::new(Some(Box::new(clock))));
         let writer = Writer {
             log: recovered.log,
             store: store.clone(),
@@ -324,7 +325,7 @@ impl Ledger {
             progress,
             store,
             opened,
-            clock: Arc::downgrade(&clock),
+            clock,
             stopping,
             #[cfg(any(test, feature = "__fault-points"))]
             faults,
@@ -528,18 +529,22 @@ impl Ledger {
     /// Outside a tokio runtime.
     pub async fn explain(&self, id: &str) -> Result<(Explanation, Timestamp), ReadError> {
         let (id, progress, opened) = (id.to_owned(), self.progress.clone(), self.opened);
-        // Gone only once the writer has ended, when the ledger is unavailable.
-        let clock = self.clock.upgrade().ok_or(ReadError::Unavailable)?;
-        self.read(move |v| {
-            // The fold moves it holding the store's lock, which this read holds.
-            let last = progress.borrow().time;
-            let now = read_clock(&clock);
-            let now = last.map_or(now, |t| t.max(now));
-            let at = SequencedTime::from_event_clock(now);
-            let opened = SequencedTime::from_event_clock(opened);
-            ironflowx_execution::explain(v, &id, at, opened).map(|e| (e, now))
-        })
-        .await
+        let clock = self.clock.clone();
+        let explained = self
+            .read(move |v| {
+                // The fold moves it holding the store's lock, which this read holds.
+                let last = progress.borrow().time;
+                // Gone once the writer has ended: the ledger is closing.
+                let Some(now) = read_clock(&clock) else {
+                    return Ok(None);
+                };
+                let now = last.map_or(now, |t| t.max(now));
+                let at = SequencedTime::from_event_clock(now);
+                let opened = SequencedTime::from_event_clock(opened);
+                ironflowx_execution::explain(v, &id, at, opened).map(|e| Some((e, now)))
+            })
+            .await;
+        explained.and_then(|e| e.ok_or(ReadError::Unavailable))
     }
 
     /// A page of the runs `filter` keeps, newest first, once the read store holds every write
@@ -852,6 +857,18 @@ impl Drop for FailOnPanic {
     }
 }
 
+impl Drop for Writer {
+    fn drop(&mut self) {
+        // On this thread, though a read still holds the handle: its drop is the writer's end.
+        let clock = self
+            .clock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        drop(clock);
+    }
+}
+
 impl Writer {
     /// One submission at a time: decide, append, fsync, publish, acknowledge, fold (D15).
     fn run(mut self, mut queue: mpsc::Receiver<Job>) {
@@ -906,7 +923,7 @@ impl Writer {
         by: &Emitter,
     ) -> Result<(Outcome, Option<Entries>), SubmitError> {
         // D7: the event clock never goes back.
-        let now = read_clock(&self.clock);
+        let now = read_clock(&self.clock).expect("the writer holds its clock until it ends");
         let now = self.last_time.map_or(now, |t| t.max(now));
         let Ok(conn) = self.store.lock() else {
             // Poisoned: a query panicked holding it.

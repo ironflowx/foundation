@@ -2326,6 +2326,64 @@ async fn a_panic_as_the_writer_ends_is_signalled() {
     }
 }
 
+/// Holds the first reading after it is armed, off the writer's thread, until told to go; panics
+/// when it is dropped, as the writer ends.
+struct HeldOnRead {
+    armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    reached: std::sync::Mutex<std::sync::mpsc::Sender<()>>,
+    go: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl ironflowx_core::Clock for HeldOnRead {
+    fn now(&self) -> Timestamp {
+        if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.reached.lock().unwrap().send(()).unwrap();
+            self.go.lock().unwrap().recv().unwrap();
+        }
+        Timestamp::from_millis(T)
+    }
+}
+
+impl Drop for HeldOnRead {
+    fn drop(&mut self) {
+        panic!("the clock's drop panics");
+    }
+}
+
+/// An explanation abandoned while it reads the clock does not carry the clock past the writer:
+/// the close waits for the read to let go of it, and the clock drops as the writer ends, so its
+/// panic is signalled.
+#[tokio::test]
+async fn an_abandoned_explanation_leaves_the_clock_to_the_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let (reached, at_clock) = std::sync::mpsc::channel();
+    let (go, gone) = std::sync::mpsc::channel();
+    let armed = std::sync::Arc::<std::sync::atomic::AtomicBool>::default();
+    let clock = HeldOnRead {
+        armed: armed.clone(),
+        reached: std::sync::Mutex::new(reached),
+        go: std::sync::Mutex::new(gone),
+    };
+    let ledger = Ledger::open(dir.path(), new_env_ref(), clock)
+        .await
+        .unwrap();
+    let mut faulted = std::pin::pin!(ledger.faulted());
+    armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    {
+        let mut explain = std::pin::pin!(ledger.explain("0190b5f0-0000-7000-8000-000000000999"));
+        assert!(!ready(explain.as_mut()));
+        at_clock.recv().unwrap();
+    }
+    // Let the read go once the close has had time to end without it.
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        go.send(()).unwrap();
+    });
+    ledger.close().await;
+    assert!(ready(faulted.as_mut()), "the clock dropped after the close");
+    release.join().unwrap();
+}
+
 /// Poisons the read store's lock without failing the ledger, as another thread may find it between
 /// a query's panic and the fault: whoever finds it fails the ledger.
 #[tokio::test]
