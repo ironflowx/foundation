@@ -62,13 +62,15 @@ How a write becomes visible to every reader: [Commit and read](#commit-and-read)
 
 The rows behind it: [Open](#open); an engine's are in [Engine open](#engine-open).
 
+Why a run waits, and moving it: an operator asks for an [explanation](#explain), reads the run's [journal](#the-journal) for its history, and sends the [relabel](#relabel) the explanation offers, which `if_unheld` refuses once a claim has taken the run.
+
 ## Modules
 
 ![Foundation's layers: the engine admits calls using credentials and the control plane, or the app's own embedder grant. The ledger durably commits events and run state. The engine and ledger use the pure execution rules, which depend on event rules and shared core types. An embedder can also call the ledger directly.](img/layers.svg)
 
 | Module | Does | Interface | Crate |
 |---|---|---|---|
-| Ledger | Commits a submission of either rule module as one record of ordered entries; answers reads that see every acknowledged commit; mints event and run IDs and stamps event time; signals each commit; tells a waiting claim when a run of its pairs is due, by the event clock; reports whether it has failed, and signals a ledger fault | `open`, `open_blocking`, `open_existing_blocking`, `submit` (`Submission::{Events, Execution}`), `get_event`, `list_events`, `get_function`, `list_functions`, `get_run`, `list_runs`, `changes`, `claimable`, `state`, `faulted`, `close`, `HostClock`, `ManualClock` | `ironflowx-cell` |
+| Ledger | Commits a submission of either rule module as one record of ordered entries; answers reads that see every acknowledged commit; mints event and run IDs and stamps event time; signals each commit; tells a waiting claim when a run of its pairs is due, by the event clock; reports whether it has failed, and signals a ledger fault | `open`, `open_blocking`, `open_existing_blocking`, `submit` (`Submission::{Events, Execution}`), `get_event`, `list_events`, `get_function`, `list_functions`, `get_run`, `list_runs`, `explain`, `changes`, `claimable`, `state`, `faulted`, `close`, `HostClock`, `ManualClock` | `ironflowx-cell` |
 | Execution rules | Decides what a function may be, which run a claim takes, who may work on a run (the fence), and what a step call answers; makes the engine's events a run's end needs. Pure | `decide`, `trigger`, `fold`, `get_function`, `list_functions`, `get_run`, `list_runs`, `get_run_journal`, `explain`, `replay`, `claim_pairs`, `encode`, `decode` | `ironflowx-execution` |
 | Event rules | Decides what an event is and when an emit is refused; makes and sequences the engine's own events, which it refuses from a client; a refusal may carry a hint. Pure | `decide`, `check_emit`, `check_emit_ref`, `check_name`, `check_value`, `check_key`, `engine_event`, `sequence`, `fold`, queries | `ironflowx-events` |
 | `Operations` interface | The operations a client calls, with their request and answer types. Hand-written Rust types, which the wire maps onto (D53) | `Operations` trait and messages | `ironflowx-proto` |
