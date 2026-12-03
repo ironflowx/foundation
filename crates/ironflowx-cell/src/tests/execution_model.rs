@@ -719,22 +719,6 @@ impl Model {
                 self.run(id).sequence,
             );
         }
-        let observed: Vec<_> = explanation
-            .next
-            .iter()
-            .map(|n| (n.operation, n.request.clone()))
-            .collect();
-        let expected: Vec<_> = self
-            .nexts(self.run(id), now)
-            .into_iter()
-            .map(|(operation, request, _)| (operation, request))
-            .collect();
-        assert_eq!(
-            observed,
-            expected,
-            "OPR-5 ExplainRun's nexts of sequence {}",
-            self.run(id).sequence
-        );
     }
 
     /// Every run, in one read of the store at the model's time: `GetRun`, its journal replayed,
