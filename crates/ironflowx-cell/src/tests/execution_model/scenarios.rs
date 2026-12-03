@@ -59,6 +59,8 @@ fn invalid_lease_commands(lease: &str) -> Vec<Command> {
 enum Over<'a> {
     Released(Timestamp),
     Retried(RetryTarget, Timestamp),
+    /// A relabel ended it: answered as a release is, but for `ReleaseRun` (OPR-8).
+    Relabelled,
     Ended(&'a RunEnd),
 }
 
@@ -102,7 +104,7 @@ async fn check_over(m: &Model, who: usize, lease: &Lease, state: Over<'_>) {
             m.answered(who, release(&text), Answer::Released { due_at })
                 .await;
         }
-        Over::Retried(..) | Over::Ended(_) => {
+        Over::Retried(..) | Over::Relabelled | Over::Ended(_) => {
             m.over(who, release(&text)).await;
         }
     }
@@ -168,6 +170,8 @@ async fn creation(m: &mut Model, rng: &mut Seed) {
     m.emit(order_event(Some("shared-key"), input.clone())).await;
     m.emit(order_event(Some("shared-key"), rng.bytes())).await;
     m.put(def("charge", "v2", &[])).await;
+    // The waiting `charge@v1` run is offered the relabel to v2, sent at once (OPR-5).
+    m.send_nexts().await;
     let id = m.start("charge", &input, Some("shared-key")).await;
     m.start("charge", &rng.bytes(), Some("shared-key")).await;
     m.refused(
@@ -190,7 +194,7 @@ async fn creation(m: &mut Model, rng: &mut Seed) {
         .await;
     assert!(m.claim(1, &["notify@v2", "audit@v1"]).await.is_none());
     for _ in 0..2 {
-        let lease = m.claim(1, &["notify@v1", "charge@v1"]).await.unwrap();
+        let lease = m.claim(1, &["notify@v1", "charge@v2"]).await.unwrap();
         m.finished(1, &lease, &rng.bytes()).await;
     }
     assert_eq!(m.claim(2, &["charge@v2"]).await.unwrap().run, id);
@@ -568,6 +572,7 @@ async fn heartbeat_and_fence(m: &mut Model, rng: &mut Seed) {
     m.renew(&first);
     m.renew(&second);
     m.committed(0, &[Kind::LeaseRenewed, Kind::LeaseRenewed], vec![]);
+    m.check_run(first.run).await;
     let taken = m.claim(2, &pair).await.unwrap();
     assert_eq!(taken.run, other.run);
     check_fence(m, 1, &other_text, ErrorKind::Conflict, STALE).await;
@@ -635,23 +640,54 @@ async fn clock_and_losses(mut m: Model, rng: &mut Seed) -> Model {
 
 /// A generated client makes progress on one of several runs or tries an old lease. The state
 /// guides which requests it can make, so a seed reaches more than a stream of invalid requests.
+/// It also forks and relabels any run of the case, in whatever state it is, and moves the
+/// function between two labels, so relabels and the `next`s that suggest them meet runs in every
+/// state.
 async fn walk(m: &mut Model, rng: &mut Seed) {
-    let pair = ["walk@v1"];
+    const LABELS: [&str; 2] = ["v1", "v2"];
     m.put(def("walk", "v1", &[])).await;
     let mut leases = Vec::new();
-    for _ in 0..24 {
+    for _ in 0..48 {
+        // Every new `next` the last command left is sent at once, from the state it came from:
+        // the walk guides itself by the state, so nothing it does depends on a run staying put.
+        m.send_nexts().await;
         m.clock
             .step(i64::try_from(rng.pick(22_001)).unwrap() - 11_000);
         let who = usize::try_from(rng.pick(3)).unwrap();
-        match rng.pick(5) {
+        let label = LABELS[usize::try_from(rng.pick(2)).unwrap()];
+        match rng.pick(9) {
             0 => {
                 m.start("walk", &rng.bytes(), None).await;
             }
             1 => {
-                if let Some(lease) = m.claim(who, &pair).await {
+                let pairs: &[&str] = match rng.pick(3) {
+                    0 => &["walk@v1"],
+                    1 => &["walk@v2"],
+                    _ => &["walk@v1", "walk@v2"],
+                };
+                if let Some(lease) = m.claim(who, pairs).await {
                     leases.push((who, lease));
                 }
             }
+            2 => {
+                let index = usize::try_from(rng.pick(u64::try_from(m.runs.len()).unwrap()));
+                let source = m.runs[index.unwrap()].id;
+                let past = u64::from(m.run(source).steps) + 1;
+                let from_step = match rng.pick(8) {
+                    0 => 0,
+                    1 => MAX_STEPS + 2,
+                    _ => 1 + u32::try_from(rng.pick(past)).unwrap(),
+                };
+                let code = (rng.pick(3) > 0).then_some(label);
+                m.fork(who, source, from_step, code, None).await;
+            }
+            3 => {
+                let index = usize::try_from(rng.pick(u64::try_from(m.runs.len()).unwrap()));
+                let run = m.runs[index.unwrap()].id;
+                let code = if rng.pick(10) == 0 { "no label" } else { label };
+                m.relabel(who, run, code, rng.pick(2) == 0).await;
+            }
+            4 => m.put(def("walk", label, &[])).await,
             _ if leases.is_empty() => {}
             _ => {
                 let index =
@@ -665,6 +701,9 @@ async fn walk(m: &mut Model, rng: &mut Seed) {
                 } else if *owner != who {
                     m.refused(who, release(&text), ErrorKind::Conflict, FOREIGN)
                         .await;
+                } else if run.relabelled {
+                    // OPR-8: a relabel ended this execution, so even its release is over.
+                    m.over(who, release(&text)).await;
                 } else if run.status == Status::Running {
                     let position = run.steps;
                     let open = run.step.is_some();
@@ -702,6 +741,164 @@ async fn walk(m: &mut Model, rng: &mut Seed) {
             }
         }
     }
+    m.send_nexts().await;
+}
+
+/// OPR-13 and OPR-8: an explanation suggests a relabel of a run on an old label, waiting or with
+/// its lease lapsed to the millisecond. Before it is sent, a claim takes the run, its holder
+/// renews it, or neither. An execution that holds the run when the relabel arrives keeps it; one
+/// the relabel ended answers as after a release, but for `ReleaseRun`.
+async fn relabel_race(mut m: Model, rng: &mut Seed) -> Model {
+    m.put(def("race", "r0", &[])).await;
+    for round in 0..6 {
+        let (old, new) = (format!("r{round}"), format!("r{}", round + 1));
+        let (old_pair, new_pair) = (format!("race@{old}"), format!("race@{new}"));
+        // Every other subject is a fork of a run that completed, carrying its step 1.
+        let id = m.start("race", &rng.bytes(), None).await;
+        let (id, step) = if round % 2 == 0 {
+            let lease = m.claim(0, &[&old_pair]).await.unwrap();
+            m.open_step(0, &lease, 1, false, &rng.bytes()).await;
+            m.record_output(0, &lease, 1, &rng.bytes()).await;
+            m.finished(0, &lease, &rng.bytes()).await;
+            (m.fork(1, id, 2, None, None).await.unwrap(), 2)
+        } else {
+            (id, 1)
+        };
+        let lease = m.claim(0, &[&old_pair]).await.unwrap();
+        assert_eq!(lease.run, id);
+        m.open_step(0, &lease, step, false, &rng.bytes()).await;
+        m.record_output(0, &lease, step, &rng.bytes()).await;
+        // A lost lease, which the relabel sets back to 0 (RUN-9).
+        m.clock.set(Model::due(m.run(id), m.opened).unwrap());
+        let lease = m.claim(0, &[&old_pair]).await.unwrap();
+        // Each round one of the six ways: lapsed then claimed, renewed, protected by a reopen or
+        // left; waiting then claimed or left.
+        let (lapsed, way) = [
+            (true, 0),
+            (true, 1),
+            (true, 2),
+            (true, 3),
+            (false, 0),
+            (false, 3),
+        ][round];
+        if lapsed {
+            let at = Model::due(m.run(id), m.opened).unwrap();
+            m.clock.set(at);
+        } else {
+            m.released(0, &lease).await;
+        }
+        // The put's checks found the explanation suggests exactly this relabel (`Model::nexts`).
+        m.put(def("race", &new, &[])).await;
+        // The suggestion is read from `ExplainRun` before anything else happens to the run.
+        let (explanation, _) = m.ledger.explain(&id.to_string()).await.unwrap();
+        let suggested = explanation
+            .next
+            .iter()
+            .map(|next| (next.operation, next.request.clone()))
+            .collect::<Vec<_>>();
+        let request = format!(r#"{{"run_id":"{id}","code":"{new}","if_unheld":true}}"#);
+        assert_eq!(
+            suggested,
+            [("RelabelRun", request)],
+            "OPR-13 the suggested relabel"
+        );
+        // Then a claim takes the run, its holder renews it, a reopen protects its lapsed lease
+        // again (RUN-18), or none of these; the relabel the explanation suggested follows, and
+        // `relabelled` has whoever holds the run heartbeat first (OPR-13).
+        let holder = match way {
+            0 => m.claim(1, &[&old_pair]).await.map(|taken| (1, taken)),
+            1 if lapsed => {
+                let beat = heartbeat(&[&lease.to_string()]);
+                let deadline = plus(m.now(), LEASE_MS);
+                m.answered(0, beat, Answer::Renewed(vec![Ok(deadline)]))
+                    .await;
+                m.renew(&lease);
+                m.committed(0, &[Kind::LeaseRenewed], vec![]);
+                m.check_run(id).await;
+                Some((0, lease))
+            }
+            2 if lapsed => {
+                m = m.reopen(false).await;
+                m.check_run(id).await;
+                Some((0, lease))
+            }
+            _ => None,
+        };
+        let result = m.send(2, relabel_cmd(id, &new, true)).await;
+        if let Some((who, held)) = holder {
+            m.relabelled(2, id, &new, true, result).await;
+            m.finished(who, &held, &rng.bytes()).await;
+            continue;
+        }
+        m.relabelled(2, id, &new, true, result).await;
+        if lapsed {
+            check_over(&m, 0, &lease, Over::Relabelled).await;
+        }
+        assert!(m.claim(1, &[&old_pair]).await.is_none());
+        let taken = m.claim(1, &[&new_pair]).await.unwrap();
+        check_fence(&m, 0, &lease.to_string(), ErrorKind::Conflict, STALE).await;
+        m.finished(1, &taken, &rng.bytes()).await;
+    }
+    let ended = m.runs.last().unwrap().id;
+    m.relabel(0, ended, "r0", false).await;
+    m
+}
+
+/// One run in each of the six situations an explanation names, made here when the case left
+/// none, forked from a step it allows or the one past it and relabelled, with or without
+/// `if_unheld`, at the end of a case, when no scripted step follows that a moved run would upset.
+async fn every_state(m: &mut Model, rng: &mut Seed) {
+    let pair = ["every@v1"];
+    m.put(def("every", "v1", &[])).await;
+    m.put(def("lapse", "v1", &[])).await;
+    // Lapsed first, of its own function, so no later claim takes it: the clock passes its
+    // lease's length before the rest are made.
+    m.start("lapse", &rng.bytes(), None).await;
+    let lapsing = m.claim(0, &["lapse@v1"]).await.unwrap();
+    m.open_step(0, &lapsing, 1, false, &rng.bytes()).await;
+    m.clock
+        .set(Model::due(m.run(lapsing.run), m.opened).unwrap());
+    for end in [Status::Completed, Status::Failed] {
+        m.start("every", &rng.bytes(), None).await;
+        let lease = m.claim(1, &pair).await.unwrap();
+        let text = lease.to_string();
+        let body = run_error(Some("body"), "body could not finish", None);
+        if end == Status::Completed {
+            m.finished(1, &lease, &rng.bytes()).await;
+        } else {
+            m.failed(1, &lease, fail_body(&text, true), body).await;
+        }
+    }
+    m.start("every", &rng.bytes(), None).await;
+    let retried = m.claim(2, &pair).await.unwrap();
+    let body = run_error(Some("body"), "body could not finish", None);
+    let cmd = fail_body(&retried.to_string(), false);
+    m.retried(2, &retried, RetryTarget::Body, cmd, body).await;
+    m.start("every", &rng.bytes(), None).await;
+    m.claim(2, &pair).await.unwrap();
+    m.start("every", &rng.bytes(), None).await;
+
+    let now = m.now();
+    let situation = |run: &Run| {
+        let due = Model::due(run, m.opened).map(|due| due <= now);
+        (run.status as u8, due)
+    };
+    let mut picked = BTreeMap::new();
+    for run in m.runs.iter().rev() {
+        picked.insert(situation(run), run.id);
+    }
+    assert_eq!(
+        picked.len(),
+        6,
+        "every situation is present: {:?}",
+        picked.keys()
+    );
+    for id in picked.into_values() {
+        let past = u64::from(m.run(id).steps) + 1;
+        let from_step = 1 + u32::try_from(rng.pick(past)).unwrap();
+        m.fork(1, id, from_step, None, None).await;
+        m.relabel(2, id, "moved", rng.pick(2) == 0).await;
+    }
 }
 
 async fn successive_forks(m: &mut Model, rng: &mut Seed) {
@@ -722,8 +919,9 @@ async fn successive_forks(m: &mut Model, rng: &mut Seed) {
         // Record new outcomes between generations and vary how much history each fork carries.
         for _ in 0..=rng.pick(3) {
             count += 1;
-            m.open_step(0, &lease, count, rng.pick(2) == 0, &rng.bytes())
-                .await;
+            // Step 1 is once: every fork carries it (OPR-10).
+            let once = count == 1 || rng.pick(2) == 0;
+            m.open_step(0, &lease, count, once, &rng.bytes()).await;
             m.record_output(0, &lease, count, &rng.bytes()).await;
         }
         let text = lease.to_string();
@@ -744,22 +942,21 @@ async fn successive_forks(m: &mut Model, rng: &mut Seed) {
         assert_eq!(m.run(source).status, status);
         let carried = 1 + u32::try_from(rng.pick(u64::from(count))).unwrap();
         let label = format!("v{generation}");
+        // The function moves to the fork's label first: a fork on another label waiting for its
+        // claim would be offered a relabel the claim below would take away unsent (OPR-5).
+        m.put(def("forks", &label, &[])).await;
         // A start of another function holds this key: the fork is refused and appends nothing.
-        let other = Command::Fork {
-            run_id: source.to_string(),
-            from_step: carried + 1,
-            code: Some(label.clone()),
-            idempotency_key: Some("other-key".into()),
-        };
-        m.refused(1, other, ErrorKind::Conflict, Some("use another key"))
-            .await;
+        let other = m.fork(1, source, carried + 1, Some(&label), Some("other-key"));
+        assert_eq!(other.await, None);
         let key = (rng.pick(2) == 0).then(|| format!("fork-{generation}"));
         let parent = source;
-        source = m.fork(1, parent, carried + 1, &label, key.as_deref()).await;
+        let fork = m.fork(1, parent, carried + 1, Some(&label), key.as_deref());
+        source = fork.await.unwrap();
         if let Some(key) = key.as_deref() {
             // A repeat from another step, and a start of the same function, answer the fork; a
             // start of another function is refused.
-            assert_eq!(m.fork(1, parent, 1, "again", Some(key)).await, source);
+            let again = m.fork(1, parent, 1, Some("again"), Some(key)).await;
+            assert_eq!(again, Some(source));
             assert_eq!(m.start("forks", b"null", Some(key)).await, source);
             let start = start_with("other", None, Some(key));
             m.refused(0, start, ErrorKind::Conflict, Some("use another key"))
@@ -767,14 +964,22 @@ async fn successive_forks(m: &mut Model, rng: &mut Seed) {
         }
         lease = m.claim(0, &[&format!("forks@{label}")]).await.unwrap();
         assert_eq!(lease.run, source);
-        for position in 1..=carried {
-            let output = m.steps[&(source, position)].output.clone().unwrap();
-            m.answered(
-                0,
-                begin(&lease.to_string(), position, false, b"null"),
-                Answer::StepBegun(Begun::Completed { output }),
-            )
-            .await;
+        // The carried steps answer their recorded outcomes, the once step 1 among them, to the
+        // fork's first execution and, after a release, to its second (OPR-7, OPR-10).
+        for execution in 0..2 {
+            if execution == 1 {
+                m.released(0, &lease).await;
+                lease = m.claim(0, &[&format!("forks@{label}")]).await.unwrap();
+            }
+            for position in 1..=carried {
+                let output = m.steps[&(source, position)].output.clone().unwrap();
+                m.answered(
+                    0,
+                    begin(&lease.to_string(), position, false, b"null"),
+                    Answer::StepBegun(Begun::Completed { output }),
+                )
+                .await;
+            }
         }
         count = carried;
     }
@@ -782,12 +987,20 @@ async fn successive_forks(m: &mut Model, rng: &mut Seed) {
 
 async fn step_limit(m: &mut Model) {
     m.put(def("limit", "v1", &[])).await;
-    m.start("limit", b"null", None).await;
+    let id = m.start("limit", b"null", None).await;
     let lease = m.claim(0, &["limit@v1"]).await.unwrap();
     for position in 1..=1_000 {
         m.open_step(0, &lease, position, false, b"null").await;
         m.record_output(0, &lease, position, b"null").await;
     }
+    // The lease lapses with all 1,000 steps recorded, and the function moves on: the explanation
+    // suggests the relabel, which is sent (OPR-5).
+    m.clock.set(Model::due(m.run(id), m.opened).unwrap());
+    m.put(def("limit", "v2", &[])).await;
+    m.send_nexts().await;
+    assert_eq!(m.run(id).code, "v2", "the suggested relabel was sent");
+    m.over(0, release(&lease.to_string())).await;
+    let lease = m.claim(0, &["limit@v2"]).await.unwrap();
     m.failed(
         0,
         &lease,
@@ -799,6 +1012,15 @@ async fn step_limit(m: &mut Model) {
         ),
     )
     .await;
+    // A fork that carries all 1,000 steps, whose body then fails for good: its explanation offers
+    // the fork from step 1,001, and the failed run's the fork from step 1, both sent (OPR-5).
+    let carried = m.fork(1, id, 1_001, None, None).await.unwrap();
+    let lease = m.claim(0, &["limit@v2"]).await.unwrap();
+    assert_eq!(lease.run, carried);
+    let body = run_error(Some("body"), "body could not finish", None);
+    m.failed(0, &lease, fail_body(&lease.to_string(), true), body)
+        .await;
+    m.send_nexts().await;
 }
 
 fn setting(name: &str) -> Option<u64> {
@@ -832,18 +1054,22 @@ async fn seeded_execution_model() {
         creation(&mut m, &mut rng).await;
         walk(&mut m, &mut rng).await;
         successive_forks(&mut m, &mut rng).await;
-        let order = rng.pick(4);
-        for shift in 0..4 {
-            match (order + shift) % 4 {
+        let order = rng.pick(5);
+        for shift in 0..5 {
+            match (order + shift) % 5 {
                 0 => step_order(&mut m, &mut rng).await,
                 1 => retry_and_replay(&mut m, &mut rng).await,
                 2 => once_and_named_failure(&mut m, &mut rng).await,
                 3 => heartbeat_and_fence(&mut m, &mut rng).await,
+                4 => m = relabel_race(m, &mut rng).await,
                 _ => unreachable!(),
             }
         }
         jitter_and_attempts(&mut m, &mut rng).await;
-        clock_and_losses(m, &mut rng).await.verify().await;
+        let mut m = clock_and_losses(m, &mut rng).await;
+        every_state(&mut m, &mut rng).await;
+        m.send_nexts().await;
+        m.verify().await;
     }
 }
 
@@ -869,6 +1095,7 @@ async fn execution_model_zero_failed_step() {
     let stale = m.claim(owner, &pair).await.unwrap();
     m.released(owner, &stale).await;
     let after_release = m.send(owner, fail_from_step(&stale.to_string(), 0)).await;
+    m.settle().await;
     let live = m.claim(owner, &pair).await.unwrap();
     let live_text = live.to_string();
     let stale_text = stale.to_string();
@@ -882,9 +1109,11 @@ async fn execution_model_zero_failed_step() {
     ];
     for (label, who, lease) in cases {
         outcomes.push((label, m.send(who, fail_from_step(lease, 0)).await));
+        m.settle().await;
     }
     m.finished(owner, &live, &rng.bytes()).await;
     outcomes.push(("ended", m.send(owner, fail_from_step(&live_text, 0)).await));
+    m.settle().await;
     m.verify().await;
     for (label, outcome) in &outcomes {
         assert_eq!(

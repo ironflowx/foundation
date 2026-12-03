@@ -601,7 +601,12 @@ The log keeps every failure's code if present and its message. The record suppli
 each Steps and fence row to the real ledger. The model remembers claims, deadlines, attempts and
 outcomes, and predicts which run is due next. It checks committed record boundaries, including
 the events and their runs, and compares `GetRun` and paged `ListRuns` results before and after
-rebuilding `read.db`. An operations test exercises the fence with admitted execution keys.
+rebuilding `read.db`. An operations test exercises the fence with admitted execution keys. From
+0.5 its commands include `Fork` and `Relabel` on runs in every state, and after each command,
+accepted or refused, it checks every run: its journal replayed against `GetRun`, two
+explanations at one time, and the `next`s it predicts, each decided without committing; it sends
+them through the ledger where no scripted step depends on the run staying put, and compares journals entry for entry after the
+rebuild (D162).
 
 ### Forking a run
 

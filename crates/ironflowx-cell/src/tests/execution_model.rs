@@ -19,14 +19,21 @@
 //!   FailStep retries or records a final failure (explicit, once, or exhausted).
 //! - Complete: too many/few, last open, success. FailRun: body retry, final, exhausted,
 //!   named recorded failure, no recorded failure, malformed report.
-//! - Execution over: every lease command after release, step retry, body retry and end,
+//! - Execution over: every lease command after release, step retry, body retry, relabel and end,
 //!   including recorded outcomes and retry/release replies. Heartbeat checks mixed items.
+//! - Fork and relabel (0.5): of runs in every state, from any step, to any label, refused and
+//!   not, in the walk; a relabel an explanation suggests, after a claim, a renewal or neither.
+//!
+//! After each command the model checks every run, not only the one the command touched: `GetRun`,
+//! its journal replayed (OPR-1), two explanations at one time (OPR-4), and each `next` the model
+//! predicts, which must be exactly the explanation's and which `decide` must not refuse (OPR-5).
 
 use std::collections::{BTreeMap, HashMap};
 
-use ironflowx_core::{Clock, Lease, RunId};
+use ironflowx_core::limits::{MAX_FUNCTION_NAME_BYTES, MAX_STEPS};
+use ironflowx_core::{Clock, Lease, RunId, SequencedTime};
 use ironflowx_execution::{
-    Begun, Claim, Command, Definition, ExecutionView, Function, ListedError, Origin,
+    Begun, Claim, Command, Definition, ExecutionView, Function, JournalKind, ListedError, Origin,
     Outcome as Answer, RetryTarget, Run, RunEnd, RunError, RunSummary, Status, Step, StepRef,
 };
 
@@ -55,6 +62,10 @@ fn actor(who: usize) -> SubmitAs {
 
 fn attributed(who: usize) -> Emitter {
     actor(who).into()
+}
+
+fn attributed_name(owner: &str) -> Emitter {
+    SubmitAs::embedder(owner).unwrap().into()
 }
 
 struct Seed(u64);
@@ -113,6 +124,7 @@ enum Kind {
     StepFailureReported = 18,
     StartKey = 19,
     RunForked = 21,
+    RunRelabelled = 22,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -135,6 +147,17 @@ struct Model {
     keys: BTreeMap<String, RunId>,
     events: Vec<Event>,
     records: Vec<Recorded>,
+    /// Each run's journal as the last sweep read it, with the cursor `GetRunJournal` gave after
+    /// each full page. A sweep rereads a journal from the start of its last full page, and the
+    /// whole of it from page one when the run has ended or the journal reaches a new page, so the
+    /// step limit's 1,000 steps are not each read whole. A reopen forgets them.
+    journals: std::cell::RefCell<HashMap<RunId, Journal>>,
+    /// The fork requests `send_nexts` has sent.
+    sent: std::collections::HashSet<String>,
+    /// The store's applied records, model time and open time of the last sweep: a sweep with all
+    /// three unchanged would read the same state at the same times. The count is the store's, so
+    /// a refused command a defect commits gets its own sweep.
+    swept: std::cell::Cell<Option<(u64, Timestamp, Timestamp)>>,
     dir: tempfile::TempDir,
 }
 
@@ -157,6 +180,9 @@ impl Model {
             keys: BTreeMap::new(),
             events: Vec::new(),
             records: Vec::new(),
+            sent: std::collections::HashSet::new(),
+            journals: std::cell::RefCell::new(HashMap::new()),
+            swept: std::cell::Cell::new(None),
         }
     }
 
@@ -193,6 +219,38 @@ impl Model {
         let result = self.send(who, cmd.clone()).await;
         let observed = result.as_ref().err().map(|r| (r.kind(), r.hint()));
         assert_eq!(observed, Some((kind, hint)), "RUN-1 {cmd:?}: {result:?}");
+        self.settle().await;
+    }
+
+    /// Every run again after a command that committed nothing, once the fold has caught up: the
+    /// clock may have moved since the last command.
+    async fn settle(&self) {
+        let first = self.runs.first().map(|run| run.id.to_string());
+        if let Some(id) = first {
+            assert_eq!(self.ledger.get_run(&id).await.as_ref(), Ok(&self.runs[0]));
+            self.sweep();
+        }
+    }
+
+    /// A refusal with its stable reason as well (D134).
+    async fn refused_for(
+        &self,
+        who: usize,
+        cmd: Command,
+        expected: (ErrorKind, Option<&str>, &str),
+    ) {
+        let result = self.send(who, cmd.clone()).await;
+        let observed = result
+            .as_ref()
+            .err()
+            .map(|r| (r.kind(), r.hint(), r.reason()));
+        let (kind, hint, reason) = expected;
+        assert_eq!(
+            observed,
+            Some((kind, hint, Some(reason))),
+            "the refusal of {cmd:?}: {result:?}"
+        );
+        self.settle().await;
     }
 
     async fn invalid(&self, who: usize, cmd: Command) {
@@ -229,8 +287,15 @@ impl Model {
         )
         .await;
         if changed {
+            let name = def.name.clone();
             self.functions.insert(def.name, function);
             self.committed(0, &[Kind::FunctionPut], vec![]);
+            // A put moves no run, but can change every waiting run's explanation and `next`s.
+            let read = self.ledger.get_function(&name).await;
+            assert_eq!(read.as_ref(), Ok(&self.functions[&name]));
+            self.sweep();
+        } else {
+            self.settle().await;
         }
     }
 
@@ -300,31 +365,106 @@ impl Model {
     }
 
     /// A fork of `source`, with `key` when given: a key a start or a fork of the source's
-    /// function holds answers that run, and appends nothing (D102).
+    /// function holds answers that run, and appends nothing (D102). `code` is the function's when
+    /// `None`. A `from_step` out of range, or past a step with no outcome, is refused: `None`.
+    /// Whatever it answers, the source's run reads the same, and its journal gains one `ForkTo`
+    /// entry only if a new run was made (OPR-6).
     async fn fork(
         &mut self,
         who: usize,
         source: RunId,
         from_step: u32,
-        code: &str,
+        code: Option<&str>,
         key: Option<&str>,
-    ) -> RunId {
+    ) -> Option<RunId> {
         let parent = self.run(source).clone();
+        let text = source.to_string();
+        let run_before = self.ledger.get_run(&text).await;
+        let mut journal = super::whole_journal(&self.ledger, &text, 200).await;
         let cmd = Command::Fork {
-            run_id: source.to_string(),
+            run_id: text.clone(),
             from_step,
-            code: Some(code.to_owned()),
+            code: code.map(str::to_owned),
             idempotency_key: key.map(str::to_owned),
         };
-        if let Some(&run) = key.and_then(|key| self.keys.get(key)) {
-            assert_eq!(self.run(run).function, parent.function, "{cmd:?}");
+        let missing = (1..from_step).find(|&position| {
+            position > parent.steps
+                || self
+                    .steps
+                    .get(&(source, position))
+                    .is_none_or(|step| step.output.is_none() && step.error.is_none())
+        });
+        let mut answered = None;
+        let made = if !(1..=MAX_STEPS + 1).contains(&from_step) {
+            let refusal = (ErrorKind::Invalid, None, "from_step_out_of_range");
+            self.refused_for(who, cmd, refusal).await;
+            None
+        } else if let Some(position) = missing {
+            let hint = format!("fork from step {position} or earlier");
+            let refusal = (
+                ErrorKind::Invalid,
+                Some(hint.as_str()),
+                "steps_not_recorded",
+            );
+            self.refused_for(who, cmd, refusal).await;
+            None
+        } else if key
+            .and_then(|key| self.keys.get(key))
+            .is_some_and(|&run| self.run(run).function != parent.function)
+        {
+            let reason = "idempotency_key_other_function";
+            let refusal = (ErrorKind::Conflict, Some("use another key"), reason);
+            self.refused_for(who, cmd, refusal).await;
+            None
+        } else if let Some(&run) = key.and_then(|key| self.keys.get(key)) {
             let duplicate = Answer::RunStarted {
                 run,
                 duplicate: true,
             };
             self.answered(who, cmd, duplicate).await;
-            return run;
+            answered = Some(run);
+            None
+        } else {
+            Some(self.forked(who, &parent, cmd, from_step, code, key).await)
+        };
+        assert_eq!(
+            self.ledger.get_run(&text).await,
+            run_before,
+            "OPR-6 a fork changes nothing of its source's run",
+        );
+        if let Some(run) = made {
+            journal.push(JournalEntry {
+                number: u32::try_from(journal.len()).unwrap() + 1,
+                at: self.last,
+                by: attributed(who),
+                kind: JournalKind::ForkTo {
+                    run,
+                    step: from_step,
+                },
+            });
         }
+        assert_eq!(
+            super::whole_journal(&self.ledger, &text, 200).await,
+            journal,
+            "OPR-6 a fork adds one entry to its source's journal, a refused one none",
+        );
+        if let Some(run) = made {
+            self.check_run(run).await;
+        } else {
+            self.settle().await;
+        }
+        made.or(answered)
+    }
+
+    async fn forked(
+        &mut self,
+        who: usize,
+        parent: &Run,
+        cmd: Command,
+        from_step: u32,
+        code: Option<&str>,
+        key: Option<&str>,
+    ) -> RunId {
         let answer = self.send(who, cmd).await.unwrap();
         let Answer::RunStarted {
             run,
@@ -333,16 +473,20 @@ impl Model {
         else {
             panic!("Fork answered {answer:?}");
         };
+        let code = code.map_or_else(
+            || self.functions[&parent.function].definition.code.clone(),
+            str::to_owned,
+        );
         self.created(run, &parent.function, parent.origin.clone(), who);
         let child = self.run_mut(run);
-        child.code = code.to_owned();
+        child.code = code;
         child.forked_from = Some(ironflowx_execution::ForkSource {
-            run_id: source,
+            run_id: parent.id,
             step: from_step,
         });
         child.steps = from_step - 1;
         for position in 1..from_step {
-            let original = self.steps[&(source, position)].clone();
+            let original = self.steps[&(parent.id, position)].clone();
             self.steps.insert((run, position), original);
         }
         if let Some(key) = key {
@@ -351,11 +495,197 @@ impl Model {
         } else {
             self.committed(who, &[Kind::RunForked], vec![]);
         }
-        self.check_run(source).await;
-        self.check_run(run).await;
         run
     }
 
+    /// `RelabelRun`, sent and checked against the model.
+    async fn relabel(&mut self, who: usize, run: RunId, code: &str, if_unheld: bool) {
+        let cmd = relabel_cmd(run, code, if_unheld);
+        let result = self.send(who, cmd).await;
+        self.relabelled(who, run, code, if_unheld, result).await;
+    }
+
+    /// Checks a relabel's `result` against the rules in their order (architecture.md,
+    /// "Relabel") and applies it to the model.
+    async fn relabelled(
+        &mut self,
+        who: usize,
+        id: RunId,
+        code: &str,
+        if_unheld: bool,
+        result: Result<Answer, Refusal>,
+    ) {
+        let before = self.run(id).clone();
+        let now = self.now();
+        let label = (1..=MAX_FUNCTION_NAME_BYTES).contains(&code.len())
+            && code
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+        let ended = before.status == Status::Running;
+        let held = ended && Self::due(&before, self.opened) > Some(now);
+        if if_unheld && held {
+            // OPR-13: whatever the relabel answered, the execution that held the run goes on.
+            self.holder_goes_on(&before).await;
+        }
+        let refusal = if !label {
+            Some((ErrorKind::Invalid, None, None))
+        } else if matches!(before.status, Status::Completed | Status::Failed) {
+            let hint = Some("this run has ended: fork it");
+            Some((ErrorKind::Conflict, hint, Some("run_ended")))
+        } else if before.code != code && if_unheld && held {
+            let hint = Some("an execution holds this run");
+            Some((ErrorKind::Conflict, hint, Some("run_held")))
+        } else {
+            None
+        };
+        if refusal.is_some() {
+            let observed = result
+                .as_ref()
+                .err()
+                .map(|r| (r.kind(), r.hint(), r.reason()));
+            assert_eq!(observed, refusal, "RUN-2/OPR-13 relabel: {result:?}");
+            self.settle().await;
+            return;
+        }
+        if before.code == code {
+            let unchanged = Answer::Relabelled {
+                run: before,
+                changed: false,
+            };
+            assert_eq!(result, Ok(unchanged), "relabel to the same label");
+            self.settle().await;
+            return;
+        }
+        let run = self.run_mut(id);
+        run.code = code.to_owned();
+        run.lost_leases = 0;
+        if ended {
+            run.status = Status::Queued;
+            run.due_at = Some(now);
+            run.lease_until = None;
+            run.relabelled = true;
+        }
+        let after = run.clone();
+        let changed = Answer::Relabelled {
+            run: after,
+            changed: true,
+        };
+        assert_eq!(result, Ok(changed), "RUN-7/9 OPR-8 relabel");
+        self.committed(who, &[Kind::RunRelabelled], vec![]);
+        self.check_run(id).await;
+    }
+
+    /// The execution that holds `run` (as it was) heartbeats: it must be renewed, not refused.
+    async fn holder_goes_on(&mut self, run: &Run) {
+        let who = OWNERS
+            .iter()
+            .position(|owner| run.claimed_by == Some(attributed_name(owner)))
+            .unwrap();
+        let lease = Lease {
+            run: run.id,
+            execution: run.execution,
+        };
+        let beat = self.send(who, heartbeat(&[&lease.to_string()])).await;
+        assert!(
+            matches!(&beat, Ok(Answer::Renewed(r)) if r.iter().all(Result::is_ok)),
+            "OPR-13 an execution that held the run is refused after the relabel: {beat:?}",
+        );
+        let deadline = plus(self.now(), i64::from(run.lease_seconds) * 1_000);
+        assert_eq!(beat, Ok(Answer::Renewed(vec![Ok(deadline)])));
+        self.renew(&lease);
+        self.committed(who, &[Kind::LeaseRenewed], vec![]);
+        self.check_run(run.id).await;
+    }
+
+    /// The `next`s the model expects of a run's explanation at `now`: the relabel to its
+    /// function's label, `if_unheld`, for a run a claim may take on another label (O17), and the
+    /// fork of a failed run, from `fork_from` (D161).
+    fn nexts(&self, run: &Run, now: Timestamp) -> Vec<(&'static str, String, Command)> {
+        if run.status == Status::Failed {
+            let from_step = self.fork_from(run);
+            let request = format!(r#"{{"run_id":"{}","from_step":{from_step}}}"#, run.id);
+            let cmd = Command::Fork {
+                run_id: run.id.to_string(),
+                from_step,
+                code: None,
+                idempotency_key: None,
+            };
+            return vec![("ForkRun", request, cmd)];
+        }
+        let claimable = Self::due(run, self.opened).is_some_and(|due| due <= now);
+        let code = &self.functions[&run.function].definition.code;
+        if claimable && *code != run.code {
+            let request = format!(
+                r#"{{"run_id":"{}","code":"{code}","if_unheld":true}}"#,
+                run.id
+            );
+            vec![("RelabelRun", request, relabel_cmd(run.id, code, true))]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// The step a failed run's fork starts at: 1 after too many steps, else the step its error
+    /// names, else its last step if that has no outcome, else the one after its last.
+    fn fork_from(&self, run: &Run) -> u32 {
+        let error = run.error.as_ref().unwrap();
+        if error.code.as_deref() == Some("ironflowx.too_many_steps") {
+            return 1;
+        }
+        if let Some(step) = &error.step {
+            return step.position;
+        }
+        let n = run.steps;
+        let open = n > 0 && {
+            let step = &self.steps[&(run.id, n)];
+            step.output.is_none() && step.error.is_none()
+        };
+        if open { n } else { n + 1 }
+    }
+
+    /// Sends every `next` of every run's explanation, which `sweep` found to be the model's, and
+    /// checks the answer against the model, which refuses none (OPR-5).
+    async fn send_nexts(&mut self) {
+        let ids: Vec<_> = self.runs.iter().map(|run| run.id).collect();
+        for id in ids {
+            let (explanation, _) = self.ledger.explain(&id.to_string()).await.unwrap();
+            let expected = self.nexts(self.run(id), self.now());
+            assert_eq!(
+                explanation
+                    .next
+                    .iter()
+                    .map(|next| (next.operation, next.request.as_str()))
+                    .collect::<Vec<_>>(),
+                expected
+                    .iter()
+                    .map(|(operation, request, _)| (*operation, request.as_str()))
+                    .collect::<Vec<_>>(),
+                "OPR-5 the nexts ExplainRun answers for sequence {}",
+                self.run(id).sequence,
+            );
+            for (_, request, cmd) in expected {
+                // A failed run offers the same fork every time it is explained: each fork is sent
+                // once. A relabel moves its run, so one offered again is offered anew.
+                if matches!(cmd, Command::Fork { .. }) && !self.sent.insert(request) {
+                    continue;
+                }
+                match &cmd {
+                    Command::Relabel {
+                        code, if_unheld, ..
+                    } => {
+                        let result = self.send(0, cmd.clone()).await;
+                        self.relabelled(0, id, code, *if_unheld, result).await;
+                    }
+                    Command::Fork { from_step, .. } => {
+                        self.fork(0, id, *from_step, None, None).await;
+                    }
+                    other => panic!("no model for the next {other:?}"),
+                }
+            }
+        }
+    }
+
+    /// The run a command touched, through the ledger's reads, then every run (`sweep`).
     async fn check_run(&self, id: RunId) {
         assert_eq!(
             self.ledger.get_run(&id.to_string()).await,
@@ -363,20 +693,8 @@ impl Model {
             "RUN-7/8/9/10/11 GetRun of sequence {}",
             self.run(id).sequence,
         );
-        if self.run(id).forked_from.is_some() {
-            // Every page of the public journal: a complete history.
-            let entries = super::whole_journal(&self.ledger, &id.to_string(), 200).await;
-            let replayed = ironflowx_execution::replay(id, entries).unwrap();
-            let run = self.run(id);
-            assert_eq!(
-                Run {
-                    sequence: run.sequence,
-                    lease_until: run.lease_until,
-                    ..replayed
-                },
-                *run
-            );
-        }
+        // The read above waited for the fold, so the store holds every commit.
+        self.sweep();
         let explained = self.ledger.explain(&id.to_string()).await;
         assert_eq!(
             self.ledger.explain(&id.to_string()).await,
@@ -385,22 +703,118 @@ impl Model {
         );
         let (explanation, now) = explained.unwrap();
         assert_eq!(now, self.now(), "OPR-4 an explanation's now is the claim's");
-        let run = self.run(id);
-        let due = Self::due(run, self.opened);
-        let expected = match run.status {
-            Status::Queued if due <= Some(now) => "waiting_for_claim",
-            Status::Queued => "retry_delay",
-            Status::Running if due <= Some(now) => "lease_lapsed",
-            Status::Running => "leased",
-            Status::Completed => "completed",
-            Status::Failed => "failed",
-        };
-        assert_eq!(
-            explanation.reason.as_str(),
-            expected,
-            "OPR-4 sequence {} is explained as a claim would find it",
-            run.sequence,
+        {
+            // The sweep checked the rule's explanation, reason and scopes included, at this time.
+            let conn = self.ledger.store.lock().unwrap();
+            let (at, open) = (
+                SequencedTime::from_event_clock(now),
+                SequencedTime::from_event_clock(self.opened),
+            );
+            let checked =
+                ironflowx_execution::explain(&ReadStore(&conn), &id.to_string(), at, open);
+            assert_eq!(
+                Some(&explanation),
+                checked.ok().as_ref(),
+                "OPR-4/5 ExplainRun of sequence {} answers as the swept explanation",
+                self.run(id).sequence,
+            );
+        }
+    }
+
+    /// Every run, in one read of the store at the model's time: `GetRun`, its journal replayed,
+    /// two explanations, their reason, and their `next`s, each decided but not committed.
+    fn sweep(&self) {
+        use ironflowx_execution::{Draws, Error, decide, explain, get_run, replay};
+
+        let conn = self.ledger.store.lock().unwrap();
+        let applied = crate::store::applied(&conn).unwrap();
+        let mark = Some((applied, self.now(), self.opened));
+        if self.swept.replace(mark) == mark {
+            return;
+        }
+        let view = ReadStore(&conn);
+        let now = self.now();
+        let (at, open) = (
+            SequencedTime::from_event_clock(now),
+            SequencedTime::from_event_clock(self.opened),
         );
+        let fresh: RunId = UNKNOWN_LEASE[..36].parse().unwrap();
+        for run in &self.runs {
+            let (id, sequence) = (run.id.to_string(), run.sequence);
+            let found = get_run(&view, &id).ok();
+            assert_eq!(found.as_ref(), Some(run), "GetRun of sequence {sequence}");
+            let mut journals = self.journals.borrow_mut();
+            let journal = journals.entry(run.id).or_default();
+            let whole = run.ended_at.is_some();
+            if journal.reread(&view, run.id, whole, sequence) && !whole {
+                journal.reread(&view, run.id, true, sequence);
+            }
+            let replayed = replay(run.id, journal.entries.iter().cloned()).unwrap();
+            drop(journals);
+            // No entry holds the sequence, which replay leaves 0, or a renewed deadline.
+            assert_eq!(
+                Run {
+                    lease_until: run.lease_until,
+                    ..replayed
+                },
+                Run {
+                    sequence: 0,
+                    ..run.clone()
+                },
+                "OPR-1 the journal of sequence {sequence} replays to its GetRun",
+            );
+            let explanation = explain(&view, &id, at, open).unwrap();
+            assert_eq!(
+                explain(&view, &id, at, open).unwrap(),
+                explanation,
+                "OPR-4 two explanations of sequence {sequence} at one time agree",
+            );
+            let due = Self::due(run, self.opened);
+            let expected = match run.status {
+                Status::Queued if due <= Some(now) => "waiting_for_claim",
+                Status::Queued => "retry_delay",
+                Status::Running if due <= Some(now) => "lease_lapsed",
+                Status::Running => "leased",
+                Status::Completed => "completed",
+                Status::Failed => "failed",
+            };
+            assert_eq!(
+                explanation.reason.as_str(),
+                expected,
+                "OPR-4 sequence {sequence} is explained as a claim would find it",
+            );
+            let nexts = self.nexts(run, now);
+            assert!(
+                explanation
+                    .next
+                    .iter()
+                    .all(|next| next.scope == ironflowx_core::Scope::Write),
+                "OPR-5 each next of sequence {sequence} needs write",
+            );
+            assert_eq!(
+                explanation
+                    .next
+                    .iter()
+                    .map(|next| (next.operation, next.request.as_str()))
+                    .collect::<Vec<_>>(),
+                nexts
+                    .iter()
+                    .map(|(operation, request, _)| (*operation, request.as_str()))
+                    .collect::<Vec<_>>(),
+                "OPR-5 the nexts of sequence {sequence}",
+            );
+            for (_, request, cmd) in &nexts {
+                let draws = Draws {
+                    run_ids: &mut std::iter::once(fresh),
+                    retry_jitter: &mut std::iter::empty(),
+                };
+                let decided = decide(&view, cmd, &attributed(0), at, open, draws);
+                if let Err(Error::Refused(refusal)) = &decided {
+                    panic!("OPR-5 a next of sequence {sequence} is refused: {request} {refusal:?}");
+                }
+                assert!(decided.is_ok(), "the store failed");
+            }
+        }
     }
 
     fn run(&self, id: RunId) -> &Run {
@@ -474,6 +888,7 @@ impl Model {
             run.lease_until = Some(plus(now, i64::from(seconds) * 1_000));
             run.lease_seconds = seconds;
             run.claimed_by = Some(attributed(who));
+            run.relabelled = false;
             kinds.push(Kind::Claimed);
             let run = self.run(id);
             let origin = match &run.origin {
@@ -520,6 +935,7 @@ impl Model {
             self.check_run(claim.lease.run).await;
             Some(claim.lease)
         } else {
+            self.settle().await;
             None
         }
     }
@@ -578,6 +994,86 @@ fn complete(lease: &str, steps: u32, output: &[u8]) -> Command {
         steps,
         output: Some(output.to_vec()),
     }
+}
+
+fn relabel_cmd(run: RunId, code: &str, if_unheld: bool) -> Command {
+    Command::Relabel {
+        run: run.to_string(),
+        code: code.into(),
+        if_unheld,
+    }
+}
+
+/// Every entry of a run's journal, page by page, through the rule `GetRunJournal` calls.
+fn journal(view: &ReadStore<'_>, run: RunId) -> Vec<JournalEntry> {
+    let mut journal = Journal::default();
+    journal.pages(view, run, None);
+    journal.entries
+}
+
+/// A run's journal as read, and after each full page the entry count and the cursor
+/// `GetRunJournal` gave.
+#[derive(Default)]
+struct Journal {
+    entries: Vec<JournalEntry>,
+    pages: Vec<(usize, String)>,
+}
+
+impl Journal {
+    /// Reads every page after `cursor`, following the cursors the reader gives, 200 entries to a
+    /// page, each number checked to follow the one before from 1 (OPR-2).
+    fn pages(&mut self, view: &ReadStore<'_>, run: RunId, mut cursor: Option<String>) {
+        loop {
+            let (page, next) = journal_page(view, run, cursor.as_deref());
+            for entry in page {
+                let number = u32::try_from(self.entries.len()).unwrap() + 1;
+                assert_eq!(
+                    entry.number, number,
+                    "OPR-2 journal numbers are dense from 1"
+                );
+                self.entries.push(entry);
+            }
+            match next {
+                Some(next) => self.pages.push((self.entries.len(), next.clone())),
+                None => return,
+            }
+            cursor = self.pages.last().map(|(_, next)| next.clone());
+        }
+    }
+
+    /// Reads the journal again, from page one when `whole`, otherwise from its last full page,
+    /// checks the entries it had are unchanged, and answers whether it reached a new page.
+    fn reread(&mut self, view: &ReadStore<'_>, run: RunId, whole: bool, sequence: u64) -> bool {
+        let pages = self.pages.len();
+        let from = if whole {
+            None
+        } else {
+            self.pages.last().cloned()
+        };
+        let (kept, cursor) = from.map_or((0, None), |(count, next)| (count, Some(next)));
+        self.pages.retain(|(count, _)| *count <= kept);
+        let read = self.entries.split_off(kept);
+        self.pages(view, run, cursor);
+        let entries = &self.entries;
+        assert!(
+            entries.len() >= kept + read.len() && entries[kept..kept + read.len()] == read,
+            "OPR-2 the journal of sequence {sequence} keeps the entries it had",
+        );
+        self.pages.len() > pages
+    }
+}
+
+/// One page of 200 of a run's journal after `cursor`, and the cursor after it.
+fn journal_page(
+    view: &ReadStore<'_>,
+    run: RunId,
+    cursor: Option<&str>,
+) -> (Vec<JournalEntry>, Option<String>) {
+    let token = "00000000000000000000000000000001".parse().unwrap();
+    let limit = std::num::NonZeroU32::new(200);
+    let read = ironflowx_execution::get_run_journal;
+    let page = read(view, token, &run.to_string(), None, limit, cursor).unwrap();
+    (page.entries, page.next)
 }
 
 fn release(lease: &str) -> Command {
@@ -905,6 +1401,7 @@ impl Model {
         assert_eq!(answers.len(), sent.len(), "RUN-6 batch outcomes");
         let mut new_events = Vec::<Event>::new();
         let mut run_count = 0;
+        let mut made = Vec::new();
         for (emit, answer) in sent.iter().zip(answers) {
             if emit.name.is_empty() {
                 assert!(
@@ -969,12 +1466,19 @@ impl Model {
             assert_eq!(page.next, None, "RUN-6 all triggered runs");
             for (function, observed) in triggered.iter().zip(page.runs.iter().rev()) {
                 self.created(observed.id, function, Origin::Event(id), 1);
-                self.check_run(observed.id).await;
+                made.push(observed.id);
             }
             run_count += triggered.len();
         }
         if !new_events.is_empty() {
             self.committed(1, &vec![Kind::RunTriggered; run_count], new_events);
+        }
+        // Checked once the model holds the whole submission, its record counted.
+        for id in &made {
+            self.check_run(*id).await;
+        }
+        if made.is_empty() {
+            self.settle().await;
         }
     }
 }
