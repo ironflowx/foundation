@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Usage: ci/execution-descriptor.sh [proto root...]
-# With no root it checks the descriptor set ironflowx-proto exports (wire::FILE_DESCRIPTOR_SET), what
-# executors are served; with roots, a fixture.
+# With no root it checks the descriptor set ironflowx-proto exports (wire::FILE_DESCRIPTOR_SET),
+# what executors are served; with roots, a fixture.
 # OPR-9: ExecutionService's descriptor is byte for byte foundation's at v0.4.0. Compiles
 # ironflowx/v1/execution.proto from the roots given, searched in order,
 # and from the v0.4.0 tag's, and compares the file's descriptor and every type of another file it
