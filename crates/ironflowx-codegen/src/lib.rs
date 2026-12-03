@@ -273,9 +273,14 @@ fn domain_property(field: &FieldDescriptor, mut schema: Value) -> Value {
         | "ironflowx.v1.ListRunsRequest.limit" => {
             schema["minimum"] = json!(1);
         }
+        // A client refuses a next whose request is not an object (D154).
+        "ironflowx.v1.Next.request" => {
+            schema = json!({"type": "object"});
+        }
         "ironflowx.v1.CreateKeyRequest.scopes"
         | "ironflowx.v1.KeyInfo.scopes"
-        | "ironflowx.v1.WhoamiResponse.scopes" => {
+        | "ironflowx.v1.WhoamiResponse.scopes"
+        | "ironflowx.v1.Next.scope" => {
             schema["enum"] = json!(["read", "write", "admin", "execute"]);
         }
         "ironflowx.v1.RevokeKeyRequest.key_id"

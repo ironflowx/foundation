@@ -210,8 +210,9 @@ async fn ask_one(client: &Client, cx: &Call, op: Operation) -> Result<String, Op
             answer.map(|a| format!("{a:?}"))
         }
         Operation::ExplainRun => {
+            // An explanation of another run than the one asked for is refused.
             let request = ExplainRunRequest {
-                run_id: "no ID".into(),
+                run_id: explained().run_id.to_string(),
             };
             let answer = client.explain_run(cx, request).await;
             answer.map(|a| format!("{a:?}"))
@@ -382,7 +383,7 @@ async fn each_operation_crosses_to_the_engine_and_back() {
         r#"GetRunRequest { run_id: "no ID" }"#.to_owned(),
         r#"ListRunsRequest { function: Some("f"), code: Some("v1"), status: Some(Failed), event_id: Some("no ID"), limit: Some(2), cursor: Some("c") }"#.to_owned(),
         r#"GetRunJournalRequest { run_id: "no ID" }"#.to_owned(),
-        r#"ExplainRunRequest { run_id: "no ID" }"#.to_owned(),
+        r#"ExplainRunRequest { run_id: "0190b5f0-0000-7000-8000-000000000006" }"#.to_owned(),
         r#"RelabelRunRequest { run_id: "no ID", code: "v2", if_unheld: true }"#.to_owned(),
         r#"ClaimRunRequest { functions: ["f@v1"], lease_seconds: Some(10), wait_seconds: Some(0) }"#.to_owned(),
         format!(r#"BeginStepRequest {{ lease: "l", position: 2, name: "s", once: true, input: Some({:?}) }}"#, DATA.as_bytes()),
@@ -1659,6 +1660,36 @@ async fn a_page_by_code_label_with_another_label_is_refused() {
         assert_eq!(got, Err(expected.clone()), "{req:?}");
     }
     assert_eq!(client.list_runs(&cx, on(None, "v1")).await, Ok(run_page()));
+}
+
+/// An explanation of another run than the one asked for is refused, wherever it came from: its
+/// `next` would move that other run. The fake engine explains one run whatever it is asked.
+#[tokio::test]
+async fn an_explanation_of_another_run_is_refused() {
+    let (addr, _operations) = serving(Ok(whoami())).await;
+    let client = Client::new(&format!("http://{addr}")).unwrap();
+    let cx = call(KEY);
+    let explained_id = explained().run_id;
+    let expected = OpError {
+        kind: ErrorKind::Unavailable,
+        message: "the engine explained another run than the one asked for".into(),
+        hint: None,
+        reason: None,
+    };
+    for asked in ["0190b5f0-0000-7000-8000-000000000009", "no ID"] {
+        let req = ExplainRunRequest {
+            run_id: asked.into(),
+        };
+        assert_eq!(
+            client.explain_run(&cx, req).await,
+            Err(expected.clone()),
+            "{asked}"
+        );
+    }
+    let req = ExplainRunRequest {
+        run_id: explained_id.to_string(),
+    };
+    assert_eq!(client.explain_run(&cx, req).await, Ok(explained()));
 }
 
 /// A run an event created, and its claim, cross whole too: the event's ID, or the whole event, in
