@@ -6051,6 +6051,8 @@ fn a_journal_page_takes_execution_and_attempt_from_the_rows_before_it() {
         .unwrap();
     let fourth = claim_due(&mut s, &key(1));
     s.outcome(fail_body(&fourth, false), &key(1)).unwrap();
+    let fifth = claim_due(&mut s, &key(1));
+    s.outcome(fail_body(&fifth, false), &key(1)).unwrap();
     let whole = journal(&s);
     let attempts = |entries: &[JournalEntry]| {
         let of = |e: &JournalEntry| match e.kind {
@@ -6066,17 +6068,24 @@ fn a_journal_page_takes_execution_and_attempt_from_the_rows_before_it() {
     };
     assert_eq!(
         attempts(&whole),
-        [(4, 1, 1), (7, 2, 2), (10, 3, 3), (12, 4, 1)]
+        [(4, 1, 1), (7, 2, 2), (10, 3, 3), (12, 4, 1), (14, 5, 2)]
     );
     // From the last failure of the step on: every row before it is before the page.
     let cursor = format!("{}.{run}.9", token(1));
     let page = journal_page(&s.tables, &run, None, None, Some(&cursor)).unwrap();
-    assert_eq!(attempts(&page.entries), [(10, 3, 3), (12, 4, 1)]);
+    assert_eq!(
+        attempts(&page.entries),
+        [(10, 3, 3), (12, 4, 1), (14, 5, 2)]
+    );
     let page = journal_page(&s.tables, &run, Some(1), None, Some(&cursor)).unwrap();
     assert_eq!(attempts(&page.entries), [(10, 3, 3)]);
     let cursor = format!("{}.{run}.11", token(1));
     let page = journal_page(&s.tables, &run, None, None, Some(&cursor)).unwrap();
-    assert_eq!(attempts(&page.entries), [(12, 4, 1)]);
+    assert_eq!(attempts(&page.entries), [(12, 4, 1), (14, 5, 2)]);
+    // A body failure before the page counts toward the attempt of one on it.
+    let after_body = format!("{}.{run}.13", token(1));
+    let page = journal_page(&s.tables, &run, None, None, Some(&after_body)).unwrap();
+    assert_eq!(attempts(&page.entries), [(14, 5, 2)]);
     // The rows before a page are read for it: a read that fails is the store's error. A first
     // page has none to read.
     let failing = Failing {
