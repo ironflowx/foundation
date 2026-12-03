@@ -341,8 +341,9 @@ message RunEnd {
 
 message GetRunJournalRequest {
   string run_id = 1 [json_name = "run_id"];
-  // Only the entries of the step at this position, from 1: its begins, failures and completion.
-  // A position the run never reached is an empty page. Absent: every entry.
+  // Only the entries of the step at this position, from 1: its begins, failures and completion,
+  // or in a fork its carried entry. A position the run never reached is an empty page. Absent:
+  // every entry.
   optional uint32 position = 2;
   // At least 1. Absent: 20; above 200: 200. A page also stops before its inputs, outputs and
   // errors pass 3 MiB, with at least one entry.

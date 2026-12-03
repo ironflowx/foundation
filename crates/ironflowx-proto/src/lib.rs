@@ -792,8 +792,9 @@ pub struct GetRunRequest {
 pub struct GetRunJournalRequest {
     /// The ID as text; one that does not parse is answered `NotFound`.
     pub run_id: String,
-    /// Only the entries of the step at this position: its begins, failures and completion. A
-    /// position the run never reached is an empty page; 0 is `Invalid`, with reason
+    /// Only the entries of the step at this position: its begins, failures and completion, or in
+    /// a fork its carried entry. A position the run never reached is an empty page; 0 is
+    /// `Invalid`, with reason
     /// `position_out_of_range`.
     pub position: Option<u32>,
     /// `None` takes the journal's default of 20; zero cannot be expressed. A page also stops

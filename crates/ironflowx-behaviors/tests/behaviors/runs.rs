@@ -23,7 +23,7 @@ use ironflowx_proto::{
     CompleteStepRequest, CompleteStepResponse, CreateKeyRequest, EmitBatchRequest, EmitRequest,
     EmitResponse, Event, EventPage, FailRunRequest, FailRunResponse, FailStepRequest,
     FailStepResponse, GetFunctionRequest, GetRunRequest, HeartbeatRequest, HeartbeatResponse,
-    ListEventsRequest, ListFunctionsRequest, ListRunsRequest, OpError, Operations,
+    JournalEntry, ListEventsRequest, ListFunctionsRequest, ListRunsRequest, OpError, Operations,
     PutFunctionRequest, PutFunctionResponse, ReleaseRunRequest, Run, RunEnd, RunError, RunJournal,
     RunStatus, RunSummary, StartRunRequest, StartRunResponse, StepRef, WhoamiRequest,
 };
@@ -132,8 +132,9 @@ pub struct Runs {
     /// What the last journal read answered, and each run's journal as a step read it.
     journal: Option<Result<RunJournal, OpError>>,
     journals: Vec<RunJournal>,
-    /// The last journal page's next cursor.
+    /// The last journal page's next cursor, and the entries of the pages read since a first one.
     next: Option<String>,
+    paged: Vec<JournalEntry>,
     /// The input and output a step sent, for its journal entries to match.
     journal_bytes: (Option<Vec<u8>>, Option<Vec<u8>>),
     relabel: relabel::State,
@@ -250,6 +251,7 @@ impl Runs {
             journal: None,
             journals: Vec::new(),
             next: None,
+            paged: Vec::new(),
             journal_bytes: (None, None),
             relabel: relabel::State::default(),
             explain: explain::State::default(),

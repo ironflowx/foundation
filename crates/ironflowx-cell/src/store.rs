@@ -1635,13 +1635,21 @@ impl ExecutionView for ReadStore<'_> {
             let mut rows = Vec::new();
             // Both statements read one snapshot, the open query's.
             let mut sized = sizes.query(params![id, after, position])?;
+            // By position, the latest claim not yet read: read before the step's next row, for
+            // its execution, and asking nothing of the budget.
+            let mut claim = None;
             while let Some(size) = sized.next()? {
-                // A claim read for the execution of the step's rows after it asks nothing.
-                let claim_for_position = position.is_some() && size.get::<_, bool>(1)?;
-                if !claim_for_position && !budget.take(size.get(2)?) {
+                let number: u32 = size.get(0)?;
+                if position.is_some() && size.get::<_, bool>(1)? {
+                    claim = Some(number);
+                    continue;
+                }
+                if !budget.take(size.get(2)?) {
                     break;
                 }
-                let number: u32 = size.get(0)?;
+                if let Some(claim) = claim.take() {
+                    rows.push(row.query_row(params![id, claim], row_journal)?);
+                }
                 rows.push(row.query_row(params![id, number], row_journal)?);
             }
             // Entries without their run are a store that lost its row.
@@ -1675,12 +1683,23 @@ impl ExecutionView for ReadStore<'_> {
     ) -> Result<JournalBefore, StoreError> {
         store_err((|| {
             let id = run.to_string();
-            let (execution, body_failures) = self.0.query_row(
-                "SELECT ifnull(MAX(CASE kind WHEN 'claimed' THEN execution END), 0),
-                 COUNT(CASE kind WHEN 'body_failed' THEN 1 END)
-                 FROM journal WHERE run_id = ?1 AND number <= ?2",
+            // The latest claim by number, whose execution must read: none before is execution 0.
+            let execution = self
+                .0
+                .query_row(
+                    "SELECT execution FROM journal
+                     WHERE run_id = ?1 AND number <= ?2 AND kind = 'claimed'
+                     ORDER BY number DESC LIMIT 1",
+                    params![id, through],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or(0);
+            let body_failures = self.0.query_row(
+                "SELECT COUNT(*) FROM journal
+                 WHERE run_id = ?1 AND number <= ?2 AND kind = 'body_failed'",
                 params![id, through],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| r.get(0),
             )?;
             let mut failures = self.0.prepare(
                 "SELECT position, error_code, COUNT(*) FROM journal
@@ -1688,7 +1707,8 @@ impl ExecutionView for ReadStore<'_> {
                  GROUP BY error_code",
             )?;
             let mut step_failures = Vec::new();
-            for position in positions {
+            // Each position once, as the memory store counts it.
+            for position in positions.iter().collect::<std::collections::BTreeSet<_>>() {
                 let rows = failures.query_map(params![id, through, position], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?))
                 })?;

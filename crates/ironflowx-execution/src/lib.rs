@@ -895,7 +895,8 @@ pub trait ExecutionView {
         skip: u32,
     ) -> Result<Option<Run>, Self::Error>;
     /// The run's journal rows numbered above `after`, in number order; with `position`, that
-    /// step's rows and every claim, whose execution the rows after it take. Ask `budget` about
+    /// step's rows, each after the latest claim before it not yet read, whose execution it takes,
+    /// and no other claim. Ask `budget` about
     /// each row but a claim read for a position, with the bytes of its input, output or error as
     /// [`JournalEntry::payload_bytes`] counts them, before reading it, and stop at the first it
     /// refuses: so a store never reads the row that ends a page. Rows it would

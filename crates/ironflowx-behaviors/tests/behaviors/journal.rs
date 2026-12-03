@@ -61,8 +61,14 @@ impl Runs {
         cursor: Option<String>,
     ) {
         let run_id = self.run_id.clone().expect("a run");
+        if cursor.is_none() {
+            self.paged.clear();
+        }
         let page = self.page_of(run_id, position, limit, cursor).await;
         self.next = page.as_ref().ok().and_then(|p| p.next.clone());
+        if let Ok(page) = &page {
+            self.paged.extend(page.entries.iter().cloned());
+        }
         self.journal = Some(page);
     }
 
@@ -451,6 +457,23 @@ async fn replays(w: &mut Runs) {
         ..r
     };
     assert_eq!(deadline(replayed), deadline(run));
+}
+
+#[then("replaying the pages read gives the run as the operator gets it")]
+async fn replays_pages(w: &mut Runs) {
+    let run_id = w.run_id.clone().unwrap();
+    let run = w.run_as_operator(run_id).await;
+    let replayed = replayed(run.run_id, &w.paged);
+    let deadline = |r: Run| Run {
+        lease_until: None,
+        ..r
+    };
+    assert_eq!(deadline(replayed), deadline(run));
+}
+
+#[when("the operator reads the first page of the run's journal")]
+async fn reads_first_page(w: &mut Runs) {
+    w.read_page(None, None, None).await;
 }
 
 #[given(regex = r#"^an execution began step 1 "reserve" with input (\{.*\})$"#)]

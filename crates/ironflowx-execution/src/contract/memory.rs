@@ -220,18 +220,22 @@ impl ExecutionView for MemoryTables {
             | Recorded::Released => 0,
         };
         let mut rows = Vec::new();
+        // By position, the latest claim not yet read, as the SQL read keeps it.
+        let mut claim = None;
         for row in self.journals.get(&id).into_iter().flatten() {
-            let claim = matches!(row.recorded, Recorded::Claimed { .. });
             if row.number <= after {
                 continue;
             }
             match position {
-                // A claim read for the execution of the step's rows after it asks nothing.
-                Some(_) if claim => {}
+                Some(_) if matches!(row.recorded, Recorded::Claimed { .. }) => {
+                    claim = Some(row);
+                    continue;
+                }
                 Some(p) if row.recorded.position() != Some(p) => continue,
                 _ if !budget.take(bytes(&row.recorded)) => break,
                 _ => {}
             }
+            rows.extend(claim.take().cloned());
             rows.push(row.clone());
         }
         // As the SQL read: entries it would read without their run are a lost row.

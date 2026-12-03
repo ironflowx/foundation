@@ -38,7 +38,7 @@ Feature: Reading what a run did
   @JRN-003 @release-0.5
   Scenario: Every failure of a step is on the journal's first page, each with its own message
     Given 3 executions each failed step 1 "pay" with code "declined" and a message that names its number, the last for good
-    When the operator reads the run's journal
+    When the operator reads the first page of the run's journal
     Then it holds 3 step_began and 3 step_failed entries, the failures with attempts 1 to 3 and each its own message
     And the last one is final
 
@@ -112,7 +112,7 @@ Feature: Reading what a run did
     Then the page holds entries 1 to 20 and has a next page
     When the operator follows the next cursor with a limit of 200
     Then the page holds the rest and has no next page
-    And replaying the entries gives the run as the operator gets it
+    And replaying the pages read gives the run as the operator gets it
     Given another execution completed 8 steps, each with an output of 500,000 bytes
     When the operator reads that run's journal with a limit of 200
     Then the page stops before its payloads pass 3 MiB, and has a next page

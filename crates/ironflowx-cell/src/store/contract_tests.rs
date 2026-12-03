@@ -155,6 +155,7 @@ fn sql_a_damaged_row_before_a_page_fails_it() {
     );
     for damage in [
         "UPDATE journal SET execution = 'x' WHERE kind = 'claimed'",
+        "UPDATE journal SET execution = NULL WHERE kind = 'claimed'",
         "UPDATE journal SET error_code = X'FF' WHERE kind = 'step_failed'",
     ] {
         t.0.execute_batch("SAVEPOINT damage").unwrap();

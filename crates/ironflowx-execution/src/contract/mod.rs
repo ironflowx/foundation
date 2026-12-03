@@ -1151,13 +1151,13 @@ fn journals(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: D
     };
     assert_eq!(
         numbers(read_rows(t, id, Some(2), 0, 200)),
-        (vec![2, 3, 7, 8], false),
-        "step 2's rows, and every claim, which asks nothing of the limit"
+        (vec![3, 7, 8], false),
+        "step 2's rows, after the latest claim before them, which asks nothing of the limit"
     );
     assert_eq!(
         numbers(read_rows(t, id, Some(2), 0, 1)),
-        (vec![2, 3, 7], true),
-        "a limit of 1 by position: its claims, then one row of the step"
+        (vec![3, 7], true),
+        "a limit of 1 by position: the claim, then one row of the step"
     );
     assert_eq!(
         numbers(read_rows(t, id, Some(1), 5, 200)),
@@ -1166,8 +1166,8 @@ fn journals(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: D
     );
     assert_eq!(
         numbers(read_rows(t, id, Some(9), 0, 200)),
-        (vec![2, 3], false),
-        "a position never reached: no row of it"
+        (vec![], false),
+        "a position never reached: no row of it, nor a claim"
     );
     assert_eq!(
         t.journal_before(id, 8, &[2, 1]).unwrap(),
@@ -1399,11 +1399,11 @@ fn journal_pages(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Err
         (vec![3, 4, 5, 6], false),
         "the rest of the fork's journal"
     );
-    for (position, rows) in [(1, vec![2, 4]), (2, vec![3, 4]), (3, vec![4, 5, 6])] {
+    for (position, rows) in [(1, vec![2]), (2, vec![3]), (3, vec![4, 5, 6])] {
         assert_eq!(
             numbers(read_rows(t, fork.run, Some(position), 0, 200)),
             (rows, false),
-            "the fork's step {position}, and every claim"
+            "the fork's step {position}, after the latest claim before its rows"
         );
     }
     assert_eq!(
