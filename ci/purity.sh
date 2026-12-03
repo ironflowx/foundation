@@ -452,7 +452,7 @@ rejects() {
   edit changed-summary execution.proto \
     's/"Claim one due run of the functions named/"Claim a due run of the functions named/'
   edit reordered-rpcs execution.proto \
-    's/(  \/\/ Completes a claimed run.*?\n  \}\n)(  \/\/ [^\n]*\n  rpc FailRun.*?\n  \}\n)/$2$1/s'
+    's/(  rpc CompleteRun\(.*?\n  \}\n)((?:  \/\/[^\n]*\n)*)(  rpc FailRun\(.*?\n  \}\n)/$3$2$1/s'
   edit claim-field execution.proto 's/(  Event event = 9;\n)/$1  optional string source = 10;\n/'
   edit added-import execution.proto \
     's/(import "ironflowx\/v1\/run.proto";\n)/$1import "ironflowx\/v1\/key.proto";\n/'
@@ -496,12 +496,18 @@ ci/execution-descriptor.sh "$committed/timestamp-proto3" "$proto"
 ci/must-reject.sh \
   ".google.protobuf.Timestamp: its file google/protobuf/timestamp.proto differs in its header" -- \
   ci/execution-descriptor.sh "$committed/timestamp-proto2" "$proto"
-# With no root it checks the set the proto crate exports. One a build script decoded into
-# prost-types and encoded again has lost the custom options, and is refused.
+# With no root it checks the set the proto crate exports; each defective export, served in its
+# place, is refused there: one a build script decoded into prost-types and encoded again, which
+# has lost the custom options; one without an import's file; one with execution.proto twice.
 cargo run --quiet --locked --manifest-path ci/descriptor-check/Cargo.toml -- \
-  --write-without-options "$desc/without-options.binpb"
-ci/must-reject.sh "service ExecutionService: rpc ClaimRun differs" -- \
-  ci/execution-descriptor.sh --set "$desc/without-options.binpb"
+  --write-defective "$desc"
+exported() {
+  DESCRIPTOR_CHECK_EXPORTED="$desc/$1.binpb" ci/must-reject.sh "$2" -- ci/execution-descriptor.sh
+}
+exported without-options "service ExecutionService: rpc ClaimRun differs"
+exported without-dependency \
+  "ironflowx/v1/options.proto imports google/protobuf/descriptor.proto, which the set lacks"
+exported duplicate-file "the set holds ironflowx/v1/execution.proto twice"
 rejects added-rpc "service ExecutionService: rpc PeekRun is new"
 rejects added-service "service ShadowService is new"
 rejects changed-summary "service ExecutionService: rpc ClaimRun differs"

@@ -268,7 +268,8 @@ impl Model {
         // have moved to: sweep now, as after every command. One that committed is swept once its
         // caller has recorded it.
         if let Some(run) = self.runs.first() {
-            let _ = self.ledger.get_run(&run.id.to_string()).await;
+            // A read waits for the fold to apply every write acknowledged before it.
+            self.ledger.get_run(&run.id.to_string()).await.unwrap();
             let applied = crate::store::applied(&self.ledger.store.lock().unwrap()).unwrap();
             if self.swept.get().map(|(swept, ..)| swept) == Some(applied) {
                 self.sweep();
@@ -717,13 +718,14 @@ impl Model {
             "OPR-4 two explanations at one time agree",
         );
         let (explanation, now) = explained.unwrap();
-        assert_eq!(now, self.now(), "OPR-4 an explanation's now is the claim's");
         self.as_swept(id, &explanation, now);
     }
 
     /// `ExplainRun`'s answer is the rule's at its time, which the sweep checked whole: reason,
-    /// facts, `next`s, their scopes and effects (OPR-4, OPR-5).
+    /// facts, `next`s, their scopes and effects (OPR-4, OPR-5), at the model's time: one of a stale
+    /// time could answer as the rule did then.
     fn as_swept(&self, id: RunId, explanation: &Explanation, now: Timestamp) {
+        assert_eq!(now, self.now(), "OPR-4 an explanation's now is the model's");
         let conn = self.ledger.store.lock().unwrap();
         let (at, open) = (
             SequencedTime::from_event_clock(now),

@@ -3,8 +3,10 @@
 //! Usage: `descriptor-check <v0.4.0 proto root> (--exported | <proto root>...)`
 //!
 //! `--exported` checks `ironflowx_proto::wire::FILE_DESCRIPTOR_SET`, the set the proto crate's
-//! build script compiled and its wire code carries; `--set` an encoded set in a file, and proto
-//! roots a compilation of them: the fixtures. `--write-without-options <file>` writes one.
+//! build script compiled and its wire code carries, or the file `DESCRIPTOR_CHECK_EXPORTED` names
+//! in its place; proto roots, a compilation of them: the fixtures. A set a descriptor pool would
+//! refuse, a file twice or an import missing, is refused. `--write-defective <dir>` writes the
+//! defective exports `purity` serves in its place.
 //!
 //! Compiles `ironflowx/v1/execution.proto` from each side with protox, the compiler
 //! `ironflowx-proto`'s build script uses, without source info, so comments and positions do not
@@ -26,7 +28,8 @@
 //! differs: custom options (`cli`, `summary`, `example`) are extensions, which a decode into
 //! `prost-types` would drop.
 //!
-//! Exits 0 when they match, 1 with one line per difference, 2 when it cannot compare.
+//! Exits 0 when they match, 1 with one line per difference, 2 when it cannot compare, a set a
+//! pool would refuse among them.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::ExitCode;
@@ -193,8 +196,19 @@ fn side(set: &[u8]) -> Result<Side> {
     let mut types = BTreeMap::new();
     let mut headers = BTreeMap::new();
     let mut extensions = BTreeMap::new();
+    // What a descriptor pool an executor builds from the set refuses: a file twice, an import
+    // the set lacks. Each would let a declaration here be another than the one compared.
+    let mut names = BTreeSet::new();
+    let mut imports = Vec::new();
     for proto in payloads(set, 1)? {
         let name = string(proto, 1)?;
+        if !names.insert(name.clone()) {
+            return Err(format!("the set holds {name} twice"));
+        }
+        for dependency in payloads(proto, 3)? {
+            let dependency = std::str::from_utf8(dependency).map_err(|e| e.to_string())?;
+            imports.push((name.clone(), dependency.to_owned()));
+        }
         let package = string(proto, 2)?;
         let prefix = if package.is_empty() {
             String::new()
@@ -228,6 +242,9 @@ fn side(set: &[u8]) -> Result<Side> {
         if name == FILE {
             file = Some(proto.to_vec());
         }
+    }
+    if let Some((name, dependency)) = imports.iter().find(|(_, d)| !names.contains(d)) {
+        return Err(format!("{name} imports {dependency}, which the set lacks"));
     }
     let file = file.ok_or_else(|| format!("the set holds no {FILE}"))?;
     Ok(Side {
@@ -502,22 +519,48 @@ fn compare(reference: &Side, candidate: &Side) -> Result<Vec<String>> {
     Ok(found)
 }
 
-/// Writes the exported set as a decode into `prost-types` and back leaves it: without the custom
-/// options, which `prost-types` does not know. The fixture for `--set`: a build script that
-/// round-tripped the set so would serve executors a descriptor that `--exported` must refuse.
-fn write_without_options(path: &str) -> Result<()> {
+/// Writes into `dir` three sets made from the exported one, each of which `--exported` must
+/// refuse when served in its place (`DESCRIPTOR_CHECK_EXPORTED`): `without-options.binpb`, the set
+/// a decode into `prost-types` and back leaves, without the custom options it does not know;
+/// `without-dependency.binpb`, without `google/protobuf/descriptor.proto`, which `options.proto`
+/// imports; and `duplicate-file.binpb`, with a copy of `execution.proto` before it whose
+/// `ClaimRun` is renamed.
+fn write_defective(dir: &str) -> Result<()> {
     use prost::Message;
     let set = prost_types::FileDescriptorSet::decode(ironflowx_proto::wire::FILE_DESCRIPTOR_SET)
         .map_err(|e| e.to_string())?;
-    std::fs::write(path, set.encode_to_vec()).map_err(|e| format!("{path}: {e}"))
+    let write = |name: &str, set: &prost_types::FileDescriptorSet| {
+        let path = format!("{dir}/{name}");
+        std::fs::write(&path, set.encode_to_vec()).map_err(|e| format!("{path}: {e}"))
+    };
+    write("without-options.binpb", &set)?;
+    let mut lacking = set.clone();
+    lacking
+        .file
+        .retain(|f| f.name() != "google/protobuf/descriptor.proto");
+    write("without-dependency.binpb", &lacking)?;
+    let mut twice = set.clone();
+    let at = twice
+        .file
+        .iter()
+        .position(|f| f.name() == FILE)
+        .ok_or_else(|| format!("the set holds no {FILE}"))?;
+    let mut copy = twice.file[at].clone();
+    for method in copy.service.iter_mut().flat_map(|s| s.method.iter_mut()) {
+        if method.name() == "ClaimRun" {
+            method.name = Some("TakeRun".into());
+        }
+    }
+    twice.file.insert(at, copy);
+    write("duplicate-file.binpb", &twice)
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let [flag, path] = args.as_slice()
-        && flag == "--write-without-options"
+        && flag == "--write-defective"
     {
-        return match write_without_options(path) {
+        return match write_defective(path) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("execution-descriptor: cannot write {path}: {e}");
@@ -525,8 +568,8 @@ fn main() -> ExitCode {
             }
         };
     }
-    let usage = "usage: descriptor-check <v0.4.0 proto root> (--exported | --set <file> | \
-                 <proto root>...), or descriptor-check --write-without-options <file>";
+    let usage = "usage: descriptor-check <v0.4.0 proto root> (--exported | <proto root>...), or \
+                 descriptor-check --write-defective <dir>";
     let [reference, candidate @ ..] = args.as_slice() else {
         eprintln!("{usage}");
         return ExitCode::from(2);
@@ -539,13 +582,17 @@ fn main() -> ExitCode {
         let reference = compile(std::slice::from_ref(reference))?;
         // What executors are given: the set `ironflowx-proto`'s build script compiled, which its
         // wire code serves, not another compilation of the same files.
+        // `DESCRIPTOR_CHECK_EXPORTED` names a file served in its place, so `purity` can show
+        // this path refusing a defective export.
         let candidate = match candidate {
-            [flag] if flag == "--exported" => side(ironflowx_proto::wire::FILE_DESCRIPTOR_SET)
-                .map_err(|e| format!("ironflowx_proto::wire::FILE_DESCRIPTOR_SET: {e}"))?,
-            [flag, path] if flag == "--set" => {
-                let set = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-                side(&set).map_err(|e| format!("{path}: {e}"))?
-            }
+            [flag] if flag == "--exported" => match std::env::var("DESCRIPTOR_CHECK_EXPORTED") {
+                Ok(path) => {
+                    let set = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
+                    side(&set).map_err(|e| format!("{path}: {e}"))?
+                }
+                Err(_) => side(ironflowx_proto::wire::FILE_DESCRIPTOR_SET)
+                    .map_err(|e| format!("ironflowx_proto::wire::FILE_DESCRIPTOR_SET: {e}"))?,
+            },
             roots => compile(roots)?,
         };
         compare(&reference, &candidate)
