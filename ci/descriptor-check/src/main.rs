@@ -11,7 +11,12 @@
 //!   messages, imports and file options) must be the reference's, byte for byte;
 //! - so must every message and enum of another file that its messages reach, transitively
 //!   (`Claim.event` reaches `Event`, which reaches `Timestamp`), but for `EXEMPT`: the fields
-//!   added after `v0.4.0` by decisions that predate OPR-9, each of which must still be there.
+//!   added after `v0.4.0` by decisions that predate OPR-9, each of which must still be there,
+//!   last, as it is encoded today; and each such type must stay in its file, whose name, package,
+//!   options, syntax and edition must stand: proto2 or another file option changes a type too;
+//! - every extension a file declares, the custom options among them, must stand: the descriptors
+//!   carry their values by number, so `summary` turned to `bytes` would change what they mean.
+//!   New extensions may come.
 //!
 //! The descriptors are compared as protox encodes them, parsed only far enough to name what
 //! differs: custom options (`cli`, `summary`, `example`) are extensions, which a decode into
@@ -155,7 +160,17 @@ struct Side {
     file: Vec<u8>,
     /// Full name ("`.package.Message`") → (defining file, encoded descriptor).
     types: BTreeMap<String, (String, Vec<u8>)>,
+    /// File name → what of the file bears on every type in it: its name, package, options, syntax
+    /// and edition (`HEADER`), so a type cannot move to a proto2 file, or to a file with other
+    /// options, unseen. Its imports and its other types may change.
+    headers: BTreeMap<String, Vec<u8>>,
+    /// Full name → encoded descriptor of each extension a file declares: the custom options
+    /// (`cli`, `summary`, `example`, `json_text`), whose values the descriptors carry by number.
+    extensions: BTreeMap<String, Vec<u8>>,
 }
+
+/// The fields of a file descriptor that bear on every type in it.
+const HEADER: [u64; 5] = [1, 2, 8, 12, 14];
 
 fn compile(roots: &[String]) -> Result<Side> {
     let set = protox::Compiler::new(roots)
@@ -167,6 +182,8 @@ fn compile(roots: &[String]) -> Result<Side> {
         .encode_file_descriptor_set();
     let mut file = None;
     let mut types = BTreeMap::new();
+    let mut headers = BTreeMap::new();
+    let mut extensions = BTreeMap::new();
     for proto in payloads(&set, 1)? {
         let name = string(proto, 1)?;
         let package = string(proto, 2)?;
@@ -184,12 +201,26 @@ fn compile(roots: &[String]) -> Result<Side> {
                 (name.clone(), e.to_vec()),
             );
         }
+        for e in payloads(proto, 7)? {
+            extensions.insert(format!("{prefix}.{}", string(e, 1)?), e.to_vec());
+        }
+        let header: Vec<u8> = fields(proto)?
+            .into_iter()
+            .filter(|f| HEADER.contains(&f.number))
+            .flat_map(|f| f.raw.to_vec())
+            .collect();
+        headers.insert(name.clone(), header);
         if name == FILE {
             file = Some(proto.to_vec());
         }
     }
     let file = file.ok_or_else(|| format!("{roots:?}: protox did not compile {FILE}"))?;
-    Ok(Side { file, types })
+    Ok(Side {
+        file,
+        types,
+        headers,
+        extensions,
+    })
 }
 
 fn add_message(
@@ -274,6 +305,10 @@ fn without(message: &[u8], exempt: &Exempt) -> Result<Option<Vec<u8>>> {
     let Some(dropped) = dropped else {
         return Ok(None);
     };
+    // Added last, and kept last: a field moved after it changes the order.
+    if all.iter().skip(dropped + 1).any(|f| f.number == 2) {
+        return Ok(Some(message.to_vec()));
+    }
     let oneofs: Vec<usize> = (0..all.len()).filter(|&i| all[i].number == 8).collect();
     let oneof = match synthetic {
         None => None,
@@ -415,7 +450,33 @@ fn compare(reference: &Side, candidate: &Side) -> Result<Vec<String>> {
             (Some(_), None) => found.push(format!("{name}: no longer reached")),
             (None, Some(_)) => found.push(format!("{name}: newly reached")),
             (Some(o), Some(n)) if o != n => found.push(format!("{name}: differs")),
+            (Some(_), Some(_)) => {
+                let file_of = |side: &Side| {
+                    let file = side
+                        .types
+                        .get(name)
+                        .map(|(f, _)| f.clone())
+                        .unwrap_or_default();
+                    let header = side.headers.get(&file).cloned().unwrap_or_default();
+                    (file, header)
+                };
+                let ((old_file, old_header), (new_file, new_header)) =
+                    (file_of(reference), file_of(candidate));
+                if old_file != new_file {
+                    found.push(format!("{name}: moved from {old_file} to {new_file}"));
+                } else if old_header != new_header {
+                    found.push(format!("{name}: its file {new_file} differs in its header"));
+                }
+            }
             _ => {}
+        }
+    }
+    // The custom options are read by number, so their definitions must stand. New ones may come.
+    for (name, old) in &reference.extensions {
+        match candidate.extensions.get(name) {
+            None => found.push(format!("extension {name}: is gone")),
+            Some(new) if new != old => found.push(format!("extension {name}: differs")),
+            Some(_) => {}
         }
     }
     if !found.is_empty() {

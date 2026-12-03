@@ -142,7 +142,7 @@ trait Operations: Send + Sync {
 enum Operation { Emit, EmitBatch, GetEvent, ListEvents, Whoami, ListEnvironments, CreateKey, ListKeys, RevokeKey,
                  PutFunction, GetFunction, ListFunctions, ForkRun, StartRun, GetRun, ListRuns, GetRunJournal,
                  ExplainRun, RelabelRun, ClaimRun, BeginStep, CompleteStep, FailStep, CompleteRun, FailRun,
-                 Heartbeat, ReleaseRun }   // the table's rows, in its order
+                 Heartbeat, ReleaseRun }   // for_each_operation!'s rows, in its order; it is the source
 impl Operation {
     const ALL: &'static [Operation];               // one per method of the trait, in its order
     const fn rpc(self) -> &'static str;            // "ironflowx.v1.EventService/Emit"
@@ -743,9 +743,9 @@ Only the last step begun can be open, so every step before the one offered has a
 | A fork of a run that has not ended leaves two runs doing one job, and the first cannot be cancelled. Explain offers a fork only for a failed run | 0.7 |
 | A journal grows with every claim and release, and nothing trims it | 0.15 |
 | Deleting a run whose outcomes a fork reads has no rule yet; a redaction of a shared outcome will reach every run that reads it | 0.15 |
-| `leased_on_label` counts leases, not executors: a dead executor's run counts until its lease lapses, so a zero can be up to one lease length late | By design |
+| `leased_on_label` counts leases, not executors: a dead executor's run counts until its lease lapses, so a zero can be up to one lease length late, and an open protects every lease for its whole length again (RUN-18), so a count can go from zero back up after a restart | By design |
 | A fork or a relabel acts on one run; many runs take a list (`ListRuns` by `code`, D139) and a loop | Not scheduled |
-| An executor of the old label that holds a relabelled run learns it at its next call | By design |
+| An executor of the old label that holds a relabelled run learns it at its first call that would change the run: a repeated `CompleteStep` of a recorded step still answers its outcome (FRK-040) | By design |
 
 ## Keys
 
