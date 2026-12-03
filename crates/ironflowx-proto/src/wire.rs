@@ -993,7 +993,7 @@ fn has_its_facts(e: &crate::Explanation) -> bool {
         "waiting_for_claim" => {
             e.status == Queued
                 && e.since.is_some()
-                && e.queued_because.is_some()
+                && e.queued_because.as_deref().is_some_and(|q| !q.is_empty())
                 && e.leased_on_label.is_some()
         }
         "retry_delay" => {

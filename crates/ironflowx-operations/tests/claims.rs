@@ -117,9 +117,9 @@ fn fifty_waiting(f: &Fixture, clock: &Probe) -> Vec<tokio::task::JoinHandle<(Cla
 }
 
 /// OPR-11: no waiting claim enters an explanation, not even 50 of the run's own pair: a run that
-/// comes due while they nap between reads (each reads every 5 s) waits for a claim held by none
-/// of them, and explains the same once they are gone. The clock goes back before the drain, so
-/// no claim takes the run on its way out (a claimable run comes first).
+/// comes due while they wait waits for a claim held by none of them, and explains the same once
+/// they are gone. Their key is revoked first, so one that wakes and finds the run is admitted
+/// again and refused (RUN-15): none takes it, however late this test is scheduled.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fifty_waiting_claims_change_no_explanation() {
     let clock = Probe::at(T);
@@ -135,16 +135,23 @@ async fn fifty_waiting_claims_change_no_explanation() {
         f.engine.explain_run(&f.admin, req).await.unwrap()
     };
     let claims = fifty_waiting(&f, &clock);
+    let req = RevokeKeyRequest {
+        key_id: f.executor_id.clone(),
+    };
+    f.engine.revoke_key(&f.admin, req).await.unwrap();
     clock.set(due);
     let waited = explain().await;
     assert_eq!(waited.reason, "waiting_for_claim");
     assert_eq!(waited.leased_on_label, Some(0), "{waited:?}");
-    clock.set(T);
     f.engine.begin_drain();
     for claim in claims {
-        assert!(unavailable(&claim.await.unwrap().0));
+        let (claimed, _) = claim.await.unwrap();
+        let refused = claimed.unwrap_err().kind;
+        assert!(
+            matches!(refused, ErrorKind::Unauthenticated | ErrorKind::Unavailable),
+            "{refused:?}"
+        );
     }
-    clock.set(due);
     assert_eq!(explain().await, waited);
     f.close().await;
 }

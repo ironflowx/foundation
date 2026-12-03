@@ -1958,6 +1958,9 @@ fn an_explanation_crosses_whole_or_does_not_decode() {
             &[
                 ("since", |e| e.since = None.into()),
                 ("queued because", |e| e.queued_because = None),
+                ("a queued because", |e| {
+                    e.queued_because = Some(String::new())
+                }),
                 ("leased on label", |e| e.leased_on_label = None),
             ],
         ),
