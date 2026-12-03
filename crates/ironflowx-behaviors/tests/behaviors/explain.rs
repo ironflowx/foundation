@@ -936,7 +936,7 @@ fn fork_next_scope(w: &mut Runs) {
     );
 }
 
-/// The fork a read-only key sent is refused, and makes no run: the scenario's run is the source.
+/// The fork a read-only key sent is refused as permission denied.
 #[then("the fork is refused as permission denied")]
 async fn fork_refused(w: &mut Runs) {
     match w.explain.forked.as_ref().expect("a fork") {

@@ -1792,7 +1792,7 @@ fn fork_journal_entries_validate_ancestry_and_recorded_outcomes() {
     }
 }
 
-/// A failed run's fork crosses as the engine offers it (#331, D159): `ForkRun` of this run, failed,
+/// A failed run's fork crosses as the engine offers it (#331, D160): `ForkRun` of this run, failed,
 /// a write, its two fields once each and nothing more, from the step its error names, from 1
 /// after `ironflowx.too_many_steps`, and else from a step in 1–1,001. Any other does not decode:
 /// it could not be acted on.
