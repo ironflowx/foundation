@@ -268,7 +268,7 @@ impl Model {
         };
         let before = journals(&self);
         let rebuilt = self.reopen(true).await;
-        assert_eq!(journals(&rebuilt), before, "OPR-6 journals after rebuild");
+        assert_eq!(journals(&rebuilt), before, "OPR-2 journals after rebuild");
         rebuilt.queries().await;
         rebuilt.claim_queries(opened, now);
         rebuilt.ledger.close().await;
@@ -334,15 +334,5 @@ fn view_journal(
     let all = std::num::NonZeroU32::new(u32::MAX);
     let mut budget = ironflowx_execution::PageBudget::new(all);
     let rows = view.journal_rows(run, None, 0, &mut budget).unwrap();
-    let token = "00000000000000000000000000000001".parse().unwrap();
-    let (mut entries, mut cursor) = (Vec::new(), None::<String>);
-    loop {
-        let read = ironflowx_execution::get_run_journal;
-        let page = read(view, token, &run.to_string(), None, None, cursor.as_deref()).unwrap();
-        entries.extend(page.entries);
-        match page.next {
-            Some(next) => cursor = Some(next),
-            None => return (rows, entries),
-        }
-    }
+    (rows, journal(view, run))
 }
