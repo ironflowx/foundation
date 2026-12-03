@@ -5,7 +5,8 @@
 # and from the v0.4.0 tag's, and compares the file's descriptor and every type of another file it
 # reaches, with the files those are in and the custom options' definitions, without source info:
 # comments may change, nothing an executor sends or reads may. Event.content_type (D138) and
-# ErrorInfo.reason (D134) were added after v0.4.0 and are exempt (ci/descriptor-check/src/main.rs). Fetches the tag when the clone lacks it, as CI's does.
+# ErrorInfo.reason (D134) were added after v0.4.0 and are exempt (ci/descriptor-check/src/main.rs).
+# Fetches the tag when the clone lacks it, as CI's does.
 # Exits 0 when they match, 1 when they differ, 2 when it cannot compare.
 set -euo pipefail
 cd "$(dirname "$0")/.."
