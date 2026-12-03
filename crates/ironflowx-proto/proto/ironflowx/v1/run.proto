@@ -65,7 +65,8 @@ message RelabelRunRequest {
   // The new code label, under a put's rules for one.
   string code = 2;
   // Refuse a change of label while an execution holds the run: running, with a lease a claim
-  // may not take. A run already on `code` answers `changed: false` either way.
+  // may not take. A run that has not ended and is already on `code` answers `changed: false`
+  // either way; an ended run is `Conflict`, `run_ended`.
   bool if_unheld = 3 [json_name = "if_unheld"];
 }
 

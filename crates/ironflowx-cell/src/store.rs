@@ -191,7 +191,8 @@ CREATE TABLE journal (
     ended INTEGER,
     PRIMARY KEY (run_id, number)
 );
--- Keep the original journal insert shape readable and writable on rollback before the first fork.
+-- A journal entry's related run: the fork kept it out of `journal`'s columns; the relabel's columns
+-- change them, and an older writer rebuilds rather than insert into them (D153).
 CREATE TABLE journal_links (
     run_id TEXT NOT NULL,
     number INTEGER NOT NULL,

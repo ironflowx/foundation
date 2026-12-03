@@ -324,8 +324,8 @@ pub enum Command {
 
 /// One entry of a record. It carries every value [`decide`] computed. [`fold`] derives table
 /// values from the entry and its record using fixed rules. Retry policy is read during
-/// [`decide`]. Time and attribution come from the record. Only run creation, fork and relabel
-/// entries carry code labels (RUN-7).
+/// [`decide`]. Time and attribution come from the record. Of the run entries, only creation, fork
+/// and relabel carry code labels (RUN-7); `FunctionPut` carries the function's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Entry {
     FunctionPut(Definition),

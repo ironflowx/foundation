@@ -793,7 +793,8 @@ pub struct RelabelRunRequest {
     /// The new code label, under a put's rules for one, else `Invalid`.
     pub code: String,
     /// Refuse a change of label while an execution holds the run, `Conflict` with the reason
-    /// `run_held`; a run already on `code` answers `changed: false` either way.
+    /// `run_held`. A run that has not ended and is already on `code` answers `changed: false`
+    /// either way; an ended run is `Conflict`, `run_ended`.
     pub if_unheld: bool,
 }
 

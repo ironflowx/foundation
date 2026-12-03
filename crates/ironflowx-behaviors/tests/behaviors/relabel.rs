@@ -321,10 +321,11 @@ async fn renews_then_relabels(w: &mut Runs, code: String) {
     let req = HeartbeatRequest {
         leases: vec![w.lease()],
     };
+    // A renewal is to now plus the lease's length, the claim's default 60 s.
+    let renewed = Timestamp::from_millis(w.clock.now().as_millis() + 60_000);
     let beat = w.ops().heartbeat(&w.executor(), req).await.unwrap();
-    let renewed = w.run().await.lease_until.expect("a lease");
-    assert!(renewed > first, "{renewed:?}");
     assert_eq!(beat.results, [Ok(renewed)]);
+    assert_eq!(w.run().await.lease_until, Some(renewed));
     // Past the deadline the claim set: only the renewal holds the run now.
     w.clock.step(2_000);
     w.relabel(w.run_id(), &code, true).await;
