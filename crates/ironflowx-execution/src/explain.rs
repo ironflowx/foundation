@@ -4,9 +4,8 @@
 use ironflowx_core::{Emitter, RunId, Scope, SequencedTime, Timestamp};
 
 use crate::{
-    DEFAULT_MAX_ATTEMPTS, DEFAULT_PAGE, Error, ExecutionView, ForkSource, Function,
-    MAX_LOST_LEASES, Origin, Recorded, Refusal, RetryTarget, Run, RunError, Status, StepRef,
-    TOO_MANY_STEPS, lapses_at, refused,
+    DEFAULT_MAX_ATTEMPTS, Error, ExecutionView, ForkSource, Function, MAX_LOST_LEASES, Origin,
+    Refusal, RetryTarget, Run, RunError, Status, StepRef, TOO_MANY_STEPS, lapses_at, refused,
 };
 
 /// The entry that last left a run queued, as a waiting run's `queued_because` names it.
@@ -254,8 +253,7 @@ fn relabel_next(run: &Run, function_code: Option<&str>) -> Option<Next> {
 
 /// The step a failed run's fork starts at (architecture.md, "Explain"): 1 after
 /// `ironflowx.too_many_steps`; else the step the error names, of a step's final failure, a step
-/// order or an unknown outcome, or that [`named_step`] finds for an error that lost its step;
-/// else the last step begun, when it is open, as `ironflowx.executor_lost` or a body failure may
+/// order or an unknown outcome; else the last step begun, when it is open, as `ironflowx.executor_lost` or a body failure may
 /// leave it; else one past the last step, which has an outcome. Only the last step begun can be
 /// open, so every step before the one returned has an outcome, and the fork is not refused for
 /// want of one (OPR-5).
@@ -270,50 +268,11 @@ fn fork_from<V: ExecutionView>(
     if let Some(step) = &error.step {
         return Ok(step.position);
     }
-    if let Some(position) = named_step(view, run, error)? {
-        return Ok(position);
-    }
     let n = run.steps;
     if n > 0 && !view.step(run.id, n).map_err(Error::Store)?.resolved() {
         return Ok(n);
     }
     Ok(n + 1)
-}
-
-/// The step a `FailRun` named, when the run's error names none: a 0.4 writer's step row kept a
-/// step failure without its step, and the run's error is a copy of that row. The journal keeps
-/// both apart from a body failure: the step is the latest whose final failure has the run's
-/// error's code and message, and a step's report counts no failure outside steps, so the run's
-/// count is the journal's retried body failures, where a body's report adds one.
-fn named_step<V: ExecutionView>(
-    view: &V,
-    run: &Run,
-    error: &RunError,
-) -> Result<Option<u32>, Error<V::Error>> {
-    let (mut after, mut body_failures, mut named) = (0, 0, None);
-    loop {
-        let rows = view
-            .journal_rows(run.id, after, DEFAULT_PAGE)
-            .map_err(Error::Store)?;
-        let Some(last) = rows.last() else {
-            break;
-        };
-        after = last.number;
-        for row in rows {
-            match row.recorded {
-                Recorded::BodyFailed { .. } => body_failures += 1,
-                Recorded::StepFailed {
-                    position,
-                    error: failure,
-                    due_at: None,
-                } if failure.code == error.code && failure.message == error.message => {
-                    named = Some(position);
-                }
-                _ => {}
-            }
-        }
-    }
-    Ok(named.filter(|_| body_failures == run.body_failures))
 }
 
 /// A fork of a failed run from [`fork_from`]'s step, on the function's label: its effect says

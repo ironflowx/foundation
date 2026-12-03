@@ -711,7 +711,7 @@ Exactly one row matches any run. The set is open on the wire: `reason` is text, 
 
 | A run that failed with | `ForkRun` from |
 |---|---|
-| A step's final failure, named by `FailRun` | That step. When a 0.4 writer's row kept the failure without its step, so the run's error names none, the journal names it: the latest step whose final failure has the error's code and message, unless the run counts one more failure outside steps than its journal's retried ones, which only a body's report adds |
+| A step's final failure, named by `FailRun` | That step |
 | `ironflowx.step_order` at position `p` | `p`. When `CompleteRun` reported fewer steps than the run has, `p` is the first step the code did not ask for (D110) |
 | `ironflowx.unknown_outcome`, a `once` step | That step |
 | `ironflowx.executor_lost`, with a step open | The open step; with none open, one past the last step |
