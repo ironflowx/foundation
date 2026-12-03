@@ -62,7 +62,7 @@ How a write becomes visible to every reader: [Commit and read](#commit-and-read)
 
 The rows behind it: [Open](#open); an engine's are in [Engine open](#engine-open).
 
-Why a run waits, and moving it: an operator asks for an [explanation](#explain), reads the run's [journal](#the-journal) for its history, and sends the [relabel](#relabel) the explanation offers, which `if_unheld` refuses once a claim has taken the run.
+Why a run waits, and moving it: an operator asks for an [explanation](#explain), reads the run's [journal](#the-journal) for its history, and sends the [relabel](#relabel) the explanation offers, which `if_unheld` refuses while an execution holds the run.
 
 ## Modules
 
@@ -687,7 +687,7 @@ Exactly one row matches any run. The set is open on the wire: `reason` is text, 
 
 `queued_because` names the last thing that left the run queued: the kind of the latest such entry in its journal (`created`, `forked` for a fork's `forked` entry, `released`, `relabelled`, or `retried` for a `body_failed` or a retried `step_failed`). So a run relabelled during a retry delay reads `relabelled` once it is due, and a fork that was released reads `released`. Every reason of a fork carries `forked_from`, the run it was made from and the first step it may perform again, as `GetRun` reads it.
 
-**A `next` is ready to send** (D157, OPR-5). It names the operation, its whole request as JSON text, the same through every door, the scope it needs and its effect in one sentence. Sent as it stands while the run is as the explanation saw it, it is not refused. A key that can only read still learns what would help. A relabel's next always sets `if_unheld`, so one sent after a claim took the run is refused, `run_held` (D152); a client refuses an explanation whose relabel does not, names another run or label, reads as a read, holds a field twice or more than these, or comes with a reason that offers none, and an explanation of another run than the one asked for, `Unavailable` (D154).
+**A `next` is ready to send** (D157, OPR-5). It names the operation, its whole request as JSON text, the same through every door, the scope it needs and its effect in one sentence. Sent as it stands while the run is as the explanation saw it, it is not refused. A key that can only read still learns what would help. A relabel's next always sets `if_unheld`, so one sent while an execution holds the run is refused, `run_held` (D152); once that execution has given the run back, it moves it; a client refuses an explanation whose relabel does not, names another run or label, reads as a read, holds a field twice or more than these, or comes with a reason that offers none, and an explanation of another run than the one asked for, `Unavailable` (D154).
 
 **`leased_on_label` counts leases, not executors** (D156). It is how many runs of the same function and code label are `running` with a lease a claim may not take. An idle executor of the label takes a waiting run within moments, so a run that still waits has at most busy executors, and each holds a run. More than zero: a lease on the label is live. Zero: most likely nobody serves the label. An executor that died counts until its lease lapses.
 

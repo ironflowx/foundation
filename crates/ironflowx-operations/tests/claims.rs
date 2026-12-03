@@ -118,8 +118,8 @@ fn fifty_waiting(f: &Fixture, clock: &Probe) -> Vec<tokio::task::JoinHandle<(Cla
 
 /// OPR-11: no waiting claim enters an explanation, not even 50 of the run's own pair: a run that
 /// comes due while they wait waits for a claim held by none of them, and explains the same once
-/// they are gone. Their key is revoked first, so one that wakes and finds the run is admitted
-/// again and refused (RUN-15): none takes it, however late this test is scheduled.
+/// they are gone. Each claim is driven to its wait, then not polled while the run is explained,
+/// so all 50 are waiting then and none can take the run, however late this test is scheduled.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fifty_waiting_claims_change_no_explanation() {
     let clock = Probe::at(T);
@@ -134,24 +134,28 @@ async fn fifty_waiting_claims_change_no_explanation() {
         };
         f.engine.explain_run(&f.admin, req).await.unwrap()
     };
-    let claims = fifty_waiting(&f, &clock);
-    let req = RevokeKeyRequest {
-        key_id: f.executor_id.clone(),
-    };
-    f.engine.revoke_key(&f.admin, req).await.unwrap();
+    let cx = f.executor();
+    let readings = clock.tell_others();
+    let mut claims: Vec<_> = (0..50)
+        .map(|_| Box::pin(f.engine.claim_run(&cx, claim(None))))
+        .collect();
+    // Each one's admission and its read: it found nothing and waits.
+    let mut read = 0;
+    while read < 100 {
+        for claim in &mut claims {
+            tokio::select! {
+                biased;
+                early = claim.as_mut() => panic!("answered before the run was due: {early:?}"),
+                () = tokio::time::sleep(Duration::from_millis(1)) => {}
+            }
+        }
+        read += readings.try_iter().count();
+    }
     clock.set(due);
     let waited = explain().await;
     assert_eq!(waited.reason, "waiting_for_claim");
     assert_eq!(waited.leased_on_label, Some(0), "{waited:?}");
-    f.engine.begin_drain();
-    for claim in claims {
-        let (claimed, _) = claim.await.unwrap();
-        let refused = claimed.unwrap_err().kind;
-        assert!(
-            matches!(refused, ErrorKind::Unauthenticated | ErrorKind::Unavailable),
-            "{refused:?}"
-        );
-    }
+    drop(claims);
     assert_eq!(explain().await, waited);
     f.close().await;
 }
