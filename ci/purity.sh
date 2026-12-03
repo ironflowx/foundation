@@ -8,7 +8,8 @@
 # published build; the licence text in every published crate's package; ci/red.sh, which records
 # test checks landing red; ci/stable.sh, which runs a test many times under load; ci/app-ref.sh,
 # which reads the app branch conformance tests (D122); ci/survivors.sh, which mutates changed `?`s
-# and SQL (D129); and each check rejecting its fixture. The clippy job enforces the call bans on
+# and SQL (D129); ExecutionService's descriptor as v0.4.0's (OPR-9); and each check rejecting its
+# fixture. The clippy job enforces the call bans on
 # the real crates.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -421,6 +422,33 @@ read_ref=$(ci/app-ref.sh) || {
   echo "purity: ci/app-ref.sh does not read ci/app-ref"
   exit 1
 }
+
+# OPR-9: ExecutionService's descriptor is v0.4.0's, byte for byte; one fixture per way to change
+# it, each holding only the files it changes, over the proto crate's. A comment does not count.
+proto=crates/ironflowx-proto/proto
+ci/execution-descriptor.sh
+ci/execution-descriptor.sh ci/fixtures/execution-descriptor-ok/comment "$proto"
+desc=ci/fixtures/execution-descriptor
+ci/must-reject.sh "service ExecutionService: rpc PeekRun is new" -- \
+  ci/execution-descriptor.sh "$desc/added-rpc" "$proto"
+ci/must-reject.sh "service ExecutionService: rpc ClaimRun differs" -- \
+  ci/execution-descriptor.sh "$desc/changed-summary" "$proto"
+ci/must-reject.sh "service ExecutionService: the order differs" -- \
+  ci/execution-descriptor.sh "$desc/reordered-rpcs" "$proto"
+ci/must-reject.sh "execution.proto: message Claim differs" -- \
+  ci/execution-descriptor.sh "$desc/claim-field" "$proto"
+# Types of other files that the service reaches: Claim.event, and RunError.step at two removes.
+ci/must-reject.sh ".ironflowx.v1.Event: differs" -- \
+  ci/execution-descriptor.sh "$desc/event-field" "$proto"
+ci/must-reject.sh ".ironflowx.v1.StepRef: differs" -- \
+  ci/execution-descriptor.sh "$desc/step-ref" "$proto"
+# The two fields added after v0.4.0 are exempt as they are, and only so.
+ci/must-reject.sh ".ironflowx.v1.ErrorInfo: its field reason = 4 (D134) is gone" -- \
+  ci/execution-descriptor.sh "$desc/exempt-gone" "$proto"
+ci/must-reject.sh ".ironflowx.v1.Event: its field content_type = 9 (D138) is gone" -- \
+  ci/execution-descriptor.sh "$desc/exempt-renumbered" "$proto"
+ci/must-reject.sh ".ironflowx.v1.Event: differs" -- \
+  ci/execution-descriptor.sh "$desc/exempt-retyped" "$proto"
 
 # ci/survivors.sh, against ci/fixtures/survivors: its exact mutants and what became of each, the
 # file restored with a fresh mtime and no copy left; the changed lines alone of a git diff; and

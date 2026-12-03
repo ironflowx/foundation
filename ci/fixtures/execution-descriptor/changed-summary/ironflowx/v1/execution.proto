@@ -1,0 +1,264 @@
+syntax = "proto3";
+
+package ironflowx.v1;
+
+import "google/protobuf/timestamp.proto";
+import "ironflowx/v1/error.proto";
+import "ironflowx/v1/event.proto";
+import "ironflowx/v1/options.proto";
+import "ironflowx/v1/run.proto";
+
+// The step protocol: an executor claims a run, asks about each step and reports it. A call that
+// names a lease may be sent again: it repeats no work. A claim may not.
+service ExecutionService {
+  // Claims one due run of the functions named, under a lease.
+  rpc ClaimRun(ClaimRunRequest) returns (ClaimRunResponse) {
+    option (ironflowx.v1.cli) = "executions claim";
+    option (ironflowx.v1.summary) =
+      "Claim a due run of the functions named as name@code, under a lease, waiting up to "
+      "wait_seconds (20 when absent) for one; no claim when none is due by then. Sent again it is "
+      "a new claim, and the run of a lost answer waits for its lease's deadline";
+    option (ironflowx.v1.example) = "{\"functions\": [\"charge@v1\"], \"wait_seconds\": 0}";
+  }
+  // Asks about a step of a claimed run.
+  rpc BeginStep(BeginStepRequest) returns (BeginStepResponse) {
+    option (ironflowx.v1.cli) = "executions begin-step";
+    option (ironflowx.v1.summary) =
+      "Ask about a step of a claimed run: run it, its recorded output or failure, or the run has "
+      "ended. "
+      "Sent again with the same lease it repeats no work";
+    option (ironflowx.v1.example) =
+      "{\"lease\": \"0190b5f0-0000-7000-8000-000000000001.1\", \"position\": 1, "
+      "\"name\": \"reserve\"}";
+  }
+  // Reports a step's output.
+  rpc CompleteStep(CompleteStepRequest) returns (CompleteStepResponse) {
+    option (ironflowx.v1.cli) = "executions complete-step";
+    option (ironflowx.v1.summary) =
+      "Report a step's output; the step's first outcome stands. Sent again with the same lease it "
+      "repeats no work";
+    option (ironflowx.v1.example) =
+      "{\"lease\": \"0190b5f0-0000-7000-8000-000000000001.1\", \"position\": 1, "
+      "\"output\": \"{\\\"id\\\": 1}\"}";
+  }
+  // Reports a step's failure.
+  rpc FailStep(FailStepRequest) returns (FailStepResponse) {
+    option (ironflowx.v1.cli) = "executions fail-step";
+    option (ironflowx.v1.summary) =
+      "Report a step's failure. Retry ends the execution; a recorded outcome lets it go on. "
+      "Sent again with the same lease it repeats no work";
+    option (ironflowx.v1.example) =
+      "{\"lease\": \"0190b5f0-0000-7000-8000-000000000001.1\", \"position\": 1, "
+      "\"message\": \"payment refused\"}";
+  }
+  // Completes a claimed run with its output.
+  rpc CompleteRun(CompleteRunRequest) returns (CompleteRunResponse) {
+    option (ironflowx.v1.cli) = "executions complete";
+    option (ironflowx.v1.summary) =
+      "Complete a claimed run with its output, after the steps this execution reached. Sent "
+      "again with the same lease it repeats no work";
+    option (ironflowx.v1.example) =
+      "{\"lease\": \"0190b5f0-0000-7000-8000-000000000001.1\", \"steps\": 1, "
+      "\"output\": \"{\\\"ok\\\": true}\"}";
+  }
+  // Reports a run's failure or names a step's recorded failure.
+  rpc FailRun(FailRunRequest) returns (FailRunResponse) {
+    option (ironflowx.v1.cli) = "executions fail";
+    option (ironflowx.v1.summary) =
+      "Report a run's failure or name a step's recorded failure. Retry and ended both end the "
+      "execution. Sent again with the same lease it repeats no work";
+    option (ironflowx.v1.example) =
+      "{\"lease\": \"0190b5f0-0000-7000-8000-000000000001.1\", \"message\": \"payment refused\"}";
+  }
+  // Renews the leases named.
+  rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse) {
+    option (ironflowx.v1.cli) = "executions heartbeat";
+    option (ironflowx.v1.summary) =
+      "Renew the leases named, with a result for each, in their order: its new deadline or why it "
+      "was refused. Sent again it renews them again";
+    option (ironflowx.v1.example) = "{\"leases\": [\"0190b5f0-0000-7000-8000-000000000001.1\"]}";
+  }
+  // Gives a claimed run back, due now.
+  rpc ReleaseRun(ReleaseRunRequest) returns (ReleaseRunResponse) {
+    option (ironflowx.v1.cli) = "executions release";
+    option (ironflowx.v1.summary) =
+      "Give a claimed run back, due now, counting nothing against it: stop working on it. Sent "
+      "again with the same lease it answers the same";
+    option (ironflowx.v1.example) = "{\"lease\": \"0190b5f0-0000-7000-8000-000000000001.1\"}";
+  }
+}
+
+message ClaimRunRequest {
+  // 1 to 100 different name@code pairs.
+  repeated string functions = 1;
+  // 10 to 900. Absent: 60.
+  optional uint32 lease_seconds = 2 [json_name = "lease_seconds"];
+  // 0 to 20. Absent: 20. How long the claim waits for a run to be due, appending nothing.
+  optional uint32 wait_seconds = 3 [json_name = "wait_seconds"];
+}
+
+message ClaimRunResponse {
+  // Absent: nothing was due.
+  Claim claim = 1;
+}
+
+// A run a claim took.
+message Claim {
+  // "<run ID>.<execution>": what every call about this run sends.
+  string lease = 1;
+  string run_id = 2 [json_name = "run_id"];
+  string function = 3;
+  string code = 4;
+  uint32 execution = 5;
+  // A started run's input, JSON text. Absent for a run an event created.
+  optional string input = 6 [(ironflowx.v1.json_text) = true];
+  google.protobuf.Timestamp lease_until = 7 [json_name = "lease_until"];
+  // A third of the lease's length.
+  uint32 renew_after_seconds = 8 [json_name = "renew_after_seconds"];
+  // The event that created the run, whole. Absent for a started run.
+  Event event = 9;
+}
+
+message BeginStepRequest {
+  string lease = 1;
+  // From 1: the executor's count of its step calls.
+  uint32 position = 2;
+  // 1 to 256 bytes, no control character.
+  string name = 3;
+  // No second execution begins a once step.
+  bool once = 4;
+  // JSON text, at most 65,536 bytes.
+  optional string input = 5 [(ironflowx.v1.json_text) = true];
+}
+
+message BeginStepResponse {
+  oneof answer {
+    // Do the work.
+    StepRun run = 1;
+    // The step's recorded output: do not do the work.
+    StepCompleted completed = 2;
+    // The run has ended: stop.
+    Ended ended = 3;
+    // The step's recorded failure: do not do the work; the code sees the error.
+    StepFailed failed = 4;
+  }
+}
+
+message StepRun {
+  // The failures reported for the step, plus one.
+  uint32 attempt = 1;
+}
+
+message StepCompleted {
+  // JSON text, byte for byte as it was recorded. Always there.
+  optional string output = 1 [(ironflowx.v1.json_text) = true];
+}
+
+message Ended {
+  RunEnd run = 1;
+}
+
+message StepFailed {
+  // Always there.
+  RunError error = 1;
+}
+
+message CompleteStepRequest {
+  string lease = 1;
+  uint32 position = 2;
+  // JSON text, at most 524,288 bytes. Absent: null.
+  optional string output = 3 [(ironflowx.v1.json_text) = true];
+}
+
+message CompleteStepResponse {
+  oneof answer {
+    // The step's recorded output: this one, or the first one reported.
+    StepCompleted completed = 1;
+    // The step's recorded failure, which came first.
+    StepFailed failed = 2;
+  }
+}
+
+message FailStepRequest {
+  string lease = 1;
+  uint32 position = 2;
+  // 1 to 128 bytes with no NUL; cannot begin with "ironflowx.".
+  optional string code = 3;
+  // 1 to 8192 bytes with no NUL.
+  string message = 4;
+  bool final = 5;
+  // 0 to 86,400 seconds; a lower bound on the retry delay.
+  optional uint32 retry_after_seconds = 6 [json_name = "retry_after_seconds"];
+}
+
+message FailStepResponse {
+  oneof answer {
+    Retry retry = 1;
+    StepFailed failed = 2;
+    StepCompleted completed = 3;
+  }
+}
+
+message Retry {
+  google.protobuf.Timestamp due_at = 1 [json_name = "due_at"];
+}
+
+message CompleteRunRequest {
+  string lease = 1;
+  // How many step positions this execution reached.
+  uint32 steps = 2;
+  // JSON text, at most 524,288 bytes. Absent: null.
+  optional string output = 3 [(ironflowx.v1.json_text) = true];
+}
+
+message CompleteRunResponse {
+  Ended ended = 1;
+}
+
+message FailRunRequest {
+  string lease = 1;
+  // Either failed_step alone, or a message and its optional report fields.
+  optional uint32 failed_step = 2 [json_name = "failed_step"];
+  optional string code = 3;
+  optional string message = 4;
+  optional bool final = 5;
+  optional uint32 retry_after_seconds = 6 [json_name = "retry_after_seconds"];
+}
+
+message FailRunResponse {
+  oneof answer {
+    Retry retry = 1;
+    Ended ended = 2;
+  }
+}
+
+message HeartbeatRequest {
+  // 1 to 100 different leases.
+  repeated string leases = 1;
+}
+
+message HeartbeatResponse {
+  // One per lease of the request, in their order.
+  repeated HeartbeatResult results = 1;
+}
+
+// What became of one lease of a heartbeat.
+message HeartbeatResult {
+  oneof result {
+    Renewed renewed = 1;
+    ErrorInfo error = 2;
+  }
+}
+
+message Renewed {
+  google.protobuf.Timestamp lease_until = 1 [json_name = "lease_until"];
+}
+
+message ReleaseRunRequest {
+  string lease = 1;
+}
+
+message ReleaseRunResponse {
+  // The run is due from then: now, or when an earlier release made it due.
+  google.protobuf.Timestamp due_at = 1 [json_name = "due_at"];
+}

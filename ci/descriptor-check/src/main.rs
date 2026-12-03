@@ -1,0 +1,457 @@
+//! OPR-9: the `ExecutionService` descriptor is byte for byte foundation's at `v0.4.0`.
+//!
+//! Usage: `descriptor-check <v0.4.0 proto root> <proto root>...`
+//!
+//! Compiles `ironflowx/v1/execution.proto` from each side with protox, the compiler
+//! `ironflowx-proto`'s build script uses, without source info, so comments and positions do not
+//! count. The candidate's include roots are searched in order, so a fixture can hold only its own
+//! `execution.proto`. Then:
+//!
+//! - `execution.proto`'s file descriptor (its service, its methods and their options, its
+//!   messages, imports and file options) must be the reference's, byte for byte;
+//! - so must every message and enum of another file that its messages reach, transitively
+//!   (`Claim.event` reaches `Event`, which reaches `Timestamp`), but for `EXEMPT`: the fields
+//!   added after `v0.4.0` by decisions that predate OPR-9, each of which must still be there.
+//!
+//! The descriptors are compared as protox encodes them, parsed only far enough to name what
+//! differs: custom options (`cli`, `summary`, `example`) are extensions, which a decode into
+//! `prost-types` would drop.
+//!
+//! Exits 0 when they match, 1 with one line per difference, 2 when it cannot compare.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::process::ExitCode;
+
+const FILE: &str = "ironflowx/v1/execution.proto";
+
+/// A field added to a reached type after `v0.4.0`, by a decision that predates OPR-9.
+struct Exempt {
+    message: &'static str,
+    number: u64,
+    name: &'static str,
+    why: &'static str,
+    /// Its `FieldDescriptorProto` as protox encodes it, in hex: any change to it (its type, its
+    /// label, its JSON name) is a change to the shape, and the message then differs.
+    encoded: &'static str,
+}
+
+const EXEMPT: [Exempt; 2] = [
+    // `optional string content_type = 9 [json_name = "content_type"]`, the 4th oneof (synthetic).
+    Exempt {
+        message: ".ironflowx.v1.Event",
+        number: 9,
+        name: "content_type",
+        why: "D138",
+        encoded: "0a0c636f6e74656e745f747970651809200128094803520c636f6e74656e745f74797065880101",
+    },
+    // `optional string reason = 4`, the 2nd oneof (synthetic).
+    Exempt {
+        message: ".ironflowx.v1.ErrorInfo",
+        number: 4,
+        name: "reason",
+        why: "D134",
+        encoded: "0a06726561736f6e18042001280948015206726561736f6e880101",
+    },
+];
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+type Result<T> = std::result::Result<T, String>;
+
+/// One field of an encoded message: its number, its whole encoding (tag included) and, for a
+/// length-delimited field, its payload.
+#[derive(Clone)]
+struct Field<'a> {
+    number: u64,
+    raw: &'a [u8],
+    payload: Option<&'a [u8]>,
+}
+
+fn varint(bytes: &[u8], at: &mut usize) -> Result<u64> {
+    let mut value = 0u64;
+    for shift in (0..64).step_by(7) {
+        let byte = *bytes.get(*at).ok_or("a varint runs past its message")?;
+        *at += 1;
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Ok(value);
+        }
+    }
+    Err("a varint is longer than ten bytes".into())
+}
+
+fn fields(bytes: &[u8]) -> Result<Vec<Field<'_>>> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let start = at;
+        let tag = varint(bytes, &mut at)?;
+        let payload = match tag & 7 {
+            0 => {
+                varint(bytes, &mut at)?;
+                None
+            }
+            1 => {
+                at += 8;
+                None
+            }
+            2 => {
+                let len = usize::try_from(varint(bytes, &mut at)?).map_err(|e| e.to_string())?;
+                let end = at.checked_add(len).ok_or("a length overflows")?;
+                let payload = bytes.get(at..end).ok_or("a field runs past its message")?;
+                at = end;
+                Some(payload)
+            }
+            5 => {
+                at += 4;
+                None
+            }
+            wire => return Err(format!("wire type {wire} is not one a descriptor uses")),
+        };
+        let raw = bytes
+            .get(start..at)
+            .ok_or("a field runs past its message")?;
+        out.push(Field {
+            number: tag >> 3,
+            raw,
+            payload,
+        });
+    }
+    Ok(out)
+}
+
+/// The payloads of every length-delimited field `number` of a message.
+fn payloads(bytes: &[u8], number: u64) -> Result<Vec<&[u8]>> {
+    Ok(fields(bytes)?
+        .into_iter()
+        .filter(|f| f.number == number)
+        .filter_map(|f| f.payload)
+        .collect())
+}
+
+fn string(bytes: &[u8], number: u64) -> Result<String> {
+    let found = payloads(bytes, number)?;
+    let last = found.last().copied().unwrap_or_default();
+    String::from_utf8(last.to_vec()).map_err(|e| e.to_string())
+}
+
+fn uint(bytes: &[u8], number: u64) -> Result<Option<u64>> {
+    let mut found = None;
+    for f in fields(bytes)?.into_iter().filter(|f| f.number == number) {
+        let mut at = 0;
+        let mut tag_and_value = f.raw;
+        varint(tag_and_value, &mut at)?;
+        tag_and_value = &tag_and_value[at..];
+        at = 0;
+        found = Some(varint(tag_and_value, &mut at)?);
+    }
+    Ok(found)
+}
+
+/// A compiled `execution.proto` and every type of every file it imports, by full name.
+struct Side {
+    file: Vec<u8>,
+    /// Full name ("`.package.Message`") → (defining file, encoded descriptor).
+    types: BTreeMap<String, (String, Vec<u8>)>,
+}
+
+fn compile(roots: &[String]) -> Result<Side> {
+    let set = protox::Compiler::new(roots)
+        .map_err(|e| format!("{roots:?}: {e}"))?
+        .include_imports(true)
+        .include_source_info(false)
+        .open_files([FILE])
+        .map_err(|e| format!("{roots:?}: {e:?}"))?
+        .encode_file_descriptor_set();
+    let mut file = None;
+    let mut types = BTreeMap::new();
+    for proto in payloads(&set, 1)? {
+        let name = string(proto, 1)?;
+        let package = string(proto, 2)?;
+        let prefix = if package.is_empty() {
+            String::new()
+        } else {
+            format!(".{package}")
+        };
+        for message in payloads(proto, 4)? {
+            add_message(&name, &prefix, message, &mut types)?;
+        }
+        for e in payloads(proto, 5)? {
+            types.insert(
+                format!("{prefix}.{}", string(e, 1)?),
+                (name.clone(), e.to_vec()),
+            );
+        }
+        if name == FILE {
+            file = Some(proto.to_vec());
+        }
+    }
+    let file = file.ok_or_else(|| format!("{roots:?}: protox did not compile {FILE}"))?;
+    Ok(Side { file, types })
+}
+
+fn add_message(
+    file: &str,
+    prefix: &str,
+    message: &[u8],
+    types: &mut BTreeMap<String, (String, Vec<u8>)>,
+) -> Result<()> {
+    let full = format!("{prefix}.{}", string(message, 1)?);
+    for nested in payloads(message, 3)? {
+        add_message(file, &full, nested, types)?;
+    }
+    for e in payloads(message, 4)? {
+        types.insert(
+            format!("{full}.{}", string(e, 1)?),
+            (file.into(), e.to_vec()),
+        );
+    }
+    types.insert(full, (file.into(), message.to_vec()));
+    Ok(())
+}
+
+/// The types `FILE`'s messages and methods name, and every type those name, transitively.
+fn reached(side: &Side) -> Result<BTreeSet<String>> {
+    let mut todo: Vec<String> = side
+        .types
+        .iter()
+        .filter(|(_, (f, _))| f == FILE)
+        .map(|(n, _)| n.clone())
+        .collect();
+    for service in payloads(&side.file, 6)? {
+        for method in payloads(service, 2)? {
+            todo.push(string(method, 2)?);
+            todo.push(string(method, 3)?);
+        }
+    }
+    let mut seen = BTreeSet::new();
+    while let Some(name) = todo.pop() {
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        let Some((_, bytes)) = side.types.get(&name) else {
+            continue;
+        };
+        // A message's fields (2) and the fields of its nested types (3), at any depth.
+        let mut messages = vec![bytes.as_slice()];
+        while let Some(message) = messages.pop() {
+            for field in payloads(message, 2)? {
+                let target = string(field, 6)?;
+                if !target.is_empty() {
+                    todo.push(target);
+                }
+            }
+            messages.extend(payloads(message, 3)?);
+        }
+    }
+    Ok(seen)
+}
+
+/// `message` without the field `exempt` names: `None` when it has no field of that name and number.
+/// The field must be encoded as `exempt.encoded` says; a proto3 `optional` field also brings its
+/// synthetic oneof (`_<name>`), which goes with it and must be the last oneof, so no other field's
+/// `oneof_index` changes. When either is not so, `message` is returned whole, and differs from
+/// the reference.
+fn without(message: &[u8], exempt: &Exempt) -> Result<Option<Vec<u8>>> {
+    let (number, name) = (exempt.number, exempt.name);
+    let all = fields(message)?;
+    let mut synthetic = None;
+    let mut dropped = None;
+    for (i, f) in all.iter().enumerate() {
+        let field = f.payload.unwrap_or_default();
+        if f.number == 2 && string(field, 1)? == name && uint(field, 3)? == Some(number) {
+            if hex(field) != exempt.encoded {
+                return Ok(Some(message.to_vec()));
+            }
+            dropped = Some(i);
+            if uint(field, 17)? == Some(1) {
+                synthetic = uint(field, 9)?;
+            }
+        }
+    }
+    let Some(dropped) = dropped else {
+        return Ok(None);
+    };
+    let oneofs: Vec<usize> = (0..all.len()).filter(|&i| all[i].number == 8).collect();
+    let oneof = match synthetic {
+        None => None,
+        Some(index) => {
+            let at = usize::try_from(index)
+                .ok()
+                .and_then(|k| oneofs.get(k).copied());
+            match at {
+                Some(at)
+                    if Some(&at) == oneofs.last()
+                        && string(all[at].payload.unwrap_or_default(), 1)?
+                            == format!("_{name}") =>
+                {
+                    Some(at)
+                }
+                _ => return Ok(Some(message.to_vec())),
+            }
+        }
+    };
+    let mut out = Vec::new();
+    for (i, f) in all.iter().enumerate() {
+        if i != dropped && Some(i) != oneof {
+            out.extend_from_slice(f.raw);
+        }
+    }
+    Ok(Some(out))
+}
+
+/// A message's fields keyed for a diff: entries of `named` fields by their name, the rest by
+/// number and place.
+fn keyed<'a>(bytes: &'a [u8], named: &[(u64, &str)]) -> Result<Vec<(String, Field<'a>)>> {
+    let mut out = Vec::new();
+    for (i, f) in fields(bytes)?.into_iter().enumerate() {
+        let key = match named.iter().find(|(n, _)| *n == f.number) {
+            Some((_, what)) => format!("{what} {}", string(f.payload.unwrap_or_default(), 1)?),
+            None => format!("field {} (entry {i})", f.number),
+        };
+        out.push((key, f));
+    }
+    Ok(out)
+}
+
+/// One line per item new, gone, changed or moved between `old` and `new`.
+fn diff(context: &str, old: &[(String, Field<'_>)], new: &[(String, Field<'_>)]) -> Vec<String> {
+    let mut out = Vec::new();
+    let old_map: BTreeMap<_, _> = old.iter().map(|(k, f)| (k.as_str(), f.raw)).collect();
+    let new_map: BTreeMap<_, _> = new.iter().map(|(k, f)| (k.as_str(), f.raw)).collect();
+    for (key, _) in old {
+        if !new_map.contains_key(key.as_str()) {
+            out.push(format!("{context}: {key} is gone"));
+        }
+    }
+    for (key, raw) in new {
+        match old_map.get(key.as_str()) {
+            None => out.push(format!("{context}: {key} is new")),
+            Some(was) if *was != raw.raw => out.push(format!("{context}: {key} differs")),
+            Some(_) => {}
+        }
+    }
+    let common = |side: &[(String, Field<'_>)], other: &BTreeMap<&str, &[u8]>| -> Vec<String> {
+        side.iter()
+            .map(|(k, _)| k.clone())
+            .filter(|k| other.contains_key(k.as_str()))
+            .collect()
+    };
+    if out.is_empty() && common(old, &new_map) != common(new, &old_map) {
+        out.push(format!("{context}: the order differs"));
+    }
+    if out.is_empty() && old.len() != new.len() {
+        out.push(format!("{context}: an entry repeats"));
+    }
+    out
+}
+
+/// The payload of the entry keyed `key`, or nothing.
+fn pick<'a>(side: &[(String, Field<'a>)], key: &str) -> &'a [u8] {
+    side.iter()
+        .find(|(k, _)| k == key)
+        .and_then(|(_, f)| f.payload)
+        .unwrap_or_default()
+}
+
+fn compare(reference: &Side, candidate: &Side) -> Result<Vec<String>> {
+    let mut found = Vec::new();
+    let named = [(4, "message"), (5, "enum"), (6, "service")];
+    let old = keyed(&reference.file, &named)?;
+    let new = keyed(&candidate.file, &named)?;
+    for line in diff(FILE, &old, &new) {
+        // A changed service names its changed methods too.
+        if let Some(service) = line
+            .strip_suffix(" differs")
+            .and_then(|l| l.split("service ").nth(1))
+        {
+            let key = format!("service {service}");
+            let methods = [(2, "rpc")];
+            let (o, n) = (
+                keyed(pick(&old, &key), &methods)?,
+                keyed(pick(&new, &key), &methods)?,
+            );
+            found.extend(diff(&format!("{FILE}: service {service}"), &o, &n));
+        }
+        found.push(line);
+    }
+    if !found.is_empty() {
+        // The file's own types differ: the reached set would repeat them.
+        found.push(format!("{FILE} is not byte for byte v0.4.0's (OPR-9)"));
+        return Ok(found);
+    }
+    let (old_reached, new_reached) = (reached(reference)?, reached(candidate)?);
+    for name in old_reached.union(&new_reached) {
+        let in_file = |side: &Side| side.types.get(name).is_some_and(|(f, _)| f == FILE);
+        if in_file(reference) || in_file(candidate) {
+            continue;
+        }
+        let (old, new) = (reference.types.get(name), candidate.types.get(name));
+        let old_bytes = old
+            .filter(|_| old_reached.contains(name))
+            .map(|(_, b)| b.clone());
+        let mut new_bytes = new
+            .filter(|_| new_reached.contains(name))
+            .map(|(_, b)| b.clone());
+        if let (Some(bytes), Some(exempt)) = (&new_bytes, EXEMPT.iter().find(|e| e.message == name))
+        {
+            let (number, field, why) = (exempt.number, exempt.name, exempt.why);
+            match without(bytes, exempt)? {
+                Some(rest) => new_bytes = Some(rest),
+                None => {
+                    found.push(format!(
+                        "{name}: its field {field} = {number} ({why}) is gone"
+                    ));
+                    continue;
+                }
+            }
+        }
+        match (old_bytes, new_bytes) {
+            (Some(_), None) => found.push(format!("{name}: no longer reached")),
+            (None, Some(_)) => found.push(format!("{name}: newly reached")),
+            (Some(o), Some(n)) if o != n => found.push(format!("{name}: differs")),
+            _ => {}
+        }
+    }
+    if !found.is_empty() {
+        found.push(format!(
+            "a type {FILE} reaches is not byte for byte v0.4.0's (OPR-9)"
+        ));
+    }
+    Ok(found)
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let [reference, candidate @ ..] = args.as_slice() else {
+        eprintln!("usage: descriptor-check <v0.4.0 proto root> <proto root>...");
+        return ExitCode::from(2);
+    };
+    if candidate.is_empty() {
+        eprintln!("usage: descriptor-check <v0.4.0 proto root> <proto root>...");
+        return ExitCode::from(2);
+    }
+    let run = || -> Result<Vec<String>> {
+        let reference = compile(std::slice::from_ref(reference))?;
+        let candidate = compile(candidate)?;
+        compare(&reference, &candidate)
+    };
+    match run() {
+        Ok(found) if found.is_empty() => {
+            println!("execution-descriptor: {FILE} and the types it reaches are v0.4.0's");
+            ExitCode::SUCCESS
+        }
+        Ok(found) => {
+            for line in found {
+                println!("execution-descriptor: {line}");
+            }
+            ExitCode::from(1)
+        }
+        Err(e) => {
+            eprintln!("execution-descriptor: cannot compare: {e}");
+            ExitCode::from(2)
+        }
+    }
+}

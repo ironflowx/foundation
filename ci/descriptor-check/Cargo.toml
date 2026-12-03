@@ -1,0 +1,11 @@
+[package]
+name = "descriptor-check"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+# The version ironflowx-proto's build script compiles the proto with.
+protox = { version = "0.10.0", default-features = false }
