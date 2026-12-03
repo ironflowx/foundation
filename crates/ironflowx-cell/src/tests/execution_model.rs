@@ -64,6 +64,10 @@ fn attributed(who: usize) -> Emitter {
     actor(who).into()
 }
 
+fn attributed_name(owner: &str) -> Emitter {
+    SubmitAs::embedder(owner).unwrap().into()
+}
+
 struct Seed(u64);
 
 impl Seed {
@@ -146,6 +150,9 @@ struct Model {
     /// Whether `check_run` checks every run. Only the 1,000-step build-up turns it off, where each
     /// sweep would read a journal of thousands of entries again.
     sweeps: bool,
+    /// The model time, record count and open time of the last sweep: a sweep again with all three
+    /// unchanged would read the same state at the same times.
+    swept: std::cell::Cell<Option<(Timestamp, usize, Timestamp)>>,
     dir: tempfile::TempDir,
 }
 
@@ -169,6 +176,7 @@ impl Model {
             events: Vec::new(),
             records: Vec::new(),
             sweeps: true,
+            swept: std::cell::Cell::new(None),
         }
     }
 
@@ -205,6 +213,17 @@ impl Model {
         let result = self.send(who, cmd.clone()).await;
         let observed = result.as_ref().err().map(|r| (r.kind(), r.hint()));
         assert_eq!(observed, Some((kind, hint)), "RUN-1 {cmd:?}: {result:?}");
+        self.settle().await;
+    }
+
+    /// Every run again after a command that committed nothing, once the fold has caught up: the
+    /// clock may have moved since the last command.
+    async fn settle(&self) {
+        let first = self.runs.first().map(|run| run.id.to_string());
+        if let Some(id) = first {
+            assert_eq!(self.ledger.get_run(&id).await.as_ref(), Ok(&self.runs[0]));
+            self.sweep();
+        }
     }
 
     async fn invalid(&self, who: usize, cmd: Command) {
@@ -247,9 +266,7 @@ impl Model {
             // A put moves no run, but can change every waiting run's explanation and `next`s.
             let read = self.ledger.get_function(&name).await;
             assert_eq!(read.as_ref(), Ok(&self.functions[&name]));
-            if self.sweeps {
-                self.sweep();
-            }
+            self.sweep();
         }
     }
 
@@ -343,9 +360,10 @@ impl Model {
         };
         let missing = (1..from_step).find(|&position| {
             position > parent.steps
-                || self.steps.get(&(source, position)).is_none_or(|step| {
-                    step.output.is_none() && step.error.is_none()
-                })
+                || self
+                    .steps
+                    .get(&(source, position))
+                    .is_none_or(|step| step.output.is_none() && step.error.is_none())
         });
         let mut answered = None;
         let made = if !(1..=MAX_STEPS + 1).contains(&from_step) {
@@ -353,10 +371,17 @@ impl Model {
             None
         } else if let Some(position) = missing {
             let hint = format!("fork from step {position} or earlier");
-            self.refused(who, cmd, ErrorKind::Invalid, Some(&hint)).await;
+            self.refused(who, cmd, ErrorKind::Invalid, Some(&hint))
+                .await;
+            None
+        } else if key
+            .and_then(|key| self.keys.get(key))
+            .is_some_and(|&run| self.run(run).function != parent.function)
+        {
+            self.refused(who, cmd, ErrorKind::Conflict, Some("use another key"))
+                .await;
             None
         } else if let Some(&run) = key.and_then(|key| self.keys.get(key)) {
-            assert_eq!(self.run(run).function, parent.function, "{cmd:?}");
             let duplicate = Answer::RunStarted {
                 run,
                 duplicate: true,
@@ -390,6 +415,8 @@ impl Model {
         );
         if let Some(run) = made {
             self.check_run(run).await;
+        } else {
+            self.settle().await;
         }
         made.or(answered)
     }
@@ -460,22 +487,29 @@ impl Model {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
         let ended = before.status == Status::Running;
+        let held = ended && Self::due(&before, self.opened) > Some(now);
+        if if_unheld && held {
+            // OPR-13: whatever the relabel answered, the execution that held the run goes on.
+            self.holder_goes_on(&before).await;
+        }
         let refusal = if !label {
-            Some((ErrorKind::Invalid, None))
+            Some((ErrorKind::Invalid, None, None))
         } else if matches!(before.status, Status::Completed | Status::Failed) {
-            Some((ErrorKind::Conflict, Some("this run has ended: fork it")))
-        } else if before.code != code
-            && if_unheld
-            && ended
-            && Self::due(&before, self.opened) > Some(now)
-        {
-            Some((ErrorKind::Conflict, Some("an execution holds this run")))
+            let hint = Some("this run has ended: fork it");
+            Some((ErrorKind::Conflict, hint, Some("run_ended")))
+        } else if before.code != code && if_unheld && held {
+            let hint = Some("an execution holds this run");
+            Some((ErrorKind::Conflict, hint, Some("run_held")))
         } else {
             None
         };
         if refusal.is_some() {
-            let observed = result.as_ref().err().map(|r| (r.kind(), r.hint()));
+            let observed = result
+                .as_ref()
+                .err()
+                .map(|r| (r.kind(), r.hint(), r.reason()));
             assert_eq!(observed, refusal, "RUN-2/OPR-13 relabel: {result:?}");
+            self.settle().await;
             return;
         }
         if before.code == code {
@@ -484,6 +518,7 @@ impl Model {
                 changed: false,
             };
             assert_eq!(result, Ok(unchanged), "relabel to the same label");
+            self.settle().await;
             return;
         }
         let run = self.run_mut(id);
@@ -503,6 +538,28 @@ impl Model {
         assert_eq!(result, Ok(changed), "RUN-7/9 OPR-8 relabel");
         self.committed(who, &[Kind::RunRelabelled], vec![]);
         self.check_run(id).await;
+    }
+
+    /// The execution that holds `run` (as it was) heartbeats: it must be renewed, not refused.
+    async fn holder_goes_on(&mut self, run: &Run) {
+        let who = OWNERS
+            .iter()
+            .position(|owner| run.claimed_by == Some(attributed_name(owner)))
+            .unwrap();
+        let lease = Lease {
+            run: run.id,
+            execution: run.execution,
+        };
+        let beat = self.send(who, heartbeat(&[&lease.to_string()])).await;
+        assert!(
+            matches!(&beat, Ok(Answer::Renewed(r)) if r.iter().all(Result::is_ok)),
+            "OPR-13 an execution that held the run is refused after the relabel: {beat:?}",
+        );
+        let deadline = plus(self.now(), i64::from(run.lease_seconds) * 1_000);
+        assert_eq!(beat, Ok(Answer::Renewed(vec![Ok(deadline)])));
+        self.renew(&lease);
+        self.committed(who, &[Kind::LeaseRenewed], vec![]);
+        self.check_run(run.id).await;
     }
 
     /// The `next`s the model expects of a run's explanation at `now`: the relabel to its
@@ -557,12 +614,21 @@ impl Model {
         let ids: Vec<_> = self.runs.iter().map(|run| run.id).collect();
         for id in ids {
             let (explanation, _) = self.ledger.explain(&id.to_string()).await.unwrap();
-            for next in explanation.next {
-                let expected = self.nexts(self.run(id), self.now());
-                let (_, _, cmd) = expected
-                    .into_iter()
-                    .find(|(_, request, _)| *request == next.request)
-                    .unwrap_or_else(|| panic!("OPR-5 an unexpected next {next:?}"));
+            let expected = self.nexts(self.run(id), self.now());
+            assert_eq!(
+                explanation
+                    .next
+                    .iter()
+                    .map(|next| (next.operation, next.request.as_str()))
+                    .collect::<Vec<_>>(),
+                expected
+                    .iter()
+                    .map(|(operation, request, _)| (*operation, request.as_str()))
+                    .collect::<Vec<_>>(),
+                "OPR-5 the nexts ExplainRun answers for sequence {}",
+                self.run(id).sequence,
+            );
+            for (_, _, cmd) in expected {
                 match &cmd {
                     Command::Relabel {
                         code, if_unheld, ..
@@ -571,7 +637,15 @@ impl Model {
                         self.relabelled(0, id, code, *if_unheld, result).await;
                     }
                     Command::Fork { from_step, .. } => {
-                        self.fork(0, id, *from_step, None, None).await;
+                        let child = self.fork(0, id, *from_step, None, None).await;
+                        let child = child.expect("OPR-5 the offered fork was refused");
+                        assert_eq!(
+                            self.run(child).forked_from,
+                            Some(ironflowx_execution::ForkSource {
+                                run_id: id,
+                                step: *from_step,
+                            }),
+                        );
                     }
                     other => panic!("no model for the next {other:?}"),
                 }
@@ -588,17 +662,27 @@ impl Model {
             self.run(id).sequence,
         );
         // The read above waited for the fold, so the store holds every commit.
-        if self.sweeps {
-            self.sweep();
-        }
+        self.sweep();
         let explained = self.ledger.explain(&id.to_string()).await;
         assert_eq!(
             self.ledger.explain(&id.to_string()).await,
             explained,
             "OPR-4 two explanations at one time agree",
         );
-        let (_, now) = explained.unwrap();
+        let (explanation, now) = explained.unwrap();
         assert_eq!(now, self.now(), "OPR-4 an explanation's now is the claim's");
+        let requests: Vec<_> = explanation.next.iter().map(|n| n.request.clone()).collect();
+        let expected: Vec<_> = self
+            .nexts(self.run(id), now)
+            .into_iter()
+            .map(|n| n.1)
+            .collect();
+        assert_eq!(
+            requests,
+            expected,
+            "OPR-5 ExplainRun's nexts of sequence {}",
+            self.run(id).sequence
+        );
     }
 
     /// Every run, in one read of the store at the model's time: `GetRun`, its journal replayed,
@@ -606,6 +690,10 @@ impl Model {
     fn sweep(&self) {
         use ironflowx_execution::{Draws, Error, decide, explain, get_run, replay};
 
+        let mark = Some((self.now(), self.records.len(), self.opened));
+        if !self.sweeps || self.swept.replace(mark) == mark {
+            return;
+        }
         let conn = self.ledger.store.lock().unwrap();
         let view = ReadStore(&conn);
         let now = self.now();
@@ -619,13 +707,16 @@ impl Model {
             let found = get_run(&view, &id).ok();
             assert_eq!(found.as_ref(), Some(run), "GetRun of sequence {sequence}");
             let replayed = replay(run.id, journal(&view, run.id)).unwrap();
+            // No entry holds the sequence, which replay leaves 0, or a renewed deadline.
             assert_eq!(
                 Run {
-                    sequence,
                     lease_until: run.lease_until,
                     ..replayed
                 },
-                *run,
+                Run {
+                    sequence: 0,
+                    ..run.clone()
+                },
                 "OPR-1 the journal of sequence {sequence} replays to its GetRun",
             );
             let explanation = explain(&view, &id, at, open).unwrap();
@@ -793,6 +884,7 @@ impl Model {
             self.check_run(claim.lease.run).await;
             Some(claim.lease)
         } else {
+            self.settle().await;
             None
         }
     }
