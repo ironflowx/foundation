@@ -147,9 +147,11 @@ struct Model {
     keys: BTreeMap<String, RunId>,
     events: Vec<Event>,
     records: Vec<Recorded>,
-    /// Whether `check_run` checks every run. Only the 1,000-step build-up turns it off, where each
-    /// sweep would read a journal of thousands of entries again.
-    sweeps: bool,
+    /// Each run's journal as far as the sweeps have read it. An entry never changes (OPR-2, which
+    /// the rebuild checks entry for entry), so a sweep reads only the entries after these.
+    journals: std::cell::RefCell<HashMap<RunId, Vec<JournalEntry>>>,
+    /// The `next` requests `send_nexts` has sent.
+    sent: std::collections::HashSet<String>,
     /// The model time, record count and open time of the last sweep: a sweep again with all three
     /// unchanged would read the same state at the same times.
     swept: std::cell::Cell<Option<(Timestamp, usize, Timestamp)>>,
@@ -175,7 +177,8 @@ impl Model {
             keys: BTreeMap::new(),
             events: Vec::new(),
             records: Vec::new(),
-            sweeps: true,
+            sent: std::collections::HashSet::new(),
+            journals: std::cell::RefCell::new(HashMap::new()),
             swept: std::cell::Cell::new(None),
         }
     }
@@ -226,6 +229,27 @@ impl Model {
         }
     }
 
+    /// A refusal with its stable reason as well (D134).
+    async fn refused_for(
+        &self,
+        who: usize,
+        cmd: Command,
+        expected: (ErrorKind, Option<&str>, &str),
+    ) {
+        let result = self.send(who, cmd.clone()).await;
+        let observed = result
+            .as_ref()
+            .err()
+            .map(|r| (r.kind(), r.hint(), r.reason()));
+        let (kind, hint, reason) = expected;
+        assert_eq!(
+            observed,
+            Some((kind, hint, Some(reason))),
+            "{cmd:?}: {result:?}"
+        );
+        self.settle().await;
+    }
+
     async fn invalid(&self, who: usize, cmd: Command) {
         self.refused(who, cmd, ErrorKind::Invalid, None).await;
     }
@@ -267,6 +291,8 @@ impl Model {
             let read = self.ledger.get_function(&name).await;
             assert_eq!(read.as_ref(), Ok(&self.functions[&name]));
             self.sweep();
+        } else {
+            self.settle().await;
         }
     }
 
@@ -367,19 +393,25 @@ impl Model {
         });
         let mut answered = None;
         let made = if !(1..=MAX_STEPS + 1).contains(&from_step) {
-            self.invalid(who, cmd).await;
+            let refusal = (ErrorKind::Invalid, None, "from_step_out_of_range");
+            self.refused_for(who, cmd, refusal).await;
             None
         } else if let Some(position) = missing {
             let hint = format!("fork from step {position} or earlier");
-            self.refused(who, cmd, ErrorKind::Invalid, Some(&hint))
-                .await;
+            let refusal = (
+                ErrorKind::Invalid,
+                Some(hint.as_str()),
+                "steps_not_recorded",
+            );
+            self.refused_for(who, cmd, refusal).await;
             None
         } else if key
             .and_then(|key| self.keys.get(key))
             .is_some_and(|&run| self.run(run).function != parent.function)
         {
-            self.refused(who, cmd, ErrorKind::Conflict, Some("use another key"))
-                .await;
+            let reason = "idempotency_key_other_function";
+            let refusal = (ErrorKind::Conflict, Some("use another key"), reason);
+            self.refused_for(who, cmd, refusal).await;
             None
         } else if let Some(&run) = key.and_then(|key| self.keys.get(key)) {
             let duplicate = Answer::RunStarted {
@@ -628,7 +660,11 @@ impl Model {
                 "OPR-5 the nexts ExplainRun answers for sequence {}",
                 self.run(id).sequence,
             );
-            for (_, _, cmd) in expected {
+            for (_, request, cmd) in expected {
+                // Each next once: a failed run offers the same fork every time it is explained.
+                if !self.sent.insert(request) {
+                    continue;
+                }
                 match &cmd {
                     Command::Relabel {
                         code, if_unheld, ..
@@ -637,15 +673,7 @@ impl Model {
                         self.relabelled(0, id, code, *if_unheld, result).await;
                     }
                     Command::Fork { from_step, .. } => {
-                        let child = self.fork(0, id, *from_step, None, None).await;
-                        let child = child.expect("OPR-5 the offered fork was refused");
-                        assert_eq!(
-                            self.run(child).forked_from,
-                            Some(ironflowx_execution::ForkSource {
-                                run_id: id,
-                                step: *from_step,
-                            }),
-                        );
+                        self.fork(0, id, *from_step, None, None).await;
                     }
                     other => panic!("no model for the next {other:?}"),
                 }
@@ -671,14 +699,18 @@ impl Model {
         );
         let (explanation, now) = explained.unwrap();
         assert_eq!(now, self.now(), "OPR-4 an explanation's now is the claim's");
-        let requests: Vec<_> = explanation.next.iter().map(|n| n.request.clone()).collect();
+        let observed: Vec<_> = explanation
+            .next
+            .iter()
+            .map(|n| (n.operation, n.request.clone()))
+            .collect();
         let expected: Vec<_> = self
             .nexts(self.run(id), now)
             .into_iter()
-            .map(|n| n.1)
+            .map(|(operation, request, _)| (operation, request))
             .collect();
         assert_eq!(
-            requests,
+            observed,
             expected,
             "OPR-5 ExplainRun's nexts of sequence {}",
             self.run(id).sequence
@@ -691,7 +723,7 @@ impl Model {
         use ironflowx_execution::{Draws, Error, decide, explain, get_run, replay};
 
         let mark = Some((self.now(), self.records.len(), self.opened));
-        if !self.sweeps || self.swept.replace(mark) == mark {
+        if self.swept.replace(mark) == mark {
             return;
         }
         let conn = self.ledger.store.lock().unwrap();
@@ -706,7 +738,11 @@ impl Model {
             let (id, sequence) = (run.id.to_string(), run.sequence);
             let found = get_run(&view, &id).ok();
             assert_eq!(found.as_ref(), Some(run), "GetRun of sequence {sequence}");
-            let replayed = replay(run.id, journal(&view, run.id)).unwrap();
+            let mut journals = self.journals.borrow_mut();
+            let entries = journals.entry(run.id).or_default();
+            journal_after(&view, run.id, entries);
+            let replayed = replay(run.id, entries.iter().cloned()).unwrap();
+            drop(journals);
             // No entry holds the sequence, which replay leaves 0, or a renewed deadline.
             assert_eq!(
                 Run {
@@ -955,15 +991,34 @@ fn relabel_cmd(run: RunId, code: &str, if_unheld: bool) -> Command {
 
 /// Every entry of a run's journal, page by page, through the rule `GetRunJournal` calls.
 fn journal(view: &ReadStore<'_>, run: RunId) -> Vec<JournalEntry> {
+    let mut entries = Vec::new();
+    journal_after(view, run, &mut entries);
+    entries
+}
+
+/// Appends to `entries`, a run's journal up to its last entry, every entry after it, page by
+/// page, from a cursor as `GetRunJournal` writes one.
+fn journal_after(view: &ReadStore<'_>, run: RunId, entries: &mut Vec<JournalEntry>) {
     let token = "00000000000000000000000000000001".parse().unwrap();
-    let (mut entries, mut cursor) = (Vec::new(), None::<String>);
+    let mut cursor = entries
+        .last()
+        .map(|last| ironflowx_core::cursor::write(token, format_args!("{run}.{}", last.number)));
     loop {
         let read = ironflowx_execution::get_run_journal;
-        let page = read(view, token, &run.to_string(), None, None, cursor.as_deref()).unwrap();
+        let limit = std::num::NonZeroU32::new(200);
+        let page = read(
+            view,
+            token,
+            &run.to_string(),
+            None,
+            limit,
+            cursor.as_deref(),
+        )
+        .unwrap();
         entries.extend(page.entries);
         match page.next {
             Some(next) => cursor = Some(next),
-            None => return entries,
+            None => return,
         }
     }
 }
@@ -1293,6 +1348,7 @@ impl Model {
         assert_eq!(answers.len(), sent.len(), "RUN-6 batch outcomes");
         let mut new_events = Vec::<Event>::new();
         let mut run_count = 0;
+        let mut made = Vec::new();
         for (emit, answer) in sent.iter().zip(answers) {
             if emit.name.is_empty() {
                 assert!(
@@ -1357,12 +1413,19 @@ impl Model {
             assert_eq!(page.next, None, "RUN-6 all triggered runs");
             for (function, observed) in triggered.iter().zip(page.runs.iter().rev()) {
                 self.created(observed.id, function, Origin::Event(id), 1);
-                self.check_run(observed.id).await;
+                made.push(observed.id);
             }
             run_count += triggered.len();
         }
         if !new_events.is_empty() {
             self.committed(1, &vec![Kind::RunTriggered; run_count], new_events);
+        }
+        // Checked once the model holds the whole submission, its record counted.
+        for id in &made {
+            self.check_run(*id).await;
+        }
+        if made.is_empty() {
+            self.settle().await;
         }
     }
 }

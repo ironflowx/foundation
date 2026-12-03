@@ -646,6 +646,9 @@ async fn walk(m: &mut Model, rng: &mut Seed) {
     m.put(def("walk", "v1", &[])).await;
     let mut leases = Vec::new();
     for _ in 0..48 {
+        // Every new `next` the last command left is sent at once, from the state it came from:
+        // the walk guides itself by the state, so nothing it does depends on a run staying put.
+        m.send_nexts().await;
         m.clock
             .step(i64::try_from(rng.pick(22_001)).unwrap() - 11_000);
         let who = usize::try_from(rng.pick(3)).unwrap();
@@ -758,8 +761,14 @@ async fn relabel_race(mut m: Model, rng: &mut Seed) -> Model {
         let lease = m.claim(0, &[&old_pair]).await.unwrap();
         // Each round one of the six ways: lapsed then claimed, renewed, protected by a reopen or
         // left; waiting then claimed or left.
-        let (lapsed, way) = [(true, 0), (true, 1), (true, 2), (true, 3), (false, 0), (false, 3)]
-            [round];
+        let (lapsed, way) = [
+            (true, 0),
+            (true, 1),
+            (true, 2),
+            (true, 3),
+            (false, 0),
+            (false, 3),
+        ][round];
         if lapsed {
             let at = Model::due(m.run(id), m.opened).unwrap();
             m.clock.set(at);
@@ -768,6 +777,19 @@ async fn relabel_race(mut m: Model, rng: &mut Seed) -> Model {
         }
         // The put's checks found the explanation suggests exactly this relabel (`Model::nexts`).
         m.put(def("race", &new, &[])).await;
+        // The suggestion is read from `ExplainRun` before anything else happens to the run.
+        let (explanation, _) = m.ledger.explain(&id.to_string()).await.unwrap();
+        let suggested = explanation
+            .next
+            .iter()
+            .map(|next| (next.operation, next.request.clone()))
+            .collect::<Vec<_>>();
+        let request = format!(r#"{{"run_id":"{id}","code":"{new}","if_unheld":true}}"#);
+        assert_eq!(
+            suggested,
+            [("RelabelRun", request)],
+            "OPR-13 the suggested relabel"
+        );
         // Then a claim takes the run, its holder renews it, a reopen protects its lapsed lease
         // again (RUN-18), or none of these; the relabel the explanation suggested follows, and
         // `relabelled` has whoever holds the run heartbeat first (OPR-13).
@@ -885,8 +907,9 @@ async fn successive_forks(m: &mut Model, rng: &mut Seed) {
         // Record new outcomes between generations and vary how much history each fork carries.
         for _ in 0..=rng.pick(3) {
             count += 1;
-            m.open_step(0, &lease, count, rng.pick(2) == 0, &rng.bytes())
-                .await;
+            // Step 1 is once: every fork carries it (OPR-10).
+            let once = count == 1 || rng.pick(2) == 0;
+            m.open_step(0, &lease, count, once, &rng.bytes()).await;
             m.record_output(0, &lease, count, &rng.bytes()).await;
         }
         let text = lease.to_string();
@@ -926,14 +949,22 @@ async fn successive_forks(m: &mut Model, rng: &mut Seed) {
         }
         lease = m.claim(0, &[&format!("forks@{label}")]).await.unwrap();
         assert_eq!(lease.run, source);
-        for position in 1..=carried {
-            let output = m.steps[&(source, position)].output.clone().unwrap();
-            m.answered(
-                0,
-                begin(&lease.to_string(), position, false, b"null"),
-                Answer::StepBegun(Begun::Completed { output }),
-            )
-            .await;
+        // The carried steps answer their recorded outcomes, the once step 1 among them, to the
+        // fork's first execution and, after a release, to its second (OPR-7, OPR-10).
+        for execution in 0..2 {
+            if execution == 1 {
+                m.released(0, &lease).await;
+                lease = m.claim(0, &[&format!("forks@{label}")]).await.unwrap();
+            }
+            for position in 1..=carried {
+                let output = m.steps[&(source, position)].output.clone().unwrap();
+                m.answered(
+                    0,
+                    begin(&lease.to_string(), position, false, b"null"),
+                    Answer::StepBegun(Begun::Completed { output }),
+                )
+                .await;
+            }
         }
         count = carried;
     }
@@ -944,13 +975,9 @@ async fn step_limit(m: &mut Model) {
     let id = m.start("limit", b"null", None).await;
     let lease = m.claim(0, &["limit@v1"]).await.unwrap();
     for position in 1..=1_000 {
-        // Every run is checked at each 50th step, open and then recorded: a sweep at every step
-        // would read the growing journal 2,000 times.
-        m.sweeps = position % 50 == 0;
         m.open_step(0, &lease, position, false, b"null").await;
         m.record_output(0, &lease, position, b"null").await;
     }
-    m.sweeps = true;
     // The lease lapses with all 1,000 steps recorded, and the function moves on: the explanation
     // suggests the relabel, which is sent (OPR-5).
     m.clock.set(Model::due(m.run(id), m.opened).unwrap());
