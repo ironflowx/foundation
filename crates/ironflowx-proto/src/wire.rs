@@ -979,7 +979,8 @@ impl From<crate::Explanation> for Explanation {
 /// explains, with every fact it always has. A reason of a later release passes on its name alone.
 fn has_its_facts(e: &crate::Explanation) -> bool {
     use crate::RunStatus::{Completed, Failed, Queued, Running};
-    let named = !e.reason.is_empty() && !e.code.is_empty();
+    let named =
+        !e.reason.is_empty() && !e.code.is_empty() && e.function_code.as_deref() != Some("");
     let usable = |n: &crate::Next| {
         !n.operation.is_empty()
             && !n.effect.is_empty()

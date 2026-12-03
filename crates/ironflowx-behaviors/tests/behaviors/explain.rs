@@ -2,7 +2,7 @@
 //! the builder's key. A next is sent as it stands: its request's JSON, field for field.
 
 use cucumber::{given, then, when};
-use ironflowx_core::{Clock, ErrorKind, Scope};
+use ironflowx_core::{Clock, ErrorKind, Scope, Timestamp};
 use ironflowx_proto::{
     BeginStepRequest, CompleteStepRequest, CompleteStepResponse, ExplainRunRequest, Explanation,
     FailRunRequest, FailStepRequest, ForkRunRequest, ForkSource, HeartbeatRequest, Next, OpError,
@@ -360,8 +360,10 @@ async fn beats_then_sends(w: &mut Runs) {
     let req = HeartbeatRequest {
         leases: vec![w.lease()],
     };
+    // A renewal is to now plus the lease's length, the claim's default 60 s.
+    let renewed = Timestamp::from_millis(w.clock.now().as_millis() + 60_000);
     let beat = w.ops().heartbeat(&w.executor(), req).await.unwrap();
-    assert!(beat.results[0].is_ok(), "{beat:?}");
+    assert_eq!(beat.results, [Ok(renewed)]);
     w.send_next(None).await;
 }
 

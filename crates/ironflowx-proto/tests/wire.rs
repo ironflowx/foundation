@@ -1809,7 +1809,7 @@ fn an_explanation_crosses_whole_or_does_not_decode() {
     fn relabel(e: &mut wire::Explanation, request: String) {
         e.next[0].request = Some(request);
     }
-    let changes: [(&str, Spoil); 33] = [
+    let changes: [(&str, Spoil); 34] = [
         ("run ID", |e| e.run_id = "x".into()),
         ("status", |e| e.status = "done".into()),
         ("since", |e| e.since.get_or_insert_default().nanos = 1),
@@ -1906,6 +1906,10 @@ fn an_explanation_crosses_whole_or_does_not_decode() {
                 ),
             );
         }),
+        ("empty function label, nothing offered", |e| {
+            e.function_code = Some(String::new());
+            e.next.remove(0);
+        }),
         ("relabel of a completed run", |e| {
             e.status = "completed".into()
         }),
@@ -1922,6 +1926,17 @@ fn an_explanation_crosses_whole_or_does_not_decode() {
         let got = ironflowx_proto::Explanation::try_from(bad);
         assert_eq!(got, Err(Undecodable), "{why}");
     }
+    // A run on its function's label names none, and is offered nothing.
+    let on_its_label = ironflowx_proto::Explanation {
+        function_code: None,
+        next: explained.next[1..].to_vec(),
+        ..explained.clone()
+    };
+    let sent = wire::Explanation::from(on_its_label.clone());
+    assert_eq!(
+        ironflowx_proto::Explanation::try_from(sent),
+        Ok(on_its_label)
+    );
     // The longest label a put takes is one a relabel may move to.
     let longest = ironflowx_proto::Explanation {
         function_code: Some("v".repeat(128)),
