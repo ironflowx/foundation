@@ -303,13 +303,16 @@ fn without(message: &[u8], exempt: &Exempt) -> Result<Option<Vec<u8>>> {
 }
 
 /// A message's fields keyed for a diff: entries of `named` fields by their name, the rest by
-/// number and place.
+/// number and their count among fields of that number ("field 3 #2", the second import).
 fn keyed<'a>(bytes: &'a [u8], named: &[(u64, &str)]) -> Result<Vec<(String, Field<'a>)>> {
     let mut out = Vec::new();
-    for (i, f) in fields(bytes)?.into_iter().enumerate() {
+    let mut seen: BTreeMap<u64, usize> = BTreeMap::new();
+    for f in fields(bytes)? {
+        let count = seen.entry(f.number).or_default();
+        *count += 1;
         let key = match named.iter().find(|(n, _)| *n == f.number) {
             Some((_, what)) => format!("{what} {}", string(f.payload.unwrap_or_default(), 1)?),
-            None => format!("field {} (entry {i})", f.number),
+            None => format!("field {} #{count}", f.number),
         };
         out.push((key, f));
     }

@@ -431,6 +431,8 @@ ci/execution-descriptor.sh ci/fixtures/execution-descriptor-ok/comment "$proto"
 desc=ci/fixtures/execution-descriptor
 ci/must-reject.sh "service ExecutionService: rpc PeekRun is new" -- \
   ci/execution-descriptor.sh "$desc/added-rpc" "$proto"
+ci/must-reject.sh "service ShadowService is new" -- \
+  ci/execution-descriptor.sh "$desc/added-service" "$proto"
 ci/must-reject.sh "service ExecutionService: rpc ClaimRun differs" -- \
   ci/execution-descriptor.sh "$desc/changed-summary" "$proto"
 ci/must-reject.sh "service ExecutionService: the order differs" -- \
