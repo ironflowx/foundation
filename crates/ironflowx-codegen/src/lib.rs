@@ -299,7 +299,8 @@ fn domain_property(field: &FieldDescriptor, mut schema: Value) -> Value {
         | "ironflowx.v1.RunSummary.event_id"
         | "ironflowx.v1.JournalCreated.event_id"
         | "ironflowx.v1.RunEnd.run_id"
-        | "ironflowx.v1.Claim.run_id" => {
+        | "ironflowx.v1.Claim.run_id"
+        | "ironflowx.v1.RelabelRunRequest.run_id" => {
             schema["pattern"] =
                 json!("^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$");
         }
@@ -408,6 +409,7 @@ fn always_printed(field: &FieldDescriptor) -> bool {
                 | "ironflowx.v1.JournalCompleted.output"
                 | "ironflowx.v1.JournalFailed.error"
                 | "ironflowx.v1.JournalFailed.body_failures"
+                | "ironflowx.v1.RelabelRunResponse.run"
                 // Absent only for an embedder's call, which no door carries (D121).
                 | "ironflowx.v1.WhoamiResponse.key_id"
         )

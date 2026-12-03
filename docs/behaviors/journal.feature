@@ -76,7 +76,7 @@ Feature: Reading what a run did
     And replaying the entries gives the run as the operator gets it
 
   @JRN-007 @release-0.5
-  Scenario: A run nobody claimed has one entry
+  Scenario: A run nobody claimed or relabelled has one entry
     Given a run of "charge" was started
     When the operator reads the run's journal
     Then it holds one entry, created, with the run's input

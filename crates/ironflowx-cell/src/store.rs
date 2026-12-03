@@ -77,9 +77,11 @@ CREATE TABLE events (
     content_type TEXT
 );
 CREATE TABLE idempotency (key TEXT PRIMARY KEY, event_id TEXT NOT NULL);
+-- Not `meta`: a writer from before the relabel, finding none, rebuilds the store rather than reuse
+-- one whose runs hold a mark it would ignore, and stops at the first relabel it cannot read (D153).
 -- `journaled`: the applied position as of the last fold that kept the journal. A writer before
 -- the journal advances `applied` alone, so the two disagree and the store is rebuilt (D143).
-CREATE TABLE meta (applied INTEGER NOT NULL, env_id TEXT NOT NULL, token TEXT NOT NULL, format INTEGER NOT NULL, record_id TEXT, journaled INTEGER NOT NULL);
+CREATE TABLE read_meta (applied INTEGER NOT NULL, env_id TEXT NOT NULL, token TEXT NOT NULL, format INTEGER NOT NULL, record_id TEXT, journaled INTEGER NOT NULL);
 CREATE TABLE functions (
     name TEXT PRIMARY KEY,
     code TEXT NOT NULL,
@@ -126,7 +128,9 @@ CREATE TABLE runs (
     -- NULL after release or claim; 0 for a body retry; 1 or more for a step.
     retry_target INTEGER,
     fork_source TEXT,
-    fork_step INTEGER
+    fork_step INTEGER,
+    -- 1 from a relabel that ended the current execution to the next claim (O14).
+    relabelled INTEGER NOT NULL DEFAULT 0
 );
 -- The claim's query: a pair queued by due time, and running by lease deadline, which its two
 -- running branches, before and past the open's protection, share.
@@ -180,6 +184,9 @@ CREATE TABLE journal (
     error_message TEXT,
     error_step_position INTEGER,
     error_step_name TEXT,
+    -- A relabel's label before (`code` holds the one after), and whether it ended an execution.
+    from_code TEXT,
+    ended INTEGER,
     PRIMARY KEY (run_id, number)
 );
 -- Keep the original journal insert shape readable and writable on rollback before the first fork.
@@ -191,8 +198,8 @@ CREATE TABLE journal_links (
 );
 ";
 
-/// Opens `read.db` if it exists, has `meta`, agrees with the genesis record and is not ahead of
-/// the log. Otherwise, or with `rebuild`, deletes it and creates an empty one at applied
+/// Opens `read.db` if it exists, has `read_meta`, agrees with the genesis record and is not
+/// ahead of the log. Otherwise, or with `rebuild`, deletes it and creates an empty one at applied
 /// position 0.
 pub(crate) fn open(
     dir: &Path,
@@ -233,13 +240,13 @@ fn create(path: &Path, env: EnvRef) -> rusqlite::Result<Connection> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.execute_batch(SCHEMA)?;
     conn.execute(
-        "INSERT INTO meta VALUES (0, ?1, ?2, ?3, NULL, 0)",
+        "INSERT INTO read_meta VALUES (0, ?1, ?2, ?3, NULL, 0)",
         params![env.id().to_string(), env.token().to_string(), FORMAT],
     )?;
     Ok(conn)
 }
 
-/// The applied position `read.db` records, if it is readable and its `meta` names this
+/// The applied position `read.db` records, if it is readable and its `read_meta` names this
 /// environment and format. With an empty log, any recorded progress is evidence of loss.
 pub(crate) fn recorded(dir: &Path, env: EnvRef, empty_log: bool) -> std::io::Result<Option<u64>> {
     let path = dir.join("read.db");
@@ -260,9 +267,11 @@ pub(crate) fn recorded(dir: &Path, env: EnvRef, empty_log: bool) -> std::io::Res
 
 fn ours(conn: &Connection, env: EnvRef) -> Option<u64> {
     let (applied, id, token, format): (u64, String, String, u16) = conn
-        .query_row("SELECT applied, env_id, token, format FROM meta", [], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })
+        .query_row(
+            "SELECT applied, env_id, token, format FROM read_meta",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
         .ok()?;
     let ours = id == env.id().to_string() && token == env.token().to_string() && format == FORMAT;
     ours.then_some(applied)
@@ -274,7 +283,7 @@ fn existing(path: &Path, env: EnvRef, watermark: u64) -> Option<Connection> {
     }
     let conn = Connection::open(path).ok()?;
     let agrees = ours(&conn, env).is_some_and(|applied| applied <= watermark);
-    // `meta` can agree while the tables are damaged, and replay may touch none of them.
+    // `read_meta` can agree while the tables are damaged, and replay may touch none of them.
     let intact = || -> rusqlite::Result<bool> {
         conn.prepare(&format!("SELECT {EVENT_COLUMNS} LIMIT 0"))?;
         conn.prepare("SELECT key, event_id FROM idempotency LIMIT 0")?;
@@ -289,7 +298,9 @@ fn existing(path: &Path, env: EnvRef, watermark: u64) -> Option<Connection> {
         // one a writer before the journal has folded into since (D143).
         conn.prepare(&format!("SELECT run_id, {JOURNAL_COLUMNS} LIMIT 0"))?;
         let journaled: bool =
-            conn.query_row("SELECT journaled = applied FROM meta", [], |r| r.get(0))?;
+            conn.query_row("SELECT journaled = applied FROM read_meta", [], |r| {
+                r.get(0)
+            })?;
         if !journaled {
             return Ok(false);
         }
@@ -301,11 +312,11 @@ fn existing(path: &Path, env: EnvRef, watermark: u64) -> Option<Connection> {
 
 /// The ID of the last applied record, as stored; none while only the genesis record is (D117).
 pub(crate) fn last_record(conn: &Connection) -> rusqlite::Result<Option<String>> {
-    conn.query_row("SELECT record_id FROM meta", [], |r| r.get(0))
+    conn.query_row("SELECT record_id FROM read_meta", [], |r| r.get(0))
 }
 
 pub(crate) fn applied(conn: &Connection) -> rusqlite::Result<u64> {
-    conn.query_row("SELECT applied FROM meta", [], |r| r.get(0))
+    conn.query_row("SELECT applied FROM read_meta", [], |r| r.get(0))
 }
 
 /// Folds the record at `position` and advances the applied position past it, with the record's
@@ -338,7 +349,7 @@ pub(crate) fn apply(
         });
     }
     tx.execute(
-        "UPDATE meta SET applied = ?1, record_id = ?2, journaled = ?1",
+        "UPDATE read_meta SET applied = ?1, record_id = ?2, journaled = ?1",
         params![position + 1, record.map(|(id, ..)| id.to_string())],
     )?;
     tx.commit()
@@ -521,7 +532,7 @@ impl ExecutionTables for Tables<'_> {
 
     fn create_run(&mut self, r: &Run) -> rusqlite::Result<()> {
         self.0.execute(
-            &format!("INSERT INTO runs ({RUN_FIELDS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)"),
+            &format!("INSERT INTO runs ({RUN_FIELDS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)"),
             params![
                 r.id.to_string(),
                 r.sequence,
@@ -559,6 +570,7 @@ impl ExecutionTables for Tables<'_> {
                 }),
                 r.forked_from.map(|f| f.run_id.to_string()),
                 r.forked_from.map(|f| f.step),
+                r.relabelled,
             ],
         )?;
         Ok(())
@@ -574,7 +586,8 @@ impl ExecutionTables for Tables<'_> {
     ) -> rusqlite::Result<()> {
         one(self.0.execute(
             "UPDATE runs SET status = 'running', execution = ?2, lease_until = ?3,
-             lease_seconds = ?4, claimed_by = ?5, due_at = NULL, retry_target = NULL WHERE id = ?1",
+             lease_seconds = ?4, claimed_by = ?5, due_at = NULL, retry_target = NULL,
+             relabelled = 0 WHERE id = ?1",
             params![
                 run.to_string(),
                 execution,
@@ -739,6 +752,26 @@ impl ExecutionTables for Tables<'_> {
         )?)
     }
 
+    fn relabel(
+        &mut self,
+        run: RunId,
+        code: &str,
+        ended: Option<Timestamp>,
+    ) -> rusqlite::Result<()> {
+        let id = run.to_string();
+        one(match ended {
+            Some(at) => self.0.execute(
+                "UPDATE runs SET code = ?2, lost_leases = 0, status = 'queued', due_at = ?3,
+                 lease_until = NULL, relabelled = 1 WHERE id = ?1 AND status = 'running'",
+                params![id, code, Millis(at)],
+            )?,
+            None => self.0.execute(
+                "UPDATE runs SET code = ?2, lost_leases = 0 WHERE id = ?1",
+                params![id, code],
+            )?,
+        })
+    }
+
     fn start_key(&mut self, key: &str, run: RunId) -> rusqlite::Result<()> {
         self.0.execute(
             "INSERT INTO start_keys VALUES (?1, ?2)",
@@ -882,6 +915,17 @@ impl ExecutionTables for Tables<'_> {
                         Some(error),
                     )
                 }
+                Recorded::Relabelled { to, .. } => (
+                    "relabelled",
+                    None,
+                    Some(to),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
                 Recorded::Completed => {
                     ("completed", None, None, None, None, None, None, None, None)
                 }
@@ -900,11 +944,15 @@ impl ExecutionTables for Tables<'_> {
                     )
                 }
             };
+        let (from_code, ended) = match entry {
+            Recorded::Relabelled { from, ended, .. } => (Some(from), Some(*ended)),
+            _ => (None, None),
+        };
         let step = error.and_then(|e| e.step.as_ref());
         let number: u32 = self.0.query_row(
             "INSERT INTO journal VALUES (?1,
              (SELECT COALESCE(MAX(number), 0) + 1 FROM journal WHERE run_id = ?1),
-             ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15) RETURNING number",
+             ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17) RETURNING number",
             params![
                 run.to_string(),
                 Millis(at),
@@ -921,6 +969,8 @@ impl ExecutionTables for Tables<'_> {
                 error.map(|e| &e.message),
                 step.map(|s| s.position),
                 step.map(|s| &s.name),
+                from_code,
+                ended,
             ],
             |row| row.get(0),
         )?;
@@ -1034,11 +1084,13 @@ const FUNCTION_COLUMNS: &str = "name, code, max_attempts, first_delay_seconds, \
 
 const RUN_FIELDS: &str = "id, sequence, function, code, status, input, event_id, created_at, \
     created_by, due_at, execution, lease_until, lease_seconds, claimed_by, lost_leases, steps, step, \
-    output, error_code, error_message, ended_at, error_step_position, error_step_name, body_failures, retry_target, fork_source, fork_step";
+    output, error_code, error_message, ended_at, error_step_position, error_step_name, body_failures, retry_target, fork_source, fork_step, \
+    relabelled";
 
 const RUN_COLUMNS: &str = "id, sequence, function, code, status, input, event_id, created_at, \
     created_by, due_at, execution, lease_until, lease_seconds, claimed_by, lost_leases, steps, step, \
-    output, error_code, error_message, ended_at, error_step_position, error_step_name, body_failures, retry_target, fork_source, fork_step FROM runs";
+    output, error_code, error_message, ended_at, error_step_position, error_step_name, body_failures, retry_target, fork_source, fork_step, \
+    relabelled FROM runs";
 
 /// A list's query: the runs that match each filter that is set, below `:before` if it is,
 /// newest first, `:limit` of them. It reads through one index, of its most selective filters: an
@@ -1089,7 +1141,7 @@ const SUMMARY_COLUMNS: &str = "id, sequence, function, code, status, input IS NO
 const JOURNAL_COLUMNS: &str = "number, at, by, kind, function, code, execution, lease_until, \
      lost_leases, position, due_at, error_code, error_message, error_step_position, \
      error_step_name, (SELECT related_run FROM journal_links l WHERE l.run_id=journal.run_id \
-     AND l.number=journal.number) FROM journal";
+     AND l.number=journal.number), from_code, ended FROM journal";
 
 fn row_journal(r: &rusqlite::Row<'_>) -> rusqlite::Result<JournalRow> {
     let kind: String = r.get(3)?;
@@ -1144,6 +1196,11 @@ fn row_journal(r: &rusqlite::Row<'_>) -> rusqlite::Result<JournalRow> {
         "body_failed" => Recorded::BodyFailed {
             error: error()?,
             due_at: time(10)?,
+        },
+        "relabelled" => Recorded::Relabelled {
+            from: r.get(16)?,
+            to: r.get(5)?,
+            ended: flag(r, 17)?,
         },
         "completed" => Recorded::Completed,
         "failed" => Recorded::Failed {
@@ -1249,7 +1306,17 @@ fn row_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
             0 => RetryTarget::Body,
             position => RetryTarget::Step(position),
         }),
+        relabelled: flag(r, 27)?,
     })
+}
+
+/// A relabel's flag: exactly 0 or 1, where rusqlite would read any other integer as `true`.
+fn flag(r: &rusqlite::Row<'_>, i: usize) -> rusqlite::Result<bool> {
+    match r.get::<_, i64>(i)? {
+        0 => Ok(false),
+        1 => Ok(true),
+        other => Err(rusqlite::Error::IntegralValueOutOfRange(i, other)),
+    }
 }
 
 fn row_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<RunSummary> {

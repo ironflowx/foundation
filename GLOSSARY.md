@@ -160,7 +160,7 @@ The most a caller may send: the bytes of an event's name, data, metadata and ide
 A named definition: a code label, the events that trigger it, and a retry policy. The engine never holds its code.
 
 **Code label**:
-Text the builder chooses to name one version of a function's code (`v1`, a commit hash). A run keeps the label it was created with. `ListRuns` with `code` lists the runs on a label.
+Text the builder chooses to name one version of a function's code (`v1`, a commit hash). A run keeps the label it was created with until a relabel. `ListRuns` with `code` lists the runs on a label.
 
 **Trigger**:
 An exact event name a function lists; at most 10 per function, and at most 20 functions per name. A put that leaves a name out frees its place. Each new event an emit stores creates one run of each function its name triggers then, in the event's own record; an idempotent repeat and an engine event create none.
@@ -190,7 +190,7 @@ A run as a list shows it: without its input, its output or its error's message.
 Any program that claims runs and performs their code, with a key that holds `execute`.
 
 **Execution**:
-One executor's turn at a run, from its claim until it ends, is released or is superseded; numbered from 1 per run.
+One executor's turn at a run, from its claim until it ends, is released, is superseded or its run is relabelled; numbered from 1 per run.
 
 **Lease**:
 An execution's hold on its run, with a deadline after which another claim may take the run; its text is `<run-id>.<execution>`, and every call about the run sends it. An accepted call that appends renews it.
@@ -205,11 +205,14 @@ A lease whose deadline passed and whose run another claim then took. Ten in a ro
 A call that renews the leases it names, each answered on its own, in one record.
 
 **Journal**, **journal entry**:
-A run's journal is the entries about it, in commit order, numbered from 1 with no gap: its creation, each claim and release, each step's begin, output and failure, a failure outside any step, and its end. Each entry has the time of its record and who made it. A lease renewal is not an entry. `GetRunJournal` reads it, and replaying it gives the run but for its lease deadline.
+A run's journal is the entries about it, in commit order, numbered from 1 with no gap: its creation, each claim, release and relabel, each step's begin, output and failure, a failure outside any step, and its end. Each entry has the time of its record and who made it. A lease renewal is not an entry. `GetRunJournal` reads it, and replaying it gives the run but for its lease deadline.
 _Avoid_: History, audit log, where the journal is meant
 
 **Release**:
 An executor's giving its run back: the run is due now, and nothing is counted against it.
+
+**Relabel**:
+Changing the code label of a run that has not ended (`RelabelRun`). The run keeps its ID, steps and attempt counts, and its lost leases in a row go to 0. A `running` run is queued due now, and its execution is over: its calls fare as a released one's, but its `ReleaseRun` is `Conflict`. With `if_unheld`, refused while an execution holds the run.
 
 **Superseded**:
 Of an execution: a later claim took its run, so each of its calls is refused `Conflict`.

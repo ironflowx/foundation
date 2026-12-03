@@ -1,6 +1,7 @@
-//! `functions.feature`, `execution.feature` and `journal.feature`, on the engine and, but for
-//! what is `@local`, through the door. A scenario tagged `@pending` is not built yet: it runs
-//! apart, is reported, and fails the run if it passes, so its tag is dropped when it can be.
+//! `functions.feature`, `execution.feature`, `journal.feature` and `relabel.feature`, on the engine
+//! and, but for what is `@local`, through the door. A scenario tagged `@pending` is not built yet:
+//! it runs apart, is reported, and fails the run if it passes, so its tag is dropped when it can
+//! be.
 
 #[path = "../support/log.rs"]
 mod ledger_log;
@@ -32,6 +33,8 @@ use super::adapter::{Adapter, SERVED, selected};
 #[path = "journal.rs"]
 pub(super) mod journal;
 use super::adapter::Served;
+#[path = "relabel.rs"]
+mod relabel;
 
 /// How many cases of each file pass on the engine, and through the door, an outline once per
 /// example; and how many are pending, on the engine and through the door.
@@ -41,6 +44,9 @@ pub const EXECUTION_RUNS: (usize, usize) = (83, 69);
 pub const EXECUTION_PENDING: (usize, usize) = (0, 0);
 pub const JOURNAL_RUNS: (usize, usize) = (14, 13);
 pub const JOURNAL_PENDING: (usize, usize) = (5, 4);
+/// `relabel.feature`; FRK-042 is pending until explain (#330).
+pub const RELABEL_RUNS: (usize, usize) = (14, 13);
+pub const RELABEL_PENDING: (usize, usize) = (1, 1);
 
 const T: i64 = 1_800_000_000_000;
 
@@ -122,6 +128,7 @@ pub struct Runs {
     journals: Vec<RunJournal>,
     /// The input and output a step sent, for its journal entries to match.
     journal_bytes: (Option<Vec<u8>>, Option<Vec<u8>>),
+    relabel: relabel::State,
 }
 
 impl Served for Runs {
@@ -234,6 +241,7 @@ impl Runs {
             journal: None,
             journals: Vec::new(),
             journal_bytes: (None, None),
+            relabel: relabel::State::default(),
         }
     }
 

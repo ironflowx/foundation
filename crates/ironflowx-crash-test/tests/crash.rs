@@ -799,7 +799,7 @@ fn read_store(home: &Home) -> (Vec<(u64, String)>, u64) {
         .collect::<rusqlite::Result<Vec<_>>>()
         .expect("every row reads");
     let applied = conn
-        .query_row("SELECT applied FROM meta", [], |r| r.get(0))
+        .query_row("SELECT applied FROM read_meta", [], |r| r.get(0))
         .expect("the applied position reads");
     let sequences: Vec<u64> = events.iter().map(|e: &(u64, String)| e.0).collect();
     let expected: Vec<u64> = (1..=sequences.len() as u64).collect();

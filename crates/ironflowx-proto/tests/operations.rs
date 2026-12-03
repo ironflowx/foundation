@@ -157,6 +157,16 @@ impl Fixed {
         }
     }
 
+    fn relabel_run(req: RelabelRunRequest) -> RelabelRunResponse {
+        RelabelRunResponse {
+            run: Run {
+                code: req.code,
+                ..Self::get_run(GetRunRequest { run_id: req.run_id })
+            },
+            changed: true,
+        }
+    }
+
     fn get_run_journal(_req: GetRunJournalRequest) -> RunJournal {
         RunJournal {
             entries: Vec::new(),
@@ -423,6 +433,13 @@ fn drive<O: Operations>(ops: &O) {
     assert_eq!(ready(assert_send(runs)).unwrap().runs.len(), 0);
     let journal = ops.get_run_journal(&cx, GetRunJournalRequest::default());
     assert_eq!(ready(assert_send(journal)).unwrap().entries.len(), 0);
+    let relabel = RelabelRunRequest {
+        run_id: started.run_id.to_string(),
+        code: "v2".into(),
+        if_unheld: true,
+    };
+    let relabelled = ready(assert_send(ops.relabel_run(&cx, relabel))).unwrap();
+    assert_eq!(relabelled.run.code, "v2");
     let claim = ClaimRunRequest {
         functions: vec!["charge@v1".into()],
         ..ClaimRunRequest::default()
@@ -508,6 +525,7 @@ fn each_operation_requires_its_scope() {
         (Operation::GetRun, Some(Scope::Read)),
         (Operation::ListRuns, Some(Scope::Read)),
         (Operation::GetRunJournal, Some(Scope::Read)),
+        (Operation::RelabelRun, Some(Scope::Write)),
         (Operation::ClaimRun, Some(Scope::Execute)),
         (Operation::BeginStep, Some(Scope::Execute)),
         (Operation::CompleteStep, Some(Scope::Execute)),

@@ -162,6 +162,13 @@ pub trait Operations: Send + Sync {
         req: GetRunJournalRequest,
     ) -> impl Future<Output = Result<RunJournal, OpError>> + Send;
 
+    /// Moves a run that has not ended to another code label.
+    fn relabel_run(
+        &self,
+        cx: &Call,
+        req: RelabelRunRequest,
+    ) -> impl Future<Output = Result<RelabelRunResponse, OpError>> + Send;
+
     /// Claims one due run of the functions named, under a lease; `None` when none is due.
     fn claim_run(
         &self,
@@ -299,6 +306,8 @@ macro_rules! for_each_operation {
                 get_run_journal GetRunJournal: GetRunJournalRequest
                     | wire::GetRunJournalRequest
                     => RunJournal | GetRunJournalResponse, scope Read, reads;
+                relabel_run RelabelRun: RelabelRunRequest | wire::RelabelRunRequest
+                    => RelabelRunResponse | RelabelRunResponse, scope Write, changes;
             }
             ExecutionService {
                 claim_run ClaimRun: ClaimRunRequest | wire::ClaimRunRequest
@@ -776,6 +785,26 @@ pub struct GetRunJournalRequest {
     pub run_id: String,
 }
 
+/// Which run to relabel, and to which code label.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RelabelRunRequest {
+    /// The ID as text; one that does not parse is answered `NotFound`.
+    pub run_id: String,
+    /// The new code label, under a put's rules for one, else `Invalid`.
+    pub code: String,
+    /// Refuse while an execution holds the run, `Conflict` with the reason `run_held`.
+    pub if_unheld: bool,
+}
+
+/// The answer to a relabel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelabelRunResponse {
+    /// The run as it is after.
+    pub run: Run,
+    /// False when the run was on that label already: nothing was appended.
+    pub changed: bool,
+}
+
 /// A run's journal: up to 20 entries within the payload budget, oldest first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunJournal {
@@ -835,6 +864,13 @@ pub enum JournalKind {
     Released {
         execution: u32,
         due_at: Timestamp,
+    },
+    /// The run's code label changed; `execution`, the one the relabel ended, when the run was
+    /// running.
+    Relabelled {
+        from: String,
+        to: String,
+        execution: Option<u32>,
     },
     /// A step was begun, for the first time or again by a later execution.
     StepBegan {
@@ -912,7 +948,8 @@ pub struct RunPage {
 pub struct RunSummary {
     pub run_id: RunId,
     pub function: String,
-    /// The label selected at creation. A fork can select an explicit code label.
+    /// The run's code label: the function's, or one a fork selected, when the run was created;
+    /// changed only by a relabel.
     pub code: String,
     pub status: RunStatus,
     /// The event that created the run; `None` for a started run.
@@ -953,7 +990,8 @@ pub struct Run {
     pub forked_from: Option<ForkSource>,
     pub run_id: RunId,
     pub function: String,
-    /// The label selected at creation. A fork can select an explicit code label.
+    /// The run's code label: the function's, or one a fork selected, when the run was created;
+    /// changed only by a relabel.
     pub code: String,
     pub status: RunStatus,
     /// A started run's input, JSON text; `None` for a run an event created.

@@ -162,13 +162,9 @@ impl ExecutionView for MemoryTables {
         opened: Timestamp,
         skip: u32,
     ) -> Result<Option<Run>, String> {
-        let protected = |r: &Run| {
-            let length = i64::from(r.lease_seconds) * 1_000;
-            Timestamp::from_millis(opened.as_millis().saturating_add(length))
-        };
         let due_at = |r: &Run| match r.status {
             Status::Queued => r.due_at,
-            Status::Running => r.lease_until.map(|d| d.max(protected(r))),
+            Status::Running => crate::lapses_at(r, opened),
             Status::Completed | Status::Failed => None,
         };
         let mut due: Vec<_> = pairs
@@ -296,6 +292,7 @@ impl ExecutionTables for MemoryTables {
             output: None,
             error: None,
             ended_at: None,
+            relabelled: false,
         })
     }
 
@@ -327,6 +324,7 @@ impl ExecutionTables for MemoryTables {
         r.claimed_by = Some(by.clone());
         r.due_at = None;
         r.retry = None;
+        r.relabelled = false;
         Ok(())
     }
 
@@ -451,6 +449,22 @@ impl ExecutionTables for MemoryTables {
         r.output = Some(output.to_vec());
         r.ended_at = Some(at);
         r.lease_until = None;
+        Ok(())
+    }
+
+    fn relabel(&mut self, run: RunId, code: &str, ended: Option<Timestamp>) -> Result<(), String> {
+        let r = stored_run(&mut self.runs, run)?;
+        if let Some(at) = ended {
+            if r.status != Status::Running {
+                return Err(format!("run {run} is not running"));
+            }
+            r.status = Status::Queued;
+            r.due_at = Some(at);
+            r.lease_until = None;
+            r.relabelled = true;
+        }
+        r.code = code.to_owned();
+        r.lost_leases = 0;
         Ok(())
     }
 

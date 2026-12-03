@@ -4680,3 +4680,441 @@ fn malformed_fork_records_never_decode_as_a_different_fork() {
         assert_eq!(decode(&mut bad.as_slice()), None);
     }
 }
+
+// ---- Relabel (O13, O14, O17) ----
+
+fn relabel(run: RunId, code: &str, if_unheld: bool) -> Command {
+    Command::Relabel {
+        run: run.to_string(),
+        code: code.to_owned(),
+        if_unheld,
+    }
+}
+
+/// What a call may change of the read store: its runs, steps and journal.
+fn tables_of(s: &Store) -> impl PartialEq + std::fmt::Debug + use<> {
+    (s.runs.clone(), s.steps.clone(), s.journals.clone())
+}
+
+/// OPR-8: a relabel of a running run queues it on the new label, due now, with no lost lease and
+/// every count kept, and answers the run as it is after. Until the next claim, each call of the
+/// execution it ended changes nothing of the read store: a step with an outcome still answers
+/// it, and every other call, `ReleaseRun` among them, is over (O14). After a claim of the new
+/// pair, which a claim of the old one cannot make, each is superseded.
+#[test]
+fn a_relabel_ends_a_running_execution_whose_calls_change_nothing() {
+    let (mut s, lease) = claimed();
+    let lease = lease.to_string();
+    s.outcome(begin(&lease, 1, "a"), &key(1)).unwrap();
+    s.outcome(complete_step(&lease, 1, b"7"), &key(1)).unwrap();
+    s.outcome(begin(&lease, 2, "b"), &key(1)).unwrap();
+    s.time += 5_000;
+    let before = the_run(&s);
+    let decision = s.run_cmd(relabel(before.id, "v2", false), &key(3)).unwrap();
+    let (outcome, entries, events) = decision.into_parts();
+    let after = the_run(&s);
+    assert_eq!(
+        outcome,
+        Outcome::Relabelled {
+            run: after.clone(),
+            changed: true
+        },
+        "the answer is the run as the store holds it"
+    );
+    assert_eq!(
+        after,
+        Run {
+            code: "v2".into(),
+            status: Status::Queued,
+            due_at: Some(Timestamp::from_millis(s.time)),
+            lease_until: None,
+            relabelled: true,
+            ..before.clone()
+        }
+    );
+    assert_eq!(
+        entries,
+        [Entry::RunRelabelled {
+            run: before.id,
+            from: "v1".into(),
+            to: "v2".into(),
+            ended: true,
+        }]
+    );
+    assert!(events.is_empty(), "a relabel emits nothing");
+    let over = (ErrorKind::Conflict, Some("this execution is over"));
+    let stop = "this execution was superseded: stop working on this run";
+    let calls = [
+        begin(&lease, 2, "b"),
+        complete_step(&lease, 2, b"1"),
+        fail_step(&lease, 2, "e", false),
+        fail_body(&lease, false),
+        complete(&lease, 2),
+        release(&lease),
+    ];
+    s.time += 1_000;
+    for (claimed_again, hint) in [(false, over.1.unwrap()), (true, stop)] {
+        if claimed_again {
+            assert_eq!(
+                claim_10(&mut s, &key(2)),
+                None,
+                "the old pair takes nothing"
+            );
+            let cmd = claim(&["charge@v2"]);
+            let Outcome::Claimed(Some(c)) = s.outcome(cmd, &key(2)).unwrap() else {
+                panic!("the new pair takes the run");
+            };
+            assert_eq!(c.lease.execution, 2);
+            assert!(!the_run(&s).relabelled, "the claim clears the mark");
+        }
+        for cmd in calls.clone() {
+            let held = tables_of(&s);
+            let r = s.run_cmd(cmd.clone(), &key(1)).unwrap_err();
+            assert_eq!(
+                kind_and_hint(&r),
+                (ErrorKind::Conflict, Some(hint)),
+                "{cmd:?}"
+            );
+            assert_eq!(tables_of(&s), held, "{cmd:?} changed the store");
+        }
+        let held = tables_of(&s);
+        let renewed = s.outcome(heartbeat(&[&lease]), &key(1)).unwrap();
+        let Outcome::Renewed(results) = renewed else {
+            panic!("a heartbeat answers Renewed");
+        };
+        let [Err(r)] = results.as_slice() else {
+            panic!("one refused lease: {results:?}");
+        };
+        assert_eq!(kind_and_hint(r), (ErrorKind::Conflict, Some(hint)));
+        assert_eq!(tables_of(&s), held, "the heartbeat changed the store");
+        // A repeated completion of a recorded step: its outcome before the claim, then refused.
+        let held = tables_of(&s);
+        let again = s.run_cmd(complete_step(&lease, 1, b"8"), &key(1));
+        match claimed_again {
+            false => assert_eq!(
+                again.map(|d| d.into_parts()),
+                Ok((
+                    Outcome::StepCompleted {
+                        output: b"7".to_vec()
+                    },
+                    Vec::new(),
+                    Vec::new()
+                ))
+            ),
+            true => assert_eq!(
+                kind_and_hint(&again.unwrap_err()),
+                (ErrorKind::Conflict, Some(stop))
+            ),
+        }
+        assert_eq!(
+            tables_of(&s),
+            held,
+            "the repeated completion changed the store"
+        );
+    }
+}
+
+/// A relabel of a queued run keeps its due time and retry, sets its lost leases to 0 and leaves
+/// every attempt count: the new label's claim begins the failed step at its next attempt
+/// (FRK-031, RUN-9).
+#[test]
+fn a_relabel_keeps_a_retry_and_every_attempt_count() {
+    let (mut s, lease) = claimed();
+    let lease = lease.to_string();
+    s.outcome(begin(&lease, 1, "pay"), &key(1)).unwrap();
+    s.outcome(fail_step(&lease, 1, "e", false), &key(1))
+        .unwrap();
+    let queued = the_run(&s);
+    let due = queued.due_at.unwrap();
+    s.tables.runs.values_mut().next().unwrap().lost_leases = 4;
+    let (outcome, entries, _) = s
+        .run_cmd(relabel(queued.id, "v2", true), &key(3))
+        .unwrap()
+        .into_parts();
+    let after = the_run(&s);
+    assert_eq!(
+        after,
+        Run {
+            code: "v2".into(),
+            lost_leases: 0,
+            ..queued.clone()
+        },
+        "the due time, the retry and the counts stand"
+    );
+    assert_eq!(
+        outcome,
+        Outcome::Relabelled {
+            run: after,
+            changed: true
+        }
+    );
+    assert!(matches!(
+        entries.as_slice(),
+        [Entry::RunRelabelled { ended: false, .. }]
+    ));
+    s.time = due.as_millis();
+    let Outcome::Claimed(Some(c)) = s.outcome(claim(&["charge@v2"]), &key(2)).unwrap() else {
+        panic!("due on the new label");
+    };
+    let lease = c.lease.to_string();
+    let begun = s.outcome(begin(&lease, 1, "pay"), &key(2)).unwrap();
+    assert_eq!(begun, Outcome::StepBegun(Begun::Run { attempt: 2 }));
+}
+
+/// A relabel is checked in its order, the first failure answering: the label's rules, the run
+/// exists, it has not ended (whatever the label), it is not on that label already (a running
+/// run goes on running, also with `if_unheld`), and only then whether an execution holds it.
+#[test]
+fn a_relabel_is_checked_in_its_order() {
+    let (mut s, lease) = claimed();
+    let lease = lease.to_string();
+    let id = the_run(&s).id;
+    let lost: RunId = "0190b5f0-0000-7000-8000-00000000ffff".parse().unwrap();
+    for (cmd, kind) in [
+        (relabel(lost, "v 2", false), ErrorKind::Invalid),
+        (relabel(id, "", false), ErrorKind::Invalid),
+        (relabel(lost, "v2", false), ErrorKind::NotFound),
+    ] {
+        let r = s.run_cmd(cmd.clone(), &key(3)).unwrap_err();
+        assert_eq!((r.kind(), r.reason()), (kind, None), "{cmd:?}");
+    }
+    let unparsed = Command::Relabel {
+        run: "no ID".into(),
+        code: "v2".into(),
+        if_unheld: false,
+    };
+    let r = s.run_cmd(unparsed, &key(3)).unwrap_err();
+    assert_eq!(
+        (r.kind(), r.message()),
+        (ErrorKind::NotFound, "run not found")
+    );
+    let view = Failing {
+        store: &s,
+        read: "run",
+    };
+    let draws = Draws {
+        run_ids: &mut std::iter::empty(),
+        retry_jitter: &mut std::iter::empty(),
+    };
+    let decided = decide(
+        &view,
+        &relabel(id, "v2", false),
+        &key(3),
+        now(T),
+        now(T),
+        draws,
+    );
+    assert_eq!(decided, Err(Error::Store("run failed".into())));
+    let held = tables_of(&s);
+    for if_unheld in [false, true] {
+        let (outcome, entries, _) = s
+            .run_cmd(relabel(id, "v1", if_unheld), &key(3))
+            .unwrap()
+            .into_parts();
+        let run = the_run(&s);
+        assert_eq!(run.status, Status::Running);
+        assert_eq!(
+            (outcome, entries),
+            (
+                Outcome::Relabelled {
+                    run,
+                    changed: false
+                },
+                Vec::new()
+            )
+        );
+    }
+    assert_eq!(tables_of(&s), held);
+    let r = s.run_cmd(relabel(id, "v2", true), &key(3)).unwrap_err();
+    assert_eq!(
+        (r.kind(), r.reason(), r.hint()),
+        (
+            ErrorKind::Conflict,
+            Some("run_held"),
+            Some("an execution holds this run")
+        )
+    );
+    s.outcome(complete(&lease, 0), &key(1)).unwrap();
+    let held = tables_of(&s);
+    for code in ["v2", "v1"] {
+        let r = s.run_cmd(relabel(id, code, false), &key(3)).unwrap_err();
+        assert_eq!(
+            (r.kind(), r.reason(), r.hint()),
+            (
+                ErrorKind::Conflict,
+                Some("run_ended"),
+                Some("this run has ended: fork it")
+            ),
+            "to {code}"
+        );
+    }
+    let r = s.run_cmd(relabel(id, "v 2", false), &key(3)).unwrap_err();
+    assert_eq!(r.kind(), ErrorKind::Invalid, "the label before the run");
+    assert_eq!(tables_of(&s), held, "an ended run is as it was");
+}
+
+/// OPR-13: with `if_unheld`, a relabel is refused while a claim may not take the run, by the
+/// claim's own rule: a millisecond before its lease's deadline, and while the open's protection
+/// holds past it; at the deadline it goes through and ends the execution. A claim or a renewal
+/// decided first holds the run again.
+#[test]
+fn a_relabel_if_unheld_never_takes_a_run_a_claim_may_not() {
+    let (mut s, _) = claimed();
+    let id = the_run(&s).id;
+    let lease = claim_10_again(&mut s);
+    let deadline = the_run(&s).lease_until.unwrap().as_millis();
+    let held = |s: &mut Store| {
+        let r = s.run_cmd(relabel(id, "v2", true), &key(3)).unwrap_err();
+        assert_eq!(
+            (r.kind(), r.reason()),
+            (ErrorKind::Conflict, Some("run_held"))
+        );
+    };
+    s.time = deadline - 1;
+    assert_eq!(claim_10(&mut s, &key(2)), None, "a claim may not take it");
+    held(&mut s);
+    // The open's protection: a ledger opened after the claim protects the lease past its deadline.
+    s.time = deadline;
+    s.opened = deadline - 9_999;
+    assert_eq!(claim_10(&mut s, &key(2)), None, "protected by the open");
+    held(&mut s);
+    s.opened = deadline - 10_000;
+    // A renewal decided first holds the run again.
+    let renewed = s
+        .outcome(heartbeat(&[&lease.to_string()]), &key(2))
+        .unwrap();
+    assert!(matches!(renewed, Outcome::Renewed(r) if r[0].is_ok()));
+    held(&mut s);
+    s.time = the_run(&s).lease_until.unwrap().as_millis();
+    let (outcome, entries, _) = s
+        .run_cmd(relabel(id, "v2", true), &key(3))
+        .unwrap()
+        .into_parts();
+    assert!(matches!(outcome, Outcome::Relabelled { changed: true, .. }));
+    assert!(matches!(
+        entries.as_slice(),
+        [Entry::RunRelabelled { ended: true, .. }]
+    ));
+    assert_eq!(
+        journal(&s).last().unwrap().kind,
+        JournalKind::Relabelled {
+            from: "v1".into(),
+            to: "v2".into(),
+            execution: Some(lease.execution),
+        }
+    );
+    // A queued run is held by no execution.
+    s.time += 1;
+    let (outcome, ..) = s
+        .run_cmd(relabel(id, "v3", true), &key(3))
+        .unwrap()
+        .into_parts();
+    assert!(matches!(outcome, Outcome::Relabelled { changed: true, .. }));
+    // OPR-1: a queued run's relabel replays too.
+    assert_replays(&s);
+    let last = journal(&s).pop().unwrap();
+    assert_eq!(
+        last.kind,
+        JournalKind::Relabelled {
+            from: "v2".into(),
+            to: "v3".into(),
+            execution: None,
+        }
+    );
+}
+
+/// The store's one run, claimed again by key 2 under a 10-second lease once the first lapsed.
+fn claim_10_again(s: &mut Store) -> Lease {
+    s.time += 60_000;
+    claim_10(s, &key(2)).expect("a lapsed lease is taken")
+}
+
+/// A relabel sets the lost leases in a row to 0, so the new label's next lost lease is the first
+/// (FRK-035).
+#[test]
+fn a_relabel_gives_the_new_label_a_fresh_run_of_lost_leases() {
+    let (mut s, _) = lost(9);
+    let id = the_run(&s).id;
+    assert_eq!(the_run(&s).lost_leases, 9);
+    s.time += 60_000;
+    s.outcome(relabel(id, "v2", false), &key(3)).unwrap();
+    assert_eq!(the_run(&s).lost_leases, 0);
+    // OPR-1: the journal gives the reset streak and the mark, and the claim that clears it.
+    assert_replays(&s);
+    let Outcome::Claimed(Some(_)) = s.outcome(claim(&["charge@v2"]), &key(2)).unwrap() else {
+        panic!("claimed on v2");
+    };
+    assert_replays(&s);
+    s.time += 60_000;
+    let Outcome::Claimed(Some(_)) = s.outcome(claim(&["charge@v2"]), &key(2)).unwrap() else {
+        panic!("claimed again on v2");
+    };
+    let run = the_run(&s);
+    assert_eq!((run.status, run.lost_leases), (Status::Running, 1));
+}
+
+/// Kind 22: the run, its labels before and after, and whether it ended an execution; a byte but 0
+/// or 1 there is no entry.
+#[test]
+fn a_relabel_is_kind_22() {
+    let run: RunId = "0190b5f0-0000-7000-8000-000000000123".parse().unwrap();
+    for ended in [false, true] {
+        let entry = Entry::RunRelabelled {
+            run,
+            from: "v1".into(),
+            to: "v2-hotfix".into(),
+            ended,
+        };
+        let mut expected = vec![22];
+        for field in [run.to_string().as_bytes(), b"v1", b"v2-hotfix"] {
+            expected.extend_from_slice(&u32::try_from(field.len()).unwrap().to_le_bytes());
+            expected.extend_from_slice(field);
+        }
+        expected.push(u8::from(ended));
+        let mut written = Vec::new();
+        encode(&entry.clone().into(), &mut written);
+        assert_eq!(written, expected);
+        assert_eq!(decode(&mut written.as_slice()).expect("kind 22"), entry);
+    }
+    let mut bad = Vec::new();
+    let entry = Entry::RunRelabelled {
+        run,
+        from: "v1".into(),
+        to: "v2".into(),
+        ended: true,
+    };
+    encode(&entry.into(), &mut bad);
+    *bad.last_mut().unwrap() = 2;
+    assert_eq!(decode(&mut bad.as_slice()), None);
+    // A label that is not UTF-8, the one before or the new one, is no entry either.
+    for at in ["v1", "v2"] {
+        let mut bad = Vec::new();
+        let entry = Entry::RunRelabelled {
+            run,
+            from: "v1".into(),
+            to: "v2".into(),
+            ended: true,
+        };
+        encode(&entry.into(), &mut bad);
+        let label = bad.windows(2).position(|w| w == at.as_bytes()).unwrap();
+        bad[label] = 0xFF;
+        assert_eq!(decode(&mut bad.as_slice()), None, "{at}");
+    }
+    // A label one byte long: its length's first byte, 1, reads as a byte if the label is skipped.
+    let mut whole = Vec::new();
+    let entry = Entry::RunRelabelled {
+        run,
+        from: "v1".into(),
+        to: "x".into(),
+        ended: false,
+    };
+    encode(&entry.into(), &mut whole);
+    for end in 1..whole.len() {
+        assert_eq!(
+            decode(&mut &whole[..end]),
+            None,
+            "{end} of {} bytes",
+            whole.len()
+        );
+    }
+}

@@ -169,7 +169,7 @@ impl Refusal {
         self.reason
     }
 
-    /// Attaches the stable code of the rule that refused the request.
+    /// The same refusal, with a stable reason in place of any it had (D134).
     #[must_use]
     pub fn with_reason(self, reason: &'static str) -> Self {
         Self {

@@ -75,6 +75,7 @@ pub async fn ironflowx_operations::Engine::list_functions(&self, &ironflowx_prot
 pub async fn ironflowx_operations::Engine::list_keys(&self, &ironflowx_proto::Call, ironflowx_proto::ListKeysRequest) -> core::result::Result<ironflowx_proto::KeyPage, ironflowx_proto::OpError>
 pub async fn ironflowx_operations::Engine::list_runs(&self, &ironflowx_proto::Call, ironflowx_proto::ListRunsRequest) -> core::result::Result<ironflowx_proto::RunPage, ironflowx_proto::OpError>
 pub async fn ironflowx_operations::Engine::put_function(&self, &ironflowx_proto::Call, ironflowx_proto::PutFunctionRequest) -> core::result::Result<ironflowx_proto::PutFunctionResponse, ironflowx_proto::OpError>
+pub async fn ironflowx_operations::Engine::relabel_run(&self, &ironflowx_proto::Call, ironflowx_proto::RelabelRunRequest) -> core::result::Result<ironflowx_proto::RelabelRunResponse, ironflowx_proto::OpError>
 pub async fn ironflowx_operations::Engine::release_run(&self, &ironflowx_proto::Call, ironflowx_proto::ReleaseRunRequest) -> core::result::Result<ironflowx_core::time::Timestamp, ironflowx_proto::OpError>
 pub async fn ironflowx_operations::Engine::revoke_key(&self, &ironflowx_proto::Call, ironflowx_proto::RevokeKeyRequest) -> core::result::Result<(), ironflowx_proto::OpError>
 pub async fn ironflowx_operations::Engine::start_run(&self, &ironflowx_proto::Call, ironflowx_proto::StartRunRequest) -> core::result::Result<ironflowx_proto::StartRunResponse, ironflowx_proto::OpError>

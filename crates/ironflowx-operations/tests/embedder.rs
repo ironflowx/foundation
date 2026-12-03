@@ -13,10 +13,10 @@ use ironflowx_proto::{
     BeginStepRequest, BeginStepResponse, Call, ClaimRunRequest, CompleteRunRequest,
     CompleteStepRequest, CompleteStepResponse, CreateKeyRequest, EmitBatchRequest, EmitRequest,
     FailRunRequest, FailRunResponse, FailStepRequest, FailStepResponse, GetEventRequest,
-    GetFunctionRequest, GetRunJournalRequest, GetRunRequest, HeartbeatRequest,
+    GetFunctionRequest, GetRunJournalRequest, GetRunRequest, HeartbeatRequest, JournalKind,
     ListEnvironmentsRequest, ListEventsRequest, ListFunctionsRequest, ListKeysRequest,
-    ListRunsRequest, OpError, Operation, Operations, PutFunctionRequest, ReleaseRunRequest,
-    RevokeKeyRequest, RunStatus, StartRunRequest, WhoamiRequest,
+    ListRunsRequest, OpError, Operation, Operations, PutFunctionRequest, RelabelRunRequest,
+    ReleaseRunRequest, RevokeKeyRequest, RunStatus, StartRunRequest, WhoamiRequest,
 };
 
 /// The test of each operation, by its function, so a new operation fails to compile here until
@@ -40,6 +40,7 @@ fn tested(op: Operation) -> fn() {
         Operation::GetRun => get_run_reads_any_run,
         Operation::ListRuns => list_runs_lists_every_run,
         Operation::GetRunJournal => a_journal_names_each_entrys_maker,
+        Operation::RelabelRun => a_relabel_is_made_by_the_embedder,
         Operation::ClaimRun => a_claim_is_held_by_the_embedder,
         Operation::BeginStep | Operation::CompleteStep => the_embedder_steps_its_own_claim,
         Operation::CompleteRun => a_run_the_embedder_completes_is_its_event,
@@ -402,6 +403,37 @@ async fn a_journal_names_each_entrys_maker() {
         .unwrap();
     let makers: Vec<_> = journal.entries.iter().map(|e| (e.number, &e.by)).collect();
     assert_eq!(makers, [(1, &key), (2, &app())]);
+}
+
+/// TEN-6: a relabel's maker is its record's grant, the embedder, which may relabel a run a key
+/// started and the embedder claimed; the execution it ended is in its entry.
+#[tokio::test]
+async fn a_relabel_is_made_by_the_embedder() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, admin, app_call) = open(dir.path()).await;
+    let (run_id, _) = claimed(&engine, &admin, &app_call).await;
+    let req = RelabelRunRequest {
+        run_id: run_id.clone(),
+        code: "v2".into(),
+        if_unheld: false,
+    };
+    let answer = engine.relabel_run(&app_call, req).await.unwrap();
+    assert_eq!(
+        (answer.changed, answer.run.code.as_str(), answer.run.status),
+        (true, "v2", RunStatus::Queued)
+    );
+    let req = GetRunJournalRequest { run_id };
+    let last = engine.get_run_journal(&admin, req).await.unwrap().entries;
+    let last = last.last().unwrap();
+    assert_eq!(last.by, app());
+    assert_eq!(
+        last.kind,
+        JournalKind::Relabelled {
+            from: "v1".into(),
+            to: "v2".into(),
+            execution: Some(1),
+        }
+    );
 }
 
 #[tokio::test]

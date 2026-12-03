@@ -29,7 +29,7 @@ impl Runs {
         journal.unwrap()
     }
 
-    fn entries(&self) -> &[JournalEntry] {
+    pub(super) fn entries(&self) -> &[JournalEntry] {
         let read = self.journal.as_ref().expect("a journal read");
         &read.as_ref().expect("the read succeeded").entries
     }
@@ -189,6 +189,15 @@ fn rules_entry(e: &JournalEntry) -> execution::JournalEntry {
             execution: *execution,
             due_at: *due_at,
         },
+        JournalKind::Relabelled {
+            from,
+            to,
+            execution,
+        } => K::Relabelled {
+            from: from.clone(),
+            to: to.clone(),
+            execution: *execution,
+        },
         JournalKind::StepBegan {
             execution,
             position,
@@ -312,6 +321,7 @@ fn kind_name(kind: &JournalKind) -> &'static str {
         JournalKind::Created { .. } => "created",
         JournalKind::Claimed { .. } => "claimed",
         JournalKind::Released { .. } => "released",
+        JournalKind::Relabelled { .. } => "relabelled",
         JournalKind::StepBegan { .. } => "step_began",
         JournalKind::StepCompleted { .. } => "step_completed",
         JournalKind::StepFailed { .. } => "step_failed",

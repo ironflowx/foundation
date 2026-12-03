@@ -36,15 +36,16 @@ pub use generated::ironflowx::v1::{
     ForkSource, ForkTarget, Function, GetEventRequest, GetFunctionRequest, GetRunJournalRequest,
     GetRunJournalResponse, GetRunRequest, HeartbeatRequest, HeartbeatResponse, HeartbeatResult,
     JournalBodyFailed, JournalCarried, JournalClaimed, JournalCompleted, JournalCreated,
-    JournalEntry, JournalFailed, JournalForked, JournalReleased, JournalStepBegan,
-    JournalStepCompleted, JournalStepFailed, KeyInfo, ListEnvironmentsRequest,
+    JournalEntry, JournalFailed, JournalForked, JournalRelabelled, JournalReleased,
+    JournalStepBegan, JournalStepCompleted, JournalStepFailed, KeyInfo, ListEnvironmentsRequest,
     ListEnvironmentsResponse, ListEventsRequest, ListEventsResponse, ListFunctionsRequest,
     ListFunctionsResponse, ListKeysRequest, ListKeysResponse, ListRunsRequest, ListRunsResponse,
-    ListedError, PutFunctionRequest, PutFunctionResponse, ReleaseRunRequest, ReleaseRunResponse,
-    Renewed, Retry, RevokeKeyRequest, RevokeKeyResponse, Run, RunEnd, RunError, RunSummary,
-    StartRunRequest, StartRunResponse, StepCompleted, StepFailed, StepRef, StepRun, WhoamiRequest,
-    WhoamiResponse, begin_step_response, complete_step_response, emit_batch_item,
-    fail_run_response, fail_step_response, heartbeat_result, journal_entry,
+    ListedError, PutFunctionRequest, PutFunctionResponse, RelabelRunRequest, RelabelRunResponse,
+    ReleaseRunRequest, ReleaseRunResponse, Renewed, Retry, RevokeKeyRequest, RevokeKeyResponse,
+    Run, RunEnd, RunError, RunSummary, StartRunRequest, StartRunResponse, StepCompleted,
+    StepFailed, StepRef, StepRun, WhoamiRequest, WhoamiResponse, begin_step_response,
+    complete_step_response, emit_batch_item, fail_run_response, fail_step_response,
+    heartbeat_result, journal_entry,
 };
 #[cfg(feature = "server")]
 pub use generated::ironflowx::v1::{
@@ -912,6 +913,52 @@ impl TryFrom<crate::GetRunJournalRequest> for GetRunJournalRequest {
     }
 }
 
+impl TryFrom<RelabelRunRequest> for crate::RelabelRunRequest {
+    type Error = OpError;
+
+    fn try_from(r: RelabelRunRequest) -> Result<Self, OpError> {
+        Ok(Self {
+            run_id: r.run_id,
+            code: r.code,
+            if_unheld: r.if_unheld,
+        })
+    }
+}
+
+impl TryFrom<crate::RelabelRunRequest> for RelabelRunRequest {
+    type Error = OpError;
+
+    fn try_from(r: crate::RelabelRunRequest) -> Result<Self, OpError> {
+        Ok(Self {
+            run_id: r.run_id,
+            code: r.code,
+            if_unheld: r.if_unheld,
+            ..Self::default()
+        })
+    }
+}
+
+impl From<crate::RelabelRunResponse> for RelabelRunResponse {
+    fn from(a: crate::RelabelRunResponse) -> Self {
+        Self {
+            run: Some(Run::from(a.run)).into(),
+            changed: a.changed,
+            ..Self::default()
+        }
+    }
+}
+
+impl TryFrom<RelabelRunResponse> for crate::RelabelRunResponse {
+    type Error = Undecodable;
+
+    fn try_from(a: RelabelRunResponse) -> Result<Self, Undecodable> {
+        Ok(Self {
+            run: a.run.into_option().ok_or(Undecodable)?.try_into()?,
+            changed: a.changed,
+        })
+    }
+}
+
 impl From<crate::RunJournal> for GetRunJournalResponse {
     fn from(a: crate::RunJournal) -> Self {
         Self {
@@ -1005,6 +1052,16 @@ impl From<crate::JournalEntry> for JournalEntry {
                 execution,
                 due_at: Some(sent_time(due_at)).into(),
                 ..JournalReleased::default()
+            }),
+            K::Relabelled {
+                from,
+                to,
+                execution,
+            } => Kind::from(JournalRelabelled {
+                from,
+                to,
+                execution,
+                ..JournalRelabelled::default()
             }),
             K::StepBegan {
                 execution,
@@ -1164,6 +1221,11 @@ impl TryFrom<JournalEntry> for crate::JournalEntry {
             Kind::Released(r) => K::Released {
                 execution: r.execution,
                 due_at: time(r.due_at.into_option())?,
+            },
+            Kind::Relabelled(r) => K::Relabelled {
+                from: r.from,
+                to: r.to,
+                execution: r.execution,
             },
             Kind::StepBegan(b) => K::StepBegan {
                 execution: b.execution,

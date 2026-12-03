@@ -31,6 +31,7 @@ where
     run_sequence_bounds(&mut make());
     journals(&mut make());
     runs_by_code(&mut make());
+    relabels(&mut make());
 }
 
 fn at(millis: i64) -> Timestamp {
@@ -67,6 +68,7 @@ fn queued(n: u32, due: i64) -> Run {
         output: None,
         error: None,
         ended_at: None,
+        relabelled: false,
     }
 }
 
@@ -1181,4 +1183,96 @@ fn forks(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: Debu
     assert!(t.create_fork(&fork, at(21), &by(4)).is_err());
     assert!(t.carry_step(fork.run, 1, source).is_err());
     assert_eq!(read_run(t, fork.run), expected);
+}
+
+/// The relabel setter moves a run to another label and sets its lost leases to 0; with `ended`, a
+/// running run is queued due then, with no lease, its execution ended by a relabel, until a claim;
+/// a queued run keeps its due time and retry. Lists by label follow, and the journal reads the
+/// relabel as told.
+fn relabels(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: Debug>)) {
+    let id = running(t, 1);
+    t.lose_lease(id, 4).unwrap();
+    let before = read_run(t, id);
+    let recorded = Recorded::Relabelled {
+        from: "v1".into(),
+        to: "v2".into(),
+        ended: true,
+    };
+    t.journal(id, at(500), &by(3), &recorded).unwrap();
+    t.relabel(id, "v2", Some(at(500))).unwrap();
+    let after = read_run(t, id);
+    assert_eq!(
+        after,
+        Run {
+            code: "v2".into(),
+            status: Status::Queued,
+            due_at: Some(at(500)),
+            lease_until: None,
+            lost_leases: 0,
+            relabelled: true,
+            ..before.clone()
+        },
+        "a running run relabelled"
+    );
+    let rows = t.journal_rows(id, 0, 200).unwrap();
+    assert_eq!(
+        rows,
+        [JournalRow {
+            number: 1,
+            at: at(500),
+            by: by(3),
+            recorded,
+        }],
+        "the journal keeps the relabel as told"
+    );
+    t.claim(id, 2, at(20_000), 10, &by(4)).unwrap();
+    assert!(!read_run(t, id).relabelled, "a claim clears the mark");
+
+    let mut waiting = queued(2, 300);
+    waiting.retry = Some(RetryTarget::Body);
+    waiting.lost_leases = 3;
+    t.create_run(&waiting).unwrap();
+    let recorded = Recorded::Relabelled {
+        from: "v1".into(),
+        to: "v3".into(),
+        ended: false,
+    };
+    t.journal(waiting.id, at(600), &by(3), &recorded).unwrap();
+    t.relabel(waiting.id, "v3", None).unwrap();
+    assert_eq!(
+        read_run(t, waiting.id),
+        Run {
+            code: "v3".into(),
+            lost_leases: 0,
+            ..waiting.clone()
+        },
+        "a queued run keeps its due time and retry"
+    );
+    let row = t.journal_rows(waiting.id, 0, 200).unwrap().remove(0);
+    assert_eq!(row.recorded, recorded, "no execution ended");
+    let queued_now = read_run(t, waiting.id);
+    assert!(
+        t.relabel(waiting.id, "v4", Some(at(700))).is_err(),
+        "a run that is not running has no execution to end"
+    );
+    assert_eq!(
+        read_run(t, waiting.id),
+        queued_now,
+        "a refused relabel changes nothing"
+    );
+    let token: IncarnationToken = "00000000000000000000000000000001".parse().unwrap();
+    for (code, expected) in [("v1", vec![]), ("v2", vec![id]), ("v3", vec![waiting.id])] {
+        let filter = RunFilter {
+            code: Some(code.into()),
+            ..RunFilter::default()
+        };
+        let page = list_runs(t, token, &filter, None, None).unwrap();
+        let ids: Vec<_> = page.runs.into_iter().map(|run| run.id).collect();
+        assert_eq!(ids, expected, "runs on {code}");
+    }
+    let lost = queued(3, 300).id;
+    assert!(
+        t.relabel(lost, "v2", None).is_err(),
+        "a run that does not exist"
+    );
 }
