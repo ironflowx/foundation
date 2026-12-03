@@ -14,7 +14,8 @@ use connectrpc::ConnectError;
 use connectrpc::{ErrorCode, ErrorDetail};
 use ironflowx_core::{
     Address, ContentType, Emitter, ErrorKind, KeyId, KeyOrigin, ParseError, Scope, Secret,
-    Timestamp, limits::MAX_FUNCTION_NAME_BYTES,
+    Timestamp,
+    limits::{MAX_FUNCTION_NAME_BYTES, MAX_STEPS},
 };
 
 use crate::{KeyStatus, OpError, RunStatus};
@@ -995,6 +996,7 @@ fn has_its_facts(e: &crate::Explanation) -> bool {
         !n.operation.is_empty()
             && !n.effect.is_empty()
             && (n.operation != "RelabelRun" || offered(e, n))
+            && (n.operation != "ForkRun" || forks(e, n))
     };
     if !named || !e.next.iter().all(usable) {
         return false;
@@ -1057,6 +1059,21 @@ fn offered(e: &crate::Explanation, n: &crate::Next) -> bool {
     let wanted =
         request.is_some_and(|r| r.run_id == e.run_id.to_string() && r.code == code && r.if_unheld);
     reason && label && fields && wanted && n.scope == Scope::Write
+}
+
+/// A fork as the engine offers it: a write that forks this run, failed, from a step in 1–1,001,
+/// on the function's label; its request decodes as a door decodes one, a field once, and holds
+/// nothing more.
+fn forks(e: &crate::Explanation, n: &crate::Next) -> bool {
+    let failed = e.reason == "failed" && e.status == RunStatus::Failed;
+    let fields = object_keys(&n.request).is_some_and(|k| k == ["from_step", "run_id"]);
+    let request = serde_json::from_str::<ForkRunRequest>(&n.request).ok();
+    let wanted = request.is_some_and(|r| {
+        r.run_id == e.run_id.to_string()
+            && (1..=MAX_STEPS + 1).contains(&r.from_step)
+            && r.code.is_none()
+    });
+    failed && fields && wanted && n.scope == Scope::Write
 }
 
 /// A JSON object's keys, in order, its values skipped: a `Value` would read some keys as its own

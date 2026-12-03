@@ -5831,8 +5831,8 @@ fn a_held_run_is_leased_until_a_claim_may_take_it() {
     );
 }
 
-/// XPL-007 and #330's `failed`: an ended run says when it ended and by which execution; a
-/// failed one, its error. Neither offers a next here (`ForkRun` is #331).
+/// XPL-007 and XPL-008: an ended run says when it ended and by which execution; a failed one, its
+/// error with its step, and the fork from that step. A completed run offers nothing.
 #[test]
 fn an_ended_run_says_when_and_how() {
     let (mut s, lease) = claimed();
@@ -5867,6 +5867,18 @@ fn an_ended_run_says_when_and_how() {
     s.outcome(cmd, &key(1)).unwrap();
     let run = the_run(&s);
     let e = explained(&s);
+    let fork = Next {
+        operation: "ForkRun",
+        request: format!(r#"{{"run_id":"{}","from_step":1}}"#, run.id),
+        scope: Scope::Write,
+        effect: "makes a new run from step 1, on the function's code label, with this run's input"
+            .into(),
+    };
+    assert_eq!(
+        run.error.as_ref().unwrap().step,
+        step_ref(1, "pay"),
+        "its error's step"
+    );
     assert_eq!(
         (e.status, e.reason, e.next),
         (
@@ -5876,9 +5888,242 @@ fn an_ended_run_says_when_and_how() {
                 error: run.error.clone().unwrap(),
                 execution: 1,
             },
-            vec![]
+            vec![fork]
         )
     );
+}
+
+/// The one next of the store's failed run: `ForkRun` from `from_step`, its request exactly the run
+/// and that step, needing `write`, and its effect, which names a `once` step it begins again.
+/// Sent as it stands, it starts the fork (OPR-5): the fork is the one run it returns.
+fn sends_the_fork(s: &mut Store, from_step: u32, once: Option<&str>) -> String {
+    let id = the_run(s).id;
+    let e = explained(s);
+    assert!(matches!(e.reason, Reason::Failed { .. }), "{e:?}");
+    let [next] = e.next.as_slice() else {
+        panic!("one next: {:?}", e.next);
+    };
+    assert_eq!(
+        (next.operation, next.request.as_str(), next.scope),
+        (
+            "ForkRun",
+            format!(r#"{{"run_id":"{id}","from_step":{from_step}}}"#).as_str(),
+            Scope::Write
+        )
+    );
+    let again = once.map(|name| format!(", and begins the once step {from_step} {name:?} again"));
+    assert_eq!(
+        next.effect.split_once(", and begins").map(|(_, rest)| format!(", and begins{rest}")),
+        again,
+        "{next:?}"
+    );
+    let cmd = Command::Fork {
+        run_id: id.to_string(),
+        from_step,
+        code: None,
+    };
+    let Outcome::RunStarted {
+        run,
+        duplicate: false,
+    } = s.outcome(cmd, &key(3)).unwrap()
+    else {
+        panic!("the fork is started");
+    };
+    let fork = s.runs[&run.to_string()].clone();
+    assert_eq!(
+        (fork.status, fork.forked_from),
+        (
+            Status::Queued,
+            Some(ForkSource {
+                run_id: id,
+                step: from_step
+            })
+        )
+    );
+    next.effect.clone()
+}
+
+/// A run with steps 1 "reserve" and 2 "pay" completed in its first execution: its lease.
+fn two_steps() -> (Store, String) {
+    let (mut s, lease) = claimed();
+    let lease = lease.to_string();
+    for (p, name) in [(1, "reserve"), (2, "pay")] {
+        s.outcome(begin(&lease, p, name), &key(1)).unwrap();
+        s.outcome(complete_step(&lease, p, b"1"), &key(1)).unwrap();
+    }
+    (s, lease)
+}
+
+/// XPL-008, OPR-5: a run failed naming a step's final failure forks from that step, carrying
+/// the steps before it.
+#[test]
+fn a_run_failed_at_a_step_forks_from_that_step() {
+    let (mut s, lease) = claimed();
+    let lease = lease.to_string();
+    s.outcome(begin(&lease, 1, "reserve"), &key(1)).unwrap();
+    s.outcome(complete_step(&lease, 1, b"1"), &key(1)).unwrap();
+    s.outcome(begin(&lease, 2, "pay"), &key(1)).unwrap();
+    s.outcome(fail_step(&lease, 2, "declined", true), &key(1))
+        .unwrap();
+    let cmd = Command::FailRun {
+        lease,
+        failed_step: Some(2),
+        code: None,
+        message: None,
+        final_failure: None,
+        retry_after_seconds: None,
+    };
+    s.outcome(cmd, &key(1)).unwrap();
+    let effect = sends_the_fork(&mut s, 2, None);
+    assert_eq!(
+        effect,
+        "makes a new run from step 2, on the function's code label, with this run's input and \
+         its outcome of step 1"
+    );
+}
+
+/// XPL-009 and the 0.4 amendment, OPR-5: a step-order failure forks from the step it names,
+/// whether a begin named it another way or `CompleteRun` reported fewer steps than the run has, as
+/// the first step the code did not ask for.
+#[test]
+fn a_run_failed_on_its_step_order_forks_from_the_changed_step() {
+    let (mut s, lease) = two_steps();
+    let lease = again(&mut s, &lease);
+    s.outcome(begin(&lease, 1, "reserve"), &key(1)).unwrap();
+    s.outcome(begin(&lease, 2, "charge"), &key(1)).unwrap();
+    let error = the_run(&s).error.unwrap();
+    assert_eq!(
+        (error.code.as_deref(), error.step),
+        (Some("ironflowx.step_order"), step_ref(2, "pay"))
+    );
+    sends_the_fork(&mut s, 2, None);
+
+    let (mut s, lease) = two_steps();
+    s.outcome(begin(&lease, 3, "ship"), &key(1)).unwrap();
+    s.outcome(complete_step(&lease, 3, b"3"), &key(1)).unwrap();
+    s.outcome(complete(&lease, 1), &key(1)).unwrap();
+    let error = the_run(&s).error.unwrap();
+    assert_eq!(
+        (error.code.as_deref(), error.step),
+        (Some("ironflowx.step_order"), step_ref(2, "pay")),
+        "the first step the code did not ask for, of three"
+    );
+    let effect = sends_the_fork(&mut s, 2, None);
+    assert!(effect.ends_with("its outcome of step 1"), "{effect}");
+}
+
+/// XPL-010, O11, OPR-5: a `once` step whose outcome is unknown forks from that step, and the
+/// effect says the fork begins it again.
+#[test]
+fn a_fork_that_would_repeat_a_once_step_says_so() {
+    let (mut s, lease) = claimed();
+    let lease = lease.to_string();
+    s.outcome(begin_with(&lease, 1, "pay", true, None), &key(1))
+        .unwrap();
+    s.time += 60_000;
+    let Outcome::Claimed(Some(claim)) = s.outcome(claim(&["charge@v1"]), &key(2)).unwrap() else {
+        panic!("a lapsed lease is taken");
+    };
+    let lease = claim.lease.to_string();
+    let Outcome::StepBegun(Begun::Failed { error }) = s
+        .outcome(begin_with(&lease, 1, "pay", true, None), &key(2))
+        .unwrap()
+    else {
+        panic!("an unknown outcome");
+    };
+    assert_eq!(error.code.as_deref(), Some("ironflowx.unknown_outcome"));
+    let cmd = Command::FailRun {
+        lease,
+        failed_step: Some(1),
+        code: None,
+        message: None,
+        final_failure: None,
+        retry_after_seconds: None,
+    };
+    s.outcome(cmd, &key(2)).unwrap();
+    let effect = sends_the_fork(&mut s, 1, Some("pay"));
+    assert_eq!(
+        effect,
+        "makes a new run from step 1, on the function's code label, with this run's input, and \
+         begins the once step 1 \"pay\" again"
+    );
+}
+
+/// XPL-011, XPL-020, OPR-5: a run whose body failed for good forks from one past its last step
+/// with an outcome, 1,001 when all 1,000 have one; with a step open, from that step.
+#[test]
+fn a_run_whose_body_failed_forks_from_past_its_last_step() {
+    let (mut s, lease) = two_steps();
+    s.outcome(fail_body(&lease, true), &key(1)).unwrap();
+    let error = the_run(&s).error.unwrap();
+    assert_eq!((error.code.as_deref(), error.step), (Some("bug"), None));
+    let effect = sends_the_fork(&mut s, 3, None);
+    assert!(effect.ends_with("its outcomes of steps 1 to 2"), "{effect}");
+
+    let (mut s, lease) = two_steps();
+    s.outcome(begin_with(&lease, 3, "ship", true, None), &key(1))
+        .unwrap();
+    s.outcome(fail_body(&lease, true), &key(1)).unwrap();
+    sends_the_fork(&mut s, 3, Some("ship"));
+
+    let (mut s, lease) = claimed();
+    let lease = lease.to_string();
+    for p in 1..=1_000 {
+        s.outcome(begin(&lease, p, "s"), &key(1)).unwrap();
+        s.outcome(complete_step(&lease, p, b"1"), &key(1)).unwrap();
+    }
+    s.outcome(fail_body(&lease, true), &key(1)).unwrap();
+    let effect = sends_the_fork(&mut s, 1_001, None);
+    assert!(effect.ends_with("its outcomes of steps 1 to 1000"), "{effect}");
+}
+
+/// XPL-012, OPR-5: a run that lost ten executors forks from the step it left open; with none
+/// open, from one past its last step.
+#[test]
+fn a_run_that_lost_ten_executors_forks_from_its_open_step() {
+    for open in [true, false] {
+        let (mut s, lease) = claimed();
+        let lease = lease.to_string();
+        s.outcome(begin(&lease, 1, "reserve"), &key(1)).unwrap();
+        s.outcome(complete_step(&lease, 1, b"1"), &key(1)).unwrap();
+        if open {
+            s.outcome(begin(&lease, 2, "pay"), &key(1)).unwrap();
+        }
+        for _ in 0..9 {
+            claim_10_again(&mut s);
+        }
+        s.time += 60_000;
+        assert_eq!(claim_10(&mut s, &key(2)), None, "the tenth loss fails it");
+        let error = the_run(&s).error.unwrap();
+        assert_eq!(
+            (error.code.as_deref(), error.step),
+            (Some("ironflowx.executor_lost"), None),
+            "{open}"
+        );
+        sends_the_fork(&mut s, 2, None);
+    }
+}
+
+/// XPL-019, OPR-5: a run that asked for too many steps forks from step 1, and says when step 1 is
+/// `once`, which the fork begins again.
+#[test]
+fn a_run_that_asked_for_too_many_steps_forks_from_the_start() {
+    for once in [false, true] {
+        let (mut s, lease) = claimed();
+        let lease = lease.to_string();
+        for p in 1..=1_000 {
+            let cmd = begin_with(&lease, p, "s", once && p == 1, None);
+            s.outcome(cmd, &key(1)).unwrap();
+            s.outcome(complete_step(&lease, p, b"1"), &key(1)).unwrap();
+        }
+        s.outcome(begin(&lease, 1_001, "s"), &key(1)).unwrap();
+        let error = the_run(&s).error.unwrap();
+        assert_eq!(
+            (error.code.as_deref(), error.step),
+            (Some("ironflowx.too_many_steps"), None)
+        );
+        sends_the_fork(&mut s, 1, once.then_some("s"));
+    }
 }
 
 /// XPL-021's `released` and `relabelled` rows: a waiting run is queued because of the latest

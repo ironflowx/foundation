@@ -72,14 +72,14 @@ Feature: Asking why a run is where it is
 
   # ---- A run that failed ----
 
-  @XPL-008 @release-0.5 @pending
+  @XPL-008 @release-0.5
   Scenario: A run that failed at a step is offered a fork from that step
     Given an execution completed step 1 "reserve", failed step 2 "pay" for good, and failed the run naming step 2
     When the operator asks for an explanation of the run
     Then the reason is failed, with the run's error and step 2 "pay"
     And the one next is ForkRun with the run and from_step 2, needing scope "write"
 
-  @XPL-009 @release-0.5 @pending
+  @XPL-009 @release-0.5
   Scenario: A run that failed on a changed step order is offered a fork from the changed step
     Given an execution completed steps 1 "reserve" and 2 "pay" and released its run
     When another execution begins step 1 "reserve", then step 2 "charge"
@@ -87,7 +87,7 @@ Feature: Asking why a run is where it is
     Then the reason is failed, with code "ironflowx.step_order" and step 2
     And the one next is ForkRun with from_step 2
 
-  @XPL-010 @release-0.5 @pending
+  @XPL-010 @release-0.5
   Scenario: A fork that would repeat a once step says so
     Given an execution began step 1 "pay", marked once, and its lease's deadline passed
     And another execution began step 1 "pay", was told "ironflowx.unknown_outcome", and failed the run naming step 1
@@ -95,14 +95,14 @@ Feature: Asking why a run is where it is
     Then the one next is ForkRun with from_step 1
     And its effect says that it begins the once step "pay" again
 
-  @XPL-011 @release-0.5 @pending
+  @XPL-011 @release-0.5
   Scenario: A run whose body failed is offered a fork that keeps every recorded step
     Given an execution completed steps 1 "reserve" and 2 "pay", then failed the run for good with code "bug"
     When the operator asks for an explanation of the run
     Then the reason is failed, with code "bug" and no step
     And the one next is ForkRun with from_step 3
 
-  @XPL-012 @release-0.5 @local @pending
+  @XPL-012 @release-0.5 @local
   Scenario: A run that lost ten executors is offered a fork from its open step
     Given an execution completed step 1 "reserve" and began step 2 "pay"
     And the run lost its lease ten times in a row
@@ -124,7 +124,7 @@ Feature: Asking why a run is where it is
       | XPL-003  |
       | XPL-018  |
 
-  @XPL-013 @release-0.5 @pending
+  @XPL-013 @release-0.5
   Scenario Outline: A next sent as it stands is accepted, of a failed run
     Given the run of <scenario>
     When the operator sends the explanation's next, its request unchanged
@@ -138,7 +138,7 @@ Feature: Asking why a run is where it is
       | XPL-010  |
       | XPL-011  |
 
-  @XPL-013 @release-0.5 @local @pending
+  @XPL-013 @release-0.5 @local
   Scenario Outline: A next sent as it stands is accepted, of a failed run only the engine adapter makes
     Given the run of <scenario>
     When the operator sends the explanation's next, its request unchanged
@@ -188,13 +188,13 @@ Feature: Asking why a run is where it is
     Then the reason is lease_lapsed, with code "v1" and function_code "v2"
     And the one next is RelabelRun with the run, code "v2" and if_unheld, needing scope "write"
 
-  @XPL-019 @release-0.5 @local @pending
+  @XPL-019 @release-0.5 @local
   Scenario: A run that asked for too many steps is offered a fork from the start
     Given an execution completed 1,000 steps and began step 1,001, which failed the run with "ironflowx.too_many_steps"
     When the operator asks for an explanation of the run
     Then the one next is ForkRun with from_step 1
 
-  @XPL-020 @release-0.5 @local @pending
+  @XPL-020 @release-0.5 @local
   Scenario: A run that failed after its last step is offered a fork that carries all 1,000
     Given an execution completed 1,000 steps, then failed the run for good with code "bug"
     When the operator asks for an explanation of the run

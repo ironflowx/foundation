@@ -1792,6 +1792,115 @@ fn fork_journal_entries_validate_ancestry_and_recorded_outcomes() {
     }
 }
 
+/// A failed run's fork crosses as the engine offers it (#331): `ForkRun` of this run, failed, from
+/// a step in 1–1,001 and on the function's label, a write, its two fields once each and nothing
+/// more. Any other does not decode: it could not be acted on.
+#[test]
+fn a_fork_crosses_only_as_the_engine_offers_it() {
+    let at = |ms| Some(Timestamp::from_millis(ms));
+    let fork = |from_step: u32| ironflowx_proto::Next {
+        operation: "ForkRun".into(),
+        request: format!(r#"{{"run_id":"{ID}","from_step":{from_step}}}"#),
+        scope: Scope::Write,
+        effect: "makes a new run".into(),
+    };
+    let failed = ironflowx_proto::Explanation {
+        run_id: ID.parse().unwrap(),
+        status: ironflowx_proto::RunStatus::Failed,
+        reason: "failed".into(),
+        code: "v1".into(),
+        error: Some(ironflowx_proto::RunError {
+            code: Some("declined".into()),
+            message: "declined".into(),
+            step: Some(ironflowx_proto::StepRef {
+                position: 2,
+                name: "pay".into(),
+            }),
+        }),
+        execution: Some(1),
+        ended_at: at(9),
+        since: None,
+        queued_because: None,
+        function_code: None,
+        leased_on_label: None,
+        due_at: None,
+        step: None,
+        attempt: None,
+        max_attempts: None,
+        held_by: None,
+        lease_until: None,
+        claimable_at: None,
+        lost_leases: None,
+        max_lost_leases: None,
+        forked_from: None,
+        next: vec![fork(2)],
+    };
+    for from_step in [1, 2, 1_001] {
+        let whole = ironflowx_proto::Explanation {
+            next: vec![fork(from_step)],
+            ..failed.clone()
+        };
+        let sent = wire::Explanation::from(whole.clone());
+        assert_eq!(
+            ironflowx_proto::Explanation::try_from(sent),
+            Ok(whole),
+            "{from_step}"
+        );
+    }
+    type Spoil = fn(&mut wire::Explanation);
+    fn request(e: &mut wire::Explanation, request: &str) {
+        e.next[0].request = Some(request.replace("ID", ID));
+    }
+    let changes: [(&str, Spoil); 13] = [
+        ("read", |e| e.next[0].scope = "read".into()),
+        ("empty", |e| request(e, "{}")),
+        ("from step 0", |e| request(e, r#"{"run_id":"ID","from_step":0}"#)),
+        ("from step 1,002", |e| {
+            request(e, r#"{"run_id":"ID","from_step":1002}"#)
+        }),
+        ("no step", |e| request(e, r#"{"run_id":"ID"}"#)),
+        ("elsewhere", |e| {
+            request(
+                e,
+                r#"{"run_id":"0190b5f0-0000-7000-8000-000000000000","from_step":2}"#,
+            )
+        }),
+        ("with a label", |e| {
+            request(e, r#"{"run_id":"ID","from_step":2,"code":"v2"}"#)
+        }),
+        ("more", |e| request(e, r#"{"run_id":"ID","from_step":2,"x":1}"#)),
+        ("step twice", |e| {
+            request(e, r#"{"run_id":"ID","from_step":3,"from_step":2}"#)
+        }),
+        ("wrapped", |e| {
+            request(
+                e,
+                r#"{"$serde_json::private::RawValue":"{\"run_id\":\"ID\",\"from_step\":2}"}"#,
+            )
+        }),
+        ("of a run that waits", |e| {
+            e.reason = "waiting_for_claim".into();
+            e.status = "queued".into();
+            e.since = e.ended_at.clone();
+            e.queued_because = Some("created".into());
+            e.leased_on_label = Some(0);
+        }),
+        ("of a completed run", |e| {
+            e.reason = "completed".into();
+            e.status = "completed".into();
+        }),
+        ("of a reason from a later release", |e| {
+            e.reason = "a_reason_from_a_later_release".into()
+        }),
+    ];
+    for (why, change) in changes {
+        let mut bad = wire::Explanation::from(failed.clone());
+        change(&mut bad);
+        let got = ironflowx_proto::Explanation::try_from(bad);
+        assert_eq!(got, Err(Undecodable), "{why}");
+    }
+}
+
 /// An explanation crosses whole, every fact set and a reason this client does not know among
 /// them; a time, an ID, a status, a maker or a next that does not read spoils it.
 #[test]

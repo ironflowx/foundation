@@ -1,13 +1,14 @@
 //! `explain.feature`, and FRK-042 of `relabel.feature`, on the scenario's `Runs`. "The operator" is
-//! the builder's key. A next is sent as it stands: its request's JSON, field for field.
+//! the builder's key. A next is sent as it stands: its request's JSON, field for field; a fork it
+//! starts is the scenario's run from then on.
 
 use cucumber::{given, then, when};
 use ironflowx_core::{Clock, ErrorKind, Scope, Timestamp};
 use ironflowx_proto::{
-    BeginStepRequest, CompleteStepRequest, CompleteStepResponse, ExplainRunRequest, Explanation,
-    FailRunRequest, FailStepRequest, ForkRunRequest, ForkSource, GetRunRequest, HeartbeatRequest,
-    Next, OpError, Operation, Operations, PutFunctionRequest, RelabelRunRequest, RunStatus,
-    StepRef,
+    BeginStepRequest, BeginStepResponse, CompleteStepRequest, CompleteStepResponse,
+    ExplainRunRequest, Explanation, FailRunRequest, FailStepRequest, ForkRunRequest,
+    ForkRunResponse, ForkSource, GetRunRequest, HeartbeatRequest, Next, OpError, Operation,
+    Operations, PutFunctionRequest, RelabelRunRequest, RunStatus, StepRef,
 };
 
 use super::{Call, Runs, call, scopes};
@@ -23,6 +24,8 @@ pub struct State {
     reader: Option<String>,
     /// The source of the scenario's run, when it is a fork.
     forked_from: Option<ForkSource>,
+    /// What the fork a next suggested answered, once sent.
+    forked: Option<Result<ForkRunResponse, OpError>>,
 }
 
 impl Runs {
@@ -60,17 +63,51 @@ impl Runs {
     }
 
     /// Sends the one next of the last explanation, as `key` holds it: the operator's when `None`.
-    /// Asks first when no explanation was asked.
+    /// Asks first when no explanation was asked. A fork it starts is the scenario's run from then
+    /// on.
     async fn send_next(&mut self, key: Option<String>) {
         if self.explain.answer.is_none() {
             self.ask(self.run_id()).await;
         }
-        let req = relabel_request(self.one_next());
         let cx = match key {
             Some(key) => call(&key),
             None => self.builder().await,
         };
+        if self.one_next().operation == "ForkRun" {
+            let req = fork_request(self.one_next());
+            self.tick();
+            let forked = self.ops().fork_run(&cx, req).await;
+            if let Ok(fork) = &forked {
+                self.run_id = Some(fork.run_id.to_string());
+            }
+            self.explain.forked = Some(forked);
+            return;
+        }
+        let req = relabel_request(self.one_next());
         self.relabel_by(&cx, req).await;
+    }
+
+    /// The scenario's failed run fails at `failed_step` by the executor, or of its body, for good
+    /// with code "bug", when `None`.
+    async fn fail_run(&mut self, failed_step: Option<u32>) {
+        self.tick();
+        let req = match failed_step {
+            Some(_) => FailRunRequest {
+                lease: self.lease(),
+                failed_step,
+                ..FailRunRequest::default()
+            },
+            None => FailRunRequest {
+                lease: self.lease(),
+                failed_step: None,
+                code: Some("bug".into()),
+                message: Some("a bug".into()),
+                final_failure: Some(true),
+                retry_after_seconds: None,
+            },
+        };
+        self.report_run(req).await;
+        assert_eq!(self.run().await.status, RunStatus::Failed);
     }
 
     /// Steps the clock past the run's lease deadline.
@@ -140,6 +177,22 @@ fn relabel_request(next: &Next) -> RelabelRunRequest {
         run_id: fields["run_id"].as_str().unwrap().into(),
         code: fields["code"].as_str().unwrap().into(),
         if_unheld: fields["if_unheld"].as_bool().unwrap(),
+    }
+}
+
+/// A `ForkRun` next's request, read as the CLI's `--json` reads it: exactly its fields.
+fn fork_request(next: &Next) -> ForkRunRequest {
+    let rpc = Operation::ForkRun.rpc();
+    assert!(rpc.ends_with(&format!("/{}", next.operation)), "{next:?}");
+    let json: serde_json::Value = serde_json::from_str(&next.request).unwrap();
+    let fields = json.as_object().expect("a JSON object");
+    let mut names: Vec<&str> = fields.keys().map(String::as_str).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["from_step", "run_id"], "the whole request");
+    ForkRunRequest {
+        run_id: fields["run_id"].as_str().unwrap().into(),
+        from_step: u32::try_from(fields["from_step"].as_u64().unwrap()).unwrap(),
+        code: None,
     }
 }
 
@@ -284,7 +337,168 @@ async fn lapsed_asked_again(w: &mut Runs) {
     assert!(relabel_request(w.one_next()).if_unheld);
 }
 
+#[given(
+    r#"an execution completed step 1 "reserve", failed step 2 "pay" for good, and failed the run naming step 2"#
+)]
+#[given("the run of XPL-008")]
+async fn xpl_008(w: &mut Runs) {
+    w.start().await;
+    w.claim_it().await;
+    w.completes(1, "reserve", b"1").await;
+    let begun = w.begin(&w.executor(), &w.lease(), 2, "pay").await;
+    assert_eq!(begun, BeginStepResponse::Run { attempt: 1 });
+    let req = FailStepRequest {
+        lease: w.lease(),
+        position: 2,
+        code: Some("declined".into()),
+        message: "declined".into(),
+        final_failure: true,
+        retry_after_seconds: None,
+    };
+    w.report_step(req).await;
+    w.fail_run(Some(2)).await;
+}
+
+#[given("the run of XPL-009")]
+async fn xpl_009(w: &mut Runs) {
+    w.start().await;
+    w.claim_it().await;
+    w.completes(1, "reserve", b"1").await;
+    w.completes(2, "pay", b"2").await;
+    w.release(&w.executor(), &w.lease()).await.unwrap();
+    begins_charge(w).await;
+}
+
+#[given(
+    regex = r#"^an execution began step 1 "pay", marked once, and its lease's deadline passed$"#
+)]
+async fn began_once_lapsed(w: &mut Runs) {
+    w.start().await;
+    w.begin_pay(true).await;
+    w.lapse().await;
+}
+
+#[given(
+    r#"another execution began step 1 "pay", was told "ironflowx.unknown_outcome", and failed the run naming step 1"#
+)]
+async fn told_unknown(w: &mut Runs) {
+    let lease = w.another_execution(2).await;
+    let another = w.another().await;
+    w.tick();
+    let req = BeginStepRequest {
+        lease: lease.clone(),
+        position: 1,
+        name: "pay".into(),
+        once: true,
+        input: None,
+    };
+    let begun = w.ops().begin_step(&another, req).await.unwrap();
+    let BeginStepResponse::Failed { error } = begun else {
+        panic!("an unknown outcome: {begun:?}");
+    };
+    assert_eq!(error.code.as_deref(), Some("ironflowx.unknown_outcome"));
+    w.tick();
+    let req = FailRunRequest {
+        lease,
+        failed_step: Some(1),
+        ..FailRunRequest::default()
+    };
+    w.ops().fail_run(&another, req).await.unwrap();
+}
+
+#[given("the run of XPL-010")]
+async fn xpl_010(w: &mut Runs) {
+    began_once_lapsed(w).await;
+    told_unknown(w).await;
+}
+
+#[given(
+    regex = r#"^an execution completed steps 1 "reserve" and 2 "pay", then failed the run for good with code "bug"$"#
+)]
+#[given("the run of XPL-011")]
+async fn xpl_011(w: &mut Runs) {
+    w.start().await;
+    w.claim_it().await;
+    w.completes(1, "reserve", b"1").await;
+    w.completes(2, "pay", b"2").await;
+    w.fail_run(None).await;
+}
+
+#[given(regex = r#"^an execution completed step 1 "reserve" and began step 2 "pay"$"#)]
+async fn reserved_began_pay(w: &mut Runs) {
+    w.start().await;
+    w.claim_it().await;
+    w.completes(1, "reserve", b"1").await;
+    let begun = w.begin(&w.executor(), &w.lease(), 2, "pay").await;
+    assert_eq!(begun, BeginStepResponse::Run { attempt: 1 });
+}
+
+/// Ten claims of the run, each once its lease's deadline passed: the tenth fails it.
+#[given("the run lost its lease ten times in a row")]
+async fn lost_ten(w: &mut Runs) {
+    let another = w.another().await;
+    for lost in 1..=10 {
+        w.lapse().await;
+        let claim = w.claim_for(&another, &["charge@v1"], Some(10)).await;
+        assert_eq!(claim.unwrap().is_some(), lost < 10, "loss {lost}");
+    }
+}
+
+#[given("the run of XPL-012")]
+async fn xpl_012(w: &mut Runs) {
+    reserved_began_pay(w).await;
+    lost_ten(w).await;
+}
+
+#[given(
+    r#"an execution completed 1,000 steps and began step 1,001, which failed the run with "ironflowx.too_many_steps""#
+)]
+#[given("the run of XPL-019")]
+async fn xpl_019(w: &mut Runs) {
+    w.start().await;
+    w.claim_it().await;
+    for p in 1..=1_000 {
+        w.completes(p, "s", b"1").await;
+    }
+    let begun = w.begin(&w.executor(), &w.lease(), 1_001, "s").await;
+    let BeginStepResponse::Ended(end) = begun else {
+        panic!("the run ended: {begun:?}");
+    };
+    let code = end.error.and_then(|e| e.code);
+    assert_eq!(code.as_deref(), Some("ironflowx.too_many_steps"));
+}
+
+#[given(r#"an execution completed 1,000 steps, then failed the run for good with code "bug""#)]
+#[given("the run of XPL-020")]
+async fn xpl_020(w: &mut Runs) {
+    w.start().await;
+    w.claim_it().await;
+    for p in 1..=1_000 {
+        w.completes(p, "s", b"1").await;
+    }
+    w.fail_run(None).await;
+}
+
 // ---- Asking and sending ----
+
+#[when(regex = r#"^another execution begins step 1 "reserve", then step 2 "charge"$"#)]
+async fn begins_charge(w: &mut Runs) {
+    let lease = w.another_execution(2).await;
+    let another = w.another().await;
+    let begun = w.begin(&another, &lease, 1, "reserve").await;
+    let output = b"1".to_vec();
+    assert_eq!(begun, BeginStepResponse::Completed { output });
+    let begun = w.begin(&another, &lease, 2, "charge").await;
+    assert!(matches!(begun, BeginStepResponse::Ended(_)), "{begun:?}");
+}
+
+#[when("the operator sends it and an execution of the fork begins step 1,000")]
+async fn sends_and_begins_1000(w: &mut Runs) {
+    w.send_next(None).await;
+    w.claim_it().await;
+    w.tick();
+    w.begun = Some(w.begin(&w.executor(), &w.lease(), 1_000, "s").await);
+}
 
 #[when(regex = r"^the operator asks (?:for an explanation of the run|again)$")]
 async fn asks(w: &mut Runs) {
@@ -586,8 +800,8 @@ async fn same_twice(w: &mut Runs) {
     for (first, second) in &w.explain.twice {
         assert_eq!(first, second);
     }
-    // The failed run's facts, as #330 answers them: when it ended, its error and step 1 "pay",
-    // and the execution that failed it; no next (`ForkRun` is #331).
+    // The failed run's facts: when it ended, its error and step 1 "pay", the execution that
+    // failed it, and the fork from that step.
     let failed = &w.explain.twice[1].0;
     let bootstrap = call(w.bootstrap.as_ref().expect("the bootstrap key"));
     let req = GetRunRequest {
@@ -601,13 +815,16 @@ async fn same_twice(w: &mut Runs) {
         (Some("declined"), 1, "pay")
     );
     assert_eq!(
-        (
-            failed.ended_at,
-            &failed.error,
-            failed.execution,
-            &failed.next
-        ),
-        (run.ended_at, &run.error, Some(1), &vec![])
+        (failed.ended_at, &failed.error, failed.execution),
+        (run.ended_at, &run.error, Some(1))
+    );
+    let [next] = failed.next.as_slice() else {
+        panic!("one next: {:?}", failed.next);
+    };
+    let req = fork_request(next);
+    assert_eq!(
+        (req.run_id, req.from_step),
+        (failed.run_id.to_string(), 1)
     );
     assert!(failed.ended_at.is_some(), "{failed:?}");
 }
@@ -626,7 +843,88 @@ fn explanation_refused(w: &mut Runs, kind: String) {
 
 #[then("the engine accepts it")]
 fn accepted(w: &mut Runs) {
-    assert!(w.relabelled().changed);
+    match &w.explain.forked {
+        Some(Ok(fork)) => assert!(!fork.duplicate, "{fork:?}"),
+        Some(Err(e)) => panic!("the fork was refused: {e:?}"),
+        None => assert!(w.relabelled().changed),
+    }
+}
+
+#[then(regex = r#"^the reason is failed, with the run's error and step 2 "pay"$"#)]
+async fn failed_at_pay(w: &mut Runs) {
+    let run = w.run().await;
+    let e = w.explained();
+    assert_eq!(
+        (e.reason.as_str(), e.status, e.ended_at, e.execution),
+        ("failed", RunStatus::Failed, run.ended_at, Some(1))
+    );
+    let error = e.error.as_ref().expect("an error");
+    let step = Some(StepRef {
+        position: 2,
+        name: "pay".into(),
+    });
+    assert_eq!((&e.error, &error.step), (&run.error, &step));
+    assert_eq!(error.code.as_deref(), Some("declined"));
+}
+
+#[then(regex = r#"^the reason is failed, with code "([^"]+)"(?:( and no step)| and step (\d+))?$"#)]
+async fn failed_with(w: &mut Runs, code: String, no_step: String, position: String) {
+    let run = w.run().await;
+    let e = w.explained();
+    assert_eq!((e.reason.as_str(), &e.error), ("failed", &run.error));
+    let error = e.error.as_ref().expect("an error");
+    assert_eq!(error.code.as_deref(), Some(code.as_str()));
+    if !no_step.is_empty() {
+        assert_eq!(error.step, None);
+    }
+    if !position.is_empty() {
+        let at = error.step.as_ref().map(|s| s.position);
+        assert_eq!(at, Some(position.parse().unwrap()));
+    }
+}
+
+#[then(
+    regex = r#"^the one next is ForkRun with the run and from_step (\d+), needing scope "write"$"#
+)]
+fn fork_next_of_the_run(w: &mut Runs, from_step: u32) {
+    let next = w.one_next();
+    let req = fork_request(next);
+    assert_eq!(
+        (req.run_id, req.from_step, next.scope),
+        (w.run_id(), from_step, Scope::Write)
+    );
+    assert_eq!(
+        next.effect,
+        format!(
+            "makes a new run from step {from_step}, on the function's code label, with this \
+             run's input and its outcome of step 1"
+        )
+    );
+}
+
+#[then(regex = r"^the one next is ForkRun with from_step (\d+)$")]
+fn fork_next(w: &mut Runs, from_step: u32) {
+    let next = w.one_next();
+    let req = fork_request(next);
+    assert_eq!(
+        (req.run_id, req.from_step, next.scope),
+        (w.run_id(), from_step, Scope::Write)
+    );
+}
+
+#[then(regex = r#"^its effect says that it begins the once step "(\w+)" again$"#)]
+fn begins_once_again(w: &mut Runs, name: String) {
+    let next = w.one_next();
+    let from_step = fork_request(next).from_step;
+    let again = format!(", and begins the once step {from_step} \"{name}\" again");
+    assert!(next.effect.ends_with(&again), "{next:?}");
+}
+
+#[then("the engine answers completed, with the source's output")]
+fn answers_source_output(w: &mut Runs) {
+    let begun = w.begun.as_ref().expect("a begin");
+    let output = b"1".to_vec();
+    assert_eq!(begun, &BeginStepResponse::Completed { output });
 }
 
 #[then("explaining the run it changed or made gives the reason waiting_for_claim")]
