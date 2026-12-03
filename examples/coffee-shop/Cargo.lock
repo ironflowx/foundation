@@ -723,6 +723,7 @@ dependencies = [
  "ironflowx-core",
  "protox",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

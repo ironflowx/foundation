@@ -1281,8 +1281,10 @@ fn relabels(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: D
 /// What an explanation reads beside the run: how many runs of a label an execution holds, by
 /// the claim's rule at its edges, and the latest journal entry that queued a run.
 fn explain_reads(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: Debug>)) {
-    // Run 1 holds a 10-second lease until 10,100, as `running` claims it.
+    // Runs 1 and 6 each hold a 10-second lease until 10,100, as `running` claims them, both by
+    // one executor: each run it holds counts.
     running(t, 1);
+    running(t, 6);
     let other = |n: u32, function: &str, code: &str| Run {
         function: function.into(),
         code: code.into(),
@@ -1295,10 +1297,10 @@ fn explain_reads(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Err
     }
     t.create_run(&queued(4, 100)).unwrap();
     for (now, opened, expected) in [
-        (10_099, 0, 1),
+        (10_099, 0, 2),
         (10_100, 0, 0),
         // Opened at 5,000, a 10-second lease is protected until 15,000.
-        (14_999, 5_000, 1),
+        (14_999, 5_000, 2),
         (15_000, 5_000, 0),
     ] {
         let held = t.held("charge", "v1", at(now), at(opened)).unwrap();

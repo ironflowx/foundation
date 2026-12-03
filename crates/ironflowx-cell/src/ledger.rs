@@ -500,9 +500,10 @@ impl Ledger {
     }
 
     /// Why the run is where it is, and what would move it, once the read store holds every write
-    /// acknowledged before this call; and the event time it was explained at. That time is the
-    /// later of `clock`, read with the snapshot held, and the snapshot's last record (D7), and a
-    /// lease is read against this open's time, both as a claim reads them (OPR-4). A read appends
+    /// acknowledged before this call; and the event time it was explained at. `clock` is the one
+    /// the ledger was opened with: the time is the later of it, read with the snapshot held, and
+    /// the snapshot's last record (D7), and a lease is read against this open's time, both as a
+    /// claim reads them (OPR-4); another clock explains a time no claim reads. A read appends
     /// nothing (OPR-3).
     ///
     /// # Errors

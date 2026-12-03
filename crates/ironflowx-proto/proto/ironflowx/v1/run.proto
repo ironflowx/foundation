@@ -74,8 +74,8 @@ message ExplainRunRequest {
   string run_id = 1 [json_name = "run_id"];
 }
 
-// Why a run is where it is, and what would move it, from committed state and the event clock
-// alone. Each fact is set for the reasons the comment names, and absent for the others.
+// Why a run is where it is, and what would move it, from committed state, the event clock and
+// the time the engine opened, which a claim reads too. Each fact is set for the reasons the comment names, and absent for the others.
 message Explanation {
   string run_id = 1 [json_name = "run_id"];
   // "queued", "running", "completed", "failed".

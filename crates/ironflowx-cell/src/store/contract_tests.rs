@@ -6,10 +6,15 @@ struct SqlTables(Connection);
 
 impl SqlTables {
     fn empty() -> Self {
+        Self::scanning(true)
+    }
+
+    /// Reversed, a missing ordering shows even where the planner would produce it; forward, an
+    /// ordering the reverse scan happens to give shows too.
+    fn scanning(reversed: bool) -> Self {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(SCHEMA).unwrap();
-        // Make missing ordering visible even if the planner would normally produce it.
-        conn.pragma_update(None, "reverse_unordered_selects", true)
+        conn.pragma_update(None, "reverse_unordered_selects", reversed)
             .unwrap();
         Self(conn)
     }
@@ -83,7 +88,8 @@ impl ExecutionView for SqlTables {
 
 #[test]
 fn sql_tables_follow_the_contract() {
-    ironflowx_execution::contract::run(SqlTables::empty);
+    ironflowx_execution::contract::run(|| SqlTables::scanning(true));
+    ironflowx_execution::contract::run(|| SqlTables::scanning(false));
 }
 
 fn emitter() -> Emitter {

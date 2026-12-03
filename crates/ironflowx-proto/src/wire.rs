@@ -973,8 +973,35 @@ impl From<crate::Explanation> for Explanation {
     }
 }
 
+/// Whether a reason of this release carries every fact it always has; any other reason passes.
+fn has_its_facts(e: &crate::Explanation) -> bool {
+    match e.reason.as_str() {
+        "waiting_for_claim" => {
+            e.since.is_some() && e.queued_because.is_some() && e.leased_on_label.is_some()
+        }
+        "retry_delay" => {
+            e.due_at.is_some()
+                && e.attempt.is_some()
+                && e.max_attempts.is_some()
+                && e.error.is_some()
+        }
+        "leased" => e.execution.is_some() && e.held_by.is_some() && e.lease_until.is_some(),
+        "lease_lapsed" => {
+            e.lease_until.is_some()
+                && e.claimable_at.is_some()
+                && e.lost_leases.is_some()
+                && e.max_lost_leases.is_some()
+                && e.leased_on_label.is_some()
+        }
+        "completed" => e.ended_at.is_some() && e.execution.is_some(),
+        "failed" => e.ended_at.is_some() && e.error.is_some() && e.execution.is_some(),
+        _ => true,
+    }
+}
+
 /// A reason is read as text, whatever it is: a later release adds reasons, and a client reads
-/// an unknown one through its facts.
+/// an unknown one through its facts. A reason of this release missing a fact it always has, or
+/// a `next` whose request is not a JSON object, does not decode: it could not be acted on.
 impl TryFrom<Explanation> for crate::Explanation {
     type Error = Undecodable;
 
@@ -983,12 +1010,18 @@ impl TryFrom<Explanation> for crate::Explanation {
         let next = |n: Next| {
             Ok(crate::Next {
                 operation: n.operation,
-                request: n.request.ok_or(Undecodable)?,
+                request: n
+                    .request
+                    .filter(|r| {
+                        serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(r)
+                            .is_ok()
+                    })
+                    .ok_or(Undecodable)?,
                 scope: n.scope.parse().map_err(|_| Undecodable)?,
                 effect: n.effect,
             })
         };
-        Ok(Self {
+        let explained = Self {
             run_id: e.run_id.parse().map_err(|_| Undecodable)?,
             status: read_run_status(&e.status)?,
             reason: e.reason,
@@ -1016,7 +1049,10 @@ impl TryFrom<Explanation> for crate::Explanation {
             max_lost_leases: e.max_lost_leases,
             ended_at: time(e.ended_at.into_option())?,
             next: e.next.into_iter().map(next).collect::<Result<_, _>>()?,
-        })
+        };
+        has_its_facts(&explained)
+            .then_some(explained)
+            .ok_or(Undecodable)
     }
 }
 

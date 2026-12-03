@@ -1791,7 +1791,7 @@ fn an_explanation_crosses_whole_or_does_not_decode() {
         Ok(explained.clone())
     );
     type Spoil = fn(&mut wire::Explanation);
-    let changes: [(&str, Spoil); 11] = [
+    let changes: [(&str, Spoil); 13] = [
         ("run ID", |e| e.run_id = "x".into()),
         ("status", |e| e.status = "done".into()),
         ("since", |e| e.since.get_or_insert_default().nanos = 1),
@@ -1804,6 +1804,10 @@ fn an_explanation_crosses_whole_or_does_not_decode() {
         ("maker", |e| e.held_by = Some(ID.into())),
         ("no request", |e| e.next[0].request = None),
         ("scope", |e| e.next[0].scope = "everything".into()),
+        ("request not JSON", |e| e.next[0].request = Some("{".into())),
+        ("request not an object", |e| {
+            e.next[0].request = Some("[]".into())
+        }),
         ("second next", |e| {
             let mut bad = e.next[0].clone();
             bad.request = None;
@@ -1815,5 +1819,84 @@ fn an_explanation_crosses_whole_or_does_not_decode() {
         change(&mut bad);
         let got = ironflowx_proto::Explanation::try_from(bad);
         assert_eq!(got, Err(Undecodable), "{why}");
+    }
+    // A reason of this release decodes with its facts, and not without any one of them.
+    let facts: [(&str, &[(&str, Spoil)]); 6] = [
+        (
+            "waiting_for_claim",
+            &[
+                ("since", |e| e.since = None.into()),
+                ("queued because", |e| e.queued_because = None),
+                ("leased on label", |e| e.leased_on_label = None),
+            ],
+        ),
+        (
+            "retry_delay",
+            &[
+                ("due", |e| e.due_at = None.into()),
+                ("attempt", |e| e.attempt = None),
+                ("most attempts", |e| e.max_attempts = None),
+                ("error", |e| e.error = None.into()),
+            ],
+        ),
+        (
+            "leased",
+            &[
+                ("execution", |e| e.execution = None),
+                ("holder", |e| e.held_by = None),
+                ("lease", |e| e.lease_until = None.into()),
+            ],
+        ),
+        (
+            "lease_lapsed",
+            &[
+                ("lease", |e| e.lease_until = None.into()),
+                ("claimable", |e| e.claimable_at = None.into()),
+                ("lost leases", |e| e.lost_leases = None),
+                ("most lost leases", |e| e.max_lost_leases = None),
+                ("leased on label", |e| e.leased_on_label = None),
+            ],
+        ),
+        (
+            "completed",
+            &[
+                ("end", |e| e.ended_at = None.into()),
+                ("execution", |e| e.execution = None),
+            ],
+        ),
+        (
+            "failed",
+            &[
+                ("end", |e| e.ended_at = None.into()),
+                ("error", |e| e.error = None.into()),
+                ("execution", |e| e.execution = None),
+            ],
+        ),
+    ];
+    let with_error = ironflowx_proto::Explanation {
+        error: Some(ironflowx_proto::RunError {
+            code: Some("card_declined".into()),
+            message: "declined".into(),
+            step: None,
+        }),
+        ..explained.clone()
+    };
+    for (reason, drops) in facts {
+        let whole = ironflowx_proto::Explanation {
+            reason: reason.into(),
+            ..with_error.clone()
+        };
+        let sent = wire::Explanation::from(whole.clone());
+        assert_eq!(
+            ironflowx_proto::Explanation::try_from(sent),
+            Ok(whole.clone()),
+            "{reason}"
+        );
+        for (fact, drop) in drops {
+            let mut bad = wire::Explanation::from(whole.clone());
+            drop(&mut bad);
+            let got = ironflowx_proto::Explanation::try_from(bad);
+            assert_eq!(got, Err(Undecodable), "{reason} without its {fact}");
+        }
     }
 }

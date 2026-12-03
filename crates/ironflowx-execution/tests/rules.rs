@@ -5231,12 +5231,25 @@ fn a_run_nobody_claimed_waits_for_a_claim() {
 
 /// XPL-004, XPL-017, OPR-4: a run between attempts is in a retry delay until its due time, then
 /// waits for a claim, queued because it was retried. A millisecond before the due time it is
-/// still in the delay. A body's retry names no step.
+/// still in the delay. A body's retry names no step. The most attempts are the function's.
 #[test]
 fn a_run_between_attempts_is_in_a_retry_delay_until_due() {
     for body in [false, true] {
-        let (mut s, lease) = claimed();
-        let lease = lease.to_string();
+        let mut s = Store {
+            time: T,
+            ..Store::default()
+        };
+        let three = Definition {
+            max_attempts: Some(3),
+            ..definition()
+        };
+        s.outcome(Command::PutFunction(three), &key(1)).unwrap();
+        s.outcome(start(), &key(1)).unwrap();
+        let Outcome::Claimed(Some(claim)) = s.outcome(claim(&["charge@v1"]), &key(1)).unwrap()
+        else {
+            panic!("a claim");
+        };
+        let lease = claim.lease.to_string();
         s.outcome(begin(&lease, 1, "pay"), &key(1)).unwrap();
         let failed = if body {
             fail_body(&lease, false)
@@ -5256,7 +5269,7 @@ fn a_run_between_attempts_is_in_a_retry_delay_until_due() {
             due_at: due,
             step: step.clone(),
             attempt: 1,
-            max_attempts: 10,
+            max_attempts: 3,
             error: RunError {
                 code: Some(code.into()),
                 message: format!("{code} failed"),

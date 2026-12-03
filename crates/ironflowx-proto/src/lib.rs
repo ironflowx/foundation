@@ -801,8 +801,9 @@ pub struct ExplainRunRequest {
     pub run_id: String,
 }
 
-/// Why a run is where it is, and what would move it, from committed state and the event clock
-/// alone: asked twice with nothing committed between, at one time, it answers the same.
+/// Why a run is where it is, and what would move it, from committed state, the event clock and
+/// the time the engine opened, which a claim reads too: asked twice with nothing committed
+/// between, at one time, it answers the same, until the engine reopens.
 /// `reason` is one of an open set, and each fact is set for the reasons its comment names: a
 /// client that meets a reason it does not know reads the facts that are set.
 #[derive(Debug, Clone, PartialEq, Eq)]
