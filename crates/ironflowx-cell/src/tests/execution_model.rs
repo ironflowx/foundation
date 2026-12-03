@@ -245,7 +245,7 @@ impl Model {
         assert_eq!(
             observed,
             Some((kind, hint, Some(reason))),
-            "{cmd:?}: {result:?}"
+            "the refusal of {cmd:?}: {result:?}"
         );
         self.settle().await;
     }
