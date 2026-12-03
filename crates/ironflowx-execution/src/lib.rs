@@ -153,8 +153,8 @@ pub struct Run {
     /// Creation order: a number per environment from 1.
     pub sequence: u64,
     pub function: String,
-    /// The run's code label: the function's when the run was created, changed only by a relabel
-    /// (RUN-7).
+    /// The run's code label: the function's, or one a fork selected, when the run was created;
+    /// changed only by a relabel (RUN-7).
     pub code: String,
     pub status: Status,
     pub origin: Origin,
@@ -314,7 +314,7 @@ pub enum Command {
         lease: String,
     },
     /// `RelabelRun`: the run, which has not ended, moves to the code label `code`. With
-    /// `if_unheld`, it is refused while an execution holds the run.
+    /// `if_unheld`, a change of label is refused while an execution holds the run.
     Relabel {
         run: String,
         code: String,

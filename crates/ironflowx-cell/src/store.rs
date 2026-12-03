@@ -76,7 +76,11 @@ CREATE TABLE events (
     emitted_by TEXT NOT NULL,
     content_type TEXT
 );
-CREATE TABLE idempotency (key TEXT PRIMARY KEY, event_id TEXT NOT NULL);
+-- Not `idempotency`: every format-3 writer from before the relabel probes that at open, so it
+-- rebuilds rather than reuse runs whose relabel mark it would ignore, and stops at the first kind
+-- it cannot read. `meta` keeps its name, so that writer still sees a log shorter than the store
+-- (D153).
+CREATE TABLE event_idempotency (key TEXT PRIMARY KEY, event_id TEXT NOT NULL);
 -- `journaled`: the applied position as of the last fold that kept the journal. A writer before
 -- the journal advances `applied` alone, so the two disagree and the store is rebuilt (D143).
 CREATE TABLE meta (applied INTEGER NOT NULL, env_id TEXT NOT NULL, token TEXT NOT NULL, format INTEGER NOT NULL, record_id TEXT, journaled INTEGER NOT NULL);
@@ -140,10 +144,7 @@ CREATE INDEX runs_by_function ON runs (function, sequence);
 CREATE INDEX runs_by_function_status ON runs (function, status, sequence);
 CREATE INDEX runs_by_status ON runs (status, sequence);
 -- A start's idempotency key and the run it created, for as long as the run lasts.
--- Not `start_keys`: a writer from before the relabel probes that at open, so it rebuilds rather
--- than reuse runs whose relabel mark it would ignore, and stops at the first relabel it cannot
--- read. `meta` keeps its name, so that writer still sees a log shorter than the store (D153).
-CREATE TABLE run_start_keys (key TEXT PRIMARY KEY, run_id TEXT NOT NULL);
+CREATE TABLE start_keys (key TEXT PRIMARY KEY, run_id TEXT NOT NULL);
 CREATE TABLE carried_steps (
     run_id TEXT NOT NULL,
     position INTEGER NOT NULL,
@@ -285,14 +286,14 @@ fn existing(path: &Path, env: EnvRef, watermark: u64) -> Option<Connection> {
     // `meta` can agree while the tables are damaged, and replay may touch none of them.
     let intact = || -> rusqlite::Result<bool> {
         conn.prepare(&format!("SELECT {EVENT_COLUMNS} LIMIT 0"))?;
-        conn.prepare("SELECT key, event_id FROM idempotency LIMIT 0")?;
+        conn.prepare("SELECT key, event_id FROM event_idempotency LIMIT 0")?;
         conn.prepare(&format!("SELECT {FUNCTION_COLUMNS} LIMIT 0"))?;
         conn.prepare("SELECT function, event_name FROM triggers LIMIT 0")?;
         conn.prepare(&format!("SELECT {RUN_COLUMNS} LIMIT 0"))?;
         // `run_id` too, which the step lookup reads beside the columns it returns.
         conn.prepare(&format!("SELECT run_id, {STEP_COLUMNS} LIMIT 0"))?;
         conn.prepare("SELECT run_id, position, origin FROM carried_steps LIMIT 0")?;
-        conn.prepare("SELECT key, run_id FROM run_start_keys LIMIT 0")?;
+        conn.prepare("SELECT key, run_id FROM start_keys LIMIT 0")?;
         // A store from before 0.5 lacks the journal: rebuilt, it gains every run's (O19). So is
         // one a writer before the journal has folded into since (D143).
         conn.prepare(&format!("SELECT run_id, {JOURNAL_COLUMNS} LIMIT 0"))?;
@@ -375,8 +376,10 @@ impl EventTables for Tables<'_> {
             ],
         )?;
         if let Some(key) = &e.idempotency_key {
-            self.0
-                .execute("INSERT INTO idempotency VALUES (?1, ?2)", params![key, id])?;
+            self.0.execute(
+                "INSERT INTO event_idempotency VALUES (?1, ?2)",
+                params![key, id],
+            )?;
         }
         Ok(())
     }
@@ -404,7 +407,7 @@ impl EventsView for ReadStore<'_> {
     type Error = StoreError;
 
     fn event_by_key(&self, key: &str) -> Result<Option<EventId>, StoreError> {
-        let sql = "SELECT event_id FROM idempotency WHERE key = ?1";
+        let sql = "SELECT event_id FROM event_idempotency WHERE key = ?1";
         let id = self
             .0
             .query_row(sql, [key], |r| r.get::<_, Text<EventId>>(0))
@@ -771,7 +774,7 @@ impl ExecutionTables for Tables<'_> {
 
     fn start_key(&mut self, key: &str, run: RunId) -> rusqlite::Result<()> {
         self.0.execute(
-            "INSERT INTO run_start_keys VALUES (?1, ?2)",
+            "INSERT INTO start_keys VALUES (?1, ?2)",
             params![key, run.to_string()],
         )?;
         Ok(())
@@ -1486,7 +1489,7 @@ impl ExecutionView for ReadStore<'_> {
 
     fn started(&self, key: &str) -> Result<Option<(RunId, String)>, StoreError> {
         // A key whose run is missing reads a NULL ID, which does not read as a run's.
-        let sql = "SELECT r.id, r.function FROM run_start_keys k LEFT JOIN runs r ON r.id = k.run_id \
+        let sql = "SELECT r.id, r.function FROM start_keys k LEFT JOIN runs r ON r.id = k.run_id \
                    WHERE k.key = ?1";
         let started = self.0.query_row(sql, [key], |r| {
             Ok((r.get::<_, Text<RunId>>(0)?.0, r.get(1)?))

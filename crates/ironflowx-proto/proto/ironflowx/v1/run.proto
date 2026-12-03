@@ -54,7 +54,7 @@ service RunService {
     option (ironflowx.v1.summary) =
       "Move a run that has not ended to another code label, keeping its ID, steps and attempt "
       "counts; its lost leases go to 0. A running run's execution ends and the run is queued, due "
-      "now. With if_unheld it is refused while an execution holds the run";
+      "now. With if_unheld a change of label is refused while an execution holds the run";
     option (ironflowx.v1.example) =
       "{\"run_id\": \"0190b5f0-0000-7000-8000-000000000001\", \"code\": \"v2\", \"if_unheld\": true}";
   }
@@ -64,8 +64,8 @@ message RelabelRunRequest {
   string run_id = 1 [json_name = "run_id"];
   // The new code label, under a put's rules for one.
   string code = 2;
-  // Refuse the relabel while an execution holds the run: running, with a lease a claim may not
-  // take.
+  // Refuse a change of label while an execution holds the run: running, with a lease a claim
+  // may not take. A run already on `code` answers `changed: false` either way.
   bool if_unheld = 3 [json_name = "if_unheld"];
 }
 

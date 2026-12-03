@@ -424,12 +424,11 @@ fn a_journal_insert_from_before_the_relabel_never_reaches_this_store() {
         params![run.to_string(), emitter().to_string()],
     );
     assert!(old.is_err(), "{old:?}");
-    // So it never gets the chance: its open probes `start_keys`, finds none, and rebuilds (D153).
-    let conn = &tables.0;
-    assert!(
-        conn.prepare("SELECT key, run_id FROM start_keys LIMIT 0")
-            .is_err()
-    );
+    // So it never gets the chance: its open probes `idempotency`, finds none, and rebuilds (D153).
+    let probe = tables
+        .0
+        .prepare("SELECT key, event_id FROM idempotency LIMIT 0");
+    assert!(probe.is_err());
 }
 
 #[test]

@@ -348,7 +348,7 @@ async fn a_read_store_with_damaged_tables_is_rebuilt() {
     for damage in [
         "DROP TABLE events; UPDATE meta SET applied = 1",
         "DROP TABLE events",
-        "DROP TABLE idempotency",
+        "DROP TABLE event_idempotency",
     ] {
         let dir = tempfile::tempdir().unwrap();
         let env = new_env_ref();
@@ -588,16 +588,16 @@ async fn a_read_store_without_an_execution_table_is_rebuilt() {
         "DROP TABLE steps",
         "DROP TABLE carried_steps",
         "DROP TABLE journal_links",
-        "DROP TABLE run_start_keys",
+        "DROP TABLE start_keys",
         // A store made before the relabel: its runs lack the mark, its journal a relabel's fields.
         "ALTER TABLE runs DROP COLUMN relabelled",
         "ALTER TABLE journal DROP COLUMN from_code",
         "ALTER TABLE journal DROP COLUMN ended",
-        // One a writer before the relabel made, with `start_keys`.
-        "ALTER TABLE run_start_keys RENAME TO start_keys",
+        // One a writer before the relabel made, with `idempotency`.
+        "ALTER TABLE event_idempotency RENAME TO idempotency",
         // A column a lookup reads but does not return.
         "ALTER TABLE steps RENAME COLUMN run_id TO lost",
-        "ALTER TABLE run_start_keys RENAME COLUMN run_id TO lost",
+        "ALTER TABLE start_keys RENAME COLUMN run_id TO lost",
     ] {
         let dir = tempfile::tempdir().unwrap();
         let env = new_env_ref();
@@ -1230,7 +1230,7 @@ async fn a_log_behind_its_read_store_is_refused() {
         let conn = rusqlite::Connection::open(dir.path().join("read.db")).unwrap();
         conn.execute_batch("UPDATE meta SET applied = 999").unwrap();
         if older {
-            conn.execute_batch("ALTER TABLE run_start_keys RENAME TO start_keys")
+            conn.execute_batch("ALTER TABLE event_idempotency RENAME TO idempotency")
                 .unwrap();
         }
         drop(conn);
@@ -2832,7 +2832,8 @@ async fn a_claim_takes_a_run_of_a_pair_it_names_whole() {
 async fn a_damaged_relabel_column_fails_its_read() {
     use ironflowx_execution::{Command, ExecutionView};
     let dir = tempfile::tempdir().unwrap();
-    let ledger = open(dir.path(), new_env_ref()).await;
+    let env = new_env_ref();
+    let ledger = open(dir.path(), env).await;
     execute(&ledger, put("charge", "v1", &[])).await.unwrap();
     let run = started(&ledger, "charge").await;
     assert_eq!(claim_of(&ledger, &["charge@v1"]).await, Some(run));
@@ -2842,21 +2843,27 @@ async fn a_damaged_relabel_column_fails_its_read() {
         if_unheld: false,
     };
     execute(&ledger, relabel).await.unwrap();
+    // So the relabel is not the last record, which a writer checks at open.
+    emit(&ledger, named("after")).await.unwrap();
     ledger.close().await;
-    // A writer from before the relabel probes `start_keys` at open, which this store lacks: it
-    // rebuilds from the log and stops at the relabel, rather than reuse runs whose mark it ignores.
-    // It still reads `meta` first, so a log shorter than the store is still `Corrupt` to it.
+    // Every format-3 writer from before the relabel probes `idempotency` at open, which this store
+    // lacks: it rebuilds from the log and stops at the relabel, rather than reuse runs whose mark
+    // it ignores. It reads `meta` first, so a log shorter than the store is still `Corrupt` to it.
     let conn = rusqlite::Connection::open(dir.path().join("read.db")).unwrap();
-    assert!(
-        conn.prepare("SELECT key, run_id FROM start_keys LIMIT 0")
-            .is_err()
-    );
-    let applied: u64 = conn
+    let probe = conn.prepare("SELECT key, event_id FROM idempotency LIMIT 0");
+    assert!(probe.is_err());
+    let meta: (u64, String, String, u16) = conn
         .query_row("SELECT applied, env_id, token, format FROM meta", [], |r| {
-            r.get(0)
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
         })
         .unwrap();
-    assert!(applied > 0);
+    let expected = (
+        log_records(dir.path()).1,
+        env.id().to_string(),
+        env.token().to_string(),
+        crate::record::FORMAT,
+    );
+    assert_eq!(meta, expected);
     let reads = |damage: &str| {
         let db = tempfile::NamedTempFile::new().unwrap();
         std::fs::copy(dir.path().join("read.db"), db.path()).unwrap();
@@ -4547,7 +4554,7 @@ async fn snapshot(ledger: &Ledger) -> Snapshot {
     let keys = {
         let conn = ledger.store.lock().unwrap();
         let mut keys = conn
-            .prepare("SELECT key, run_id FROM run_start_keys ORDER BY key")
+            .prepare("SELECT key, run_id FROM start_keys ORDER BY key")
             .unwrap();
         keys.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
             .unwrap()
