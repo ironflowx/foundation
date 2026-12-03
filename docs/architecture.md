@@ -605,7 +605,7 @@ rebuilding `read.db`. An operations test exercises the fence with admitted execu
 0.5 its commands include `Fork` and `Relabel` on runs in every state, and after each command,
 accepted or refused, it checks every run: its journal replayed against `GetRun`, two
 explanations at one time, and the `next`s it predicts, each decided without committing; it sends
-them for real where no scripted step follows, and compares journals entry for entry after the
+them through the ledger where no scripted step depends on the run staying put, and compares journals entry for entry after the
 rebuild (D162).
 
 ### Forking a run
