@@ -136,8 +136,13 @@ trait Operations: Send + Sync {
     fn create_key(&self, cx: &Call, req: CreateKeyRequest) -> impl Future<Output = Result<CreatedKey, OpError>> + Send;
     fn list_keys(&self, cx: &Call, req: ListKeysRequest) -> impl Future<Output = Result<KeyPage, OpError>> + Send;
     fn revoke_key(&self, cx: &Call, req: RevokeKeyRequest) -> impl Future<Output = Result<(), OpError>> + Send;
+    // ... and one method like these per further row of the operation table: 27 in all, the function,
+    // run and execution operations of Execution rules
 }
-enum Operation { Emit, EmitBatch, GetEvent, ListEvents, Whoami, ListEnvironments, CreateKey, ListKeys, RevokeKey }
+enum Operation { Emit, EmitBatch, GetEvent, ListEvents, Whoami, ListEnvironments, CreateKey, ListKeys, RevokeKey,
+                 PutFunction, GetFunction, ListFunctions, ForkRun, StartRun, GetRun, ListRuns, GetRunJournal,
+                 ExplainRun, RelabelRun, ClaimRun, BeginStep, CompleteStep, FailStep, CompleteRun, FailRun,
+                 Heartbeat, ReleaseRun }   // the table's rows, in its order
 impl Operation {
     const ALL: &'static [Operation];               // one per method of the trait, in its order
     const fn rpc(self) -> &'static str;            // "ironflowx.v1.EventService/Emit"
@@ -730,6 +735,17 @@ Only the last step begun can be open, so every step before the one offered has a
 **`leased_on_label` counts leases, not executors** (D156). It is how many runs of the same function and code label are `running` with a lease a claim may not take. An idle executor of the label takes a waiting run within moments, so a run that still waits has at most busy executors, and each holds a run. More than zero: a lease on the label is live. Zero: most likely nobody serves the label. An executor that died counts until its lease lapses.
 
 **An explanation is committed state** (OPR-11). It reads one snapshot of the read store, the event time and the open time, nothing else the engine holds in memory: no waiting claim, no connection. Asked twice with nothing committed between, at one time, it answers the same, and it appends nothing (OPR-3). A reopen starts every lease's length again (RUN-18), so a run that read `lease_lapsed` before a restart reads `leased` after it, as a claim would find.
+
+### Known limits of operating a run
+
+| Limit | Until |
+|---|---|
+| A fork of a run that has not ended leaves two runs doing one job, and the first cannot be cancelled. Explain offers a fork only for a failed run | 0.7 |
+| A journal grows with every claim and release, and nothing trims it | 0.15 |
+| Deleting a run whose outcomes a fork reads has no rule yet; a redaction of a shared outcome will reach every run that reads it | 0.15 |
+| `leased_on_label` counts leases, not executors: a dead executor's run counts until its lease lapses, so a zero can be up to one lease length late | By design |
+| A fork or a relabel acts on one run; many runs take a list (`ListRuns` by `code`, D139) and a loop | Not scheduled |
+| An executor of the old label that holds a relabelled run learns it at its next call | By design |
 
 ## Keys
 
