@@ -315,11 +315,6 @@ fn reached(side: &Side) -> Result<BTreeSet<String>> {
     Ok(seen)
 }
 
-/// `message` without the field `exempt` names: `None` when it has no field of that name and number.
-/// The field must be encoded as `exempt.encoded` says; a proto3 `optional` field also brings its
-/// synthetic oneof (`_<name>`), which goes with it and must be the last oneof, so no other field's
-/// `oneof_index` changes. When either is not so, `message` is returned whole, and differs from
-/// the reference.
 /// The `OneofDescriptorProto` protox encodes for a proto3 `optional` field: its name, `_field`.
 fn synthetic_oneof(field: &str) -> Vec<u8> {
     let name = format!("_{field}");
@@ -328,6 +323,11 @@ fn synthetic_oneof(field: &str) -> Vec<u8> {
     encoded
 }
 
+/// `message` without the field `exempt` names: `None` when it has no field of that name and number.
+/// The field must be encoded as `exempt.encoded` says; a proto3 `optional` field also brings its
+/// synthetic oneof (`_<name>`), which goes with it and must be the last oneof, so no other field's
+/// `oneof_index` changes. When either is not so, `message` is returned whole, and differs from
+/// the reference.
 fn without(message: &[u8], exempt: &Exempt) -> Result<Option<Vec<u8>>> {
     let (number, name) = (exempt.number, exempt.name);
     let all = fields(message)?;
