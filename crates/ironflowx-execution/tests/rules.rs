@@ -5913,7 +5913,9 @@ fn sends_the_fork(s: &mut Store, from_step: u32, once: Option<&str>) -> String {
     );
     let again = once.map(|name| format!(", and begins the once step {from_step} {name:?} again"));
     assert_eq!(
-        next.effect.split_once(", and begins").map(|(_, rest)| format!(", and begins{rest}")),
+        next.effect
+            .split_once(", and begins")
+            .map(|(_, rest)| format!(", and begins{rest}")),
         again,
         "{next:?}"
     );
@@ -6074,7 +6076,10 @@ fn a_run_whose_body_failed_forks_from_past_its_last_step() {
     }
     s.outcome(fail_body(&lease, true), &key(1)).unwrap();
     let effect = sends_the_fork(&mut s, 1_001, None);
-    assert!(effect.ends_with("its outcomes of steps 1 to 1000"), "{effect}");
+    assert!(
+        effect.ends_with("its outcomes of steps 1 to 1000"),
+        "{effect}"
+    );
 }
 
 /// XPL-012, OPR-5: a run that lost ten executors forks from the step it left open; with none
@@ -6189,8 +6194,8 @@ fn an_unknown_run_is_not_found_and_explaining_changes_nothing() {
 
 /// A read an explanation makes that fails is the store's error, of a run in each state that makes
 /// it: waiting, its function, its label's leases and its journal; lapsed, its function and its
-/// label's leases; in a retry delay, its function and its step. A held run with no step open
-/// names none.
+/// label's leases; in a retry delay, its function and its step; failed, a step its fork reads. A
+/// held run with no step open names none.
 #[test]
 fn a_failed_read_fails_the_explanation() {
     let fails = |s: &Store, millis: i64, reads: &[&'static str]| {
@@ -6221,6 +6226,27 @@ fn a_failed_read_fails_the_explanation() {
     s.outcome(fail_step(&lease, 1, "declined", false), &key(1))
         .unwrap();
     fails(&s, s.time, &["function", "step"]);
+
+    // A failed run's fork reads the step it begins with, for `once`, and the last step begun, for
+    // an outcome, when its error names no step.
+    let (mut s, lease) = claimed();
+    let lease = lease.to_string();
+    s.outcome(begin(&lease, 1, "pay"), &key(1)).unwrap();
+    s.outcome(fail_step(&lease, 1, "declined", true), &key(1))
+        .unwrap();
+    let cmd = Command::FailRun {
+        lease,
+        failed_step: Some(1),
+        code: None,
+        message: None,
+        final_failure: None,
+        retry_after_seconds: None,
+    };
+    s.outcome(cmd, &key(1)).unwrap();
+    fails(&s, s.time, &["step"]);
+    let (mut s, lease) = two_steps();
+    s.outcome(fail_body(&lease, true), &key(1)).unwrap();
+    fails(&s, s.time, &["step"]);
 }
 
 /// The numbers of a page's entries.

@@ -1854,7 +1854,9 @@ fn a_fork_crosses_only_as_the_engine_offers_it() {
     let changes: [(&str, Spoil); 13] = [
         ("read", |e| e.next[0].scope = "read".into()),
         ("empty", |e| request(e, "{}")),
-        ("from step 0", |e| request(e, r#"{"run_id":"ID","from_step":0}"#)),
+        ("from step 0", |e| {
+            request(e, r#"{"run_id":"ID","from_step":0}"#)
+        }),
         ("from step 1,002", |e| {
             request(e, r#"{"run_id":"ID","from_step":1002}"#)
         }),
@@ -1868,7 +1870,9 @@ fn a_fork_crosses_only_as_the_engine_offers_it() {
         ("with a label", |e| {
             request(e, r#"{"run_id":"ID","from_step":2,"code":"v2"}"#)
         }),
-        ("more", |e| request(e, r#"{"run_id":"ID","from_step":2,"x":1}"#)),
+        ("more", |e| {
+            request(e, r#"{"run_id":"ID","from_step":2,"x":1}"#)
+        }),
         ("step twice", |e| {
             request(e, r#"{"run_id":"ID","from_step":3,"from_step":2}"#)
         }),

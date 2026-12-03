@@ -822,10 +822,7 @@ async fn same_twice(w: &mut Runs) {
         panic!("one next: {:?}", failed.next);
     };
     let req = fork_request(next);
-    assert_eq!(
-        (req.run_id, req.from_step),
-        (failed.run_id.to_string(), 1)
-    );
+    assert_eq!((req.run_id, req.from_step), (failed.run_id.to_string(), 1));
     assert!(failed.ended_at.is_some(), "{failed:?}");
 }
 

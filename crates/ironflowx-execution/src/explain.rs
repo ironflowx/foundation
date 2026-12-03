@@ -296,7 +296,10 @@ fn fork_next<V: ExecutionView>(
     if from <= run.steps {
         let step = view.step(run.id, from).map_err(Error::Store)?;
         if step.once {
-            effect.push_str(&format!(", and begins the once step {from} {:?} again", step.name));
+            effect.push_str(&format!(
+                ", and begins the once step {from} {:?} again",
+                step.name
+            ));
         }
     }
     Ok(Next {

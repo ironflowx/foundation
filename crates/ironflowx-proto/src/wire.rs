@@ -1065,7 +1065,8 @@ fn offered(e: &crate::Explanation, n: &crate::Next) -> bool {
 /// on the function's label; its request decodes as a door decodes one, a field once, and holds
 /// nothing more.
 fn forks(e: &crate::Explanation, n: &crate::Next) -> bool {
-    let failed = e.reason == "failed" && e.status == RunStatus::Failed;
+    // A `failed` reason on another status does not decode (`has_its_facts`).
+    let failed = e.reason == "failed";
     let fields = object_keys(&n.request).is_some_and(|k| k == ["from_step", "run_id"]);
     let request = serde_json::from_str::<ForkRunRequest>(&n.request).ok();
     let wanted = request.is_some_and(|r| {
