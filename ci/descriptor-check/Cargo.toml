@@ -9,3 +9,8 @@ publish = false
 [dependencies]
 # The version ironflowx-proto's build script compiles the proto with.
 protox = { version = "0.10.0", default-features = false }
+# The descriptor set the proto crate exports, which `--exported` checks.
+ironflowx-proto = { path = "../../crates/ironflowx-proto", features = ["wire"] }
+# For --write-without-options: the versions protox decodes with.
+prost = { version = "0.14", default-features = false, features = ["std"] }
+prost-types = { version = "0.14", default-features = false, features = ["std"] }

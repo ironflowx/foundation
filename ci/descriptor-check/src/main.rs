@@ -1,6 +1,10 @@
 //! OPR-9: the `ExecutionService` descriptor is byte for byte foundation's at `v0.4.0`.
 //!
-//! Usage: `descriptor-check <v0.4.0 proto root> <proto root>...`
+//! Usage: `descriptor-check <v0.4.0 proto root> (--exported | <proto root>...)`
+//!
+//! `--exported` checks `ironflowx_proto::wire::FILE_DESCRIPTOR_SET`, the set the proto crate's
+//! build script compiled and its wire code carries; `--set` an encoded set in a file, and proto
+//! roots a compilation of them: the fixtures. `--write-without-options <file>` writes one.
 //!
 //! Compiles `ironflowx/v1/execution.proto` from each side with protox, the compiler
 //! `ironflowx-proto`'s build script uses, without source info, so comments and positions do not
@@ -180,11 +184,16 @@ fn compile(roots: &[String]) -> Result<Side> {
         .open_files([FILE])
         .map_err(|e| format!("{roots:?}: {e:?}"))?
         .encode_file_descriptor_set();
+    side(&set).map_err(|e| format!("{roots:?}: {e}"))
+}
+
+/// A side from an encoded `FileDescriptorSet`, each file's source info (field 9) dropped.
+fn side(set: &[u8]) -> Result<Side> {
     let mut file = None;
     let mut types = BTreeMap::new();
     let mut headers = BTreeMap::new();
     let mut extensions = BTreeMap::new();
-    for proto in payloads(&set, 1)? {
+    for proto in payloads(set, 1)? {
         let name = string(proto, 1)?;
         let package = string(proto, 2)?;
         let prefix = if package.is_empty() {
@@ -204,6 +213,12 @@ fn compile(roots: &[String]) -> Result<Side> {
         for e in payloads(proto, 7)? {
             extensions.insert(format!("{prefix}.{}", string(e, 1)?), e.to_vec());
         }
+        let proto: Vec<u8> = fields(proto)?
+            .into_iter()
+            .filter(|f| f.number != 9)
+            .flat_map(|f| f.raw.to_vec())
+            .collect();
+        let proto = proto.as_slice();
         let header: Vec<u8> = fields(proto)?
             .into_iter()
             .filter(|f| HEADER.contains(&f.number))
@@ -214,7 +229,7 @@ fn compile(roots: &[String]) -> Result<Side> {
             file = Some(proto.to_vec());
         }
     }
-    let file = file.ok_or_else(|| format!("{roots:?}: protox did not compile {FILE}"))?;
+    let file = file.ok_or_else(|| format!("the set holds no {FILE}"))?;
     Ok(Side {
         file,
         types,
@@ -487,19 +502,52 @@ fn compare(reference: &Side, candidate: &Side) -> Result<Vec<String>> {
     Ok(found)
 }
 
+/// Writes the exported set as a decode into `prost-types` and back leaves it: without the custom
+/// options, which `prost-types` does not know. The fixture for `--set`: a build script that
+/// round-tripped the set so would serve executors a descriptor that `--exported` must refuse.
+fn write_without_options(path: &str) -> Result<()> {
+    use prost::Message;
+    let set = prost_types::FileDescriptorSet::decode(ironflowx_proto::wire::FILE_DESCRIPTOR_SET)
+        .map_err(|e| e.to_string())?;
+    std::fs::write(path, set.encode_to_vec()).map_err(|e| format!("{path}: {e}"))
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let [flag, path] = args.as_slice()
+        && flag == "--write-without-options"
+    {
+        return match write_without_options(path) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("execution-descriptor: cannot write {path}: {e}");
+                ExitCode::from(2)
+            }
+        };
+    }
+    let usage = "usage: descriptor-check <v0.4.0 proto root> (--exported | --set <file> | \
+                 <proto root>...), or descriptor-check --write-without-options <file>";
     let [reference, candidate @ ..] = args.as_slice() else {
-        eprintln!("usage: descriptor-check <v0.4.0 proto root> <proto root>...");
+        eprintln!("{usage}");
         return ExitCode::from(2);
     };
     if candidate.is_empty() {
-        eprintln!("usage: descriptor-check <v0.4.0 proto root> <proto root>...");
+        eprintln!("{usage}");
         return ExitCode::from(2);
     }
     let run = || -> Result<Vec<String>> {
         let reference = compile(std::slice::from_ref(reference))?;
-        let candidate = compile(candidate)?;
+        // What executors are given: the set `ironflowx-proto`'s build script compiled, which its
+        // wire code serves, not another compilation of the same files.
+        let candidate = match candidate {
+            [flag] if flag == "--exported" => side(ironflowx_proto::wire::FILE_DESCRIPTOR_SET)
+                .map_err(|e| format!("ironflowx_proto::wire::FILE_DESCRIPTOR_SET: {e}"))?,
+            [flag, path] if flag == "--set" => {
+                let set = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+                side(&set).map_err(|e| format!("{path}: {e}"))?
+            }
+            roots => compile(roots)?,
+        };
         compare(&reference, &candidate)
     };
     match run() {

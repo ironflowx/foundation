@@ -916,6 +916,35 @@ async fn explanations(
     all
 }
 
+/// OPR-3, OPR-12: looking an event up by its idempotency key, an unknown key, its ID or its name
+/// appends nothing; the key finds the event its emit made.
+#[tokio::test]
+async fn an_event_lookup_appends_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = new_env_ref();
+    let ledger = Ledger::open(dir.path(), env, clock()).await.unwrap();
+    let id = emit(&ledger, keyed("order.placed", "ord-7")).await.unwrap();
+    ledger.close().await;
+    let (_, before) = log_records(dir.path());
+    let ledger = Ledger::open(dir.path(), env, clock()).await.unwrap();
+    let found = ledger.get_event_by_key("ord-7").await.unwrap();
+    assert_eq!(found.id, id);
+    assert_eq!(get(&ledger, id).await.unwrap(), found);
+    let unknown = ledger.get_event_by_key("ord-8").await;
+    assert!(matches!(unknown, Err(ReadError::Refused(r)) if r.kind() == ErrorKind::NotFound));
+    let named = ledger
+        .list_events(None, None, Some("order.placed"))
+        .await
+        .unwrap();
+    assert_eq!(named.events, [found]);
+    ledger.close().await;
+    assert_eq!(
+        log_records(dir.path()).1,
+        before,
+        "an event lookup appended nothing"
+    );
+}
+
 /// OPR-3, OPR-4, OPR-11: explaining every run twice at one time answers the same and appends
 /// nothing; a read store rebuilt from the log explains every run the same, with the clock and
 /// the open's time held; an unknown run is not found.

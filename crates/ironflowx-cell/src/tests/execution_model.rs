@@ -33,8 +33,9 @@ use std::collections::{BTreeMap, HashMap};
 use ironflowx_core::limits::{MAX_FUNCTION_NAME_BYTES, MAX_STEPS};
 use ironflowx_core::{Clock, Lease, RunId, SequencedTime};
 use ironflowx_execution::{
-    Begun, Claim, Command, Definition, ExecutionView, Function, JournalKind, ListedError, Origin,
-    Outcome as Answer, RetryTarget, Run, RunEnd, RunError, RunSummary, Status, Step, StepRef,
+    Begun, Claim, Command, Definition, ExecutionView, Explanation, Function, JournalKind,
+    ListedError, Origin, Outcome as Answer, RetryTarget, Run, RunEnd, RunError, RunSummary, Status,
+    Step, StepRef,
 };
 
 use crate::{Committed, Refusal};
@@ -263,6 +264,16 @@ impl Model {
 
     async fn answered(&self, who: usize, cmd: Command, expected: Answer) {
         assert_eq!(self.send(who, cmd.clone()).await, Ok(expected), "{cmd:?}");
+        // An answer that committed nothing leaves the model as it was, at a time the clock may
+        // have moved to: sweep now, as after every command. One that committed is swept once its
+        // caller has recorded it.
+        if let Some(run) = self.runs.first() {
+            let _ = self.ledger.get_run(&run.id.to_string()).await;
+            let applied = crate::store::applied(&self.ledger.store.lock().unwrap()).unwrap();
+            if self.swept.get().map(|(swept, ..)| swept) == Some(applied) {
+                self.sweep();
+            }
+        }
     }
 
     async fn put(&mut self, def: Definition) {
@@ -648,7 +659,11 @@ impl Model {
     async fn send_nexts(&mut self) {
         let ids: Vec<_> = self.runs.iter().map(|run| run.id).collect();
         for id in ids {
-            let (explanation, _) = self.ledger.explain(&id.to_string()).await.unwrap();
+            let (explanation, now) = self.ledger.explain(&id.to_string()).await.unwrap();
+            // Before any is sent: what is sent is the model's command, so the explanation's own
+            // nexts, scopes and effects included, are checked here.
+            self.settle().await;
+            self.as_swept(id, &explanation, now);
             let expected = self.nexts(self.run(id), self.now());
             assert_eq!(
                 explanation
@@ -703,22 +718,24 @@ impl Model {
         );
         let (explanation, now) = explained.unwrap();
         assert_eq!(now, self.now(), "OPR-4 an explanation's now is the claim's");
-        {
-            // The sweep checked the rule's explanation, reason and scopes included, at this time.
-            let conn = self.ledger.store.lock().unwrap();
-            let (at, open) = (
-                SequencedTime::from_event_clock(now),
-                SequencedTime::from_event_clock(self.opened),
-            );
-            let checked =
-                ironflowx_execution::explain(&ReadStore(&conn), &id.to_string(), at, open);
-            assert_eq!(
-                Some(&explanation),
-                checked.ok().as_ref(),
-                "OPR-4/5 ExplainRun of sequence {} answers as the swept explanation",
-                self.run(id).sequence,
-            );
-        }
+        self.as_swept(id, &explanation, now);
+    }
+
+    /// `ExplainRun`'s answer is the rule's at its time, which the sweep checked whole: reason,
+    /// facts, `next`s, their scopes and effects (OPR-4, OPR-5).
+    fn as_swept(&self, id: RunId, explanation: &Explanation, now: Timestamp) {
+        let conn = self.ledger.store.lock().unwrap();
+        let (at, open) = (
+            SequencedTime::from_event_clock(now),
+            SequencedTime::from_event_clock(self.opened),
+        );
+        let checked = ironflowx_execution::explain(&ReadStore(&conn), &id.to_string(), at, open);
+        assert_eq!(
+            Some(explanation),
+            checked.ok().as_ref(),
+            "OPR-4/5 ExplainRun of sequence {} answers as the swept explanation",
+            self.run(id).sequence,
+        );
     }
 
     /// Every run, in one read of the store at the model's time: `GetRun`, its journal replayed,
@@ -1023,8 +1040,17 @@ impl Journal {
     /// Reads every page after `cursor`, following the cursors the reader gives, 200 entries to a
     /// page, each number checked to follow the one before from 1 (OPR-2).
     fn pages(&mut self, view: &ReadStore<'_>, run: RunId, mut cursor: Option<String>) {
+        let mut followed = false;
         loop {
             let (page, next) = journal_page(view, run, cursor.as_deref());
+            // Nothing commits between two pages of one read: a cursor the reader gave leads to an
+            // entry, so a full last page carries none (D159). One kept from an earlier read may
+            // lead to nothing yet.
+            assert!(
+                !(followed && page.is_empty()),
+                "OPR-14 a journal's next leads to an entry"
+            );
+            followed = true;
             for entry in page {
                 let number = u32::try_from(self.entries.len()).unwrap() + 1;
                 assert_eq!(

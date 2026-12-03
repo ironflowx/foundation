@@ -473,9 +473,15 @@ rejects() {
   edit exempt-moved event.proto \
     's/(  \/\/ "key:<key ID>", or "embedder:<name>".\n  string emitted_by = 8 [^\n]*\n)(  \/\/ What the data is[^\n]*\n  optional string content_type = 9 [^\n]*\n)/$2$1/'
   # What it passes: a comment and a blank line; a field no execution message reaches; a new option.
-  edit comment execution.proto \
-    's/  \/\/ Claims one due run of the functions named, under a lease\.\n/  \/\/ Claims a due run of the functions it names.\n  \/\/ A comment is not the descriptor.\n\n/'
-  edit unreached event.proto 's/(message EmitRequest \{\n)/$1  optional string extra = 99;\n/'
+  edit comment execution.proto 's/\A/\/\/ A comment and a blank line are not the descriptor.\n\n/'
+  # The highest field number there is, which no field of ours takes.
+  edit unreached event.proto 's/(message EmitRequest \{\n)/$1  optional string extra = 536870911;\n/'
+  # StepRef moved to a file of its own, which run.proto imports publicly: the same message.
+  edit moved-type run.proto \
+    's/message StepRef \{\n  uint32 position = 1;\n  string name = 2;\n\}\n//; s/(import "ironflowx\/v1\/options.proto";\n)/$1import public "ironflowx\/v1\/step_ref.proto";\n/'
+  printf '%s\n' 'syntax = "proto3";' 'package ironflowx.v1;' \
+    'message StepRef {' '  uint32 position = 1;' '  string name = 2;' '}' \
+    >"$desc/moved-type/ironflowx/v1/step_ref.proto"
   edit new-option options.proto \
     's/\z/\nextend google.protobuf.MethodOptions {\n  optional string other = 50099;\n}\n/'
 }
@@ -483,6 +489,19 @@ ci/execution-descriptor.sh
 for case in comment unreached new-option; do
   ci/execution-descriptor.sh "$desc/$case" "$proto"
 done
+# Timestamp, reached through Claim.lease_until, vendored as protox has it, passes; as proto2, with
+# the same fields and options, it does not: only its file's syntax tells them apart.
+committed=ci/fixtures/execution-descriptor
+ci/execution-descriptor.sh "$committed/timestamp-proto3" "$proto"
+ci/must-reject.sh \
+  ".google.protobuf.Timestamp: its file google/protobuf/timestamp.proto differs in its header" -- \
+  ci/execution-descriptor.sh "$committed/timestamp-proto2" "$proto"
+# With no root it checks the set the proto crate exports. One a build script decoded into
+# prost-types and encoded again has lost the custom options, and is refused.
+cargo run --quiet --locked --manifest-path ci/descriptor-check/Cargo.toml -- \
+  --write-without-options "$desc/without-options.binpb"
+ci/must-reject.sh "service ExecutionService: rpc ClaimRun differs" -- \
+  ci/execution-descriptor.sh --set "$desc/without-options.binpb"
 rejects added-rpc "service ExecutionService: rpc PeekRun is new"
 rejects added-service "service ShadowService is new"
 rejects changed-summary "service ExecutionService: rpc ClaimRun differs"
@@ -499,6 +518,7 @@ rejects exempt-gone ".ironflowx.v1.ErrorInfo: its field reason = 4 (D134) is gon
 rejects exempt-renumbered ".ironflowx.v1.Event: its field content_type = 9 (D138) is gone"
 rejects exempt-retyped ".ironflowx.v1.Event: differs"
 rejects exempt-moved ".ironflowx.v1.Event: differs"
+rejects moved-type ".ironflowx.v1.StepRef: moved from ironflowx/v1/run.proto to ironflowx/v1/step_ref.proto"
 rm -rf "$desc"
 
 # ci/survivors.sh, against ci/fixtures/survivors: its exact mutants and what became of each, the
