@@ -139,17 +139,18 @@ async fn fifty_waiting_claims_change_no_explanation() {
     let mut claims: Vec<_> = (0..50)
         .map(|_| Box::pin(f.engine.claim_run(&cx, claim(None))))
         .collect();
-    // Each one's admission and its read: it found nothing and waits.
-    let mut read = 0;
-    while read < 100 {
-        for claim in &mut claims {
+    // One at a time, its admission and its read: it found nothing and waits, unpolled from then.
+    for claim in &mut claims {
+        let mut read = 0;
+        while read < 2 {
             tokio::select! {
                 biased;
                 early = claim.as_mut() => panic!("answered before the run was due: {early:?}"),
                 () = tokio::time::sleep(Duration::from_millis(1)) => {}
             }
+            read += readings.try_iter().count();
         }
-        read += readings.try_iter().count();
+        assert_eq!(read, 2, "only this claim reads");
     }
     clock.set(due);
     let waited = explain().await;

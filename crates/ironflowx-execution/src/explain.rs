@@ -230,8 +230,8 @@ fn held<V: ExecutionView>(
         .map_err(Error::Store)
 }
 
-/// A relabel to the function's label, with `if_unheld`, so one sent while an execution holds the
-/// run is refused (O17).
+/// A relabel to the function's label, with `if_unheld`, so a change of label sent while an
+/// execution holds the run is refused (O17).
 fn relabel_next(run: &Run, function_code: Option<&str>) -> Option<Next> {
     let code = function_code?;
     // A run ID and a code label hold nothing JSON escapes (`is_label`).
