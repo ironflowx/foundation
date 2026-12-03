@@ -241,8 +241,15 @@ impl Model {
         )
         .await;
         if changed {
+            let name = def.name.clone();
             self.functions.insert(def.name, function);
             self.committed(0, &[Kind::FunctionPut], vec![]);
+            // A put moves no run, but can change every waiting run's explanation and `next`s.
+            let read = self.ledger.get_function(&name).await;
+            assert_eq!(read.as_ref(), Ok(&self.functions[&name]));
+            if self.sweeps {
+                self.sweep();
+            }
         }
     }
 
@@ -514,8 +521,8 @@ impl Model {
         }
     }
 
-    /// Sends every `next` of every run's explanation as the engine gave it, and updates the
-    /// model: none may be refused (OPR-5).
+    /// Sends every `next` of every run's explanation, which `sweep` found to be the model's, and
+    /// checks the answer against the model, which refuses none (OPR-5).
     async fn send_nexts(&mut self) {
         let ids: Vec<_> = self.runs.iter().map(|run| run.id).collect();
         for id in ids {
@@ -527,10 +534,6 @@ impl Model {
                     .find(|(_, request, _)| *request == next.request)
                     .unwrap_or_else(|| panic!("OPR-5 an unexpected next {next:?}"));
                 let result = self.send(0, cmd.clone()).await;
-                assert!(
-                    result.as_ref().is_ok(),
-                    "OPR-5 a next sent as it stands was refused: {next:?}, {result:?}",
-                );
                 match cmd {
                     Command::Relabel {
                         code, if_unheld, ..
@@ -549,6 +552,10 @@ impl Model {
             "RUN-7/8/9/10/11 GetRun of sequence {}",
             self.run(id).sequence,
         );
+        // The read above waited for the fold, so the store holds every commit.
+        if self.sweeps {
+            self.sweep();
+        }
         let explained = self.ledger.explain(&id.to_string()).await;
         assert_eq!(
             self.ledger.explain(&id.to_string()).await,
@@ -557,10 +564,6 @@ impl Model {
         );
         let (_, now) = explained.unwrap();
         assert_eq!(now, self.now(), "OPR-4 an explanation's now is the claim's");
-        // The reads above waited for the fold, so the store holds every commit.
-        if self.sweeps {
-            self.sweep();
-        }
     }
 
     /// Every run, in one read of the store at the model's time: `GetRun`, its journal replayed,

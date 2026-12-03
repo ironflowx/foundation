@@ -752,6 +752,9 @@ async fn relabel_race(m: &mut Model, rng: &mut Seed) {
         assert_eq!(lease.run, id);
         m.open_step(0, &lease, 1, false, &rng.bytes()).await;
         m.record_output(0, &lease, 1, &rng.bytes()).await;
+        // A lost lease, which the relabel sets back to 0 (RUN-9).
+        m.clock.set(Model::due(m.run(id), m.opened).unwrap());
+        let lease = m.claim(0, &[&old_pair]).await.unwrap();
         let lapsed = rng.pick(2) == 0;
         if lapsed {
             let at = Model::due(m.run(id), m.opened).unwrap();
@@ -759,11 +762,8 @@ async fn relabel_race(m: &mut Model, rng: &mut Seed) {
         } else {
             m.released(0, &lease).await;
         }
+        // The put's checks found the explanation suggests exactly this relabel (`Model::nexts`).
         m.put(def("race", &new, &[])).await;
-        let (explanation, _) = m.ledger.explain(&id.to_string()).await.unwrap();
-        let suggested = format!(r#"{{"run_id":"{id}","code":"{new}","if_unheld":true}}"#);
-        let requests: Vec<_> = explanation.next.iter().map(|n| n.request.as_str()).collect();
-        assert_eq!(requests, [suggested.as_str()], "OPR-13 the suggested relabel");
         let holder = match rng.pick(3) {
             0 => m.claim(1, &[&old_pair]).await.map(|taken| (1, taken)),
             1 if lapsed => {
@@ -799,9 +799,33 @@ async fn relabel_race(m: &mut Model, rng: &mut Seed) {
         }
         assert!(m.claim(1, &[&old_pair]).await.is_none());
         let taken = m.claim(1, &[&new_pair]).await.unwrap();
-        assert_eq!(taken.run, id, "OPR-8 only a claim of the new pair takes the run");
         check_fence(m, 0, &lease.to_string(), ErrorKind::Conflict, STALE).await;
         m.finished(1, &taken, &rng.bytes()).await;
+    }
+    let ended = m.runs.last().unwrap().id;
+    m.relabel(0, ended, "r0", false).await;
+}
+
+/// One run in each situation an explanation names, forked from a step it allows or the one past
+/// it and relabelled, with or without `if_unheld`, at the end of a case, when no scripted step
+/// follows that a moved run would upset.
+async fn every_state(m: &mut Model, rng: &mut Seed) {
+    let now = m.now();
+    let mut seen = std::collections::BTreeSet::new();
+    let picked: Vec<_> = m
+        .runs
+        .iter()
+        .filter(|run| {
+            let due = Model::due(run, m.opened).map(|due| due <= now);
+            seen.insert((run.status as u8, due))
+        })
+        .map(|run| run.id)
+        .collect();
+    for id in picked {
+        let past = u64::from(m.run(id).steps) + 1;
+        let from_step = 1 + u32::try_from(rng.pick(past)).unwrap();
+        m.fork(1, id, from_step, None, None).await;
+        m.relabel(2, id, "moved", rng.pick(2) == 0).await;
     }
 }
 
@@ -958,6 +982,7 @@ async fn seeded_execution_model() {
         }
         jitter_and_attempts(&mut m, &mut rng).await;
         let mut m = clock_and_losses(m, &mut rng).await;
+        every_state(&mut m, &mut rng).await;
         m.send_nexts().await;
         m.verify().await;
     }

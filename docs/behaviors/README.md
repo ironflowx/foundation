@@ -35,8 +35,9 @@ The runner is the `cucumber` crate, in an unpublished workspace crate (D20). It 
 **Pending.** The runner counts and reports `@pending` scenarios and outline examples separately in `functions.feature`, `execution.feature`, `journal.feature`, `fork.feature`, `relabel.feature` and `explain.feature`. Skipped and failed cases count as pending, and a passing pending case fails the suite. The expected count is zero for the first three files under either adapter. `fork.feature` has none. In `relabel.feature` and `explain.feature` it is zero.
 
 The [execution model](../invariants.md#execution-model) complements the scenarios with generated
-histories at the ledger. It varies executors, repeated requests, lease takeovers and clock changes,
-and checks the same run reads after a rebuild.
+histories at the ledger. It varies executors, repeated requests, lease takeovers, clock changes,
+forks and relabels, checks every run's journal, explanation and `next`s after each command, and
+checks the same run reads and journals after a rebuild.
 
 Run these scenarios from the repository before rehearsing a release (D125).
 The behavior runner and its feature files are workspace test inputs.
