@@ -58,4 +58,5 @@ protox = { version = "0.10.0", default-features = false, optional = true }
 # For tests/wire.rs; a dev-dependency does not ship.
 ironflowx-proto = { path = ".", features = ["server", "client"] }
 prost-reflect = "0.16.5"
-serde_json = "1.0.149"
+# Its markers on: an explanation's `next` must decode whatever features a build adds.
+serde_json = { version = "1.0.149", features = ["arbitrary_precision", "raw_value"] }

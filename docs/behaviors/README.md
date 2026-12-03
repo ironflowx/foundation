@@ -75,7 +75,7 @@ The behavior runner and its feature files are workspace test inputs.
 | Left out | Where |
 |---|---|
 | Emits attributed to a run, paging back toward newer events, event totals, listing distinct event names | After 0.4 |
-| A failed run's explanation and the `ForkRun` it suggests (#331); step listing; event filters other than one exact name | 0.5 |
+| The `ForkRun` a failed run's explanation suggests, and the facts it comes with (#331); step listing; event filters other than one exact name | 0.5 |
 | Sleep, step and run timeouts, engine-fired timers | 0.6 |
 | Cancelling a run, waiting for an event, invoking a function from a step | 0.7 |
 | WASM FaaS containers and pure WASM plugins | 0.8 |

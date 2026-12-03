@@ -1793,7 +1793,8 @@ fn an_explanation_crosses_whole_or_does_not_decode() {
             },
             ironflowx_proto::Next {
                 operation: "AnOperationFromALaterRelease".into(),
-                request: "{}".into(),
+                // Keys `serde_json` reads as its own markers in a `Value`, by its features.
+                request: r#"{"n":{"$serde_json::private::Number":"x"},"r":{"$serde_json::private::RawValue":"x"}}"#.into(),
                 scope: Scope::Read,
                 effect: "helps".into(),
             },
@@ -1808,7 +1809,7 @@ fn an_explanation_crosses_whole_or_does_not_decode() {
     fn relabel(e: &mut wire::Explanation, request: String) {
         e.next[0].request = Some(request);
     }
-    let changes: [(&str, Spoil); 29] = [
+    let changes: [(&str, Spoil); 31] = [
         ("run ID", |e| e.run_id = "x".into()),
         ("status", |e| e.status = "done".into()),
         ("since", |e| e.since.get_or_insert_default().nanos = 1),
@@ -1889,6 +1890,22 @@ fn an_explanation_crosses_whole_or_does_not_decode() {
                 format!(r#"{{"run_id":"{ID}","code":"v 2","if_unheld":true}}"#),
             )
         }),
+        ("relabel to a label too long", |e| {
+            let long = "v".repeat(129);
+            e.function_code = Some(long.clone());
+            relabel(
+                e,
+                format!(r#"{{"run_id":"{ID}","code":"{long}","if_unheld":true}}"#),
+            );
+        }),
+        ("relabel wrapped", |e| {
+            relabel(
+                e,
+                format!(
+                    r#"{{"$serde_json::private::RawValue":"{{\"run_id\":\"{ID}\",\"code\":\"v2\",\"if_unheld\":true}}"}}"#
+                ),
+            );
+        }),
         ("second next", |e| {
             let mut bad = e.next[0].clone();
             bad.request = None;
@@ -1901,6 +1918,20 @@ fn an_explanation_crosses_whole_or_does_not_decode() {
         let got = ironflowx_proto::Explanation::try_from(bad);
         assert_eq!(got, Err(Undecodable), "{why}");
     }
+    // The longest label a put takes is one a relabel may move to.
+    let longest = ironflowx_proto::Explanation {
+        function_code: Some("v".repeat(128)),
+        next: vec![ironflowx_proto::Next {
+            request: format!(
+                r#"{{"run_id":"{ID}","code":"{}","if_unheld":true}}"#,
+                "v".repeat(128)
+            ),
+            ..explained.next[0].clone()
+        }],
+        ..explained.clone()
+    };
+    let sent = wire::Explanation::from(longest.clone());
+    assert_eq!(ironflowx_proto::Explanation::try_from(sent), Ok(longest));
     // A reason of this release decodes with its facts, and not without any one of them.
     let facts: [(&str, &[(&str, Spoil)]); 6] = [
         (

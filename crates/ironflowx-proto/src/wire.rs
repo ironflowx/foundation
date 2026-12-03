@@ -1040,14 +1040,20 @@ fn offered(e: &crate::Explanation, n: &crate::Next) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
         && code != e.code;
-    let decodes = serde_json::from_str::<RelabelRunRequest>(&n.request).is_ok();
-    let request = serde_json::from_str::<serde_json::Value>(&n.request).ok();
-    let wanted = serde_json::json!({
-        "run_id": e.run_id.to_string(),
-        "code": code,
-        "if_unheld": true,
-    });
-    reason && label && decodes && n.scope == Scope::Write && request == Some(wanted)
+    let fields = object_keys(&n.request).is_some_and(|k| k == ["code", "if_unheld", "run_id"]);
+    let request = serde_json::from_str::<RelabelRunRequest>(&n.request).ok();
+    let wanted =
+        request.is_some_and(|r| r.run_id == e.run_id.to_string() && r.code == code && r.if_unheld);
+    reason && label && fields && wanted && n.scope == Scope::Write
+}
+
+/// A JSON object's keys, in order, its values skipped: a `Value` would read some keys as its own
+/// markers, by the features `serde_json` has in the build.
+fn object_keys(text: &str) -> Option<Vec<String>> {
+    let object =
+        serde_json::from_str::<std::collections::BTreeMap<String, serde::de::IgnoredAny>>(text)
+            .ok()?;
+    Some(object.into_keys().collect())
 }
 
 /// A reason is read as text, whatever it is: a later release adds reasons, and a client reads
@@ -1063,10 +1069,7 @@ impl TryFrom<Explanation> for crate::Explanation {
                 operation: n.operation,
                 request: n
                     .request
-                    .filter(|r| {
-                        serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(r)
-                            .is_ok()
-                    })
+                    .filter(|r| object_keys(r).is_some())
                     .ok_or(Undecodable)?,
                 scope: n.scope.parse().map_err(|_| Undecodable)?,
                 effect: n.effect,

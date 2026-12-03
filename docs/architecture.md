@@ -410,7 +410,7 @@ fn list_runs<V: ExecutionView>(view: &V, token: IncarnationToken, filter: &RunFi
 // RunSummary: a run less its input, output and error message (ListedError { code, step }); its event's ID or none
 fn get_run_journal<V: ExecutionView>(view: &V, id: &str) -> Result<Vec<JournalEntry>, Error<V::Error>>;   // oldest first, 20
 fn explain<V: ExecutionView>(view: &V, id: &str, now: SequencedTime, opened: SequencedTime) -> Result<Explanation, Error<V::Error>>;   // NotFound as get_run
-// Explanation { run, status, code, reason: Reason, next: Vec<Next> }; Reason, one variant per reason with its facts; Next { operation, request, scope, effect }
+// Explanation { run, status, code, reason: Reason, forked_from: Option<ForkSource>, next: Vec<Next> }; Reason, one variant per reason with its facts; Next { operation, request, scope, effect }
 fn replay(run: RunId, entries: impl IntoIterator<Item = JournalEntry>) -> Option<Run>;   // None unless it begins with `created`
 fn claim_pairs(claim: &Command) -> Result<Vec<(String, String)>, Refusal>;   // a claim's pairs, checked as decide checks the claim
 fn encode(entry: &Stored, out: &mut Vec<u8>);   // led by its kind, 1 to 19, 21 or 22; a kind's fields never change
