@@ -5,8 +5,8 @@
 //! `--exported` checks `ironflowx_proto::wire::FILE_DESCRIPTOR_SET`, the set the proto crate's
 //! build script compiled and its wire code carries, or the file `DESCRIPTOR_CHECK_EXPORTED` names
 //! in its place; proto roots, a compilation of them: the fixtures. A set a descriptor pool would
-//! refuse, a file twice or an import missing, is refused. `--write-defective <dir>` writes the
-//! defective exports `purity` serves in its place.
+//! refuse (a file twice, an import missing, a symbol twice, a name unresolved) is refused.
+//! `--write-defective <dir>` writes the defective exports `purity` serves in its place.
 //!
 //! Compiles `ironflowx/v1/execution.proto` from each side with protox, the compiler
 //! `ironflowx-proto`'s build script uses, without source info, so comments and positions do not
@@ -246,6 +246,9 @@ fn side(set: &[u8]) -> Result<Side> {
     if let Some((name, dependency)) = imports.iter().find(|(_, d)| !names.contains(d)) {
         return Err(format!("{name} imports {dependency}, which the set lacks"));
     }
+    // The rest a pool refuses: a symbol declared twice, a name nothing it imports declares.
+    prost_reflect::DescriptorPool::decode(set)
+        .map_err(|e| format!("a descriptor pool refuses the set: {e}"))?;
     let file = file.ok_or_else(|| format!("the set holds no {FILE}"))?;
     Ok(Side {
         file,
@@ -317,6 +320,14 @@ fn reached(side: &Side) -> Result<BTreeSet<String>> {
 /// synthetic oneof (`_<name>`), which goes with it and must be the last oneof, so no other field's
 /// `oneof_index` changes. When either is not so, `message` is returned whole, and differs from
 /// the reference.
+/// The `OneofDescriptorProto` protox encodes for a proto3 `optional` field: its name, `_field`.
+fn synthetic_oneof(field: &str) -> Vec<u8> {
+    let name = format!("_{field}");
+    let mut encoded = vec![0x0a, u8::try_from(name.len()).expect("a short name")];
+    encoded.extend_from_slice(name.as_bytes());
+    encoded
+}
+
 fn without(message: &[u8], exempt: &Exempt) -> Result<Option<Vec<u8>>> {
     let (number, name) = (exempt.number, exempt.name);
     let all = fields(message)?;
@@ -349,10 +360,10 @@ fn without(message: &[u8], exempt: &Exempt) -> Result<Option<Vec<u8>>> {
                 .ok()
                 .and_then(|k| oneofs.get(k).copied());
             match at {
+                // Last, and nothing but its name: an option on it would change the descriptor.
                 Some(at)
                     if Some(&at) == oneofs.last()
-                        && string(all[at].payload.unwrap_or_default(), 1)?
-                            == format!("_{name}") =>
+                        && all[at].payload == Some(synthetic_oneof(name).as_slice()) =>
                 {
                     Some(at)
                 }
@@ -519,20 +530,80 @@ fn compare(reference: &Side, candidate: &Side) -> Result<Vec<String>> {
     Ok(found)
 }
 
-/// Writes into `dir` three sets made from the exported one, each of which `--exported` must
-/// refuse when served in its place (`DESCRIPTOR_CHECK_EXPORTED`): `without-options.binpb`, the set
-/// a decode into `prost-types` and back leaves, without the custom options it does not know;
-/// `without-dependency.binpb`, without `google/protobuf/descriptor.proto`, which `options.proto`
-/// imports; and `duplicate-file.binpb`, with a copy of `execution.proto` before it whose
-/// `ClaimRun` is renamed.
+/// A length-delimited field `number` holding `payload`, encoded.
+fn delimited(number: u64, payload: &[u8]) -> Vec<u8> {
+    fn put(out: &mut Vec<u8>, mut value: u64) {
+        while value >= 0x80 {
+            out.push(u8::try_from(value & 0x7f).expect("seven bits") | 0x80);
+            value >>= 7;
+        }
+        out.push(u8::try_from(value).expect("seven bits"));
+    }
+    let mut out = Vec::new();
+    put(&mut out, number << 3 | 2);
+    put(&mut out, u64::try_from(payload.len()).expect("a length"));
+    out.extend_from_slice(payload);
+    out
+}
+
+/// `message` with each field `edit` maps to `Some` re-encoded as that, and each it maps to `None`
+/// dropped. It sees each field's number and payload; a field it does not touch it returns whole.
+fn edited(
+    message: &[u8],
+    mut edit: impl FnMut(&Field<'_>) -> Result<Option<Vec<u8>>>,
+) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    for f in fields(message)? {
+        if let Some(raw) = edit(&f)? {
+            out.extend(raw);
+        }
+    }
+    Ok(out)
+}
+
+/// `message` with the length-delimited field `number` whose name (its field 1) is `name` passed
+/// through `edit`, and every other field as it was.
+fn edited_named(
+    message: &[u8],
+    number: u64,
+    name: &str,
+    mut edit: impl FnMut(&[u8]) -> Result<Vec<u8>>,
+) -> Result<Vec<u8>> {
+    edited(message, |f| match f.payload {
+        Some(payload) if f.number == number && string(payload, 1)? == name => {
+            Ok(Some(delimited(number, &edit(payload)?)))
+        }
+        _ => Ok(Some(f.raw.to_vec())),
+    })
+}
+
+/// Writes into `dir` sets made from the exported one, each of which `--exported` must refuse when
+/// served in its place (`DESCRIPTOR_CHECK_EXPORTED`):
+///
+/// - `without-options.binpb`: the set a decode into `prost-types` and back leaves, without the
+///   custom options it does not know;
+/// - `without-dependency.binpb`: without `google/protobuf/descriptor.proto`, which `options.proto`
+///   imports;
+/// - `duplicate-file.binpb`: with a copy of `execution.proto` before it whose `ClaimRun` is
+///   renamed;
+///
+/// and, edited byte by byte, so the custom options stay:
+///
+/// - `duplicate-symbol.binpb`: with a copy of `event.proto` under another name, so `Event` is
+///   declared twice;
+/// - `unresolved-import.binpb`: with `options.proto`'s import of `descriptor.proto` dropped, the
+///   file still in the set, so `MethodOptions` resolves to nothing;
+/// - `oneof-options.binpb`: with options, empty, on `Event`'s synthetic `_content_type` oneof.
 fn write_defective(dir: &str) -> Result<()> {
     use prost::Message;
-    let set = prost_types::FileDescriptorSet::decode(ironflowx_proto::wire::FILE_DESCRIPTOR_SET)
-        .map_err(|e| e.to_string())?;
-    let write = |name: &str, set: &prost_types::FileDescriptorSet| {
+    let exported = ironflowx_proto::wire::FILE_DESCRIPTOR_SET;
+    let write_bytes = |name: &str, bytes: &[u8]| {
         let path = format!("{dir}/{name}");
-        std::fs::write(&path, set.encode_to_vec()).map_err(|e| format!("{path}: {e}"))
+        std::fs::write(&path, bytes).map_err(|e| format!("{path}: {e}"))
     };
+    let set = prost_types::FileDescriptorSet::decode(exported).map_err(|e| e.to_string())?;
+    let write =
+        |name: &str, set: &prost_types::FileDescriptorSet| write_bytes(name, &set.encode_to_vec());
     write("without-options.binpb", &set)?;
     let mut lacking = set.clone();
     lacking
@@ -552,7 +623,39 @@ fn write_defective(dir: &str) -> Result<()> {
         }
     }
     twice.file.insert(at, copy);
-    write("duplicate-file.binpb", &twice)
+    write("duplicate-file.binpb", &twice)?;
+
+    let event = "ironflowx/v1/event.proto";
+    let copy = payloads(exported, 1)?
+        .into_iter()
+        .find(|file| string(file, 1).is_ok_and(|name| name == event))
+        .ok_or_else(|| format!("the set holds no {event}"))?;
+    let copy = edited(copy, |f| {
+        Ok(Some(match f.number {
+            1 => delimited(1, b"ironflowx/v1/event_copy.proto"),
+            _ => f.raw.to_vec(),
+        }))
+    })?;
+    let mut symbol = exported.to_vec();
+    symbol.extend(delimited(1, &copy));
+    write_bytes("duplicate-symbol.binpb", &symbol)?;
+    let unresolved =
+        edited_named(exported, 1, "ironflowx/v1/options.proto", |file| {
+            edited(file, |f| {
+                Ok((f.number != 3
+                    || f.payload != Some(b"google/protobuf/descriptor.proto".as_slice()))
+                .then(|| f.raw.to_vec()))
+            })
+        })?;
+    write_bytes("unresolved-import.binpb", &unresolved)?;
+    let oneof = edited_named(exported, 1, event, |file| {
+        edited_named(file, 4, "Event", |message| {
+            edited_named(message, 8, "_content_type", |oneof| {
+                Ok([oneof, delimited(2, &[]).as_slice()].concat())
+            })
+        })
+    })?;
+    write_bytes("oneof-options.binpb", &oneof)
 }
 
 fn main() -> ExitCode {

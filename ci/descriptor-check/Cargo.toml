@@ -11,6 +11,9 @@ publish = false
 protox = { version = "0.10.0", default-features = false }
 # The descriptor set the proto crate exports, which `--exported` checks.
 ironflowx-proto = { path = "../../crates/ironflowx-proto", features = ["wire"] }
-# For --write-without-options: the versions protox decodes with.
+# For --write-defective: the versions protox decodes with.
 prost = { version = "0.14", default-features = false, features = ["std"] }
 prost-types = { version = "0.14", default-features = false, features = ["std"] }
+# A descriptor pool, as an executor builds one: a set it refuses is refused. The version protox
+# builds its pools with.
+prost-reflect = { version = "0.16.5", default-features = false }

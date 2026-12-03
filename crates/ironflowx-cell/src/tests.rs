@@ -924,19 +924,27 @@ async fn an_event_lookup_appends_nothing() {
     let env = new_env_ref();
     let ledger = Ledger::open(dir.path(), env, clock()).await.unwrap();
     let id = emit(&ledger, keyed("order.placed", "ord-7")).await.unwrap();
+    // Another event, so a lookup that finds the wrong one, or every one, is seen.
+    emit(&ledger, keyed("order.shipped", "ord-9"))
+        .await
+        .unwrap();
     ledger.close().await;
     let (_, before) = log_records(dir.path());
     let ledger = Ledger::open(dir.path(), env, clock()).await.unwrap();
+    let by_id = get(&ledger, id).await.unwrap();
+    assert_eq!(by_id.id, id, "an ID finds its event");
     let found = ledger.get_event_by_key("ord-7").await.unwrap();
-    assert_eq!(found.id, id);
-    assert_eq!(get(&ledger, id).await.unwrap(), found);
+    assert_eq!(found, by_id, "a key finds its event");
     let unknown = ledger.get_event_by_key("ord-8").await;
-    assert!(matches!(unknown, Err(ReadError::Refused(r)) if r.kind() == ErrorKind::NotFound));
+    assert!(
+        matches!(unknown, Err(ReadError::Refused(r)) if r.kind() == ErrorKind::NotFound),
+        "an unknown key finds nothing"
+    );
     let named = ledger
         .list_events(None, None, Some("order.placed"))
         .await
         .unwrap();
-    assert_eq!(named.events, [found]);
+    assert_eq!(named.events, [found], "a name finds its events");
     ledger.close().await;
     assert_eq!(
         log_records(dir.path()).1,

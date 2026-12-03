@@ -182,6 +182,7 @@ version = "0.1.0"
 dependencies = [
  "ironflowx-proto",
  "prost",
+ "prost-reflect",
  "prost-types",
  "protox",
 ]

@@ -498,7 +498,9 @@ ci/must-reject.sh \
   ci/execution-descriptor.sh "$committed/timestamp-proto2" "$proto"
 # With no root it checks the set the proto crate exports; each defective export, served in its
 # place, is refused there: one a build script decoded into prost-types and encoded again, which
-# has lost the custom options; one without an import's file; one with execution.proto twice.
+# has lost the custom options; one without an import's file; one with execution.proto twice; one
+# with Event declared in two files; one whose options.proto lost its import of descriptor.proto;
+# one with options on the exempt content_type's synthetic oneof (ci/descriptor-check).
 cargo run --quiet --locked --manifest-path ci/descriptor-check/Cargo.toml -- \
   --write-defective "$desc"
 exported() {
@@ -508,6 +510,11 @@ exported without-options "service ExecutionService: rpc ClaimRun differs"
 exported without-dependency \
   "ironflowx/v1/options.proto imports google/protobuf/descriptor.proto, which the set lacks"
 exported duplicate-file "the set holds ironflowx/v1/execution.proto twice"
+exported duplicate-symbol \
+  "a descriptor pool refuses the set: name 'ironflowx.v1.EmitRequest' is already defined"
+exported unresolved-import \
+  "a descriptor pool refuses the set: name 'google.protobuf.MethodOptions' is not defined"
+exported oneof-options ".ironflowx.v1.Event: differs"
 rejects added-rpc "service ExecutionService: rpc PeekRun is new"
 rejects added-service "service ShadowService is new"
 rejects changed-summary "service ExecutionService: rpc ClaimRun differs"
