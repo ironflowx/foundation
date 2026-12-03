@@ -266,7 +266,7 @@ async fn completed_and_began(w: &mut Runs, output: String, once: String) {
     w.begin_as(w.lease(), 2, "pay", !once.is_empty()).await;
     let begun = w.step_answer();
     assert!(
-        matches!(begun, Answer::Begun(BeginStepResponse::Run { .. })),
+        matches!(begun, Answer::Begun(BeginStepResponse::Run { attempt: 1 })),
         "{begun:?}"
     );
 }
@@ -481,7 +481,7 @@ async fn new_label_runs(w: &mut Runs, name: String) {
     w.begin_as(w.lease(), 1, &name, false).await;
     let begun = w.step_answer();
     assert!(
-        matches!(begun, Answer::Begun(BeginStepResponse::Run { .. })),
+        matches!(begun, Answer::Begun(BeginStepResponse::Run { attempt: 1 })),
         "{begun:?}"
     );
 }

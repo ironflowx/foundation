@@ -77,11 +77,9 @@ CREATE TABLE events (
     content_type TEXT
 );
 CREATE TABLE idempotency (key TEXT PRIMARY KEY, event_id TEXT NOT NULL);
--- Not `meta`: a writer from before the relabel, finding none, rebuilds the store rather than reuse
--- one whose runs hold a mark it would ignore, and stops at the first relabel it cannot read (D153).
 -- `journaled`: the applied position as of the last fold that kept the journal. A writer before
 -- the journal advances `applied` alone, so the two disagree and the store is rebuilt (D143).
-CREATE TABLE read_meta (applied INTEGER NOT NULL, env_id TEXT NOT NULL, token TEXT NOT NULL, format INTEGER NOT NULL, record_id TEXT, journaled INTEGER NOT NULL);
+CREATE TABLE meta (applied INTEGER NOT NULL, env_id TEXT NOT NULL, token TEXT NOT NULL, format INTEGER NOT NULL, record_id TEXT, journaled INTEGER NOT NULL);
 CREATE TABLE functions (
     name TEXT PRIMARY KEY,
     code TEXT NOT NULL,
@@ -142,7 +140,10 @@ CREATE INDEX runs_by_function ON runs (function, sequence);
 CREATE INDEX runs_by_function_status ON runs (function, status, sequence);
 CREATE INDEX runs_by_status ON runs (status, sequence);
 -- A start's idempotency key and the run it created, for as long as the run lasts.
-CREATE TABLE start_keys (key TEXT PRIMARY KEY, run_id TEXT NOT NULL);
+-- Not `start_keys`: a writer from before the relabel probes that at open, so it rebuilds rather
+-- than reuse runs whose relabel mark it would ignore, and stops at the first relabel it cannot
+-- read. `meta` keeps its name, so that writer still sees a log shorter than the store (D153).
+CREATE TABLE run_start_keys (key TEXT PRIMARY KEY, run_id TEXT NOT NULL);
 CREATE TABLE carried_steps (
     run_id TEXT NOT NULL,
     position INTEGER NOT NULL,
@@ -198,7 +199,7 @@ CREATE TABLE journal_links (
 );
 ";
 
-/// Opens `read.db` if it exists, has `read_meta`, agrees with the genesis record and is not
+/// Opens `read.db` if it exists, has `meta`, agrees with the genesis record and is not
 /// ahead of the log. Otherwise, or with `rebuild`, deletes it and creates an empty one at applied
 /// position 0.
 pub(crate) fn open(
@@ -240,13 +241,13 @@ fn create(path: &Path, env: EnvRef) -> rusqlite::Result<Connection> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.execute_batch(SCHEMA)?;
     conn.execute(
-        "INSERT INTO read_meta VALUES (0, ?1, ?2, ?3, NULL, 0)",
+        "INSERT INTO meta VALUES (0, ?1, ?2, ?3, NULL, 0)",
         params![env.id().to_string(), env.token().to_string(), FORMAT],
     )?;
     Ok(conn)
 }
 
-/// The applied position `read.db` records, if it is readable and its `read_meta` names this
+/// The applied position `read.db` records, if it is readable and its `meta` names this
 /// environment and format. With an empty log, any recorded progress is evidence of loss.
 pub(crate) fn recorded(dir: &Path, env: EnvRef, empty_log: bool) -> std::io::Result<Option<u64>> {
     let path = dir.join("read.db");
@@ -267,11 +268,9 @@ pub(crate) fn recorded(dir: &Path, env: EnvRef, empty_log: bool) -> std::io::Res
 
 fn ours(conn: &Connection, env: EnvRef) -> Option<u64> {
     let (applied, id, token, format): (u64, String, String, u16) = conn
-        .query_row(
-            "SELECT applied, env_id, token, format FROM read_meta",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
+        .query_row("SELECT applied, env_id, token, format FROM meta", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
         .ok()?;
     let ours = id == env.id().to_string() && token == env.token().to_string() && format == FORMAT;
     ours.then_some(applied)
@@ -283,7 +282,7 @@ fn existing(path: &Path, env: EnvRef, watermark: u64) -> Option<Connection> {
     }
     let conn = Connection::open(path).ok()?;
     let agrees = ours(&conn, env).is_some_and(|applied| applied <= watermark);
-    // `read_meta` can agree while the tables are damaged, and replay may touch none of them.
+    // `meta` can agree while the tables are damaged, and replay may touch none of them.
     let intact = || -> rusqlite::Result<bool> {
         conn.prepare(&format!("SELECT {EVENT_COLUMNS} LIMIT 0"))?;
         conn.prepare("SELECT key, event_id FROM idempotency LIMIT 0")?;
@@ -293,14 +292,12 @@ fn existing(path: &Path, env: EnvRef, watermark: u64) -> Option<Connection> {
         // `run_id` too, which the step lookup reads beside the columns it returns.
         conn.prepare(&format!("SELECT run_id, {STEP_COLUMNS} LIMIT 0"))?;
         conn.prepare("SELECT run_id, position, origin FROM carried_steps LIMIT 0")?;
-        conn.prepare("SELECT key, run_id FROM start_keys LIMIT 0")?;
+        conn.prepare("SELECT key, run_id FROM run_start_keys LIMIT 0")?;
         // A store from before 0.5 lacks the journal: rebuilt, it gains every run's (O19). So is
         // one a writer before the journal has folded into since (D143).
         conn.prepare(&format!("SELECT run_id, {JOURNAL_COLUMNS} LIMIT 0"))?;
         let journaled: bool =
-            conn.query_row("SELECT journaled = applied FROM read_meta", [], |r| {
-                r.get(0)
-            })?;
+            conn.query_row("SELECT journaled = applied FROM meta", [], |r| r.get(0))?;
         if !journaled {
             return Ok(false);
         }
@@ -312,11 +309,11 @@ fn existing(path: &Path, env: EnvRef, watermark: u64) -> Option<Connection> {
 
 /// The ID of the last applied record, as stored; none while only the genesis record is (D117).
 pub(crate) fn last_record(conn: &Connection) -> rusqlite::Result<Option<String>> {
-    conn.query_row("SELECT record_id FROM read_meta", [], |r| r.get(0))
+    conn.query_row("SELECT record_id FROM meta", [], |r| r.get(0))
 }
 
 pub(crate) fn applied(conn: &Connection) -> rusqlite::Result<u64> {
-    conn.query_row("SELECT applied FROM read_meta", [], |r| r.get(0))
+    conn.query_row("SELECT applied FROM meta", [], |r| r.get(0))
 }
 
 /// Folds the record at `position` and advances the applied position past it, with the record's
@@ -349,7 +346,7 @@ pub(crate) fn apply(
         });
     }
     tx.execute(
-        "UPDATE read_meta SET applied = ?1, record_id = ?2, journaled = ?1",
+        "UPDATE meta SET applied = ?1, record_id = ?2, journaled = ?1",
         params![position + 1, record.map(|(id, ..)| id.to_string())],
     )?;
     tx.commit()
@@ -774,7 +771,7 @@ impl ExecutionTables for Tables<'_> {
 
     fn start_key(&mut self, key: &str, run: RunId) -> rusqlite::Result<()> {
         self.0.execute(
-            "INSERT INTO start_keys VALUES (?1, ?2)",
+            "INSERT INTO run_start_keys VALUES (?1, ?2)",
             params![key, run.to_string()],
         )?;
         Ok(())
@@ -1489,7 +1486,7 @@ impl ExecutionView for ReadStore<'_> {
 
     fn started(&self, key: &str) -> Result<Option<(RunId, String)>, StoreError> {
         // A key whose run is missing reads a NULL ID, which does not read as a run's.
-        let sql = "SELECT r.id, r.function FROM start_keys k LEFT JOIN runs r ON r.id = k.run_id \
+        let sql = "SELECT r.id, r.function FROM run_start_keys k LEFT JOIN runs r ON r.id = k.run_id \
                    WHERE k.key = ?1";
         let started = self.0.query_row(sql, [key], |r| {
             Ok((r.get::<_, Text<RunId>>(0)?.0, r.get(1)?))

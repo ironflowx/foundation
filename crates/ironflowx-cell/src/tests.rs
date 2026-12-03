@@ -343,10 +343,10 @@ async fn a_read_store_of_another_incarnation_is_rebuilt() {
 
 #[tokio::test]
 async fn a_read_store_with_damaged_tables_is_rebuilt() {
-    // With something to replay, and with nothing: `read_meta` agrees with the genesis record
+    // With something to replay, and with nothing: `meta` agrees with the genesis record
     // either way.
     for damage in [
-        "DROP TABLE events; UPDATE read_meta SET applied = 1",
+        "DROP TABLE events; UPDATE meta SET applied = 1",
         "DROP TABLE events",
         "DROP TABLE idempotency",
     ] {
@@ -445,13 +445,13 @@ async fn a_journal_survives_every_rebuild_and_its_read_appends_nothing() {
         Some("ALTER TABLE journal DROP COLUMN error_step_name"),
         // Without the marker, and a journal it would show is behind: kept, it would read wrong.
         Some(
-            "ALTER TABLE read_meta DROP COLUMN journaled;
+            "ALTER TABLE meta DROP COLUMN journaled;
              DELETE FROM journal WHERE rowid = (SELECT MAX(rowid) FROM journal)",
         ),
         // A writer before the journal folded the last record: `applied` moved, the journal did not.
         Some(
             "DELETE FROM journal WHERE rowid = (SELECT MAX(rowid) FROM journal);
-             UPDATE read_meta SET journaled = journaled - 1",
+             UPDATE meta SET journaled = journaled - 1",
         ),
     ] {
         let dir = tempfile::tempdir().unwrap();
@@ -588,16 +588,16 @@ async fn a_read_store_without_an_execution_table_is_rebuilt() {
         "DROP TABLE steps",
         "DROP TABLE carried_steps",
         "DROP TABLE journal_links",
-        "DROP TABLE start_keys",
+        "DROP TABLE run_start_keys",
         // A store made before the relabel: its runs lack the mark, its journal a relabel's fields.
         "ALTER TABLE runs DROP COLUMN relabelled",
         "ALTER TABLE journal DROP COLUMN from_code",
         "ALTER TABLE journal DROP COLUMN ended",
-        // One a writer before the relabel made, whose `meta` it reads.
-        "ALTER TABLE read_meta RENAME TO meta",
+        // One a writer before the relabel made, with `start_keys`.
+        "ALTER TABLE run_start_keys RENAME TO start_keys",
         // A column a lookup reads but does not return.
         "ALTER TABLE steps RENAME COLUMN run_id TO lost",
-        "ALTER TABLE start_keys RENAME COLUMN run_id TO lost",
+        "ALTER TABLE run_start_keys RENAME COLUMN run_id TO lost",
     ] {
         let dir = tempfile::tempdir().unwrap();
         let env = new_env_ref();
@@ -1196,9 +1196,9 @@ type Damage = (&'static str, fn(&Path));
 async fn a_read_store_that_cannot_be_trusted_is_rebuilt() {
     let damages: [Damage; 3] = [
         ("missing", |db| std::fs::remove_file(db).unwrap()),
-        ("without read_meta", |db| {
+        ("without meta", |db| {
             let conn = rusqlite::Connection::open(db).unwrap();
-            conn.execute_batch("DROP TABLE read_meta").unwrap();
+            conn.execute_batch("DROP TABLE meta").unwrap();
         }),
         ("unreadable", |db| {
             std::fs::write(db, b"not a database").unwrap()
@@ -1219,18 +1219,27 @@ async fn a_read_store_that_cannot_be_trusted_is_rebuilt() {
     }
 }
 
-/// The read store proves the log lost durable records: refused, not rebuilt over.
+/// The read store proves the log lost durable records: refused, not rebuilt over. So is one a
+/// writer from before the relabel made, which this one would otherwise rebuild (D153).
 #[tokio::test]
 async fn a_log_behind_its_read_store_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
-    let env = new_env_ref();
-    two_events(dir.path(), env).await;
-    let conn = rusqlite::Connection::open(dir.path().join("read.db")).unwrap();
-    conn.execute_batch("UPDATE read_meta SET applied = 999")
-        .unwrap();
-    drop(conn);
-    let err = Ledger::open(dir.path(), env, clock()).await.err();
-    assert!(matches!(err, Some(OpenError::Corrupt)), "{err:?}");
+    for older in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let env = new_env_ref();
+        two_events(dir.path(), env).await;
+        let conn = rusqlite::Connection::open(dir.path().join("read.db")).unwrap();
+        conn.execute_batch("UPDATE meta SET applied = 999").unwrap();
+        if older {
+            conn.execute_batch("ALTER TABLE run_start_keys RENAME TO start_keys")
+                .unwrap();
+        }
+        drop(conn);
+        let err = Ledger::open(dir.path(), env, clock()).await.err();
+        assert!(
+            matches!(err, Some(OpenError::Corrupt)),
+            "older {older}: {err:?}"
+        );
+    }
 }
 
 /// A bad byte in an acknowledged record of the unsealed newest segment, after a clean close: a
@@ -1605,9 +1614,9 @@ async fn a_read_store_of_a_copy_diverged_by_a_record_without_events_is_rebuilt()
 async fn a_read_store_is_kept_only_when_its_record_id_matches() {
     for (damage, kept) in [
         ("", true),
-        ("UPDATE read_meta SET record_id = NULL", false),
+        ("UPDATE meta SET record_id = NULL", false),
         // The right ID in another text form: the fold stores only the canonical one.
-        ("UPDATE read_meta SET record_id = upper(record_id)", false),
+        ("UPDATE meta SET record_id = upper(record_id)", false),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let env = new_env_ref();
@@ -1627,7 +1636,7 @@ async fn a_read_store_is_kept_only_when_its_record_id_matches() {
         assert_eq!(names(&ledger).await, [expected], "{damage}");
         ledger.close().await;
         let conn = rusqlite::Connection::open(&db).unwrap();
-        let sql = "SELECT applied, record_id FROM read_meta";
+        let sql = "SELECT applied, record_id FROM meta";
         let meta: (u64, Option<String>) = conn
             .query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?)))
             .unwrap();
@@ -1646,14 +1655,14 @@ async fn a_read_store_of_only_the_genesis_record_has_no_record_id() {
     let db = dir.path().join("read.db");
     let meta = || {
         let conn = rusqlite::Connection::open(&db).unwrap();
-        let sql = "SELECT applied, record_id FROM read_meta";
+        let sql = "SELECT applied, record_id FROM meta";
         let row = conn.query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?)));
         row.unwrap()
     };
     assert_eq!(meta(), (1u64, None::<String>));
     for id in [uuid::Uuid::now_v7().to_string(), "not a record ID".into()] {
         let conn = rusqlite::Connection::open(&db).unwrap();
-        conn.execute("UPDATE read_meta SET record_id = ?1", [&id])
+        conn.execute("UPDATE meta SET record_id = ?1", [&id])
             .unwrap();
         drop(conn);
         open(dir.path(), env).await.close().await;
@@ -2834,10 +2843,20 @@ async fn a_damaged_relabel_column_fails_its_read() {
     };
     execute(&ledger, relabel).await.unwrap();
     ledger.close().await;
-    // A writer from before the relabel reads `meta` at open, so this store has none: that writer
+    // A writer from before the relabel probes `start_keys` at open, which this store lacks: it
     // rebuilds from the log and stops at the relabel, rather than reuse runs whose mark it ignores.
+    // It still reads `meta` first, so a log shorter than the store is still `Corrupt` to it.
     let conn = rusqlite::Connection::open(dir.path().join("read.db")).unwrap();
-    assert!(conn.prepare("SELECT applied FROM meta LIMIT 0").is_err());
+    assert!(
+        conn.prepare("SELECT key, run_id FROM start_keys LIMIT 0")
+            .is_err()
+    );
+    let applied: u64 = conn
+        .query_row("SELECT applied, env_id, token, format FROM meta", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert!(applied > 0);
     let reads = |damage: &str| {
         let db = tempfile::NamedTempFile::new().unwrap();
         std::fs::copy(dir.path().join("read.db"), db.path()).unwrap();
@@ -4528,7 +4547,7 @@ async fn snapshot(ledger: &Ledger) -> Snapshot {
     let keys = {
         let conn = ledger.store.lock().unwrap();
         let mut keys = conn
-            .prepare("SELECT key, run_id FROM start_keys ORDER BY key")
+            .prepare("SELECT key, run_id FROM run_start_keys ORDER BY key")
             .unwrap();
         keys.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
             .unwrap()
@@ -4724,7 +4743,7 @@ async fn a_restart_after_a_record_of_each_entry_kind_keeps_or_rebuilds_its_read_
             if open_ == "rebuilds" {
                 // Another record's ID at the same position: a diverged copy's store.
                 let other = uuid::Uuid::now_v7().to_string();
-                conn.execute("UPDATE read_meta SET record_id = ?1", [other])
+                conn.execute("UPDATE meta SET record_id = ?1", [other])
                     .unwrap();
             }
             drop(conn);
