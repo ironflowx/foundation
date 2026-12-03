@@ -5173,6 +5173,36 @@ fn a_fork_says_where_it_came_from_whatever_its_reason() {
     assert_eq!(waiting(&s, &fork), (QueuedBecause::Released, source));
 }
 
+/// A run whose function the store lacks is a store that lost a row, not a run with no policy
+/// and no label of its own: explaining it, waiting or in a retry delay, stops.
+#[test]
+fn a_lost_function_row_is_not_explained_as_defaults() {
+    for retrying in [false, true] {
+        let (mut s, lease) = claimed();
+        let lease = lease.to_string();
+        let cmd = if retrying {
+            fail_body(&lease, false)
+        } else {
+            Command::Release { lease }
+        };
+        s.outcome(cmd, &key(1)).unwrap();
+        s.tables.functions.clear();
+        let id = the_run(&s).id.to_string();
+        let explain = std::panic::AssertUnwindSafe(|| explain_at(&s, &id, s.time));
+        let explained = std::panic::catch_unwind(explain);
+        let panic = explained.expect_err("a lost function row");
+        let message = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied());
+        assert_eq!(
+            message,
+            Some("a run's function is stored"),
+            "retrying {retrying}"
+        );
+    }
+}
+
 /// Explains the store's one run at the store's time and open, as the ledger's read does.
 fn explained(s: &Store) -> Explanation {
     explain_at(s, &the_run(s).id.to_string(), s.time)

@@ -4,8 +4,8 @@
 use ironflowx_core::{Emitter, RunId, Scope, SequencedTime, Timestamp};
 
 use crate::{
-    DEFAULT_MAX_ATTEMPTS, Error, ExecutionView, ForkSource, MAX_LOST_LEASES, Refusal, RetryTarget,
-    Run, RunError, Status, StepRef, lapses_at, refused,
+    DEFAULT_MAX_ATTEMPTS, Error, ExecutionView, ForkSource, Function, MAX_LOST_LEASES, Refusal,
+    RetryTarget, Run, RunError, Status, StepRef, lapses_at, refused,
 };
 
 /// The entry that last left a run queued, as a waiting run's `queued_because` names it.
@@ -133,7 +133,8 @@ pub struct Explanation {
 /// # Panics
 ///
 /// If the store holds a run its status does not fit: queued with no due time, running with no
-/// lease, ended with no end time, or failed with no error.
+/// lease, ended with no end time, or failed with no error; or a run whose function it lacks,
+/// which no command removes.
 pub fn explain<V: ExecutionView>(
     view: &V,
     id: &str,
@@ -206,11 +207,16 @@ pub fn explain<V: ExecutionView>(
     })
 }
 
+/// The run's function: a run is created only of a function, and no command removes one.
+fn run_function<V: ExecutionView>(view: &V, run: &Run) -> Result<Function, Error<V::Error>> {
+    let function = view.function(&run.function).map_err(Error::Store)?;
+    Ok(function.expect("a run's function is stored"))
+}
+
 /// The function's label, when it differs from the run's.
 fn function_code<V: ExecutionView>(view: &V, run: &Run) -> Result<Option<String>, Error<V::Error>> {
-    let function = view.function(&run.function).map_err(Error::Store)?;
-    let code = function.map(|f| f.definition.code);
-    Ok(code.filter(|code| *code != run.code))
+    let code = run_function(view, run)?.definition.code;
+    Ok((code != run.code).then_some(code))
 }
 
 fn held<V: ExecutionView>(
@@ -245,9 +251,9 @@ fn retry_delay<V: ExecutionView>(
     run: &Run,
     due_at: Timestamp,
 ) -> Result<Reason, Error<V::Error>> {
-    let function = view.function(&run.function).map_err(Error::Store)?;
-    let max_attempts = function
-        .and_then(|f| f.definition.max_attempts)
+    let max_attempts = run_function(view, run)?
+        .definition
+        .max_attempts
         .unwrap_or(DEFAULT_MAX_ATTEMPTS);
     let (step, attempt) = match run.retry {
         Some(RetryTarget::Step(position)) => {

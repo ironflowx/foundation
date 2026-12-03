@@ -4,9 +4,9 @@
 use cucumber::{given, then, when};
 use ironflowx_core::{Clock, ErrorKind, Scope};
 use ironflowx_proto::{
-    BeginStepRequest, ExplainRunRequest, Explanation, FailRunRequest, FailStepRequest,
-    ForkRunRequest, HeartbeatRequest, Next, OpError, Operation, Operations, PutFunctionRequest,
-    RelabelRunRequest, RunStatus, StepRef,
+    BeginStepRequest, CompleteStepRequest, CompleteStepResponse, ExplainRunRequest, Explanation,
+    FailRunRequest, FailStepRequest, ForkRunRequest, ForkSource, HeartbeatRequest, Next, OpError,
+    Operation, Operations, PutFunctionRequest, RelabelRunRequest, RunStatus, StepRef,
 };
 
 use super::{Call, Runs, call, scopes};
@@ -20,6 +20,8 @@ pub struct State {
     twice: Vec<(Explanation, Explanation)>,
     /// A key with scope "read" alone.
     reader: Option<String>,
+    /// The source of the scenario's run, when it is a fork.
+    forked_from: Option<ForkSource>,
 }
 
 impl Runs {
@@ -101,6 +103,10 @@ impl Runs {
             code: None,
         };
         let fork = self.ops().fork_run(&operator, req).await.unwrap();
+        self.explain.forked_from = Some(ForkSource {
+            run_id: self.run_id().parse().unwrap(),
+            step: 2,
+        });
         self.run_id = Some(fork.run_id.to_string());
     }
 
@@ -489,9 +495,18 @@ async fn retry_of_body(w: &mut Runs, code: String) {
 #[then(regex = r"^the reason is waiting_for_claim, and queued_because is (\w+)$")]
 fn waiting_because(w: &mut Runs, because: String) {
     let e = w.explained();
+    // A fork names its source and step; any other run, none.
     assert_eq!(
-        (e.reason.as_str(), e.queued_because.as_deref()),
-        ("waiting_for_claim", Some(because.as_str()))
+        (
+            e.reason.as_str(),
+            e.queued_because.as_deref(),
+            e.forked_from
+        ),
+        (
+            "waiting_for_claim",
+            Some(because.as_str()),
+            w.explain.forked_from
+        )
     );
 }
 
@@ -600,6 +615,15 @@ async fn queued_on(w: &mut Runs, code: String) {
 
 #[then("the run is as it was, and the execution's completion of step 1 is accepted")]
 async fn as_it_was_and_completes(w: &mut Runs) {
-    assert_eq!(Some(w.run().await), w.before);
-    w.complete_as(w.lease(), 1).await.unwrap();
+    // As it read before the refused relabel, not after it.
+    assert_eq!(Some(w.run().await), w.relabel.before);
+    w.tick();
+    let output = b"{\"paid\": true}".to_vec();
+    let req = CompleteStepRequest {
+        lease: w.lease(),
+        position: 1,
+        output: Some(output.clone()),
+    };
+    let answer = w.ops().complete_step(&w.executor(), req).await;
+    assert_eq!(answer, Ok(CompleteStepResponse::Completed { output }));
 }

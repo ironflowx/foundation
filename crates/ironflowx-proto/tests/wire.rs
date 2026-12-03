@@ -1797,7 +1797,7 @@ fn an_explanation_crosses_whole_or_does_not_decode() {
         Ok(explained.clone())
     );
     type Spoil = fn(&mut wire::Explanation);
-    let changes: [(&str, Spoil); 14] = [
+    let changes: [(&str, Spoil); 17] = [
         ("run ID", |e| e.run_id = "x".into()),
         ("status", |e| e.status = "done".into()),
         ("since", |e| e.since.get_or_insert_default().nanos = 1),
@@ -1814,6 +1814,9 @@ fn an_explanation_crosses_whole_or_does_not_decode() {
         ("request not an object", |e| {
             e.next[0].request = Some("[]".into())
         }),
+        ("no reason", |e| e.reason = String::new()),
+        ("no label", |e| e.code = String::new()),
+        ("no operation", |e| e.next[0].operation = String::new()),
         ("fork source", |e| {
             e.forked_from.get_or_insert_default().run_id = "x".into()
         }),
@@ -1891,8 +1894,16 @@ fn an_explanation_crosses_whole_or_does_not_decode() {
         ..explained.clone()
     };
     for (reason, drops) in facts {
+        use ironflowx_proto::RunStatus::{Completed, Failed, Queued, Running};
+        let status = match reason {
+            "waiting_for_claim" | "retry_delay" => Queued,
+            "leased" | "lease_lapsed" => Running,
+            "completed" => Completed,
+            _ => Failed,
+        };
         let whole = ironflowx_proto::Explanation {
             reason: reason.into(),
+            status,
             ..with_error.clone()
         };
         let sent = wire::Explanation::from(whole.clone());
@@ -1907,5 +1918,15 @@ fn an_explanation_crosses_whole_or_does_not_decode() {
             let got = ironflowx_proto::Explanation::try_from(bad);
             assert_eq!(got, Err(Undecodable), "{reason} without its {fact}");
         }
+        // On a status it does not explain.
+        let mut bad = wire::Explanation::from(whole.clone());
+        bad.status = if status == Queued {
+            "running"
+        } else {
+            "queued"
+        }
+        .into();
+        let got = ironflowx_proto::Explanation::try_from(bad);
+        assert_eq!(got, Err(Undecodable), "{reason} on another status");
     }
 }

@@ -20,7 +20,7 @@ pub struct State {
     /// What the last relabel answered.
     answer: Option<Result<RelabelRunResponse, OpError>>,
     /// The run as it read before the last relabel.
-    before: Option<Run>,
+    pub(super) before: Option<Run>,
     /// The ledger's log before the last relabel.
     pub(super) log: Vec<(OsString, Vec<u8>)>,
     /// The lease of the execution that held the run when it was relabelled.

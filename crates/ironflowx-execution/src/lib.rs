@@ -831,9 +831,9 @@ pub trait ExecutionView {
         now: Timestamp,
         opened: Timestamp,
     ) -> Result<u64, Self::Error>;
-    /// The latest entry of the run's journal that left it queued: `created`, `released`,
-    /// `relabelled`, `body_failed`, or a `step_failed` with a due time. A run that has none has a
-    /// lost journal, and the store has failed.
+    /// The latest entry of the run's journal that left it queued: `created`, a fork's
+    /// `fork_from`, `released`, `relabelled`, `body_failed`, or a `step_failed` with a due time.
+    /// A run that has none has a lost journal, and the store has failed.
     fn queued_because(&self, run: RunId) -> Result<QueuedBecause, Self::Error>;
 }
 

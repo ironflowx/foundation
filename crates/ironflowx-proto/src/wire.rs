@@ -974,35 +974,54 @@ impl From<crate::Explanation> for Explanation {
     }
 }
 
-/// Whether a reason of this release carries every fact it always has; any other reason passes.
+/// Whether an explanation can be read: a reason, a label and each next's operation named, and a
+/// reason of this release on the status it explains, with every fact it always has. A reason of
+/// a later release passes on its name alone.
 fn has_its_facts(e: &crate::Explanation) -> bool {
+    use crate::RunStatus::{Completed, Failed, Queued, Running};
+    let named = !e.reason.is_empty() && !e.code.is_empty();
+    if !named || e.next.iter().any(|n| n.operation.is_empty()) {
+        return false;
+    }
     match e.reason.as_str() {
         "waiting_for_claim" => {
-            e.since.is_some() && e.queued_because.is_some() && e.leased_on_label.is_some()
+            e.status == Queued
+                && e.since.is_some()
+                && e.queued_because.is_some()
+                && e.leased_on_label.is_some()
         }
         "retry_delay" => {
-            e.due_at.is_some()
+            e.status == Queued
+                && e.due_at.is_some()
                 && e.attempt.is_some()
                 && e.max_attempts.is_some()
                 && e.error.is_some()
         }
-        "leased" => e.execution.is_some() && e.held_by.is_some() && e.lease_until.is_some(),
+        "leased" => {
+            e.status == Running
+                && e.execution.is_some()
+                && e.held_by.is_some()
+                && e.lease_until.is_some()
+        }
         "lease_lapsed" => {
-            e.lease_until.is_some()
+            e.status == Running
+                && e.lease_until.is_some()
                 && e.claimable_at.is_some()
                 && e.lost_leases.is_some()
                 && e.max_lost_leases.is_some()
                 && e.leased_on_label.is_some()
         }
-        "completed" => e.ended_at.is_some() && e.execution.is_some(),
-        "failed" => e.ended_at.is_some() && e.error.is_some() && e.execution.is_some(),
+        "completed" => e.status == Completed && e.ended_at.is_some() && e.execution.is_some(),
+        "failed" => {
+            e.status == Failed && e.ended_at.is_some() && e.error.is_some() && e.execution.is_some()
+        }
         _ => true,
     }
 }
 
 /// A reason is read as text, whatever it is: a later release adds reasons, and a client reads
-/// an unknown one through its facts. A reason of this release missing a fact it always has, or
-/// a `next` whose request is not a JSON object, does not decode: it could not be acted on.
+/// an unknown one through its facts. One `has_its_facts` refuses, or with a `next` whose request
+/// is not a JSON object, does not decode: it could not be acted on.
 impl TryFrom<Explanation> for crate::Explanation {
     type Error = Undecodable;
 
