@@ -253,10 +253,10 @@ fn relabel_next(run: &Run, function_code: Option<&str>) -> Option<Next> {
 
 /// The step a failed run's fork starts at (architecture.md, "Explain"): 1 after
 /// `ironflowx.too_many_steps`; else the step the error names, of a step's final failure, a step
-/// order or an unknown outcome; else the last step begun, when it is open, as `ironflowx.executor_lost` or a body failure may
-/// leave it; else one past the last step, which has an outcome. Only the last step begun can be
-/// open, so every step before the one returned has an outcome, and the fork is not refused for
-/// want of one (OPR-5).
+/// order or an unknown outcome; else the last step begun, when it is open, as
+/// `ironflowx.executor_lost` or a body failure may leave it; else one past the last step, which
+/// has an outcome. Only the last step begun can be open, so every step before the one returned
+/// has an outcome, and the fork is not refused for want of one (OPR-5).
 fn fork_from<V: ExecutionView>(
     view: &V,
     run: &Run,
