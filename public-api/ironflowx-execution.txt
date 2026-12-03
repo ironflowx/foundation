@@ -259,6 +259,67 @@ pub fn ironflowx_execution::Outcome::eq(&self, &Self) -> bool
 impl core::fmt::Debug for ironflowx_execution::Outcome
 pub fn ironflowx_execution::Outcome::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for ironflowx_execution::Outcome
+pub enum ironflowx_execution::QueuedBecause
+pub ironflowx_execution::QueuedBecause::Created
+pub ironflowx_execution::QueuedBecause::Forked
+pub ironflowx_execution::QueuedBecause::Relabelled
+pub ironflowx_execution::QueuedBecause::Released
+pub ironflowx_execution::QueuedBecause::Retried
+impl ironflowx_execution::QueuedBecause
+pub const fn ironflowx_execution::QueuedBecause::as_str(self) -> &'static str
+impl core::clone::Clone for ironflowx_execution::QueuedBecause
+pub fn ironflowx_execution::QueuedBecause::clone(&self) -> Self
+impl core::clone::TrivialClone for ironflowx_execution::QueuedBecause
+impl core::cmp::Eq for ironflowx_execution::QueuedBecause
+impl core::cmp::PartialEq for ironflowx_execution::QueuedBecause
+pub fn ironflowx_execution::QueuedBecause::eq(&self, &Self) -> bool
+impl core::fmt::Debug for ironflowx_execution::QueuedBecause
+pub fn ironflowx_execution::QueuedBecause::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for ironflowx_execution::QueuedBecause
+impl core::marker::StructuralPartialEq for ironflowx_execution::QueuedBecause
+pub enum ironflowx_execution::Reason
+pub ironflowx_execution::Reason::Completed
+pub ironflowx_execution::Reason::Completed::ended_at: ironflowx_core::time::Timestamp
+pub ironflowx_execution::Reason::Completed::execution: u32
+pub ironflowx_execution::Reason::Failed
+pub ironflowx_execution::Reason::Failed::ended_at: ironflowx_core::time::Timestamp
+pub ironflowx_execution::Reason::Failed::error: ironflowx_execution::RunError
+pub ironflowx_execution::Reason::Failed::execution: u32
+pub ironflowx_execution::Reason::LeaseLapsed
+pub ironflowx_execution::Reason::LeaseLapsed::claimable_at: ironflowx_core::time::Timestamp
+pub ironflowx_execution::Reason::LeaseLapsed::function_code: core::option::Option<alloc::string::String>
+pub ironflowx_execution::Reason::LeaseLapsed::lease_until: ironflowx_core::time::Timestamp
+pub ironflowx_execution::Reason::LeaseLapsed::leased_on_label: u64
+pub ironflowx_execution::Reason::LeaseLapsed::lost_leases: u32
+pub ironflowx_execution::Reason::LeaseLapsed::max_lost_leases: u32
+pub ironflowx_execution::Reason::LeaseLapsed::step: core::option::Option<ironflowx_execution::StepRef>
+pub ironflowx_execution::Reason::Leased
+pub ironflowx_execution::Reason::Leased::execution: u32
+pub ironflowx_execution::Reason::Leased::held_by: ironflowx_core::who::Emitter
+pub ironflowx_execution::Reason::Leased::lease_until: ironflowx_core::time::Timestamp
+pub ironflowx_execution::Reason::Leased::step: core::option::Option<ironflowx_execution::StepRef>
+pub ironflowx_execution::Reason::RetryDelay
+pub ironflowx_execution::Reason::RetryDelay::attempt: u32
+pub ironflowx_execution::Reason::RetryDelay::due_at: ironflowx_core::time::Timestamp
+pub ironflowx_execution::Reason::RetryDelay::error: ironflowx_execution::RunError
+pub ironflowx_execution::Reason::RetryDelay::max_attempts: u32
+pub ironflowx_execution::Reason::RetryDelay::step: core::option::Option<ironflowx_execution::StepRef>
+pub ironflowx_execution::Reason::WaitingForClaim
+pub ironflowx_execution::Reason::WaitingForClaim::function_code: core::option::Option<alloc::string::String>
+pub ironflowx_execution::Reason::WaitingForClaim::leased_on_label: u64
+pub ironflowx_execution::Reason::WaitingForClaim::queued_because: ironflowx_execution::QueuedBecause
+pub ironflowx_execution::Reason::WaitingForClaim::since: ironflowx_core::time::Timestamp
+impl ironflowx_execution::Reason
+pub const fn ironflowx_execution::Reason::as_str(&self) -> &'static str
+impl core::clone::Clone for ironflowx_execution::Reason
+pub fn ironflowx_execution::Reason::clone(&self) -> Self
+impl core::cmp::Eq for ironflowx_execution::Reason
+pub fn ironflowx_execution::Reason::assert_fields_are_eq(&self)
+impl core::cmp::PartialEq for ironflowx_execution::Reason
+pub fn ironflowx_execution::Reason::eq(&self, &Self) -> bool
+impl core::fmt::Debug for ironflowx_execution::Reason
+pub fn ironflowx_execution::Reason::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for ironflowx_execution::Reason
 pub enum ironflowx_execution::Recorded
 pub ironflowx_execution::Recorded::BodyFailed
 pub ironflowx_execution::Recorded::BodyFailed::due_at: ironflowx_core::time::Timestamp
@@ -386,6 +447,22 @@ impl core::marker::StructuralPartialEq for ironflowx_execution::Definition
 pub struct ironflowx_execution::Draws<'a>
 pub ironflowx_execution::Draws::retry_jitter: &'a mut dyn core::iter::traits::iterator::Iterator<Item = u16>
 pub ironflowx_execution::Draws::run_ids: &'a mut dyn core::iter::traits::iterator::Iterator<Item = ironflowx_core::id::RunId>
+pub struct ironflowx_execution::Explanation
+pub ironflowx_execution::Explanation::code: alloc::string::String
+pub ironflowx_execution::Explanation::forked_from: core::option::Option<ironflowx_execution::ForkSource>
+pub ironflowx_execution::Explanation::next: alloc::vec::Vec<ironflowx_execution::Next>
+pub ironflowx_execution::Explanation::reason: ironflowx_execution::Reason
+pub ironflowx_execution::Explanation::run: ironflowx_core::id::RunId
+pub ironflowx_execution::Explanation::status: ironflowx_execution::Status
+impl core::clone::Clone for ironflowx_execution::Explanation
+pub fn ironflowx_execution::Explanation::clone(&self) -> Self
+impl core::cmp::Eq for ironflowx_execution::Explanation
+pub fn ironflowx_execution::Explanation::assert_fields_are_eq(&self)
+impl core::cmp::PartialEq for ironflowx_execution::Explanation
+pub fn ironflowx_execution::Explanation::eq(&self, &Self) -> bool
+impl core::fmt::Debug for ironflowx_execution::Explanation
+pub fn ironflowx_execution::Explanation::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for ironflowx_execution::Explanation
 pub struct ironflowx_execution::ForkSource
 pub ironflowx_execution::ForkSource::run_id: ironflowx_core::id::RunId
 pub ironflowx_execution::ForkSource::step: u32
@@ -465,6 +542,20 @@ pub fn ironflowx_execution::ListedError::eq(&self, &Self) -> bool
 impl core::fmt::Debug for ironflowx_execution::ListedError
 pub fn ironflowx_execution::ListedError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for ironflowx_execution::ListedError
+pub struct ironflowx_execution::Next
+pub ironflowx_execution::Next::effect: alloc::string::String
+pub ironflowx_execution::Next::operation: &'static str
+pub ironflowx_execution::Next::request: alloc::string::String
+pub ironflowx_execution::Next::scope: ironflowx_core::tenancy::Scope
+impl core::clone::Clone for ironflowx_execution::Next
+pub fn ironflowx_execution::Next::clone(&self) -> Self
+impl core::cmp::Eq for ironflowx_execution::Next
+pub fn ironflowx_execution::Next::assert_fields_are_eq(&self)
+impl core::cmp::PartialEq for ironflowx_execution::Next
+pub fn ironflowx_execution::Next::eq(&self, &Self) -> bool
+impl core::fmt::Debug for ironflowx_execution::Next
+pub fn ironflowx_execution::Next::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for ironflowx_execution::Next
 pub struct ironflowx_execution::OriginRange
 pub ironflowx_execution::OriginRange::origin: ironflowx_core::id::RunId
 pub ironflowx_execution::OriginRange::through: u32
@@ -708,8 +799,10 @@ pub fn ironflowx_execution::ExecutionView::claimable(&self, &[(alloc::string::St
 pub fn ironflowx_execution::ExecutionView::function(&self, &str) -> core::result::Result<core::option::Option<ironflowx_execution::Function>, Self::Error>
 pub fn ironflowx_execution::ExecutionView::function_count(&self) -> core::result::Result<u64, Self::Error>
 pub fn ironflowx_execution::ExecutionView::functions_after(&self, core::option::Option<&str>, u32) -> core::result::Result<alloc::vec::Vec<ironflowx_execution::Function>, Self::Error>
+pub fn ironflowx_execution::ExecutionView::held(&self, &str, &str, ironflowx_core::time::Timestamp, ironflowx_core::time::Timestamp) -> core::result::Result<u64, Self::Error>
 pub fn ironflowx_execution::ExecutionView::journal_rows(&self, ironflowx_core::id::RunId, u32, u32) -> core::result::Result<alloc::vec::Vec<ironflowx_execution::JournalRow>, Self::Error>
 pub fn ironflowx_execution::ExecutionView::last_run_sequence(&self) -> core::result::Result<u64, Self::Error>
+pub fn ironflowx_execution::ExecutionView::queued_because(&self, ironflowx_core::id::RunId) -> core::result::Result<ironflowx_execution::QueuedBecause, Self::Error>
 pub fn ironflowx_execution::ExecutionView::recorded_origin(&self, ironflowx_core::id::RunId, u32) -> core::result::Result<core::option::Option<ironflowx_core::id::RunId>, Self::Error>
 pub fn ironflowx_execution::ExecutionView::run(&self, ironflowx_core::id::RunId) -> core::result::Result<core::option::Option<ironflowx_execution::Run>, Self::Error>
 pub fn ironflowx_execution::ExecutionView::run_event(&self, ironflowx_core::id::EventId) -> core::result::Result<ironflowx_events::Event, Self::Error>
@@ -722,6 +815,7 @@ pub fn ironflowx_execution::claim_pairs(&ironflowx_execution::Command) -> core::
 pub fn ironflowx_execution::decide<V: ironflowx_execution::ExecutionView>(&V, &ironflowx_execution::Command, &ironflowx_core::who::Emitter, ironflowx_core::time::SequencedTime, ironflowx_core::time::SequencedTime, ironflowx_execution::Draws<'_>) -> core::result::Result<ironflowx_execution::Decision, ironflowx_events::Error<<V as ironflowx_execution::ExecutionView>::Error>>
 pub fn ironflowx_execution::decode(&mut &[u8]) -> core::option::Option<ironflowx_execution::Stored>
 pub fn ironflowx_execution::encode(&ironflowx_execution::Stored, &mut alloc::vec::Vec<u8>)
+pub fn ironflowx_execution::explain<V: ironflowx_execution::ExecutionView>(&V, &str, ironflowx_core::time::SequencedTime, ironflowx_core::time::SequencedTime) -> core::result::Result<ironflowx_execution::Explanation, ironflowx_events::Error<<V as ironflowx_execution::ExecutionView>::Error>>
 pub fn ironflowx_execution::fold<T: ironflowx_execution::ExecutionTables>(&mut T, &[ironflowx_execution::Stored], ironflowx_core::time::Timestamp, &ironflowx_core::who::Emitter) -> core::result::Result<(), <T as ironflowx_execution::ExecutionTables>::Error>
 pub fn ironflowx_execution::get_function<V: ironflowx_execution::ExecutionView>(&V, &str) -> core::result::Result<ironflowx_execution::Function, ironflowx_events::Error<<V as ironflowx_execution::ExecutionView>::Error>>
 pub fn ironflowx_execution::get_run<V: ironflowx_execution::ExecutionView>(&V, &str) -> core::result::Result<ironflowx_execution::Run, ironflowx_events::Error<<V as ironflowx_execution::ExecutionView>::Error>>

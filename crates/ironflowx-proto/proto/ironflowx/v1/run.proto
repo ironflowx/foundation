@@ -58,6 +58,83 @@ service RunService {
     option (ironflowx.v1.example) =
       "{\"run_id\": \"0190b5f0-0000-7000-8000-000000000001\", \"code\": \"v2\", \"if_unheld\": true}";
   }
+  // Says why a run is where it is, and what would move it.
+  rpc ExplainRun(ExplainRunRequest) returns (Explanation) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+    option (ironflowx.v1.cli) = "runs explain";
+    option (ironflowx.v1.summary) =
+      "Say why a run is where it is: one reason, its facts, and each next, an operation with its "
+      "whole request as JSON, the scope it needs and its effect. A reason this client does not "
+      "know is read through its facts";
+    option (ironflowx.v1.example) = "{\"run_id\": \"0190b5f0-0000-7000-8000-000000000001\"}";
+  }
+}
+
+message ExplainRunRequest {
+  string run_id = 1 [json_name = "run_id"];
+}
+
+// Why a run is where it is, and what would move it, from committed state, the event clock and
+// the time the engine opened, which a claim reads too. Each fact is set for the reasons the
+// comment names, and absent for the others.
+message Explanation {
+  string run_id = 1 [json_name = "run_id"];
+  // "queued", "running", "completed", "failed".
+  string status = 2;
+  // One of an open set: "waiting_for_claim", "retry_delay", "leased", "lease_lapsed",
+  // "completed", "failed" in this release. A client that meets one it does not know reads the
+  // facts that are set.
+  string reason = 3;
+  // The run's code label.
+  string code = 4;
+  // waiting_for_claim: its due time, and the last thing that left it queued: "created",
+  // "forked", "released", "retried" or "relabelled".
+  optional google.protobuf.Timestamp since = 5;
+  optional string queued_because = 6 [json_name = "queued_because"];
+  // waiting_for_claim, lease_lapsed: the function's code label, when it differs from the run's.
+  optional string function_code = 7 [json_name = "function_code"];
+  // waiting_for_claim, lease_lapsed: how many runs of the function on the run's label an
+  // execution holds now. Zero: most likely nobody serves the label.
+  optional uint64 leased_on_label = 8 [json_name = "leased_on_label"];
+  // retry_delay: when the run is due again.
+  optional google.protobuf.Timestamp due_at = 9 [json_name = "due_at"];
+  // retry_delay: the step being retried, absent for the body. leased, lease_lapsed: the open step.
+  StepRef step = 10;
+  // retry_delay: the failures so far of the step, or of the body, and the most allowed.
+  optional uint32 attempt = 11;
+  optional uint32 max_attempts = 12 [json_name = "max_attempts"];
+  // retry_delay: the failure being retried. failed: the run's error.
+  RunError error = 13;
+  // leased, completed, failed: the execution that holds it, or ended it.
+  optional uint32 execution = 14;
+  // leased: who holds it, "key:<key ID>" or "embedder:<name>".
+  optional string held_by = 15 [json_name = "held_by"];
+  // leased, lease_lapsed: the lease's deadline.
+  optional google.protobuf.Timestamp lease_until = 16 [json_name = "lease_until"];
+  // lease_lapsed: when a claim may take it.
+  optional google.protobuf.Timestamp claimable_at = 17 [json_name = "claimable_at"];
+  // lease_lapsed: leases lost in a row, and how many fail the run.
+  optional uint32 lost_leases = 18 [json_name = "lost_leases"];
+  optional uint32 max_lost_leases = 19 [json_name = "max_lost_leases"];
+  // completed, failed: when it ended.
+  optional google.protobuf.Timestamp ended_at = 20 [json_name = "ended_at"];
+  // What would move the run; empty when nothing an operator sends would.
+  repeated Next next = 21;
+  // Every reason: the run a fork was made from and the first step it may perform again; absent
+  // for a run that is not a fork.
+  ForkSource forked_from = 22 [json_name = "forked_from"];
+}
+
+// An operation that would move a run, ready to send as it stands.
+message Next {
+  // The operation's name, as describe gives it, such as "RelabelRun".
+  string operation = 1;
+  // The operation's whole request, JSON text.
+  optional string request = 2 [(ironflowx.v1.json_text) = true];
+  // The scope the operation needs.
+  string scope = 3;
+  // What sending it does, in one sentence.
+  string effect = 4;
 }
 
 message RelabelRunRequest {

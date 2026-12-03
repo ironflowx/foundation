@@ -162,6 +162,13 @@ pub trait Operations: Send + Sync {
         req: GetRunJournalRequest,
     ) -> impl Future<Output = Result<RunJournal, OpError>> + Send;
 
+    /// Says why a run is where it is, and what would move it.
+    fn explain_run(
+        &self,
+        cx: &Call,
+        req: ExplainRunRequest,
+    ) -> impl Future<Output = Result<Explanation, OpError>> + Send;
+
     /// Moves a run that has not ended to another code label.
     fn relabel_run(
         &self,
@@ -306,6 +313,8 @@ macro_rules! for_each_operation {
                 get_run_journal GetRunJournal: GetRunJournalRequest
                     | wire::GetRunJournalRequest
                     => RunJournal | GetRunJournalResponse, scope Read, reads;
+                explain_run ExplainRun: ExplainRunRequest | wire::ExplainRunRequest
+                    => Explanation | Explanation, scope Read, reads;
                 relabel_run RelabelRun: RelabelRunRequest | wire::RelabelRunRequest
                     => RelabelRunResponse | RelabelRunResponse, scope Write, changes;
             }
@@ -783,6 +792,81 @@ pub struct GetRunRequest {
 pub struct GetRunJournalRequest {
     /// The ID as text; one that does not parse is answered `NotFound`.
     pub run_id: String,
+}
+
+/// Which run to explain.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExplainRunRequest {
+    /// The ID as text; one that does not parse is answered `NotFound`.
+    pub run_id: String,
+}
+
+/// Why a run is where it is, and what would move it, from committed state, the event clock and
+/// the time the engine opened, which a claim reads too: asked twice with nothing committed
+/// between, at one time, it answers the same, until the engine reopens.
+/// `reason` is one of an open set, and each fact is set for the reasons its comment names: a
+/// client that meets a reason it does not know reads the facts that are set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Explanation {
+    pub run_id: RunId,
+    pub status: RunStatus,
+    /// `waiting_for_claim`, `retry_delay`, `leased`, `lease_lapsed`, `completed` or `failed`
+    /// in this release.
+    pub reason: String,
+    /// The run's code label.
+    pub code: String,
+    /// `waiting_for_claim`: its due time.
+    pub since: Option<Timestamp>,
+    /// `waiting_for_claim`: `created`, `forked`, `released`, `retried` or `relabelled`, the last
+    /// thing that left the run queued.
+    pub queued_because: Option<String>,
+    /// `waiting_for_claim`, `lease_lapsed`: the function's code label, when it differs.
+    pub function_code: Option<String>,
+    /// `waiting_for_claim`, `lease_lapsed`: how many runs of the function on the run's label an
+    /// execution holds.
+    pub leased_on_label: Option<u64>,
+    /// `retry_delay`: when the run is due again.
+    pub due_at: Option<Timestamp>,
+    /// `retry_delay`: the step retried, `None` for the body; `leased`, `lease_lapsed`: the open
+    /// step.
+    pub step: Option<StepRef>,
+    /// `retry_delay`: the failures so far, and the most allowed.
+    pub attempt: Option<u32>,
+    pub max_attempts: Option<u32>,
+    /// `retry_delay`: the failure retried; `failed`: the run's error.
+    pub error: Option<RunError>,
+    /// `leased`, `completed`, `failed`: the execution that holds the run, or ended it.
+    pub execution: Option<u32>,
+    /// `leased`: who holds it.
+    pub held_by: Option<Emitter>,
+    /// `leased`, `lease_lapsed`: the lease's deadline.
+    pub lease_until: Option<Timestamp>,
+    /// `lease_lapsed`: when a claim may take the run.
+    pub claimable_at: Option<Timestamp>,
+    /// `lease_lapsed`: leases lost in a row, and how many fail the run.
+    pub lost_leases: Option<u32>,
+    pub max_lost_leases: Option<u32>,
+    /// `completed`, `failed`: when it ended.
+    pub ended_at: Option<Timestamp>,
+    /// Every reason: the run a fork was made from and the first step it may perform again;
+    /// `None` for a run that is not a fork.
+    pub forked_from: Option<ForkSource>,
+    /// What would move the run.
+    pub next: Vec<Next>,
+}
+
+/// An operation that would move a run: sent as it stands while the run is as explained, it is
+/// not refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Next {
+    /// The operation's name, as the operation table gives it: the last part of
+    /// [`Operation::rpc`].
+    pub operation: String,
+    /// The operation's whole request, JSON text.
+    pub request: String,
+    pub scope: Scope,
+    /// What sending it does, in one sentence.
+    pub effect: String,
 }
 
 /// Which run to relabel, and to which code label.

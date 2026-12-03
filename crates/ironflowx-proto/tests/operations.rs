@@ -167,6 +167,33 @@ impl Fixed {
         }
     }
 
+    fn explain_run(req: ExplainRunRequest) -> Explanation {
+        Explanation {
+            run_id: req.run_id.parse().unwrap(),
+            status: RunStatus::Queued,
+            reason: "waiting_for_claim".into(),
+            code: "v1".into(),
+            since: Some(Timestamp::from_millis(0)),
+            queued_because: Some("created".into()),
+            function_code: None,
+            leased_on_label: Some(0),
+            due_at: None,
+            step: None,
+            attempt: None,
+            max_attempts: None,
+            error: None,
+            execution: None,
+            held_by: None,
+            lease_until: None,
+            claimable_at: None,
+            lost_leases: None,
+            max_lost_leases: None,
+            ended_at: None,
+            forked_from: None,
+            next: Vec::new(),
+        }
+    }
+
     fn get_run_journal(_req: GetRunJournalRequest) -> RunJournal {
         RunJournal {
             entries: Vec::new(),
@@ -433,6 +460,11 @@ fn drive<O: Operations>(ops: &O) {
     assert_eq!(ready(assert_send(runs)).unwrap().runs.len(), 0);
     let journal = ops.get_run_journal(&cx, GetRunJournalRequest::default());
     assert_eq!(ready(assert_send(journal)).unwrap().entries.len(), 0);
+    let explain = ExplainRunRequest {
+        run_id: started.run_id.to_string(),
+    };
+    let explained = ready(assert_send(ops.explain_run(&cx, explain))).unwrap();
+    assert_eq!(explained.run_id, started.run_id);
     let relabel = RelabelRunRequest {
         run_id: started.run_id.to_string(),
         code: "v2".into(),
@@ -525,6 +557,7 @@ fn each_operation_requires_its_scope() {
         (Operation::GetRun, Some(Scope::Read)),
         (Operation::ListRuns, Some(Scope::Read)),
         (Operation::GetRunJournal, Some(Scope::Read)),
+        (Operation::ExplainRun, Some(Scope::Read)),
         (Operation::RelabelRun, Some(Scope::Write)),
         (Operation::ClaimRun, Some(Scope::Execute)),
         (Operation::BeginStep, Some(Scope::Execute)),

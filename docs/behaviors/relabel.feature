@@ -130,7 +130,7 @@ Feature: Relabelling a run
     Then it is refused as a conflict, with the reason run_held and the hint "an execution holds this run"
     And the execution's completion of step 1 is accepted
 
-  @FRK-042 @release-0.5 @pending
+  @FRK-042 @release-0.5
   Scenario: A relabel sent if unheld does not take a run from an executor
     Given a run of "charge" was started, and the builder put "charge" with code "v2"
     And the operator asked for an explanation of the run, which offers RelabelRun with if_unheld

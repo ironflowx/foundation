@@ -628,9 +628,44 @@ fn the_whole_proto_generates() {
         ),
         "{relabel}"
     );
-    // One command per method of the proto: 9 of 0.3, 14 of 0.4, and the journal, fork and relabel
-    // of 0.5.
-    assert_eq!(cli.matches("    Command { path: ").count(), 26);
+    // An explanation always prints its run, status, reason, label and nexts, and each fact only
+    // when it is set; its run ID is an ID, as its request's and its fork source's are, and its
+    // status one of a run's.
+    let explain = line("runs explain");
+    assert!(
+        explain.contains(r#"\"required\":[\"run_id\",\"status\",\"reason\",\"code\",\"next\"]"#),
+        "{explain}"
+    );
+    assert_eq!(explain.matches(run_id).count(), 3, "{explain}");
+    assert!(
+        explain.contains(r#"\"enum\":[\"queued\",\"running\",\"completed\",\"failed\"]"#),
+        "{explain}"
+    );
+    // A next prints its request as the object a client takes, and a scope a key can hold.
+    let next = &output("runs explain")["properties"]["next"]["items"];
+    let relabel = serde_json::json!({
+        "operation": "RelabelRun",
+        "request": {"run_id": "0190b5f0-0000-7000-8000-000000000001", "code": "v2", "if_unheld": true},
+        "scope": "write",
+        "effect": "moves the run",
+    });
+    assert!(jsonschema::is_valid(next, &relabel), "{next}");
+    type Spoil = fn(&mut serde_json::Value);
+    let spoils: [(&str, Spoil); 3] = [
+        ("an array", |n| n["request"] = serde_json::json!([])),
+        ("another scope", |n| n["scope"] = "everything".into()),
+        ("no request", |n| {
+            n.as_object_mut().unwrap().remove("request");
+        }),
+    ];
+    for (why, spoil) in spoils {
+        let mut bad = relabel.clone();
+        spoil(&mut bad);
+        assert!(!jsonschema::is_valid(next, &bad), "{why}: {next}");
+    }
+    // One command per method of the proto: 9 of 0.3, 14 of 0.4, and the journal, fork, relabel
+    // and explain of 0.5.
+    assert_eq!(cli.matches("    Command { path: ").count(), 27);
 }
 
 /// What a door sends of the embedder's call (D121): `Whoami`'s output still requires `key_id`,

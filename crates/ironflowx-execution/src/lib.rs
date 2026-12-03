@@ -4,7 +4,8 @@
 //! [`decide`] checks a [`Command`] against the current state and returns what to append: entries,
 //! and the engine's own events, which the ledger sequences with event rules; [`fold`] applies an
 //! appended entry to the read store; [`trigger`] makes the runs an emit's new events create;
-//! [`get_function`], [`list_functions`], [`get_run`] and [`list_runs`] read back, and
+//! [`get_function`], [`list_functions`], [`get_run`] and [`list_runs`] read back, [`explain`]
+//! says why a run is where it is, and
 //! [`claim_pairs`] checks a
 //! waiting claim before it reads. Nothing here does I/O, reads a
 //! clock or draws randomness (LED-15): state comes through [`ExecutionView`], goes out through
@@ -16,6 +17,7 @@
 #![forbid(clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro)]
 
 mod codec;
+mod explain;
 
 #[cfg(feature = "__tables-contract")]
 #[doc(hidden)]
@@ -37,6 +39,7 @@ pub use ironflowx_events::{EngineEmit, Error, Event, NewEvent, Refusal};
 use ironflowx_events::{EngineEvent, check_key, check_name, check_value, engine_event};
 
 pub use codec::{decode, encode};
+pub use explain::{Explanation, Next, QueuedBecause, Reason, explain};
 
 /// The most triggers a function holds.
 const MAX_TRIGGERS: usize = 10;
@@ -45,6 +48,8 @@ const MAX_PER_EVENT: u64 = 20;
 /// The most functions an environment holds.
 const MAX_FUNCTIONS: u64 = 1_000;
 const MAX_ATTEMPTS: RangeInclusive<u32> = 1..=100;
+/// A function's attempts when its policy names none.
+const DEFAULT_MAX_ATTEMPTS: u32 = 10;
 const FIRST_DELAY_SECONDS: RangeInclusive<u32> = 1..=3_600;
 const MAX_DELAY_SECONDS: RangeInclusive<u32> = 1..=86_400;
 /// A page of functions or runs: 20 when no limit is asked, at most 200.
@@ -817,6 +822,19 @@ pub trait ExecutionView {
         after: u32,
         limit: u32,
     ) -> Result<Vec<JournalRow>, Self::Error>;
+    /// How many runs of `function` on `code` an execution holds at `now`: running, with a lease a
+    /// claim may not take yet ([`lapses_at`] after `now`, for a ledger opened at `opened`).
+    fn held(
+        &self,
+        function: &str,
+        code: &str,
+        now: Timestamp,
+        opened: Timestamp,
+    ) -> Result<u64, Self::Error>;
+    /// The latest entry of the run's journal that left it queued: `created`, a fork's
+    /// `fork_from`, `released`, `relabelled`, `body_failed`, or a `step_failed` with a due time.
+    /// A run that has none has a lost journal, and the store has failed.
+    fn queued_because(&self, run: RunId) -> Result<QueuedBecause, Self::Error>;
 }
 
 /// The read store, as `fold` writes it.
@@ -2028,7 +2046,7 @@ fn retry_due<V: ExecutionView>(
         .function(&run.function)
         .map_err(Error::Store)?
         .expect("a run's function cannot be deleted");
-    if failures >= definition.max_attempts.unwrap_or(10) {
+    if failures >= definition.max_attempts.unwrap_or(DEFAULT_MAX_ATTEMPTS) {
         return Ok(None);
     }
     let first = definition.first_delay_seconds.unwrap_or(1);

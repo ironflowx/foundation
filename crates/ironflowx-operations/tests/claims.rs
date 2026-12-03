@@ -18,8 +18,8 @@ use claiming::{Claimed, Fixture, Probe, T, claim, fixture, log, receive, unavail
 use ironflowx_cell::HostClock;
 use ironflowx_core::{Clock, ErrorKind, Timestamp};
 use ironflowx_proto::{
-    EmitRequest, FailRunRequest, FailRunResponse, GetFunctionRequest, GetRunRequest, Operations,
-    PutFunctionRequest, RevokeKeyRequest, RunStatus, StartRunRequest,
+    EmitRequest, ExplainRunRequest, FailRunRequest, FailRunResponse, GetFunctionRequest,
+    GetRunRequest, Operations, PutFunctionRequest, RevokeKeyRequest, RunStatus, StartRunRequest,
 };
 
 /// RUN-15: 50 claims wait their whole 20 s for a run of a function nobody started. The log is
@@ -114,6 +114,51 @@ fn fifty_waiting(f: &Fixture, clock: &Probe) -> Vec<tokio::task::JoinHandle<(Cla
     // Each one's admission and read.
     receive(&readings, 100);
     claims
+}
+
+/// OPR-11: no waiting claim enters an explanation, not even 50 of the run's own pair: a run that
+/// comes due while they wait waits for a claim held by none of them, and explains the same once
+/// they are gone. Each claim is driven to its wait, then not polled while the run is explained,
+/// so all 50 are waiting then and none can take the run, however late this test is scheduled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fifty_waiting_claims_change_no_explanation() {
+    let clock = Probe::at(T);
+    let f = fixture(clock.clone()).await;
+    let run_id = f.start().await;
+    let due = T + 60_000;
+    // Due later with no record: a claim reads nothing until then, as after a retry's.
+    f.due_at(&run_id, due).await;
+    let explain = || async {
+        let req = ExplainRunRequest {
+            run_id: run_id.clone(),
+        };
+        f.engine.explain_run(&f.admin, req).await.unwrap()
+    };
+    let cx = f.executor();
+    let readings = clock.tell_others();
+    let mut claims: Vec<_> = (0..50)
+        .map(|_| Box::pin(f.engine.claim_run(&cx, claim(None))))
+        .collect();
+    // One at a time, its admission and its read: it found nothing and waits, unpolled from then.
+    for claim in &mut claims {
+        let mut read = 0;
+        while read < 2 {
+            tokio::select! {
+                biased;
+                early = claim.as_mut() => panic!("answered before the run was due: {early:?}"),
+                () = tokio::time::sleep(Duration::from_millis(1)) => {}
+            }
+            read += readings.try_iter().count();
+        }
+        assert_eq!(read, 2, "only this claim reads");
+    }
+    clock.set(due);
+    let waited = explain().await;
+    assert_eq!(waited.reason, "waiting_for_claim");
+    assert_eq!(waited.leased_on_label, Some(0), "{waited:?}");
+    drop(claims);
+    assert_eq!(explain().await, waited);
+    f.close().await;
 }
 
 /// RUN-15: a drain ends 50 waiting claims as `Unavailable` within 1 s, and a new claim at once.

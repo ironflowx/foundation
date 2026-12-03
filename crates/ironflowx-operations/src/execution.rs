@@ -8,11 +8,11 @@ use ironflowx_execution::{
 };
 use ironflowx_proto::{
     BeginStepRequest, BeginStepResponse, Claim, ClaimRunRequest, CompleteRunRequest,
-    CompleteStepRequest, CompleteStepResponse, FailRunRequest, FailRunResponse, FailStepRequest,
-    FailStepResponse, Function, HeartbeatRequest, HeartbeatResponse, JournalEntry, JournalKind,
-    ListRunsRequest, ListedError, PutFunctionRequest, PutFunctionResponse, RelabelRunRequest,
-    RelabelRunResponse, ReleaseRunRequest, Run, RunEnd, RunError, RunStatus, RunSummary,
-    StartRunRequest, StartRunResponse, StepRef,
+    CompleteStepRequest, CompleteStepResponse, Explanation, FailRunRequest, FailRunResponse,
+    FailStepRequest, FailStepResponse, Function, HeartbeatRequest, HeartbeatResponse, JournalEntry,
+    JournalKind, ListRunsRequest, ListedError, Next, PutFunctionRequest, PutFunctionResponse,
+    RelabelRunRequest, RelabelRunResponse, ReleaseRunRequest, Run, RunEnd, RunError, RunStatus,
+    RunSummary, StartRunRequest, StartRunResponse, StepRef,
 };
 
 use crate::events::refused;
@@ -360,6 +360,122 @@ pub(crate) fn run(r: execution::Run) -> Run {
         ended_at: r.ended_at,
         event_id,
     }
+}
+
+/// An explanation as the wire carries it: its reason by name, and each of its facts set.
+pub(crate) fn explanation(e: execution::Explanation) -> Explanation {
+    use execution::Reason as R;
+    let step_ref = |s: execution::StepRef| StepRef {
+        position: s.position,
+        name: s.name,
+    };
+    let mut out = Explanation {
+        run_id: e.run,
+        status: status(e.status),
+        reason: e.reason.as_str().to_owned(),
+        code: e.code,
+        since: None,
+        queued_because: None,
+        function_code: None,
+        leased_on_label: None,
+        due_at: None,
+        step: None,
+        attempt: None,
+        max_attempts: None,
+        error: None,
+        execution: None,
+        held_by: None,
+        lease_until: None,
+        claimable_at: None,
+        lost_leases: None,
+        max_lost_leases: None,
+        ended_at: None,
+        forked_from: e.forked_from.map(|s| ironflowx_proto::ForkSource {
+            run_id: s.run_id,
+            step: s.step,
+        }),
+        next: e
+            .next
+            .into_iter()
+            .map(|n| Next {
+                operation: n.operation.to_owned(),
+                request: n.request,
+                scope: n.scope,
+                effect: n.effect,
+            })
+            .collect(),
+    };
+    match e.reason {
+        R::WaitingForClaim {
+            since,
+            queued_because,
+            function_code,
+            leased_on_label,
+        } => {
+            out.since = Some(since);
+            out.queued_because = Some(queued_because.as_str().to_owned());
+            out.function_code = function_code;
+            out.leased_on_label = Some(leased_on_label);
+        }
+        R::RetryDelay {
+            due_at,
+            step,
+            attempt,
+            max_attempts,
+            error: e,
+        } => {
+            out.due_at = Some(due_at);
+            out.step = step.map(step_ref);
+            out.attempt = Some(attempt);
+            out.max_attempts = Some(max_attempts);
+            out.error = Some(error(e));
+        }
+        R::Leased {
+            execution,
+            held_by,
+            lease_until,
+            step,
+        } => {
+            out.execution = Some(execution);
+            out.held_by = Some(held_by);
+            out.lease_until = Some(lease_until);
+            out.step = step.map(step_ref);
+        }
+        R::LeaseLapsed {
+            lease_until,
+            claimable_at,
+            lost_leases,
+            max_lost_leases,
+            function_code,
+            leased_on_label,
+            step,
+        } => {
+            out.lease_until = Some(lease_until);
+            out.claimable_at = Some(claimable_at);
+            out.lost_leases = Some(lost_leases);
+            out.max_lost_leases = Some(max_lost_leases);
+            out.function_code = function_code;
+            out.leased_on_label = Some(leased_on_label);
+            out.step = step.map(step_ref);
+        }
+        R::Completed {
+            ended_at,
+            execution,
+        } => {
+            out.ended_at = Some(ended_at);
+            out.execution = Some(execution);
+        }
+        R::Failed {
+            ended_at,
+            error: e,
+            execution,
+        } => {
+            out.ended_at = Some(ended_at);
+            out.error = Some(error(e));
+            out.execution = Some(execution);
+        }
+    }
+    out
 }
 
 pub(crate) fn journal_entry(e: execution::JournalEntry) -> JournalEntry {

@@ -273,9 +273,14 @@ fn domain_property(field: &FieldDescriptor, mut schema: Value) -> Value {
         | "ironflowx.v1.ListRunsRequest.limit" => {
             schema["minimum"] = json!(1);
         }
+        // A client refuses a next whose request is not an object (D154).
+        "ironflowx.v1.Next.request" => {
+            schema = json!({"type": "object"});
+        }
         "ironflowx.v1.CreateKeyRequest.scopes"
         | "ironflowx.v1.KeyInfo.scopes"
-        | "ironflowx.v1.WhoamiResponse.scopes" => {
+        | "ironflowx.v1.WhoamiResponse.scopes"
+        | "ironflowx.v1.Next.scope" => {
             schema["enum"] = json!(["read", "write", "admin", "execute"]);
         }
         "ironflowx.v1.RevokeKeyRequest.key_id"
@@ -300,11 +305,14 @@ fn domain_property(field: &FieldDescriptor, mut schema: Value) -> Value {
         | "ironflowx.v1.JournalCreated.event_id"
         | "ironflowx.v1.RunEnd.run_id"
         | "ironflowx.v1.Claim.run_id"
-        | "ironflowx.v1.RelabelRunRequest.run_id" => {
+        | "ironflowx.v1.RelabelRunRequest.run_id"
+        | "ironflowx.v1.ExplainRunRequest.run_id"
+        | "ironflowx.v1.Explanation.run_id" => {
             schema["pattern"] =
                 json!("^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$");
         }
         "ironflowx.v1.Run.status"
+        | "ironflowx.v1.Explanation.status"
         | "ironflowx.v1.RunSummary.status"
         | "ironflowx.v1.ListRunsRequest.status" => {
             schema["enum"] = json!(["queued", "running", "completed", "failed"]);
@@ -410,6 +418,7 @@ fn always_printed(field: &FieldDescriptor) -> bool {
                 | "ironflowx.v1.JournalFailed.error"
                 | "ironflowx.v1.JournalFailed.body_failures"
                 | "ironflowx.v1.RelabelRunResponse.run"
+                | "ironflowx.v1.Next.request"
                 // Absent only for an embedder's call, which no door carries (D121).
                 | "ironflowx.v1.WhoamiResponse.key_id"
         )

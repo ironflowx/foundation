@@ -360,6 +360,30 @@ impl Model {
                 );
             }
         }
+        let explained = self.ledger.explain(&id.to_string()).await;
+        assert_eq!(
+            self.ledger.explain(&id.to_string()).await,
+            explained,
+            "OPR-4 two explanations at one time agree",
+        );
+        let (explanation, now) = explained.unwrap();
+        assert_eq!(now, self.now(), "OPR-4 an explanation's now is the claim's");
+        let run = self.run(id);
+        let due = Self::due(run, self.opened);
+        let expected = match run.status {
+            Status::Queued if due <= Some(now) => "waiting_for_claim",
+            Status::Queued => "retry_delay",
+            Status::Running if due <= Some(now) => "lease_lapsed",
+            Status::Running => "leased",
+            Status::Completed => "completed",
+            Status::Failed => "failed",
+        };
+        assert_eq!(
+            explanation.reason.as_str(),
+            expected,
+            "OPR-4 sequence {} is explained as a claim would find it",
+            run.sequence,
+        );
     }
 
     fn run(&self, id: RunId) -> &Run {

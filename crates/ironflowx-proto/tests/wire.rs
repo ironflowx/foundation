@@ -149,7 +149,7 @@ fn the_protos_methods_are_the_operations() {
 }
 
 /// D54: what the generator and a client read as JSON text: event data and metadata, and the
-/// inputs and outputs of runs and steps.
+/// inputs and outputs of runs and steps, and a next's request.
 #[test]
 fn every_json_value_is_json_text() {
     let pool = prost_reflect::DescriptorPool::decode(wire::FILE_DESCRIPTOR_SET).unwrap();
@@ -178,6 +178,7 @@ fn every_json_value_is_json_text() {
         "ironflowx.v1.JournalForked.input",
         "ironflowx.v1.JournalStepBegan.input",
         "ironflowx.v1.JournalStepCompleted.output",
+        "ironflowx.v1.Next.request",
         "ironflowx.v1.Run.input",
         "ironflowx.v1.Run.output",
         "ironflowx.v1.StartRunRequest.input",
@@ -1747,5 +1748,315 @@ fn fork_journal_entries_validate_ancestry_and_recorded_outcomes() {
         };
         assert_eq!(RunJournal::try_from(page), Err(Undecodable), "{why}");
         assert_eq!(JournalEntry::try_from(w), Err(Undecodable), "{why}");
+    }
+}
+
+/// An explanation crosses whole, every fact set and a reason this client does not know among
+/// them; a time, an ID, a status, a maker or a next that does not read spoils it.
+#[test]
+fn an_explanation_crosses_whole_or_does_not_decode() {
+    let at = |ms| Some(Timestamp::from_millis(ms));
+    let explained = ironflowx_proto::Explanation {
+        run_id: ID.parse().unwrap(),
+        status: ironflowx_proto::RunStatus::Running,
+        reason: "a_reason_from_a_later_release".into(),
+        code: "v1".into(),
+        since: at(1),
+        queued_because: Some("relabelled".into()),
+        function_code: Some("v2".into()),
+        leased_on_label: Some(u64::MAX),
+        due_at: at(2),
+        step: Some(ironflowx_proto::StepRef {
+            position: 3,
+            name: "pay".into(),
+        }),
+        attempt: Some(4),
+        max_attempts: Some(10),
+        error: None,
+        execution: Some(5),
+        held_by: Some("embedder:app".parse().unwrap()),
+        lease_until: at(6),
+        claimable_at: at(7),
+        lost_leases: Some(8),
+        max_lost_leases: Some(10),
+        ended_at: at(9),
+        forked_from: Some(ironflowx_proto::ForkSource {
+            run_id: ID.parse().unwrap(),
+            step: 2,
+        }),
+        next: vec![
+            ironflowx_proto::Next {
+                operation: "RelabelRun".into(),
+                request: format!(r#" {{"if_unheld": true, "code":"\u00762" ,"run_id":"{ID}"}}"#),
+                scope: Scope::Write,
+                effect: "moves it".into(),
+            },
+            ironflowx_proto::Next {
+                operation: "AnOperationFromALaterRelease".into(),
+                // Keys `serde_json` reads as its own markers in a `Value`, by its features.
+                request: r#"{"n":{"$serde_json::private::Number":"x"},"r":{"$serde_json::private::RawValue":"x"}}"#.into(),
+                scope: Scope::Read,
+                effect: "helps".into(),
+            },
+        ],
+    };
+    let sent = wire::Explanation::from(explained.clone());
+    assert_eq!(
+        ironflowx_proto::Explanation::try_from(sent),
+        Ok(explained.clone())
+    );
+    type Spoil = fn(&mut wire::Explanation);
+    fn relabel(e: &mut wire::Explanation, request: String) {
+        e.next[0].request = Some(request);
+    }
+    let changes: [(&str, Spoil); 34] = [
+        ("run ID", |e| e.run_id = "x".into()),
+        ("status", |e| e.status = "done".into()),
+        ("since", |e| e.since.get_or_insert_default().nanos = 1),
+        ("due", |e| e.due_at.get_or_insert_default().nanos = 1),
+        ("lease", |e| e.lease_until.get_or_insert_default().nanos = 1),
+        ("claimable", |e| {
+            e.claimable_at.get_or_insert_default().nanos = 1
+        }),
+        ("end", |e| e.ended_at.get_or_insert_default().nanos = 1),
+        ("maker", |e| e.held_by = Some(ID.into())),
+        ("no request", |e| e.next[0].request = None),
+        ("scope", |e| e.next[0].scope = "everything".into()),
+        ("request not JSON", |e| e.next[1].request = Some("{".into())),
+        ("request not an object", |e| {
+            e.next[1].request = Some("[]".into())
+        }),
+        ("no reason", |e| e.reason = String::new()),
+        ("no label", |e| e.code = String::new()),
+        ("no operation", |e| e.next[0].operation = String::new()),
+        ("fork source", |e| {
+            e.forked_from.get_or_insert_default().run_id = "x".into()
+        }),
+        ("no effect", |e| e.next[1].effect = String::new()),
+        ("relabel read", |e| e.next[0].scope = "read".into()),
+        ("relabel empty", |e| e.next[0].request = Some("{}".into())),
+        ("relabel unguarded", |e| {
+            relabel(e, format!(r#"{{"run_id":"{ID}","code":"v2"}}"#))
+        }),
+        ("relabel guard off", |e| {
+            relabel(
+                e,
+                format!(r#"{{"run_id":"{ID}","code":"v2","if_unheld":false}}"#),
+            )
+        }),
+        ("relabel elsewhere", |e| {
+            relabel(
+                e,
+                r#"{"run_id":"0190b5f0-0000-7000-8000-000000000000","code":"v2","if_unheld":true}"#
+                    .into(),
+            )
+        }),
+        ("relabel to another label", |e| {
+            relabel(
+                e,
+                format!(r#"{{"run_id":"{ID}","code":"v1","if_unheld":true}}"#),
+            )
+        }),
+        ("relabel guard twice", |e| {
+            relabel(
+                e,
+                format!(r#"{{"run_id":"{ID}","code":"v2","if_unheld":false,"if_unheld":true}}"#),
+            )
+        }),
+        ("relabel more", |e| {
+            relabel(
+                e,
+                format!(r#"{{"run_id":"{ID}","code":"v2","if_unheld":true,"x":1}}"#),
+            )
+        }),
+        ("relabel to its own label", |e| {
+            e.function_code = Some("v1".into());
+            relabel(
+                e,
+                format!(r#"{{"run_id":"{ID}","code":"v1","if_unheld":true}}"#),
+            )
+        }),
+        ("relabel to no label", |e| {
+            e.function_code = Some(String::new());
+            relabel(
+                e,
+                format!(r#"{{"run_id":"{ID}","code":"","if_unheld":true}}"#),
+            )
+        }),
+        ("relabel to a label outside the rules", |e| {
+            e.function_code = Some("v 2".into());
+            relabel(
+                e,
+                format!(r#"{{"run_id":"{ID}","code":"v 2","if_unheld":true}}"#),
+            )
+        }),
+        ("relabel to a label too long", |e| {
+            let long = "v".repeat(129);
+            e.function_code = Some(long.clone());
+            relabel(
+                e,
+                format!(r#"{{"run_id":"{ID}","code":"{long}","if_unheld":true}}"#),
+            );
+        }),
+        ("relabel wrapped", |e| {
+            relabel(
+                e,
+                format!(
+                    r#"{{"$serde_json::private::RawValue":"{{\"run_id\":\"{ID}\",\"code\":\"v2\",\"if_unheld\":true}}"}}"#
+                ),
+            );
+        }),
+        ("empty function label, nothing offered", |e| {
+            e.function_code = Some(String::new());
+            e.next.remove(0);
+        }),
+        ("relabel of a completed run", |e| {
+            e.status = "completed".into()
+        }),
+        ("relabel of a failed run", |e| e.status = "failed".into()),
+        ("second next", |e| {
+            let mut bad = e.next[0].clone();
+            bad.request = None;
+            e.next.push(bad);
+        }),
+    ];
+    for (why, change) in changes {
+        let mut bad = wire::Explanation::from(explained.clone());
+        change(&mut bad);
+        let got = ironflowx_proto::Explanation::try_from(bad);
+        assert_eq!(got, Err(Undecodable), "{why}");
+    }
+    // A run on its function's label names none, and is offered nothing.
+    let on_its_label = ironflowx_proto::Explanation {
+        function_code: None,
+        next: explained.next[1..].to_vec(),
+        ..explained.clone()
+    };
+    let sent = wire::Explanation::from(on_its_label.clone());
+    assert_eq!(
+        ironflowx_proto::Explanation::try_from(sent),
+        Ok(on_its_label)
+    );
+    // The longest label a put takes is one a relabel may move to.
+    let longest = ironflowx_proto::Explanation {
+        function_code: Some("v".repeat(128)),
+        next: vec![ironflowx_proto::Next {
+            request: format!(
+                r#"{{"run_id":"{ID}","code":"{}","if_unheld":true}}"#,
+                "v".repeat(128)
+            ),
+            ..explained.next[0].clone()
+        }],
+        ..explained.clone()
+    };
+    let sent = wire::Explanation::from(longest.clone());
+    assert_eq!(ironflowx_proto::Explanation::try_from(sent), Ok(longest));
+    // A reason of this release decodes with its facts, and not without any one of them.
+    let facts: [(&str, &[(&str, Spoil)]); 6] = [
+        (
+            "waiting_for_claim",
+            &[
+                ("since", |e| e.since = None.into()),
+                ("queued because", |e| e.queued_because = None),
+                ("a queued because", |e| {
+                    e.queued_because = Some(String::new())
+                }),
+                ("leased on label", |e| e.leased_on_label = None),
+            ],
+        ),
+        (
+            "retry_delay",
+            &[
+                ("due", |e| e.due_at = None.into()),
+                ("attempt", |e| e.attempt = None),
+                ("most attempts", |e| e.max_attempts = None),
+                ("error", |e| e.error = None.into()),
+            ],
+        ),
+        (
+            "leased",
+            &[
+                ("execution", |e| e.execution = None),
+                ("holder", |e| e.held_by = None),
+                ("lease", |e| e.lease_until = None.into()),
+            ],
+        ),
+        (
+            "lease_lapsed",
+            &[
+                ("lease", |e| e.lease_until = None.into()),
+                ("claimable", |e| e.claimable_at = None.into()),
+                ("lost leases", |e| e.lost_leases = None),
+                ("most lost leases", |e| e.max_lost_leases = None),
+                ("leased on label", |e| e.leased_on_label = None),
+            ],
+        ),
+        (
+            "completed",
+            &[
+                ("end", |e| e.ended_at = None.into()),
+                ("execution", |e| e.execution = None),
+            ],
+        ),
+        (
+            "failed",
+            &[
+                ("end", |e| e.ended_at = None.into()),
+                ("error", |e| e.error = None.into()),
+                ("execution", |e| e.execution = None),
+            ],
+        ),
+    ];
+    let with_error = ironflowx_proto::Explanation {
+        error: Some(ironflowx_proto::RunError {
+            code: Some("card_declined".into()),
+            message: "declined".into(),
+            step: None,
+        }),
+        ..explained.clone()
+    };
+    for (reason, drops) in facts {
+        use ironflowx_proto::RunStatus::{Completed, Failed, Queued, Running};
+        let status = match reason {
+            "waiting_for_claim" | "retry_delay" => Queued,
+            "leased" | "lease_lapsed" => Running,
+            "completed" => Completed,
+            _ => Failed,
+        };
+        // A relabel is offered only to a run a claim would take on its function's label.
+        let offers_relabel = matches!(reason, "waiting_for_claim" | "lease_lapsed");
+        let mut whole = ironflowx_proto::Explanation {
+            reason: reason.into(),
+            status,
+            ..with_error.clone()
+        };
+        if !offers_relabel {
+            let got =
+                ironflowx_proto::Explanation::try_from(wire::Explanation::from(whole.clone()));
+            assert_eq!(got, Err(Undecodable), "{reason} offering a relabel");
+            whole.next.remove(0);
+        }
+        let sent = wire::Explanation::from(whole.clone());
+        assert_eq!(
+            ironflowx_proto::Explanation::try_from(sent),
+            Ok(whole.clone()),
+            "{reason}"
+        );
+        for (fact, drop) in drops {
+            let mut bad = wire::Explanation::from(whole.clone());
+            drop(&mut bad);
+            let got = ironflowx_proto::Explanation::try_from(bad);
+            assert_eq!(got, Err(Undecodable), "{reason} without its {fact}");
+        }
+        // On a status it does not explain.
+        let mut bad = wire::Explanation::from(whole.clone());
+        bad.status = if status == Queued {
+            "running"
+        } else {
+            "queued"
+        }
+        .into();
+        let got = ironflowx_proto::Explanation::try_from(bad);
+        assert_eq!(got, Err(Undecodable), "{reason} on another status");
     }
 }

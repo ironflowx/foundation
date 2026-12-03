@@ -12,7 +12,7 @@ use ironflowx_proto::{
     RelabelRunResponse, ReleaseRunRequest, Run, RunStatus,
 };
 
-use super::{Runs, call, scopes};
+use super::{Call, Runs, call, scopes};
 
 /// What a relabel scenario keeps between its steps.
 #[derive(Default)]
@@ -20,9 +20,9 @@ pub struct State {
     /// What the last relabel answered.
     answer: Option<Result<RelabelRunResponse, OpError>>,
     /// The run as it read before the last relabel.
-    before: Option<Run>,
+    pub(super) before: Option<Run>,
     /// The ledger's log before the last relabel.
-    log: Vec<(OsString, Vec<u8>)>,
+    pub(super) log: Vec<(OsString, Vec<u8>)>,
     /// The lease of the execution that held the run when it was relabelled.
     first_lease: Option<String>,
     /// What the last step call answered, and each call of a step that makes several.
@@ -32,7 +32,7 @@ pub struct State {
     /// The run IDs of each page a list read.
     listed: Vec<Vec<String>>,
     /// When the last retry made the run due.
-    due: Option<Timestamp>,
+    pub(super) due: Option<Timestamp>,
 }
 
 /// A step call's answer.
@@ -43,41 +43,60 @@ pub enum Answer {
 }
 
 /// The emitter a key's records name: its ID, from its text `ixk_<ID>_<secret>`.
-fn by(key: &str) -> Emitter {
+pub(super) fn by(key: &str) -> Emitter {
     format!("key:{}", &key[4..40]).parse().unwrap()
 }
 
 impl Runs {
     /// The ledger's log; a read before it makes the engine fold what it committed.
-    async fn folded_log(&self) -> Vec<(OsString, Vec<u8>)> {
+    pub(super) async fn folded_log(&self) -> Vec<(OsString, Vec<u8>)> {
         let _ = self.run().await;
         self.log()
     }
 
     /// The next record's time: a second after the last.
-    fn tick(&mut self) {
+    pub(super) fn tick(&mut self) {
         self.clock.step(1_000);
     }
 
-    fn run_id(&self) -> String {
+    pub(super) fn run_id(&self) -> String {
         self.run_id.clone().expect("a run")
     }
 
     /// Steps the clock to when the run is due.
-    fn come_due(&mut self) {
+    pub(super) fn come_due(&mut self) {
         let due = self.relabel.due.expect("a due time");
         self.clock
             .step(due.as_millis() - self.clock.now().as_millis());
     }
 
+    /// Steps the clock to when the run is due, if a retry made it due ahead.
+    pub(super) fn come_due_if_ahead(&mut self) {
+        if self.relabel.due.is_some_and(|due| due > self.clock.now()) {
+            self.come_due();
+        }
+    }
+
     /// The executor claims the run as `charge@v1`, which must take it.
-    async fn claim_v1(&mut self) {
+    pub(super) async fn claim_v1(&mut self) {
         assert!(self.claim_on("v1").await, "charge@v1 took nothing");
     }
 
     /// Relabels `run_id` to `code` as the operator, with `if_unheld`, keeping the answer, the run
     /// as it reads before and after, the log before, and the lease of the execution that held it.
-    async fn relabel(&mut self, run_id: String, code: &str, if_unheld: bool) {
+    pub(super) async fn relabel(&mut self, run_id: String, code: &str, if_unheld: bool) {
+        let operator = self.builder().await;
+        let req = RelabelRunRequest {
+            run_id,
+            code: code.into(),
+            if_unheld,
+        };
+        self.relabel_by(&operator, req).await;
+    }
+
+    /// Sends `req` as `cx`, keeping what [`Self::relabel`] keeps.
+    pub(super) async fn relabel_by(&mut self, cx: &Call, req: RelabelRunRequest) {
+        let run_id = req.run_id.clone();
         let exists = self.run_id.as_ref() == Some(&run_id);
         if exists {
             self.relabel.log = self.folded_log().await;
@@ -85,13 +104,7 @@ impl Runs {
         }
         self.relabel.first_lease = self.lease.clone();
         self.tick();
-        let req = RelabelRunRequest {
-            run_id,
-            code: code.into(),
-            if_unheld,
-        };
-        let operator = self.builder().await;
-        self.answered(self.ops().relabel_run(&operator, req).await);
+        self.answered(self.ops().relabel_run(cx, req).await);
         if exists {
             // For "the run is as it was" after the calls that follow.
             self.before = Some(self.run().await);
@@ -106,7 +119,7 @@ impl Runs {
         self.relabel.answer = Some(answer);
     }
 
-    fn relabelled(&self) -> &RelabelRunResponse {
+    pub(super) fn relabelled(&self) -> &RelabelRunResponse {
         match self.relabel.answer.as_ref().expect("a relabel") {
             Ok(answer) => answer,
             Err(e) => panic!("the relabel was refused: {e:?}"),
@@ -161,7 +174,11 @@ impl Runs {
         self.relabel.step = Some(answer.map(Answer::Begun));
     }
 
-    async fn complete_as(&mut self, lease: String, position: u32) -> Result<(), OpError> {
+    pub(super) async fn complete_as(
+        &mut self,
+        lease: String,
+        position: u32,
+    ) -> Result<(), OpError> {
         self.tick();
         let req = CompleteStepRequest {
             lease,
@@ -182,7 +199,7 @@ impl Runs {
     }
 
     /// Fails step 1 "pay", to be retried in 2 seconds: when the run is due.
-    async fn fail_pay(&mut self) {
+    pub(super) async fn fail_pay(&mut self) {
         self.tick();
         let req = FailStepRequest {
             lease: self.lease(),

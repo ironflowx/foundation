@@ -62,14 +62,16 @@ How a write becomes visible to every reader: [Commit and read](#commit-and-read)
 
 The rows behind it: [Open](#open); an engine's are in [Engine open](#engine-open).
 
+Why a run waits, and moving it: an operator asks for an [explanation](#explain), reads the run's [journal](#the-journal) for its history, and sends the [relabel](#relabel) the explanation offers, which `if_unheld` refuses to change the label while an execution holds the run.
+
 ## Modules
 
 ![Foundation's layers: the engine admits calls using credentials and the control plane, or the app's own embedder grant. The ledger durably commits events and run state. The engine and ledger use the pure execution rules, which depend on event rules and shared core types. An embedder can also call the ledger directly.](img/layers.svg)
 
 | Module | Does | Interface | Crate |
 |---|---|---|---|
-| Ledger | Commits a submission of either rule module as one record of ordered entries; answers reads that see every acknowledged commit; mints event and run IDs and stamps event time; signals each commit; tells a waiting claim when a run of its pairs is due, by the event clock; reports whether it has failed, and signals a ledger fault | `open`, `open_blocking`, `open_existing_blocking`, `submit` (`Submission::{Events, Execution}`), `get_event`, `list_events`, `get_function`, `list_functions`, `get_run`, `list_runs`, `changes`, `claimable`, `state`, `faulted`, `close`, `HostClock`, `ManualClock` | `ironflowx-cell` |
-| Execution rules | Decides what a function may be, which run a claim takes, who may work on a run (the fence), and what a step call answers; makes the engine's events a run's end needs. Pure | `decide`, `trigger`, `fold`, `get_function`, `list_functions`, `get_run`, `list_runs`, `get_run_journal`, `replay`, `claim_pairs`, `encode`, `decode` | `ironflowx-execution` |
+| Ledger | Commits a submission of either rule module as one record of ordered entries; answers reads that see every acknowledged commit; mints event and run IDs and stamps event time; signals each commit; tells a waiting claim when a run of its pairs is due, by the event clock; reports whether it has failed, and signals a ledger fault | `open`, `open_blocking`, `open_existing_blocking`, `submit` (`Submission::{Events, Execution}`), `get_event`, `list_events`, `get_function`, `list_functions`, `get_run`, `list_runs`, `explain`, `changes`, `claimable`, `state`, `faulted`, `close`, `HostClock`, `ManualClock` | `ironflowx-cell` |
+| Execution rules | Decides what a function may be, which run a claim takes, who may work on a run (the fence), and what a step call answers; makes the engine's events a run's end needs. Pure | `decide`, `trigger`, `fold`, `get_function`, `list_functions`, `get_run`, `list_runs`, `get_run_journal`, `explain`, `replay`, `claim_pairs`, `encode`, `decode` | `ironflowx-execution` |
 | Event rules | Decides what an event is and when an emit is refused; makes and sequences the engine's own events, which it refuses from a client; a refusal may carry a hint. Pure | `decide`, `check_emit`, `check_emit_ref`, `check_name`, `check_value`, `check_key`, `engine_event`, `sequence`, `fold`, queries | `ironflowx-events` |
 | `Operations` interface | The operations a client calls, with their request and answer types. Hand-written Rust types, which the wire maps onto (D53) | `Operations` trait and messages | `ironflowx-proto` |
 | Proto | Defines an operation once, on the wire (D49) | `proto/ironflowx/v1/*.proto`: services, messages, the method options `cli`, `summary` and `example`, the field option `json_text` | `ironflowx-proto` (the `.proto` files; compiled, `wire::FILE_DESCRIPTOR_SET`) |
@@ -326,6 +328,7 @@ impl Ledger {
     async fn get_run(&self, id: &str) -> Result<Run, ReadError>;   // Refused(NotFound) for an unknown or malformed ID
     async fn list_runs(&self, filter: RunFilter, limit: Option<NonZeroU32>, cursor: Option<&str>) -> Result<RunPage, ReadError>;   // as list_events
     async fn get_run_journal(&self, id: &str) -> Result<Vec<JournalEntry>, ReadError>;   // the first journal page; Refused(NotFound) as get_run
+    async fn explain(&self, id: &str) -> Result<(Explanation, Timestamp), ReadError>;   // one snapshot; now is the later of its last record and the open's clock read after it, and the open time a claim reads
     fn changes(&self) -> Changes;   // changed() resolves once each commit is folded and from a failure on, never after a close; taken before a read, it misses nothing after that read's snapshot
     // When a run `claim` may take is due, in the read store as it is (it waits for no fold): Some(ZERO) now, Some(d) in d, None when no run of its pairs is queued or running.
     // execution's claim_pairs, the read store's earliest due time of those pairs (for a running run, the later of its lease deadline and open time plus lease length, saturating), then the caller's `clock` (D126) read after the snapshot:
@@ -408,6 +411,8 @@ fn list_runs<V: ExecutionView>(view: &V, token: IncarnationToken, filter: &RunFi
 // a code label keeps a label's rules (Invalid, checked after the cursor) and matches the runs on it now
 // RunSummary: a run less its input, output and error message (ListedError { code, step }); its event's ID or none
 fn get_run_journal<V: ExecutionView>(view: &V, id: &str) -> Result<Vec<JournalEntry>, Error<V::Error>>;   // oldest first, 20
+fn explain<V: ExecutionView>(view: &V, id: &str, now: SequencedTime, opened: SequencedTime) -> Result<Explanation, Error<V::Error>>;   // NotFound as get_run
+// Explanation { run, status, code, reason: Reason, forked_from: Option<ForkSource>, next: Vec<Next> }; Reason, one variant per reason with its facts; Next { operation, request, scope, effect }
 fn replay(run: RunId, entries: impl IntoIterator<Item = JournalEntry>) -> Option<Run>;   // None unless it begins with `created`
 fn claim_pairs(claim: &Command) -> Result<Vec<(String, String)>, Refusal>;   // a claim's pairs, checked as decide checks the claim
 fn encode(entry: &Stored, out: &mut Vec<u8>);   // led by its kind, 1 to 19, 21 or 22; a kind's fields never change
@@ -417,7 +422,9 @@ fn decode(bytes: &mut &[u8]) -> Option<Stored>;   // a decoded RunCompleted join
 // run_event(id) (the event a run names: none is the store's failure), last_run_sequence,
 // claimable(pairs, now, opened, skip)   // MAX_LEASE_SECONDS: 900
 // started(key) (the run a start key names, and its function: a key without its run is the store's failure),
-// runs_before(function, code, status, event, before, limit) (newest first), journal_rows(run, after, limit) (by number)
+// runs_before(function, code, status, event, before, limit) (newest first), journal_rows(run, after, limit) (by number),
+// held(function, code, now, opened) (how many runs of the pair are running with a lease a claim may not take),
+// queued_because(run) (the latest entry that left the run queued: none is the store's failure)
 // ExecutionTables: put_function, create_run, create_fork, carry_step, claim, renew, lose_lease, release, begin_step, complete_step,
 // fail_step(run, position, error, counts), retry(run, error, due_at, target), terminal_failure_reported,
 // complete_run, fail_run, start_key, journal(run, at, by, recorded), relabel(run, code, ended)   // a second outcome for a step is the store's error (RUN-3)
@@ -484,6 +491,7 @@ A function is a definition in the ledger; a run is one durable invocation of it;
 | `ForkRun` | `write` | Creates a run of the source's function, carrying the recorded steps before `from_step`. Returns its run ID and `duplicate: false`. See [Forking a run](#forking-a-run). |
 | `GetRunJournal` | `read` | The run's journal, oldest first: up to 20 entries within the payload budget, each with its number, `at`, `by` and its kind's fields ([The journal](#the-journal)). An unknown or malformed ID is `NotFound`, `run not found`. A read appends nothing (OPR-3). A position, a limit and a cursor are not built yet ([#325](https://github.com/ironflowx/foundation/issues/325)) |
 | `RelabelRun` | `write` | Changes the code label of a run that has not ended, by the rules of [Relabel](#relabel), and answers the run as `GetRun` reads it and `changed`, false when it was on that label already. An ended run is `Conflict` whatever the label; a live run already on it answers `changed: false`. `if_unheld` refuses a change of label while an execution holds the run |
+| `ExplainRun` | `read` | Why the run is where it is: one reason, its facts and the operations that would move it ([Explain](#explain)). An unknown run ID, or one that does not parse, is `NotFound`, `run not found`. A read appends nothing |
 | `ClaimRun` | `execute` | Names 1–100 different `name@code` pairs and takes at most one run of them: `queued` and due, or `running` with a lease whose deadline, and the open's time plus the lease's length, have both been reached (Opening, below); the earliest due first, a lapsed lease due at the later of the two, then the first created (RUN-7). The execution number goes up by one, the status becomes `running`, and the lease runs `lease_seconds` (10–900, 60 when absent), held by the calling key. The claim carries the run's event whole, as `GetEvent` reads it, or a started run's input (D101). Taking a `running` run counts one lost lease; the tenth in a row fails the run instead (below), and the claim goes on to the next run in the same record, failing at most 100 before it stops, empty. It waits up to `wait_seconds` (0–20, 20 when absent) for one to be claimable (below). Nothing claimable by the end: no claim, and nothing appended |
 | `BeginStep` | `execute` | Asks about step `position` of the claimed run (below): `run { attempt }`, `completed { output }`, `failed { error }` or `ended { run }` |
 | `CompleteStep` | `execute` | Records the open step's output, begun by this execution; a step that has an outcome answers it, `completed { output }` or `failed { error }`, the first one standing (RUN-3) |
@@ -536,7 +544,7 @@ An execution a relabel ended fares as a released one, but its `ReleaseRun` is `C
 
 **Lost leases** (D97). A claim that takes a `running` run counts one lost lease; a step's outcome, an executor's failure report or a relabel sets the count back to 0. A release counts nothing, and a lost lease spends no attempt. The tenth in a row fails the run with `ironflowx.executor_lost`, message `the run lost 10 leases in a row without progress`, and `ironflowx.run.failed` in the same record (RUN-2); its count reads 10 and its execution number is unchanged, so its last execution's calls meet an ended run. A lost lease counted across an open keeps its count: the open writes none, and the next loss after its protection counts on from there.
 
-**Opening** (RUN-18, D96). While the engine is down no executor can renew, so a lease counts its whole length again from the open. The ledger notes the event time when it opens, the later of its clock and the last record (D7), in memory, and a claim takes a `running` run only once its lease's deadline, and that open time plus the lease's length (`lease_seconds` in the read store), have both been reached. The writer passes `decide` the open time beside `now`, and a waiting claim's read takes it from the ledger too; only the claim rule, and a relabel's `if_unheld`, which uses it, read it. The open writes nothing: the deadline a run shows, the fold, the fence and the lost-lease count are unchanged, and a rebuilt `read.db` answers the same (RUN-11). So after an open a run whose executor died waits up to one lease length of event time, and an engine that keeps restarting sooner than that keeps it waiting; its executor's calls are accepted meanwhile and renew the lease, and a release makes the run due at once. The open's time is not a record's: a second open starts the protection again from its own time. A clock set back delays reclaim and future retries until it passes the last committed time, since event time never goes back (D7). A clock set ahead lapses leases early, and the fence still holds.
+**Opening** (RUN-18, D96). While the engine is down no executor can renew, so a lease counts its whole length again from the open. The ledger notes the event time when it opens, the later of its clock and the last record (D7), in memory, and a claim takes a `running` run only once its lease's deadline, and that open time plus the lease's length (`lease_seconds` in the read store), have both been reached. The writer passes `decide` the open time beside `now`, and a waiting claim's read takes it from the ledger too; only the claim rule, a relabel's `if_unheld` and an explanation, which use it, read it. The open writes nothing: the deadline a run shows, the fold, the fence and the lost-lease count are unchanged, and a rebuilt `read.db` answers the same (RUN-11). So after an open a run whose executor died waits up to one lease length of event time, and an engine that keeps restarting sooner than that keeps it waiting; its executor's calls are accepted meanwhile and renew the lease, and a release makes the run due at once. The open's time is not a record's: a second open starts the protection again from its own time. A clock set back delays reclaim and future retries until it passes the last committed time, since event time never goes back (D7). A clock set ahead lapses leases early, and the fence still holds.
 
 **Steps** (D89, D91, D92, D93, D110). With `n` steps begun in the run's life, `BeginStep` at position `p`:
 
@@ -651,6 +659,40 @@ Every entry has `at`, the event-clock time of its record, and `by`, who made it,
 
 `GetRunJournal` returns the oldest 20 entries. When this prefix includes carried steps, the page stops before its raw JSON inputs and outputs would exceed 3 MiB. A read by position, a caller-supplied limit and a continuation cursor arrive with [#325](https://github.com/ironflowx/foundation/issues/325).
 
+<a id="explain"></a>
+
+### Explain
+
+`ExplainRun` answers which of six situations a run is in (D154). The reason follows from the run's status and the two times a claim reads, the event time now and the ledger's open time, by the claim's own predicate (`lapses_at`), so an explanation and a claim cannot disagree (D158, OPR-4):
+
+| Status | And | Reason |
+|---|---|---|
+| `queued` | Its due time is reached | `waiting_for_claim` |
+| `queued` | Its due time is ahead | `retry_delay` |
+| `running` | A claim may not take it yet | `leased` |
+| `running` | A claim may take it | `lease_lapsed` |
+| `completed` | | `completed` |
+| `failed` | | `failed` |
+
+Exactly one row matches any run. The set is open on the wire: `reason` is text, and a client that meets one it does not know reads the facts.
+
+| Reason | Facts | `next` |
+|---|---|---|
+| `waiting_for_claim` | `since` (its due time); `queued_because`: `created`, `released`, `retried`, `relabelled` or `forked`; `code`; `function_code` when the function's label differs; `leased_on_label` | `RelabelRun` to the function's label, with `if_unheld`, when it differs |
+| `retry_delay` | `due_at`; `step`, or none for the body; `attempt` of `max_attempts` (the policy's, else 10); `error`, the failure being retried | None |
+| `leased` | `execution`, `held_by`, `lease_until`; the open `step`, if any | None: an execution holds the run |
+| `lease_lapsed` | `lease_until`, `claimable_at`, `lost_leases` of `max_lost_leases` (10), `code`, `function_code`, `leased_on_label`; the open `step`, if any | `RelabelRun`, as above |
+| `completed` | `ended_at`, `execution` | None |
+| `failed` | `ended_at`, `error` with its step, `execution` (D155) | None yet: the fork to send comes with [#331](https://github.com/ironflowx/foundation/issues/331) |
+
+`queued_because` names the last thing that left the run queued: the kind of the latest such entry in its journal (`created`, `forked` for a fork's `forked` entry, `released`, `relabelled`, or `retried` for a `body_failed` or a retried `step_failed`). So a run relabelled during a retry delay reads `relabelled` once it is due, and a fork that was released reads `released`. Every reason of a fork carries `forked_from`, the run it was made from and the first step it may perform again, as `GetRun` reads it.
+
+**A `next` is ready to send** (D157, OPR-5). It names the operation, its whole request as JSON text, the same through every door, the scope it needs and its effect in one sentence. Sent as it stands while the run is as the explanation saw it, it is not refused. A key that can only read still learns what would help. A relabel's next always sets `if_unheld`, so one that would change the label while an execution holds the run is refused, `run_held` (D152), and one to the label a live run is already on answers `changed: false`; once that execution has given the run back, it moves it; a client refuses an explanation whose relabel does not, names another run or label, reads as a read, holds a field twice or more than these, or comes with a reason that offers none, and an explanation of another run than the one asked for, `Unavailable` (D154).
+
+**`leased_on_label` counts leases, not executors** (D156). It is how many runs of the same function and code label are `running` with a lease a claim may not take. An idle executor of the label takes a waiting run within moments, so a run that still waits has at most busy executors, and each holds a run. More than zero: a lease on the label is live. Zero: most likely nobody serves the label. An executor that died counts until its lease lapses.
+
+**An explanation is committed state** (OPR-11). It reads one snapshot of the read store, the event time and the open time, nothing else the engine holds in memory: no waiting claim, no connection. Asked twice with nothing committed between, at one time, it answers the same, and it appends nothing (OPR-3). A reopen starts every lease's length again (RUN-18), so a run that read `lease_lapsed` before a restart reads `leased` after it, as a claim would find.
+
 ## Keys
 
 | Part | Rule |
@@ -693,7 +735,7 @@ unfiltered page.
 | Operation | Scope |
 |---|---|
 | `emit`, `emit_batch`, `put_function`, `start_run`, `relabel_run` | `write` |
-| `get_event`, `list_events`, `list_environments`, `get_function`, `list_functions`, `get_run`, `list_runs`, `get_run_journal` | `read` |
+| `get_event`, `list_events`, `list_environments`, `get_function`, `list_functions`, `get_run`, `list_runs`, `get_run_journal`, `explain_run` | `read` |
 | `whoami` | any valid key |
 | `create_key`, `list_keys`, `revoke_key` | `admin` |
 | `claim_run`, `begin_step`, `complete_step`, `fail_step`, `complete_run`, `fail_run`, `heartbeat`, `release_run` | `execute` |
@@ -711,7 +753,7 @@ The kind is contract. Nine messages are contract too: `event name is required`, 
 | `Invalid` | Event data or metadata whose JSON object repeats a key, at any depth or after unescaping: `event data is invalid: repeated key at line L column C`, or `event metadata is invalid: …` | No |
 | `NotFound` | No event has that ID or idempotency key, or the ID does not parse: `event not found` | No |
 | `NotFound` | `revoke_key` with an ID that does not parse or names no key in the environment: `key not found` | No |
-| `NotFound` | `get_function` or `start_run` naming no function: `function not found`; `get_run` or `get_run_journal`, or a call whose lease names no run, or does not parse: `run not found` | No |
+| `NotFound` | `get_function` or `start_run` naming no function: `function not found`; `get_run`, `get_run_journal` or `explain_run`, or a call whose lease names no run, or does not parse: `run not found` | No |
 | `Unknown` | The append's outcome is unknown; the ledger is now `Unavailable` | After reopen, only if it has an idempotency key, or every item of its batch has one. On the retry, a valid item whose key is already stored returns its original event, a new key stores one event, and a refused item is refused again. An item without a key may store a second event, so check first. The hint says which: of an `emit` by whether it has a key, of an `emit_batch` both |
 | `Unavailable` | The ledger failed (append, fold, read store, a panic of its writer or of a read's query, or a read that finds its runtime shut down before its query ran) and refuses every call until it is reopened. Reads waiting at the gate end with it | After reopen |
 | `Unavailable` | A control-plane read or write failed during admission or a handler: `lookup_key`, `environment`, `list_keys` or a key change. The call fails closed and changes nothing, but for an [unsettled commit](#after-a-failed-open-or-change) (D48), so the hint of a `create_key` whose transaction failed says to list the keys before the retry, and to list them again after a reopen; the engine stays open (D44). A failure to record an expiry is not this: the call keeps its uniform refusal. A `create_key` whose answer was lost may have committed. Once a call has panicked under the control plane's lock (a host `Clock` that panics), every later call that reaches the control plane answers so until the engine is reopened, though its hint still says at once | Yes, at once; a `create_key` whose transaction failed, once the keys are listed, which show an unsettled one only after a reopen; after such a panic, after reopen |
@@ -976,7 +1018,7 @@ Package `ironflowx.v1`, in `crates/ironflowx-proto/proto/ironflowx/v1/`, so the 
 | `event.proto` | `EventService`: `Emit`, `EmitBatch`, `GetEvent` and `ListEvents`, likewise, `Event`, which is `GetEvent`'s answer, and `EmitBatchItem` |
 | `key.proto` | `KeyService`: `CreateKey`, `ListKeys` and `RevokeKey`, likewise, and `KeyInfo` |
 | `function.proto` | `FunctionService`: `PutFunction`, `GetFunction` and `ListFunctions`, likewise, and `Function` |
-| `run.proto` | `RunService`: `StartRun`, `ForkRun`, `GetRun`, `ListRuns`, `GetRunJournal` and `RelabelRun`, likewise, `JournalEntry`, a `oneof` of its twelve kinds, each its own message, `Run`, with its `event_id` or its `input`, `RunSummary`, a listed run with its `event_id` if any and its error as a `ListedError` (its code and `StepRef`, no message), `RunError` (with its `StepRef`) and `RunEnd` (with its error) |
+| `run.proto` | `RunService`: `StartRun`, `ForkRun`, `GetRun`, `ListRuns`, `GetRunJournal`, `RelabelRun` and `ExplainRun`, likewise, `Explanation`, flat: `reason` as text and each fact optional, set when its reason has it, with `next[]`, each `Next`'s `request` JSON text, `JournalEntry`, a `oneof` of its twelve kinds, each its own message, `Run`, with its `event_id` or its `input`, `RunSummary`, a listed run with its `event_id` if any and its error as a `ListedError` (its code and `StepRef`, no message), `RunError` (with its `StepRef`) and `RunEnd` (with its error) |
 | `execution.proto` | `ExecutionService`: `ClaimRun`, `BeginStep`, `CompleteStep`, `FailStep`, `CompleteRun`, `FailRun`, `Heartbeat` and `ReleaseRun`, likewise, `Claim`, whose `event` is an `Event` of `event.proto`, the run's whole event, or whose `input` a started run's, and the answers' shapes |
 | `options.proto` | The custom options, which the generator reads |
 | `error.proto` | `ErrorInfo { kind, message, hint, reason }`, the error a call fails with |
@@ -1096,7 +1138,7 @@ runner and crash-test harness stay in the workspace for verification.
 |---|---|---|---|
 | `segment-log-core` | Pinned exactly (D16), from crates.io (MIT) | `SegmentLog::open`, `append` → `Pending::wait`, `read(from, max)`, `watermark`, `stream_head` | See below |
 | `rusqlite` | A caret range (0.43.x), `bundled` (D26), which compiles SQLite with a C compiler; its `libsqlite3-sys` links `sqlite3`, so an embedder's graph can hold no other version of it | Read store; the control plane | One transaction per folded record; one per control-plane change. `length()` of a blob reads none of its overflow pages (D73) |
-| `serde_json` | Pinned exactly (D26); the 127 depth limit is checked against it | Event rules, and through them execution rules' inputs and outputs | D12 |
+| `serde_json` | Pinned exactly (D26); the 127 depth limit is checked against it | Event rules, and through them execution rules' inputs and outputs; `ironflowx-proto`'s wire, to check an explanation's `next` requests are JSON objects, and a relabel's keys and values are the engine's own (D154) | D12 |
 | `serde_core` | A caret range | Event rules' JSON visitor | D12 |
 | `uuid` | A caret range; `v7` in `ironflowx-cell` and `ironflowx-operations` only | Event, environment, tenant, project, key, run and record IDs | |
 | `getrandom` | A caret range (D26) | `new_env_ref`; a key's secret | OS random source |

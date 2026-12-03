@@ -70,6 +70,9 @@ pub fn batch() -> EmitBatchResponse {
 /// Data and metadata that any JSON encoder but a copy would change.
 pub const DATA: &str =
     "\t{ \"b\": 1.50,\r\n \"a\": [9007199254740993, \"\\u00e9é\\\\\\\"\", 1e2] } ";
+/// The relabel the engine offers [`explained`]'s run, as no encoder but a copy would write it.
+pub const RELABEL: &str =
+    " {\"if_unheld\" :true,\"code\":\"v3\", \"run_id\":\"0190b5f0-0000-7000-8000-000000000006\"}";
 pub const METADATA: &str = "{\"z\":\"\u{7f}\u{2028}😀\\ud83d\\ude00\\/\" , \"a\":-0}";
 
 pub fn event() -> Event {
@@ -376,6 +379,51 @@ pub fn journal() -> RunJournal {
     });
     RunJournal {
         entries: entries.collect(),
+    }
+}
+
+/// An explanation with every fact set, as no one reason sets them, and a reason from a later
+/// release: a client reads it as text, through its facts.
+pub fn explained() -> Explanation {
+    Explanation {
+        run_id: run_id(),
+        status: RunStatus::Running,
+        reason: "a_reason_from_a_later_release".into(),
+        code: "v2-hotfix".into(),
+        since: Some(Timestamp::from_millis(1_700_000_000_011)),
+        queued_because: Some("relabelled".into()),
+        function_code: Some("v3".into()),
+        leased_on_label: Some(u64::MAX),
+        due_at: Some(Timestamp::from_millis(1_700_000_000_012)),
+        step: error().step,
+        attempt: Some(u32::MAX - 4),
+        max_attempts: Some(100),
+        error: Some(error()),
+        execution: Some(u32::MAX),
+        held_by: Some("embedder:app".parse().unwrap()),
+        lease_until: Some(Timestamp::from_millis(1_700_000_000_013)),
+        claimable_at: Some(Timestamp::from_millis(1_700_000_000_014)),
+        lost_leases: Some(9),
+        max_lost_leases: Some(10),
+        ended_at: Some(Timestamp::from_millis(1_700_000_000_015)),
+        forked_from: Some(ForkSource {
+            run_id: run_id(),
+            step: 1000,
+        }),
+        next: vec![
+            Next {
+                operation: "RelabelRun".into(),
+                request: RELABEL.into(),
+                scope: Scope::Write,
+                effect: "moves the run\u{1} ✗".into(),
+            },
+            Next {
+                operation: "AnOperationFromALaterRelease".into(),
+                request: METADATA.into(),
+                scope: Scope::Read,
+                effect: "\u{2028}".into(),
+            },
+        ],
     }
 }
 
@@ -688,6 +736,10 @@ mod answers {
         _: &GetRunJournalRequest,
     ) -> fn(Whoami) -> RunJournal {
         |_| journal()
+    }
+
+    pub(super) fn explain_run(_: &Recording, _: &ExplainRunRequest) -> fn(Whoami) -> Explanation {
+        |_| explained()
     }
 
     pub(super) fn relabel_run(

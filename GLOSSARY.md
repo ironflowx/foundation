@@ -250,6 +250,22 @@ The names a run's code asks for, position by position. Asking for another name a
 **Replay**:
 Running a function's code again from the top, where each step with a recorded outcome returns it instead of doing the work.
 
+**Explanation**:
+The engine's answer to "why is this run where it is" (`ExplainRun`): one reason, the facts behind it, and the nexts that would move the run. It reads committed state, the event time and the open time, and appends nothing.
+
+**Reason** (of an explanation):
+Which of six situations a run is in: `waiting_for_claim`, `retry_delay`, `leased`, `lease_lapsed`, `completed` or `failed`, decided by its status and the claim rule's own predicate. The set is open: a later release may add one.
+_Avoid_: refusal reason, which says why a call was refused
+
+**Next** (of an explanation):
+An operation that would move the run, ready to send: its whole request as JSON text, the scope it needs and its effect in one sentence. A relabel's always sets `if_unheld`.
+
+**Leased on label** (`leased_on_label`):
+How many runs of the same function and code label an execution holds at that moment. It counts leases, not executors: zero means most likely no executor serves the label.
+
+**Queued because** (`queued_because`):
+The last thing that left a waiting run queued: `created`, `forked`, `released`, `retried` or `relabelled`, the latest such entry of its journal.
+
 ### Packaging
 
 **Foundation**:

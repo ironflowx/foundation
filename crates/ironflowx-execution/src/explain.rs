@@ -1,0 +1,281 @@
+//! Why a run is where it is, and what would move it (architecture.md, "Explain"). [`explain`]
+//! reads committed state and the two times a claim reads, nothing else (O4, OPR-11).
+
+use ironflowx_core::{Emitter, RunId, Scope, SequencedTime, Timestamp};
+
+use crate::{
+    DEFAULT_MAX_ATTEMPTS, Error, ExecutionView, ForkSource, Function, MAX_LOST_LEASES, Refusal,
+    RetryTarget, Run, RunError, Status, StepRef, lapses_at, refused,
+};
+
+/// The entry that last left a run queued, as a waiting run's `queued_because` names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueuedBecause {
+    Created,
+    Released,
+    /// A step's or the body's failure, to be retried.
+    Retried,
+    Relabelled,
+    /// The run is a fork, created queued.
+    Forked,
+}
+
+impl QueuedBecause {
+    /// Its name on the wire.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Created => "created",
+            Self::Released => "released",
+            Self::Retried => "retried",
+            Self::Relabelled => "relabelled",
+            Self::Forked => "forked",
+        }
+    }
+}
+
+/// Which of six situations a run is in, with that situation's facts. Exactly one matches any
+/// run; the set is exhaustive here and open on the wire (O4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reason {
+    /// Queued and due: `since` its due time. `function_code` when the function's label differs
+    /// from the run's; `leased_on_label`, how many runs of its function and label an execution
+    /// holds (O6).
+    WaitingForClaim {
+        since: Timestamp,
+        queued_because: QueuedBecause,
+        function_code: Option<String>,
+        leased_on_label: u64,
+    },
+    /// Queued, due ahead: a failure of `step`, or of the body when `None`, being retried.
+    RetryDelay {
+        due_at: Timestamp,
+        step: Option<StepRef>,
+        attempt: u32,
+        max_attempts: u32,
+        error: RunError,
+    },
+    /// Running, and a claim may not take it: an execution holds it, with `step` open, if one is.
+    Leased {
+        execution: u32,
+        held_by: Emitter,
+        lease_until: Timestamp,
+        step: Option<StepRef>,
+    },
+    /// Running, and a claim may take it, from `claimable_at` (O16).
+    LeaseLapsed {
+        lease_until: Timestamp,
+        claimable_at: Timestamp,
+        lost_leases: u32,
+        max_lost_leases: u32,
+        function_code: Option<String>,
+        leased_on_label: u64,
+        step: Option<StepRef>,
+    },
+    Completed {
+        ended_at: Timestamp,
+        execution: u32,
+    },
+    Failed {
+        ended_at: Timestamp,
+        error: RunError,
+        execution: u32,
+    },
+}
+
+impl Reason {
+    /// Its name on the wire.
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::WaitingForClaim { .. } => "waiting_for_claim",
+            Self::RetryDelay { .. } => "retry_delay",
+            Self::Leased { .. } => "leased",
+            Self::LeaseLapsed { .. } => "lease_lapsed",
+            Self::Completed { .. } => "completed",
+            Self::Failed { .. } => "failed",
+        }
+    }
+}
+
+/// An operation that would move the run, ready to send: its whole request as JSON text, the
+/// scope it needs and its effect in one sentence (O7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Next {
+    /// The operation's name, as the operation table gives it.
+    pub operation: &'static str,
+    pub request: String,
+    pub scope: Scope,
+    pub effect: String,
+}
+
+/// A run's situation and what would move it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Explanation {
+    pub run: RunId,
+    pub status: Status,
+    /// The run's code label.
+    pub code: String,
+    pub reason: Reason,
+    /// The run a fork was made from and the first step it may perform again, whatever its reason;
+    /// `None` for a run that is not a fork.
+    pub forked_from: Option<ForkSource>,
+    pub next: Vec<Next>,
+}
+
+/// Explains a run at `now`, the event time a claim would read, for a ledger opened at `opened`:
+/// the reason follows from its status and the claim rule's own predicate ([`lapses_at`]), so an
+/// explanation and a claim cannot disagree (OPR-4). An unknown run ID, or one that does not
+/// parse, is `NotFound`.
+///
+/// # Errors
+///
+/// `NotFound`, or the view's error.
+///
+/// # Panics
+///
+/// If the store holds a run its status does not fit: queued with no due time, running with no
+/// lease or, held, with no holder, retrying with no error, ended with no end time, or failed with
+/// no error; or a run waiting for a claim, in a retry delay or with a lapsed lease whose function
+/// it lacks, which no command removes.
+pub fn explain<V: ExecutionView>(
+    view: &V,
+    id: &str,
+    now: SequencedTime,
+    opened: SequencedTime,
+) -> Result<Explanation, Error<V::Error>> {
+    let (now, opened) = (now.timestamp(), opened.timestamp());
+    let not_found = || refused(Refusal::not_found("run not found"));
+    let id: RunId = id.parse().map_err(|_| not_found())?;
+    let run = view.run(id).map_err(Error::Store)?.ok_or_else(not_found)?;
+    let store = Error::Store;
+    let mut next = Vec::new();
+    let reason = match run.status {
+        Status::Queued => {
+            let due_at = run.due_at.expect("a queued run is due");
+            if due_at <= now {
+                let function_code = function_code(view, &run)?;
+                next.extend(relabel_next(&run, function_code.as_deref()));
+                Reason::WaitingForClaim {
+                    since: due_at,
+                    queued_because: view.queued_because(run.id).map_err(store)?,
+                    function_code,
+                    leased_on_label: held(view, &run, now, opened)?,
+                }
+            } else {
+                retry_delay(view, &run, due_at)?
+            }
+        }
+        Status::Running => {
+            let claimable_at = lapses_at(&run, opened).expect("a running run has a lease");
+            let lease_until = run.lease_until.expect("a running run has a lease");
+            if claimable_at <= now {
+                let function_code = function_code(view, &run)?;
+                next.extend(relabel_next(&run, function_code.as_deref()));
+                Reason::LeaseLapsed {
+                    lease_until,
+                    claimable_at,
+                    lost_leases: run.lost_leases,
+                    max_lost_leases: MAX_LOST_LEASES,
+                    function_code,
+                    leased_on_label: held(view, &run, now, opened)?,
+                    step: open_step(&run),
+                }
+            } else {
+                Reason::Leased {
+                    execution: run.execution,
+                    held_by: run.claimed_by.clone().expect("a running run was claimed"),
+                    lease_until,
+                    step: open_step(&run),
+                }
+            }
+        }
+        Status::Completed => Reason::Completed {
+            ended_at: run.ended_at.expect("an ended run has an end time"),
+            execution: run.execution,
+        },
+        Status::Failed => Reason::Failed {
+            ended_at: run.ended_at.expect("an ended run has an end time"),
+            error: run.error.clone().expect("a failed run has an error"),
+            execution: run.execution,
+        },
+    };
+    Ok(Explanation {
+        run: run.id,
+        status: run.status,
+        forked_from: run.forked_from,
+        code: run.code,
+        reason,
+        next,
+    })
+}
+
+/// The run's function: a run is created only of a function, and no command removes one.
+fn run_function<V: ExecutionView>(view: &V, run: &Run) -> Result<Function, Error<V::Error>> {
+    let function = view.function(&run.function).map_err(Error::Store)?;
+    Ok(function.expect("a run's function is stored"))
+}
+
+/// The function's label, when it differs from the run's.
+fn function_code<V: ExecutionView>(view: &V, run: &Run) -> Result<Option<String>, Error<V::Error>> {
+    let code = run_function(view, run)?.definition.code;
+    Ok((code != run.code).then_some(code))
+}
+
+fn held<V: ExecutionView>(
+    view: &V,
+    run: &Run,
+    now: Timestamp,
+    opened: Timestamp,
+) -> Result<u64, Error<V::Error>> {
+    view.held(&run.function, &run.code, now, opened)
+        .map_err(Error::Store)
+}
+
+/// A relabel to the function's label, with `if_unheld`, so a change of label sent while an
+/// execution holds the run is refused (O17).
+fn relabel_next(run: &Run, function_code: Option<&str>) -> Option<Next> {
+    let code = function_code?;
+    // A run ID and a code label hold nothing JSON escapes (`is_label`).
+    let request = format!(
+        r#"{{"run_id":"{}","code":"{code}","if_unheld":true}}"#,
+        run.id
+    );
+    Some(Next {
+        operation: "RelabelRun",
+        request,
+        scope: Scope::Write,
+        effect: format!("moves the run to code label {code}, unless an execution holds it by then"),
+    })
+}
+
+fn retry_delay<V: ExecutionView>(
+    view: &V,
+    run: &Run,
+    due_at: Timestamp,
+) -> Result<Reason, Error<V::Error>> {
+    let policy = run_function(view, run)?.definition.max_attempts;
+    let max_attempts = policy.unwrap_or(DEFAULT_MAX_ATTEMPTS);
+    let (step, attempt) = match run.retry {
+        Some(RetryTarget::Step(position)) => {
+            let step = view.step(run.id, position).map_err(Error::Store)?;
+            let name = step.name;
+            (Some(StepRef { position, name }), step.failures)
+        }
+        // Only a retry queues a run due ahead (a release is due at once).
+        Some(RetryTarget::Body) | None => (None, run.body_failures),
+    };
+    Ok(Reason::RetryDelay {
+        due_at,
+        step,
+        attempt,
+        max_attempts,
+        error: run.error.clone().expect("a retried run has an error"),
+    })
+}
+
+fn open_step(run: &Run) -> Option<StepRef> {
+    let name = run.step.clone()?;
+    Some(StepRef {
+        position: run.steps,
+        name,
+    })
+}

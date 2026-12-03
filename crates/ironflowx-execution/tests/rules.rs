@@ -2,13 +2,14 @@
 use ironflowx_execution::ExecutionTables as _;
 
 use ironflowx_core::limits::{MAX_DATA_BYTES, MAX_IDEMPOTENCY_KEY_BYTES};
-use ironflowx_core::{Emitter, ErrorKind, EventId, Lease, RunId, SequencedTime, Timestamp};
+use ironflowx_core::{Emitter, ErrorKind, EventId, Lease, RunId, Scope, SequencedTime, Timestamp};
 use ironflowx_execution::contract::{MemoryTables, summary};
 use ironflowx_execution::{
-    Begun, Command, Decision, Definition, Draws, Entry, Error, Event, ExecutionView, Function,
-    JournalEntry, JournalKind, JournalRow, Origin, Outcome, Refusal, Run, RunEnd, RunError,
-    RunFilter, RunPage, RunSummary, Status, Step, StepRef, Stored, claim_pairs, decide, decode,
-    encode, fold, get_run, get_run_journal, list_runs, replay,
+    Begun, Command, Decision, Definition, Draws, Entry, Error, Event, ExecutionView, Explanation,
+    ForkSource, Function, JournalEntry, JournalKind, JournalRow, Next, Origin, Outcome,
+    QueuedBecause, Reason, Refusal, Run, RunEnd, RunError, RunFilter, RunPage, RunSummary, Status,
+    Step, StepRef, Stored, claim_pairs, decide, decode, encode, explain, fold, get_run,
+    get_run_journal, list_runs, replay,
 };
 
 const T: i64 = 1_800_000_000_000;
@@ -2068,7 +2069,7 @@ impl ExecutionView for Failing<'_> {
     }
 
     fn step(&self, run: RunId, position: u32) -> Result<Step, String> {
-        self.store.step(run, position)
+        self.fail("step", self.store.step(run, position))
     }
 
     fn triggered(&self, event: &str) -> Result<Vec<(String, String)>, String> {
@@ -2096,6 +2097,20 @@ impl ExecutionView for Failing<'_> {
     fn journal_rows(&self, run: RunId, after: u32, limit: u32) -> Result<Vec<JournalRow>, String> {
         let ok = self.store.journal_rows(run, after, limit);
         self.fail("journal_rows", ok)
+    }
+
+    fn held(
+        &self,
+        function: &str,
+        code: &str,
+        now: Timestamp,
+        opened: Timestamp,
+    ) -> Result<u64, String> {
+        self.fail("held", self.store.held(function, code, now, opened))
+    }
+
+    fn queued_because(&self, run: RunId) -> Result<QueuedBecause, String> {
+        self.fail("queued_because", self.store.queued_because(run))
     }
 }
 
@@ -5117,4 +5132,488 @@ fn a_relabel_is_kind_22() {
             whole.len()
         );
     }
+}
+
+// ---- Explain (O4, O6, O7, O16) ----
+
+/// XPL-021, O4: a fork waits queued because it was forked, and every reason carries its source;
+/// its source carries none, and its fork leaves it queued because of what queued it before.
+#[test]
+fn a_fork_says_where_it_came_from_whatever_its_reason() {
+    let (mut s, lease) = claimed();
+    let release = |lease: &Lease| Command::Release {
+        lease: lease.to_string(),
+    };
+    s.outcome(release(&lease), &key(1)).unwrap();
+    let fork = fork_on(&mut s, lease.run, 1, "v2").to_string();
+    let source = Some(ForkSource {
+        run_id: lease.run,
+        step: 1,
+    });
+    let waiting = |s: &Store, id: &str| match explain_at(s, id, s.time) {
+        Explanation {
+            reason: Reason::WaitingForClaim { queued_because, .. },
+            forked_from,
+            ..
+        } => (queued_because, forked_from),
+        other => panic!("waiting: {other:?}"),
+    };
+    assert_eq!(waiting(&s, &fork), (QueuedBecause::Forked, source));
+    assert_eq!(
+        waiting(&s, &lease.run.to_string()),
+        (QueuedBecause::Released, None)
+    );
+    let Outcome::Claimed(Some(claim)) = s.outcome(claim(&["charge@v2"]), &key(1)).unwrap() else {
+        panic!("the fork is claimed");
+    };
+    let leased = explain_at(&s, &fork, s.time);
+    assert!(matches!(leased.reason, Reason::Leased { .. }), "{leased:?}");
+    assert_eq!(leased.forked_from, source);
+    s.outcome(release(&claim.lease), &key(1)).unwrap();
+    assert_eq!(waiting(&s, &fork), (QueuedBecause::Released, source));
+}
+
+/// A run whose function the store lacks is a store that lost a row, not a run with no policy
+/// and no label of its own: explaining it, waiting or in a retry delay, stops.
+#[test]
+fn a_lost_function_row_is_not_explained_as_defaults() {
+    for retrying in [false, true] {
+        let (mut s, lease) = claimed();
+        let lease = lease.to_string();
+        let cmd = if retrying {
+            fail_body(&lease, false)
+        } else {
+            Command::Release { lease }
+        };
+        s.outcome(cmd, &key(1)).unwrap();
+        s.tables.functions.clear();
+        let id = the_run(&s).id.to_string();
+        let explain = std::panic::AssertUnwindSafe(|| explain_at(&s, &id, s.time));
+        let explained = std::panic::catch_unwind(explain);
+        let panic = explained.expect_err("a lost function row");
+        let message = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied());
+        assert_eq!(
+            message,
+            Some("a run's function is stored"),
+            "retrying {retrying}"
+        );
+    }
+}
+
+/// Explains the store's one run at the store's time and open, as the ledger's read does.
+fn explained(s: &Store) -> Explanation {
+    explain_at(s, &the_run(s).id.to_string(), s.time)
+}
+
+fn explain_at(s: &Store, id: &str, millis: i64) -> Explanation {
+    match explain(&s.tables, id, now(millis), now(s.opened)) {
+        Ok(e) => e,
+        Err(e) => panic!("explain failed: {e:?}"),
+    }
+}
+
+/// The one `next` a relabel suggestion is, to `code`, as XPL-003 and XPL-018 read it.
+fn relabel_next(id: RunId, code: &str) -> Next {
+    Next {
+        operation: "RelabelRun",
+        request: format!(r#"{{"run_id":"{id}","code":"{code}","if_unheld":true}}"#),
+        scope: Scope::Write,
+        effect: format!("moves the run to code label {code}, unless an execution holds it by then"),
+    }
+}
+
+/// XPL-001, XPL-002, XPL-003: a run nobody has claimed waits for a claim from its due time, and
+/// says why it was queued, how many runs of its label an execution holds, and, when its function
+/// is on another label now, offers a relabel there. Each count is of its own label: a lease
+/// that lapsed counts no more.
+#[test]
+fn a_run_nobody_claimed_waits_for_a_claim() {
+    let (mut s, lease) = claimed();
+    let lease = lease.to_string();
+    s.outcome(begin(&lease, 1, "pay"), &key(1)).unwrap();
+    s.time += 1_000;
+    s.outcome(start(), &key(1)).unwrap();
+    let second = s
+        .runs
+        .values()
+        .find(|r| r.status == Status::Queued)
+        .unwrap()
+        .clone();
+    let at = |s: &Store| explain_at(s, &second.id.to_string(), s.time);
+    let waiting = |leased_on_label, function_code: Option<&str>| Reason::WaitingForClaim {
+        since: second.due_at.unwrap(),
+        queued_because: QueuedBecause::Created,
+        function_code: function_code.map(str::to_owned),
+        leased_on_label,
+    };
+    assert_eq!(
+        at(&s),
+        Explanation {
+            run: second.id,
+            status: Status::Queued,
+            code: "v1".into(),
+            reason: waiting(1, None),
+            forked_from: None,
+            next: Vec::new(),
+        },
+        "the first run's lease is live on the label"
+    );
+    s.outcome(
+        Command::PutFunction(Definition {
+            code: "v2".into(),
+            ..definition()
+        }),
+        &key(1),
+    )
+    .unwrap();
+    let e = at(&s);
+    assert_eq!(e.reason, waiting(1, Some("v2")));
+    assert_eq!(e.next, [relabel_next(second.id, "v2")]);
+    // The lease, 60 seconds, lapses.
+    s.time += 60_000;
+    assert_eq!(
+        at(&s).reason,
+        waiting(0, Some("v2")),
+        "a lapsed lease is not held"
+    );
+    s.time -= 60_000;
+    s.outcome(start(), &key(1)).unwrap();
+    let third = s.runs.values().max_by_key(|r| r.sequence).unwrap().clone();
+    let e = explain_at(&s, &third.id.to_string(), s.time);
+    assert!(
+        matches!(
+            e.reason,
+            Reason::WaitingForClaim {
+                leased_on_label: 0,
+                function_code: None,
+                ..
+            }
+        ),
+        "no run of v2 is held: {e:?}"
+    );
+    assert_eq!(e.next, []);
+}
+
+/// XPL-004, XPL-017, OPR-4: a run between attempts is in a retry delay until its due time, then
+/// waits for a claim, queued because it was retried. A millisecond before the due time it is
+/// still in the delay. A body's retry names no step. The most attempts are the function's. A
+/// release before the failure makes it the second execution, and still the first attempt.
+#[test]
+fn a_run_between_attempts_is_in_a_retry_delay_until_due() {
+    for body in [false, true] {
+        let mut s = Store {
+            time: T,
+            ..Store::default()
+        };
+        let three = Definition {
+            max_attempts: Some(3),
+            ..definition()
+        };
+        s.outcome(Command::PutFunction(three), &key(1)).unwrap();
+        s.outcome(start(), &key(1)).unwrap();
+        let Outcome::Claimed(Some(first)) = s.outcome(claim(&["charge@v1"]), &key(1)).unwrap()
+        else {
+            panic!("a claim");
+        };
+        s.outcome(release(&first.lease.to_string()), &key(1))
+            .unwrap();
+        let Outcome::Claimed(Some(second)) = s.outcome(claim(&["charge@v1"]), &key(1)).unwrap()
+        else {
+            panic!("a second claim");
+        };
+        let lease = second.lease.to_string();
+        s.outcome(begin(&lease, 1, "pay"), &key(1)).unwrap();
+        let failed = if body {
+            fail_body(&lease, false)
+        } else {
+            fail_step(&lease, 1, "declined", false)
+        };
+        s.outcome(failed, &key(1)).unwrap();
+        let run = the_run(&s);
+        let due = run.due_at.unwrap();
+        let id = run.id.to_string();
+        let code = if body { "bug" } else { "declined" };
+        let step = (!body).then(|| StepRef {
+            position: 1,
+            name: "pay".into(),
+        });
+        let delay = Reason::RetryDelay {
+            due_at: due,
+            step: step.clone(),
+            attempt: 1,
+            max_attempts: 3,
+            error: RunError {
+                code: Some(code.into()),
+                message: format!("{code} failed"),
+                step: if body { None } else { step },
+            },
+        };
+        let before = explain_at(&s, &id, due.as_millis() - 1);
+        assert_eq!(
+            (before.status, before.reason, before.next),
+            (Status::Queued, delay, vec![])
+        );
+        let e = explain_at(&s, &id, due.as_millis());
+        assert_eq!(
+            e.reason,
+            Reason::WaitingForClaim {
+                since: due,
+                queued_because: QueuedBecause::Retried,
+                function_code: None,
+                leased_on_label: 0,
+            },
+            "body {body}"
+        );
+        // Claimed when due and failed alike again: the second attempt.
+        s.time = due.as_millis();
+        let Outcome::Claimed(Some(third)) = s.outcome(claim(&["charge@v1"]), &key(1)).unwrap()
+        else {
+            panic!("a claim when due");
+        };
+        let lease = third.lease.to_string();
+        s.outcome(begin(&lease, 1, "pay"), &key(1)).unwrap();
+        let failed = if body {
+            fail_body(&lease, false)
+        } else {
+            fail_step(&lease, 1, "declined", false)
+        };
+        s.outcome(failed, &key(1)).unwrap();
+        let again = the_run(&s).due_at.unwrap();
+        let e = explain_at(&s, &id, again.as_millis() - 1);
+        assert!(
+            matches!(e.reason, Reason::RetryDelay { attempt: 2, .. }),
+            "body {body}: {e:?}"
+        );
+    }
+}
+
+/// XPL-005, XPL-006, XPL-018, OPR-4, O16: a run an execution holds is leased until a claim may
+/// take it, by the claim's own rule: a millisecond before its deadline it is leased, at it the
+/// lease has lapsed; after a reopen, the open's time plus the lease's length holds it too. A
+/// lapsed lease on an old label is offered a relabel.
+#[test]
+fn a_held_run_is_leased_until_a_claim_may_take_it() {
+    let (mut s, lease) = claimed();
+    s.outcome(begin(&lease.to_string(), 1, "pay"), &key(1))
+        .unwrap();
+    let run = the_run(&s);
+    let id = run.id.to_string();
+    let deadline = run.lease_until.unwrap();
+    let step = Some(StepRef {
+        position: 1,
+        name: "pay".into(),
+    });
+    let leased = Reason::Leased {
+        execution: 1,
+        held_by: key(1),
+        lease_until: deadline,
+        step: step.clone(),
+    };
+    let lapsed = |claimable_at, function_code: Option<&str>| Reason::LeaseLapsed {
+        lease_until: deadline,
+        claimable_at,
+        lost_leases: 0,
+        max_lost_leases: 10,
+        function_code: function_code.map(str::to_owned),
+        leased_on_label: 0,
+        step: step.clone(),
+    };
+    let e = explain_at(&s, &id, deadline.as_millis() - 1);
+    assert_eq!(
+        (e.status, &e.reason, &e.next),
+        (Status::Running, &leased, &vec![])
+    );
+    assert_eq!(
+        explain_at(&s, &id, deadline.as_millis()).reason,
+        lapsed(deadline, None)
+    );
+    // A reopen a second before the deadline protects the lease for its length, 60 seconds.
+    s.opened = deadline.as_millis() - 1_000;
+    let protected = Timestamp::from_millis(s.opened + 60_000);
+    assert_eq!(
+        explain_at(&s, &id, protected.as_millis() - 1).reason,
+        leased
+    );
+    assert_eq!(
+        explain_at(&s, &id, protected.as_millis()).reason,
+        lapsed(protected, None)
+    );
+    s.opened = 0;
+    s.outcome(
+        Command::PutFunction(Definition {
+            code: "v2".into(),
+            ..definition()
+        }),
+        &key(1),
+    )
+    .unwrap();
+    let e = explain_at(&s, &id, deadline.as_millis());
+    assert_eq!(e.reason, lapsed(deadline, Some("v2")));
+    assert_eq!(e.next, [relabel_next(run.id, "v2")]);
+    assert_eq!(
+        explain_at(&s, &id, deadline.as_millis() - 1).next,
+        [],
+        "no relabel while a lease protects the run"
+    );
+    // A lapsed lease a claim took is lost: the next lapse counts one before it.
+    s.time = deadline.as_millis();
+    let Outcome::Claimed(Some(_)) = s.outcome(claim(&["charge@v1"]), &key(1)).unwrap() else {
+        panic!("a claim of the lapsed run");
+    };
+    let again = the_run(&s).lease_until.unwrap();
+    let e = explain_at(&s, &id, again.as_millis());
+    assert!(
+        matches!(e.reason, Reason::LeaseLapsed { lost_leases: 1, .. }),
+        "{e:?}"
+    );
+}
+
+/// XPL-007 and #330's `failed`: an ended run says when it ended and by which execution; a
+/// failed one, its error. Neither offers a next here (`ForkRun` is #331).
+#[test]
+fn an_ended_run_says_when_and_how() {
+    let (mut s, lease) = claimed();
+    s.time += 1_000;
+    s.outcome(complete(&lease.to_string(), 0), &key(1)).unwrap();
+    let e = explained(&s);
+    assert_eq!(
+        (e.status, e.reason, e.next),
+        (
+            Status::Completed,
+            Reason::Completed {
+                ended_at: Timestamp::from_millis(s.time),
+                execution: 1
+            },
+            vec![]
+        )
+    );
+    let (mut s, lease) = claimed();
+    let lease = lease.to_string();
+    s.outcome(begin(&lease, 1, "pay"), &key(1)).unwrap();
+    s.outcome(fail_step(&lease, 1, "declined", true), &key(1))
+        .unwrap();
+    s.time += 1_000;
+    let cmd = Command::FailRun {
+        lease: lease.clone(),
+        failed_step: Some(1),
+        code: None,
+        message: None,
+        final_failure: None,
+        retry_after_seconds: None,
+    };
+    s.outcome(cmd, &key(1)).unwrap();
+    let run = the_run(&s);
+    let e = explained(&s);
+    assert_eq!(
+        (e.status, e.reason, e.next),
+        (
+            Status::Failed,
+            Reason::Failed {
+                ended_at: Timestamp::from_millis(s.time),
+                error: run.error.clone().unwrap(),
+                execution: 1,
+            },
+            vec![]
+        )
+    );
+}
+
+/// XPL-021's `released` and `relabelled` rows: a waiting run is queued because of the latest
+/// entry that queued it, a relabel during a retry delay among them.
+#[test]
+fn a_waiting_run_says_the_last_thing_that_queued_it() {
+    let because = |s: &Store| match explain_at(s, &the_run(s).id.to_string(), s.time).reason {
+        Reason::WaitingForClaim { queued_because, .. } => queued_because,
+        other => panic!("not waiting: {other:?}"),
+    };
+    let (mut s, lease) = claimed();
+    let lease = lease.to_string();
+    s.outcome(begin(&lease, 1, "pay"), &key(1)).unwrap();
+    s.outcome(release(&lease), &key(1)).unwrap();
+    assert_eq!(because(&s), QueuedBecause::Released);
+
+    let (mut s, lease) = claimed();
+    s.outcome(begin(&lease.to_string(), 1, "pay"), &key(1))
+        .unwrap();
+    s.outcome(relabel(the_run(&s).id, "v2", false), &key(3))
+        .unwrap();
+    assert_eq!(because(&s), QueuedBecause::Relabelled);
+
+    let (mut s, lease) = claimed();
+    let lease = lease.to_string();
+    s.outcome(begin(&lease, 1, "pay"), &key(1)).unwrap();
+    s.outcome(fail_step(&lease, 1, "declined", false), &key(1))
+        .unwrap();
+    s.outcome(relabel(the_run(&s).id, "v2", false), &key(3))
+        .unwrap();
+    s.time = the_run(&s).due_at.unwrap().as_millis();
+    assert_eq!(because(&s), QueuedBecause::Relabelled);
+}
+
+/// XPL-016, OPR-3: an unknown run, or an ID that does not parse, is not found; a failed read is
+/// the store's error; an explanation changes nothing.
+#[test]
+fn an_unknown_run_is_not_found_and_explaining_changes_nothing() {
+    let (s, _) = claimed();
+    for id in ["0190b5f0-0000-7000-8000-00000000ffff", "no ID"] {
+        let r = explain(&s.tables, id, now(s.time), now(s.opened));
+        let Err(Error::Refused(r)) = r else {
+            panic!("{r:?}")
+        };
+        assert_eq!(
+            (r.kind(), r.message()),
+            (ErrorKind::NotFound, "run not found")
+        );
+    }
+    let id = the_run(&s).id.to_string();
+    let view = Failing {
+        store: &s,
+        read: "run",
+    };
+    assert_eq!(
+        explain(&view, &id, now(s.time), now(s.opened)),
+        Err(Error::Store("run failed".into()))
+    );
+    let held = tables_of(&s);
+    assert_eq!(explained(&s), explained(&s));
+    assert_eq!(tables_of(&s), held);
+}
+
+/// A read an explanation makes that fails is the store's error, of a run in each state that makes
+/// it: waiting, its function, its label's leases and its journal; lapsed, its function and its
+/// label's leases; in a retry delay, its function and its step. A held run with no step open
+/// names none.
+#[test]
+fn a_failed_read_fails_the_explanation() {
+    let fails = |s: &Store, millis: i64, reads: &[&'static str]| {
+        let id = the_run(s).id.to_string();
+        for read in reads {
+            let view = Failing { store: s, read };
+            assert_eq!(
+                explain(&view, &id, now(millis), now(s.opened)),
+                Err(Error::Store(format!("{read} failed"))),
+                "{read}"
+            );
+        }
+    };
+    let (mut s, lease) = claimed();
+    let lease = lease.to_string();
+    let id = the_run(&s).id.to_string();
+    let Reason::Leased { step, .. } = explain_at(&s, &id, s.time).reason else {
+        panic!("held");
+    };
+    assert_eq!(step, None, "no step is open");
+    fails(&s, s.time + 10_000_000, &["function", "held"]);
+    s.outcome(release(&lease), &key(1)).unwrap();
+    fails(&s, s.time, &["function", "held", "queued_because"]);
+
+    let (mut s, lease) = claimed();
+    let lease = lease.to_string();
+    s.outcome(begin(&lease, 1, "pay"), &key(1)).unwrap();
+    s.outcome(fail_step(&lease, 1, "declined", false), &key(1))
+        .unwrap();
+    fails(&s, s.time, &["function", "step"]);
 }

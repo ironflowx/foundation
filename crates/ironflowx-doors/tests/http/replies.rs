@@ -1,6 +1,6 @@
 //! Independent protobuf expectations for the recording adapter's replies.
 
-use crate::common::{CREATED, DATA, KEY, METADATA};
+use crate::common::{CREATED, DATA, KEY, METADATA, RELABEL};
 use ironflowx_proto::wire;
 
 const RUN: &str = "0190b5f0-0000-7000-8000-000000000006";
@@ -163,6 +163,49 @@ pub fn functions() -> wire::ListFunctionsResponse {
         next: Some("0123456789abcdef0123456789abcdef.refund".into()),
         ..Default::default()
     }
+}
+
+pub fn explained() -> wire::Explanation {
+    times!(wire::Explanation {
+        run_id: RUN.into(),
+        status: "running".into(),
+        reason: "a_reason_from_a_later_release".into(),
+        code: "v2-hotfix".into(),
+        queued_because: Some("relabelled".into()),
+        function_code: Some("v3".into()),
+        leased_on_label: Some(u64::MAX),
+        step: Some(step()).into(),
+        attempt: Some(u32::MAX - 4),
+        max_attempts: Some(100),
+        error: Some(error(true)).into(),
+        execution: Some(u32::MAX),
+        held_by: Some("embedder:app".into()),
+        lost_leases: Some(9),
+        max_lost_leases: Some(10),
+        forked_from: Some(wire::ForkSource {
+            run_id: RUN.into(),
+            step: 1000,
+            ..Default::default()
+        })
+        .into(),
+        next: vec![
+            wire::Next {
+                operation: "RelabelRun".into(),
+                request: Some(RELABEL.into()),
+                scope: "write".into(),
+                effect: "moves the run\u{1} ✗".into(),
+                ..Default::default()
+            },
+            wire::Next {
+                operation: "AnOperationFromALaterRelease".into(),
+                request: Some(METADATA.into()),
+                scope: "read".into(),
+                effect: "\u{2028}".into(),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    }; since = 11, due_at = 12, lease_until = 13, claimable_at = 14, ended_at = 15)
 }
 
 pub fn relabelled() -> wire::RelabelRunResponse {

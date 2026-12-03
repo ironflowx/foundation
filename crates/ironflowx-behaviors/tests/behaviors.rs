@@ -984,6 +984,7 @@ const SCENARIOS: &[(&str, usize)] = &[
     ("journal.feature", 19),
     ("fork.feature", 21),
     ("relabel.feature", 14),
+    ("explain.feature", 24),
 ];
 
 const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/behaviors");
@@ -1067,6 +1068,7 @@ async fn main() {
             ("journal.feature", runs::JOURNAL_RUNS, runs::JOURNAL_PENDING),
             ("fork.feature", (19, 19), (4, 4)),
             ("relabel.feature", runs::RELABEL_RUNS, runs::RELABEL_PENDING),
+            ("explain.feature", runs::EXPLAIN_RUNS, runs::EXPLAIN_PENDING),
         ] {
             let (failed, passed, not_built) = if file == "fork.feature" {
                 runs::run::<fork_world::ForkWorld>(path(file), remote).await
