@@ -865,7 +865,7 @@ pub trait ExecutionView {
     /// First recording run of a counted position, or None if its step is still open.
     fn recorded_origin(&self, run: RunId, position: u32) -> Result<Option<RunId>, Self::Error>;
     /// The run an idempotency key names, and its function, whether a start or a fork wrote the key
-    /// (D102, D159): a store that holds the key but lacks its run has failed.
+    /// (D102, D160): a store that holds the key but lacks its run has failed.
     fn started(&self, key: &str) -> Result<Option<(RunId, String)>, Self::Error>;
     /// Up to `limit` runs, newest first, each with a sequence below `before`, or from the newest
     /// when `None`, that match each filter that is `Some`.
