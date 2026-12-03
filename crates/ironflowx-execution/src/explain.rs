@@ -4,8 +4,8 @@
 use ironflowx_core::{Emitter, RunId, Scope, SequencedTime, Timestamp};
 
 use crate::{
-    DEFAULT_MAX_ATTEMPTS, Error, ExecutionView, ForkSource, Function, MAX_LOST_LEASES, Refusal,
-    RetryTarget, Run, RunError, Status, StepRef, lapses_at, refused,
+    DEFAULT_MAX_ATTEMPTS, Error, ExecutionView, ForkSource, Function, MAX_LOST_LEASES, Origin,
+    Refusal, RetryTarget, Run, RunError, Status, StepRef, TOO_MANY_STEPS, lapses_at, refused,
 };
 
 /// The entry that last left a run queued, as a waiting run's `queued_because` names it.
@@ -192,11 +192,15 @@ pub fn explain<V: ExecutionView>(
             ended_at: run.ended_at.expect("an ended run has an end time"),
             execution: run.execution,
         },
-        Status::Failed => Reason::Failed {
-            ended_at: run.ended_at.expect("an ended run has an end time"),
-            error: run.error.clone().expect("a failed run has an error"),
-            execution: run.execution,
-        },
+        Status::Failed => {
+            let error = run.error.clone().expect("a failed run has an error");
+            next.push(fork_next(view, &run, &error)?);
+            Reason::Failed {
+                ended_at: run.ended_at.expect("an ended run has an end time"),
+                error,
+                execution: run.execution,
+            }
+        }
     };
     Ok(Explanation {
         run: run.id,
@@ -244,6 +248,69 @@ fn relabel_next(run: &Run, function_code: Option<&str>) -> Option<Next> {
         request,
         scope: Scope::Write,
         effect: format!("moves the run to code label {code}, unless an execution holds it by then"),
+    })
+}
+
+/// The step a failed run's fork starts at (architecture.md, "Explain"): 1 after
+/// `ironflowx.too_many_steps`; else the step the error names, of a step's final failure, a step
+/// order or an unknown outcome; else the last step begun, when it is open, as
+/// `ironflowx.executor_lost` or a body failure may leave it; else one past the last step, which
+/// has an outcome. Only the last step begun can be open, so every step before the one returned
+/// has an outcome, and the fork is not refused for want of one (OPR-5).
+fn fork_from<V: ExecutionView>(
+    view: &V,
+    run: &Run,
+    error: &RunError,
+) -> Result<u32, Error<V::Error>> {
+    if error.code.as_deref() == Some(TOO_MANY_STEPS) {
+        return Ok(1);
+    }
+    if let Some(step) = &error.step {
+        return Ok(step.position);
+    }
+    let n = run.steps;
+    if n > 0 && !view.step(run.id, n).map_err(Error::Store)?.resolved() {
+        return Ok(n);
+    }
+    Ok(n + 1)
+}
+
+/// A fork of a failed run from [`fork_from`]'s step, on the function's label: its effect says
+/// when the step it begins with is `once`, since the fork begins it again (O11).
+fn fork_next<V: ExecutionView>(
+    view: &V,
+    run: &Run,
+    error: &RunError,
+) -> Result<Next, Error<V::Error>> {
+    let from = fork_from(view, run, error)?;
+    // A run ID holds nothing JSON escapes.
+    let request = format!(r#"{{"run_id":"{}","from_step":{from}}}"#, run.id);
+    let given = match run.origin {
+        Origin::Event(_) => "event",
+        Origin::Input(_) => "input",
+    };
+    let mut effect = format!(
+        "makes a new run from step {from}, on the function's code label, with this run's {given}"
+    );
+    match from {
+        1 => {}
+        2 => effect.push_str(" and its outcome of step 1"),
+        _ => effect.push_str(&format!(" and its outcomes of steps 1 to {}", from - 1)),
+    }
+    if from <= run.steps {
+        let step = view.step(run.id, from).map_err(Error::Store)?;
+        if step.once {
+            effect.push_str(&format!(
+                ", and begins the once step {from} {:?} again",
+                step.name
+            ));
+        }
+    }
+    Ok(Next {
+        operation: "ForkRun",
+        request,
+        scope: Scope::Write,
+        effect,
     })
 }
 

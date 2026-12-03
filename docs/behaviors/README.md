@@ -13,7 +13,7 @@ What a client observes. Invariants that no single example can show are in [`../i
 | [`journal.feature`](journal.feature) | 19 | What a journal holds JRN-001–009 · reading it JRN-010–017 |
 | [`fork.feature`](fork.feature) | 21 | Fork creation, replay, attribution and refusal FRK-001–021 |
 | [`relabel.feature`](relabel.feature) | 14 | Relabel FRK-030–043, numbered with the fork's |
-| [`explain.feature`](explain.feature) | 24 | Why a run waits XPL-001–007, XPL-017, XPL-018, XPL-021 · a failed run XPL-008–012, XPL-019, XPL-020 · every explanation XPL-013–016; XPL-013 and XPL-021 are each split into outlines with one ID |
+| [`explain.feature`](explain.feature) | 25 | Why a run waits XPL-001–007, XPL-017, XPL-018, XPL-021 · a failed run XPL-008–012, XPL-019, XPL-020 · every explanation XPL-013–016; XPL-013 and XPL-021 are each split into outlines with one ID, and XPL-015 into a relabel and a fork |
 
 IDs missing from these ranges are unassigned, except EVT-005, which is retired. `serve.feature` and `cli.feature`, the `HOST-nnn` and `CLI-nnn` scenarios of the binary and its CLI, are in [`ironflowx/ironflow`](https://github.com/ironflowx/ironflow) (D85). The app suite also runs the vendored `events.feature` and `tenancy.feature` against the binary. Foundation runs every file in the table above on the engine in process and through its HTTP door, with the `@local` cases run on the engine only. Foundation's `conformance` job runs the app suite against each foundation PR that is not only `docs/` and Markdown, at the app branch `ci/app-ref` names (D122).
 
@@ -32,7 +32,7 @@ Through the door, "a fresh environment" and "a fresh engine directory" are an en
 
 The runner is the `cucumber` crate, in an unpublished workspace crate (D20). It runs the files in this folder in place; they are not copied. It fails unless the `.feature` files here are exactly those its `SCENARIOS` table names, each with that many scenario declarations (before outline expansion), so a new scenario updates its count and a new file is added there (`crates/ironflowx-behaviors/tests/behaviors.rs`). Each file runs on its own World: an engine each, or an engine and its door. The engine adapter covers every scenario. All scenarios without `@local` run again through the door. The runner checks the number of passing cases, counting each outline example separately. Run the scenarios with `cargo test -p ironflowx-behaviors --locked --test behaviors`. With `BEHAVIORS_TAG=@<ID>` set, it runs only the scenarios with that tag, on both adapters, and checks, in place of the counts, that none failed and that the cases passed on each adapter are those the files tag, counted apart from the filter; `ci/stable.sh` runs one scenario under load so.
 
-**Pending.** The runner counts and reports `@pending` scenarios and outline examples separately in `functions.feature`, `execution.feature`, `journal.feature`, `fork.feature`, `relabel.feature` and `explain.feature`. Skipped and failed cases count as pending, and a passing pending case fails the suite. The expected count is zero for the first three files under either adapter. `fork.feature` has none. In `relabel.feature` it is zero. In `explain.feature` it is 14 on the engine and 8 through the door: the failed run's reason and fork, XPL-008–012, XPL-019, XPL-020 and XPL-013's rows of them ([#331](https://github.com/ironflowx/foundation/issues/331)).
+**Pending.** The runner counts and reports `@pending` scenarios and outline examples separately in `functions.feature`, `execution.feature`, `journal.feature`, `fork.feature`, `relabel.feature` and `explain.feature`. Skipped and failed cases count as pending, and a passing pending case fails the suite. The expected count is zero for the first three files under either adapter. `fork.feature` has none. In `relabel.feature` and `explain.feature` it is zero.
 
 The [execution model](../invariants.md#execution-model) complements the scenarios with generated
 histories at the ledger. It varies executors, repeated requests, lease takeovers and clock changes,
@@ -76,7 +76,7 @@ The behavior runner and its feature files are workspace test inputs.
 | Left out | Where |
 |---|---|
 | Emits attributed to a run, paging back toward newer events, event totals, listing distinct event names | After 0.4 |
-| The `ForkRun` a failed run's explanation suggests, and the facts it comes with (#331); step listing; event filters other than one exact name | 0.5 |
+| Step listing; event filters other than one exact name | 0.5 |
 | Sleep, step and run timeouts, engine-fired timers | 0.6 |
 | Cancelling a run, waiting for an event, invoking a function from a step | 0.7 |
 | WASM FaaS containers and pure WASM plugins | 0.8 |

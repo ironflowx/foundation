@@ -1792,6 +1792,139 @@ fn fork_journal_entries_validate_ancestry_and_recorded_outcomes() {
     }
 }
 
+/// A failed run's fork crosses as the engine offers it (#331, D161): `ForkRun` of this run, failed,
+/// a write, its two fields once each and nothing more, from the step its error names, from 1
+/// after `ironflowx.too_many_steps`, and else from a step in 1–1,001. Any other does not decode:
+/// it could not be acted on.
+#[test]
+fn a_fork_crosses_only_as_the_engine_offers_it() {
+    let at = |ms| Some(Timestamp::from_millis(ms));
+    let fork = |from_step: u32| ironflowx_proto::Next {
+        operation: "ForkRun".into(),
+        request: format!(r#"{{"run_id":"{ID}","from_step":{from_step}}}"#),
+        scope: Scope::Write,
+        effect: "makes a new run".into(),
+    };
+    let error = |code: &str, step: Option<u32>| ironflowx_proto::RunError {
+        code: Some(code.into()),
+        message: "failed".into(),
+        step: step.map(|position| ironflowx_proto::StepRef {
+            position,
+            name: "pay".into(),
+        }),
+    };
+    let failed = ironflowx_proto::Explanation {
+        run_id: ID.parse().unwrap(),
+        status: ironflowx_proto::RunStatus::Failed,
+        reason: "failed".into(),
+        code: "v1".into(),
+        error: Some(error("declined", Some(2))),
+        execution: Some(1),
+        ended_at: at(9),
+        since: None,
+        queued_because: None,
+        function_code: None,
+        leased_on_label: None,
+        due_at: None,
+        step: None,
+        attempt: None,
+        max_attempts: None,
+        held_by: None,
+        lease_until: None,
+        claimable_at: None,
+        lost_leases: None,
+        max_lost_leases: None,
+        forked_from: None,
+        next: vec![fork(2)],
+    };
+    // Which steps each error lets a fork start from, of 0, 1, 2, 3, 1,001 and 1,002.
+    let errors = [
+        (
+            "a step's failure",
+            Some(error("declined", Some(2))),
+            [false, false, true, false, false, false],
+        ),
+        (
+            "a body failure",
+            Some(error("bug", None)),
+            [false, true, true, true, true, false],
+        ),
+        (
+            "too many steps",
+            Some(error("ironflowx.too_many_steps", None)),
+            [false, true, false, false, false, false],
+        ),
+        // A reason of a later release on a failed run need not carry the error.
+        ("no error", None, [false, true, true, true, true, false]),
+    ];
+    for (why, error, allowed) in errors {
+        let reason = if error.is_some() {
+            "failed"
+        } else {
+            "a_reason_from_a_later_release"
+        };
+        for (from_step, allowed) in [0, 1, 2, 3, 1_001, 1_002].into_iter().zip(allowed) {
+            let whole = ironflowx_proto::Explanation {
+                reason: reason.into(),
+                error: error.clone(),
+                next: vec![fork(from_step)],
+                ..failed.clone()
+            };
+            let got =
+                ironflowx_proto::Explanation::try_from(wire::Explanation::from(whole.clone()));
+            let want = if allowed { Ok(whole) } else { Err(Undecodable) };
+            assert_eq!(got, want, "{why}, from step {from_step}");
+        }
+    }
+    type Spoil = fn(&mut wire::Explanation);
+    fn request(e: &mut wire::Explanation, request: &str) {
+        e.next[0].request = Some(request.replace("ID", ID));
+    }
+    let changes: [(&str, Spoil); 10] = [
+        ("read", |e| e.next[0].scope = "read".into()),
+        ("empty", |e| request(e, "{}")),
+        ("no step", |e| request(e, r#"{"run_id":"ID"}"#)),
+        ("elsewhere", |e| {
+            request(
+                e,
+                r#"{"run_id":"0190b5f0-0000-7000-8000-000000000000","from_step":2}"#,
+            )
+        }),
+        ("with a label", |e| {
+            request(e, r#"{"run_id":"ID","from_step":2,"code":"v2"}"#)
+        }),
+        ("more", |e| {
+            request(e, r#"{"run_id":"ID","from_step":2,"x":1}"#)
+        }),
+        ("step twice", |e| {
+            request(e, r#"{"run_id":"ID","from_step":3,"from_step":2}"#)
+        }),
+        ("wrapped", |e| {
+            request(
+                e,
+                r#"{"$serde_json::private::RawValue":"{\"run_id\":\"ID\",\"from_step\":2}"}"#,
+            )
+        }),
+        ("of a run that waits", |e| {
+            e.reason = "waiting_for_claim".into();
+            e.status = "queued".into();
+            e.since = e.ended_at.clone();
+            e.queued_because = Some("created".into());
+            e.leased_on_label = Some(0);
+        }),
+        ("of a reason from a later release on a completed run", |e| {
+            e.reason = "a_reason_from_a_later_release".into();
+            e.status = "completed".into();
+        }),
+    ];
+    for (why, change) in changes {
+        let mut bad = wire::Explanation::from(failed.clone());
+        change(&mut bad);
+        let got = ironflowx_proto::Explanation::try_from(bad);
+        assert_eq!(got, Err(Undecodable), "{why}");
+    }
+}
+
 /// An explanation crosses whole, every fact set and a reason this client does not know among
 /// them; a time, an ID, a status, a maker or a next that does not read spoils it.
 #[test]
