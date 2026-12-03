@@ -13,7 +13,7 @@ What a client observes. Invariants that no single example can show are in [`../i
 | [`journal.feature`](journal.feature) | 19 | What a journal holds JRN-001–009 · reading it JRN-010–017 |
 | [`fork.feature`](fork.feature) | 21 | Fork creation, replay, attribution and refusal FRK-001–021 |
 | [`relabel.feature`](relabel.feature) | 14 | Relabel FRK-030–043, numbered with the fork's |
-| [`explain.feature`](explain.feature) | 24 | Why a run waits XPL-001–007, XPL-017, XPL-018, XPL-021 · a failed run XPL-008–012, XPL-019, XPL-020 · every explanation XPL-013–016; XPL-013 and XPL-021 are each split into outlines with one ID |
+| [`explain.feature`](explain.feature) | 25 | Why a run waits XPL-001–007, XPL-017, XPL-018, XPL-021 · a failed run XPL-008–012, XPL-019, XPL-020 · every explanation XPL-013–016; XPL-013 and XPL-021 are each split into outlines with one ID, and XPL-015 into a relabel and a fork |
 
 IDs missing from these ranges are unassigned, except EVT-005, which is retired. `serve.feature` and `cli.feature`, the `HOST-nnn` and `CLI-nnn` scenarios of the binary and its CLI, are in [`ironflowx/ironflow`](https://github.com/ironflowx/ironflow) (D85). The app suite also runs the vendored `events.feature` and `tenancy.feature` against the binary. Foundation runs every file in the table above on the engine in process and through its HTTP door, with the `@local` cases run on the engine only. Foundation's `conformance` job runs the app suite against each foundation PR that is not only `docs/` and Markdown, at the app branch `ci/app-ref` names (D122).
 

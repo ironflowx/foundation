@@ -5987,14 +5987,126 @@ fn a_run_failed_at_a_step_forks_from_that_step() {
     // A 0.4 writer's row keeps a step failure without its step, so a `FailRun` naming the step
     // ends the run with an error that names none: the fork still starts at that step, not past
     // it, where it would carry the failure.
+    let mut s = legacy_step_failure(true);
+    sends_the_fork(&mut s, 1, Some("pay"));
+    // So it does after a rebuild, which gives the row its step from the log, and the run's
+    // error still none.
+    let mut s = legacy_step_failure(true);
+    let id = the_run(&s).id.to_string();
+    let row = s.tables.steps.get_mut(&(id, 1)).unwrap();
+    row.error.as_mut().unwrap().step = step_ref(1, "pay");
+    sends_the_fork(&mut s, 1, Some("pay"));
+    // And when a later step completed before the run failed naming the first.
+    let mut s = legacy_step_failure(false);
+    assert_eq!(the_run(&s).steps, 2);
+    sends_the_fork(&mut s, 1, Some("pay"));
+}
+
+/// A `FailRun` naming a step whose 0.4 row lost its step forks from the step it named, as the
+/// journal tells: the latest step whose final failure has the error's code and message, and not
+/// the body's, though a body failure was retried before. Of two such steps it takes the later,
+/// which carries the earlier rather than begin it, and the steps after it, again.
+#[test]
+fn a_report_whose_error_lost_its_step_forks_from_the_step_it_named() {
+    // Step 1 fails for good, "declined" with "no funds"; step 2 with the same code or message.
+    let fail = |s: &mut Store, lease: &str, position, code: &str, message: &str| {
+        let cmd = Command::FailStep {
+            lease: lease.to_owned(),
+            position,
+            code: Some(code.into()),
+            message: message.into(),
+            final_failure: true,
+            retry_after_seconds: None,
+        };
+        s.outcome(cmd, &key(1)).unwrap();
+        let id = the_run(s).id.to_string();
+        let row = s.tables.steps.get_mut(&(id, position)).unwrap();
+        row.error.as_mut().unwrap().step = None;
+    };
+    let report = |s: &mut Store, lease: String, failed_step| {
+        let cmd = Command::FailRun {
+            lease,
+            failed_step: Some(failed_step),
+            code: None,
+            message: None,
+            final_failure: None,
+            retry_after_seconds: None,
+        };
+        s.outcome(cmd, &key(1)).unwrap();
+    };
+    let seconds = [
+        ("declined", "no funds", 2),
+        ("declined", "card lost", 1),
+        ("refused", "no funds", 1),
+    ];
+    for (code, message, named) in seconds {
+        let (mut s, lease) = claimed();
+        let lease = lease.to_string();
+        s.outcome(begin(&lease, 1, "pay"), &key(1)).unwrap();
+        fail(&mut s, &lease, 1, "declined", "no funds");
+        s.outcome(begin(&lease, 2, "pay again"), &key(1)).unwrap();
+        fail(&mut s, &lease, 2, code, message);
+        report(&mut s, lease, named);
+        sends_the_fork(&mut s, named, None);
+    }
+
+    // A body failure retried first counts in the journal as in the run.
     let (mut s, lease) = claimed();
     let lease = lease.to_string();
     s.outcome(begin(&lease, 1, "pay"), &key(1)).unwrap();
+    fail(&mut s, &lease, 1, "declined", "no funds");
+    s.outcome(fail_body(&lease, false), &key(1)).unwrap();
+    s.time = the_run(&s).due_at.unwrap().as_millis();
+    let Outcome::Claimed(Some(retry)) = s.outcome(claim(&["charge@v1"]), &key(1)).unwrap() else {
+        panic!("the retry is due");
+    };
+    report(&mut s, retry.lease.to_string(), 1);
+    assert_eq!(the_run(&s).body_failures, 1);
+    sends_the_fork(&mut s, 1, None);
+
+    // A later step's failure with the same error, retried and then completed, was not final.
+    let (mut s, lease) = claimed();
+    let lease = lease.to_string();
+    s.outcome(begin(&lease, 1, "pay"), &key(1)).unwrap();
+    fail(&mut s, &lease, 1, "declined", "no funds");
+    s.outcome(begin(&lease, 2, "pay again"), &key(1)).unwrap();
+    let cmd = Command::FailStep {
+        lease,
+        position: 2,
+        code: Some("declined".into()),
+        message: "no funds".into(),
+        final_failure: false,
+        retry_after_seconds: None,
+    };
+    s.outcome(cmd, &key(1)).unwrap();
+    s.time = the_run(&s).due_at.unwrap().as_millis();
+    let Outcome::Claimed(Some(retry)) = s.outcome(claim(&["charge@v1"]), &key(1)).unwrap() else {
+        panic!("the retry is due");
+    };
+    let lease = retry.lease.to_string();
+    s.outcome(begin(&lease, 1, "pay"), &key(1)).unwrap();
+    s.outcome(begin(&lease, 2, "pay again"), &key(1)).unwrap();
+    s.outcome(complete_step(&lease, 2, b"2"), &key(1)).unwrap();
+    report(&mut s, lease, 1);
+    sends_the_fork(&mut s, 1, None);
+}
+
+/// A run whose `once` step 1 "pay" failed for good, as a 0.4 writer's row keeps it, without its
+/// step; with `last`, the run failed naming it at once, else after completing step 2 "refund".
+fn legacy_step_failure(last: bool) -> Store {
+    let (mut s, lease) = claimed();
+    let lease = lease.to_string();
+    s.outcome(begin_with(&lease, 1, "pay", true, None), &key(1))
+        .unwrap();
     s.outcome(fail_step(&lease, 1, "declined", true), &key(1))
         .unwrap();
     let id = the_run(&s).id.to_string();
     let row = s.tables.steps.get_mut(&(id, 1)).unwrap();
     row.error.as_mut().unwrap().step = None;
+    if !last {
+        s.outcome(begin(&lease, 2, "refund"), &key(1)).unwrap();
+        s.outcome(complete_step(&lease, 2, b"2"), &key(1)).unwrap();
+    }
     let cmd = Command::FailRun {
         lease,
         failed_step: Some(1),
@@ -6004,8 +6116,13 @@ fn a_run_failed_at_a_step_forks_from_that_step() {
         retry_after_seconds: None,
     };
     s.outcome(cmd, &key(1)).unwrap();
-    assert_eq!(the_run(&s).error.unwrap().step, None);
-    sends_the_fork(&mut s, 1, None);
+    let run = the_run(&s);
+    let error = run.error.unwrap();
+    assert_eq!(
+        (run.status, error.code.as_deref(), error.step),
+        (Status::Failed, Some("declined"), None)
+    );
+    s
 }
 
 /// XPL-009 and the 0.4 amendment, OPR-5: a step-order failure forks from the step it names,
@@ -6089,6 +6206,31 @@ fn a_run_whose_body_failed_forks_from_past_its_last_step() {
         "makes a new run from step 3, on the function's code label, with this run's input and \
          its outcomes of steps 1 to 2"
     );
+
+    // A body failure with the code and message of a step's final failure is still the body's:
+    // past that step, which is carried, not begun again.
+    let (mut s, lease) = claimed();
+    let lease = lease.to_string();
+    s.outcome(begin_with(&lease, 1, "pay", true, None), &key(1))
+        .unwrap();
+    s.outcome(fail_step(&lease, 1, "bug", true), &key(1))
+        .unwrap();
+    s.outcome(fail_body(&lease, true), &key(1)).unwrap();
+    let error = the_run(&s).error.unwrap();
+    let step = s
+        .tables
+        .steps
+        .values()
+        .next()
+        .unwrap()
+        .error
+        .clone()
+        .unwrap();
+    assert_eq!(
+        (&error.code, &error.message, error.step),
+        (&step.code, &step.message, None)
+    );
+    sends_the_fork(&mut s, 2, None);
 
     // Before its first step: from step 1, carrying nothing.
     let (mut s, lease) = claimed();
@@ -6285,8 +6427,8 @@ fn a_failed_read_fails_the_explanation() {
         .unwrap();
     fails(&s, s.time, &["function", "step"]);
 
-    // A failed run's fork reads the step it begins with, for `once`, and the last step begun, for
-    // an outcome, when its error names no step.
+    // A failed run's fork reads the step it begins with, for `once`, and, when its error names no
+    // step, its journal, for the step a report named, and the last step begun, for an outcome.
     let (mut s, lease) = claimed();
     let lease = lease.to_string();
     s.outcome(begin(&lease, 1, "pay"), &key(1)).unwrap();
@@ -6304,7 +6446,7 @@ fn a_failed_read_fails_the_explanation() {
     fails(&s, s.time, &["step"]);
     let (mut s, lease) = two_steps();
     s.outcome(fail_body(&lease, true), &key(1)).unwrap();
-    fails(&s, s.time, &["step"]);
+    fails(&s, s.time, &["journal_rows", "step"]);
 }
 
 /// The numbers of a page's entries.

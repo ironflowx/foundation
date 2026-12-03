@@ -926,6 +926,26 @@ fn begins_once_again(w: &mut Runs, name: String) {
     assert!(next.effect.ends_with(&again), "{next:?}");
 }
 
+#[then(regex = r#"^the one next is ForkRun, needing scope "write"$"#)]
+fn fork_next_scope(w: &mut Runs) {
+    let next = w.one_next();
+    let req = fork_request(next);
+    assert_eq!(
+        (req.run_id, req.from_step, next.scope),
+        (w.run_id(), 2, Scope::Write)
+    );
+}
+
+/// The fork a read-only key sent is refused, and makes no run: the scenario's run is the source.
+#[then("the fork is refused as permission denied")]
+async fn fork_refused(w: &mut Runs) {
+    match w.explain.forked.as_ref().expect("a fork") {
+        Err(e) => assert_eq!(e.kind, ErrorKind::PermissionDenied, "{e:?}"),
+        Ok(fork) => panic!("forked: {fork:?}"),
+    }
+    assert_eq!(w.run().await.status, RunStatus::Failed);
+}
+
 #[then("the engine answers completed, with the source's output")]
 fn answers_source_output(w: &mut Runs) {
     let begun = w.begun.as_ref().expect("a begin");

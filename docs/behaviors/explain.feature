@@ -168,6 +168,14 @@ Feature: Asking why a run is where it is
     When the executor asks for an explanation of the run
     Then the explanation is refused as permission denied
 
+  @XPL-015 @release-0.5
+  Scenario: A read-only key is told the fork a failed run needs, and the scope it needs
+    Given the run of XPL-008
+    When a key with scope "read" alone asks for an explanation of the run
+    Then the one next is ForkRun, needing scope "write"
+    When that key sends the next
+    Then the fork is refused as permission denied
+
   @XPL-016 @release-0.5
   Scenario: An unknown run is not found
     When the operator asks for an explanation of a run that does not exist
