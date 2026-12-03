@@ -45,8 +45,8 @@ pub const FUNCTION_RUNS: (usize, usize) = (46, 46);
 pub const FUNCTION_PENDING: (usize, usize) = (0, 0);
 pub const EXECUTION_RUNS: (usize, usize) = (83, 69);
 pub const EXECUTION_PENDING: (usize, usize) = (0, 0);
-pub const JOURNAL_RUNS: (usize, usize) = (14, 13);
-pub const JOURNAL_PENDING: (usize, usize) = (5, 4);
+pub const JOURNAL_RUNS: (usize, usize) = (19, 17);
+pub const JOURNAL_PENDING: (usize, usize) = (0, 0);
 /// `relabel.feature`.
 pub const RELABEL_RUNS: (usize, usize) = (15, 14);
 pub const RELABEL_PENDING: (usize, usize) = (0, 0);
@@ -132,6 +132,8 @@ pub struct Runs {
     /// What the last journal read answered, and each run's journal as a step read it.
     journal: Option<Result<RunJournal, OpError>>,
     journals: Vec<RunJournal>,
+    /// The last journal page's next cursor.
+    next: Option<String>,
     /// The input and output a step sent, for its journal entries to match.
     journal_bytes: (Option<Vec<u8>>, Option<Vec<u8>>),
     relabel: relabel::State,
@@ -247,6 +249,7 @@ impl Runs {
             events: None,
             journal: None,
             journals: Vec::new(),
+            next: None,
             journal_bytes: (None, None),
             relabel: relabel::State::default(),
             explain: explain::State::default(),

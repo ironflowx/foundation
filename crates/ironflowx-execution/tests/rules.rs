@@ -6,10 +6,10 @@ use ironflowx_core::{Emitter, ErrorKind, EventId, Lease, RunId, Scope, Sequenced
 use ironflowx_execution::contract::{MemoryTables, summary};
 use ironflowx_execution::{
     Begun, Command, Decision, Definition, Draws, Entry, Error, Event, ExecutionView, Explanation,
-    ForkSource, Function, JournalEntry, JournalKind, JournalRow, Next, Origin, Outcome,
-    QueuedBecause, Reason, Refusal, Run, RunEnd, RunError, RunFilter, RunPage, RunSummary, Status,
-    Step, StepRef, Stored, claim_pairs, decide, decode, encode, explain, fold, get_run,
-    get_run_journal, list_runs, replay,
+    ForkSource, Function, JournalBefore, JournalEntry, JournalKind, JournalPage, JournalRow, Next,
+    Origin, Outcome, PageBudget, QueuedBecause, Reason, Refusal, Run, RunEnd, RunError, RunFilter,
+    RunPage, RunSummary, Status, Step, StepRef, Stored, claim_pairs, decide, decode, encode,
+    explain, fold, get_run, get_run_journal, list_runs, replay,
 };
 
 const T: i64 = 1_800_000_000_000;
@@ -2094,8 +2094,14 @@ impl ExecutionView for Failing<'_> {
         self.store.claimable(pairs, now, opened, skip)
     }
 
-    fn journal_rows(&self, run: RunId, after: u32, limit: u32) -> Result<Vec<JournalRow>, String> {
-        let ok = self.store.journal_rows(run, after, limit);
+    fn journal_rows(
+        &self,
+        run: RunId,
+        position: Option<u32>,
+        after: u32,
+        budget: &mut PageBudget,
+    ) -> Result<Vec<JournalRow>, String> {
+        let ok = self.store.journal_rows(run, position, after, budget);
         self.fail("journal_rows", ok)
     }
 
@@ -2111,6 +2117,16 @@ impl ExecutionView for Failing<'_> {
 
     fn queued_because(&self, run: RunId) -> Result<QueuedBecause, String> {
         self.fail("queued_because", self.store.queued_because(run))
+    }
+
+    fn journal_before(
+        &self,
+        run: RunId,
+        through: u32,
+        positions: &[u32],
+    ) -> Result<JournalBefore, String> {
+        let ok = self.store.journal_before(run, through, positions);
+        self.fail("journal_before", ok)
     }
 }
 
@@ -3897,8 +3913,69 @@ fn a_legacy_empty_failure_code_keeps_its_kind_and_bytes() {
 
 // ---- The journal (0.5) ----
 
+/// A page of the run `id`'s journal, as this incarnation reads it.
+fn journal_page<V: ExecutionView>(
+    view: &V,
+    id: &str,
+    position: Option<u32>,
+    limit: Option<u32>,
+    cursor: Option<&str>,
+) -> Result<JournalPage, Error<V::Error>> {
+    let limit = limit.map(|l| std::num::NonZeroU32::new(l).unwrap());
+    get_run_journal(view, token(1), id, position, limit, cursor)
+}
+
+/// Every page of the run's journal, or of one step's, followed by `next`, `limit` at a time.
+fn whole_journal(s: &Store, position: Option<u32>, limit: u32) -> Vec<JournalEntry> {
+    let id = the_run(s).id.to_string();
+    let (mut entries, mut cursor) = (Vec::new(), None);
+    loop {
+        let page = journal_page(&s.tables, &id, position, Some(limit), cursor.as_deref()).unwrap();
+        entries.extend(page.entries);
+        match page.next {
+            Some(next) => cursor = Some(next),
+            None => return entries,
+        }
+    }
+}
+
+/// The run's whole journal. Read a page of one entry at a time, and by each step's position, it
+/// is the same entry for entry: each page works out its first entry's execution and attempt from
+/// the rows before it.
 fn journal(s: &Store) -> Vec<JournalEntry> {
-    get_run_journal(&s.tables, &the_run(s).id.to_string()).unwrap()
+    let entries = whole_journal(s, None, 200);
+    assert_eq!(whole_journal(s, None, 1), entries, "page by page");
+    let positions: std::collections::BTreeSet<u32> = entries
+        .iter()
+        .filter_map(|e| match e.kind {
+            JournalKind::StepBegan { position, .. }
+            | JournalKind::StepCompleted { position, .. }
+            | JournalKind::StepFailed { position, .. }
+            | JournalKind::Carried { position, .. } => Some(position),
+            _ => None,
+        })
+        .collect();
+    for position in positions {
+        let of_step: Vec<_> = entries
+            .iter()
+            .filter(|e| match e.kind {
+                JournalKind::StepBegan { position: p, .. }
+                | JournalKind::StepCompleted { position: p, .. }
+                | JournalKind::StepFailed { position: p, .. }
+                | JournalKind::Carried { position: p, .. } => p == position,
+                _ => false,
+            })
+            .cloned()
+            .collect();
+        for limit in [1, 200] {
+            assert_eq!(
+                whole_journal(s, Some(position), limit),
+                of_step,
+                "step {position}, {limit} at a time"
+            );
+        }
+    }
+    entries
 }
 
 /// OPR-1: the run its journal replays to is the run as `get_run` reads it, but for the lease's
@@ -4229,7 +4306,7 @@ fn a_journal_read_answers_not_found_and_its_first_page() {
     s.outcome(Command::PutFunction(definition()), &key(1))
         .unwrap();
     for id in ["nope", "0190b5f0-0000-7000-8000-000000000999"] {
-        let refused = get_run_journal(&s.tables, id).unwrap_err();
+        let refused = journal_page(&s.tables, id, None, None, None).unwrap_err();
         let Error::Refused(r) = refused else {
             panic!("a refusal")
         };
@@ -4256,9 +4333,11 @@ fn a_journal_read_answers_not_found_and_its_first_page() {
         s.outcome(begin(&lease, i, "s"), &key(1)).unwrap();
         s.outcome(complete_step(&lease, i, b"1"), &key(1)).unwrap();
     }
-    let entries = journal(&s);
-    assert_eq!(entries.len(), 20);
-    assert_eq!(entries.last().unwrap().number, 20);
+    let id = the_run(&s).id.to_string();
+    let page = journal_page(&s.tables, &id, None, None, None).unwrap();
+    assert_eq!(page.entries.len(), 20);
+    assert_eq!(page.entries.last().unwrap().number, 20);
+    assert_eq!(page.next, Some(format!("{}.{id}.20", token(1))));
 }
 
 /// OPR-1 over a mixed history: a 0.4 writer keeps a step failure's step in the log but not in
@@ -4297,12 +4376,15 @@ fn a_run_failed_for_a_step_whose_error_names_none_replays() {
     assert_eq!(errors, [Some(1), None], "the log's step, the row's none");
     assert_replays(&s);
     // A run read that fails is the store's failure, not an unknown run.
-    let read = get_run_journal(
+    let read = journal_page(
         &Failing {
             store: &s,
             read: "run",
         },
         &the_run(&s).id.to_string(),
+        None,
+        None,
+        None,
     );
     assert_eq!(read, Err(Error::Store("run failed".into())));
 }
@@ -4314,10 +4396,10 @@ fn a_journal_without_its_run_is_the_stores_failure() {
     let id = the_run(&s).id.to_string();
     let mut t = s.tables;
     t.runs.remove(&id);
-    let read = get_run_journal(&t, &id);
+    let read = journal_page(&t, &id, None, None, None);
     assert_eq!(read, Err(Error::Store(format!("run {id} is lost"))));
     t.journals.remove(&id);
-    let Err(Error::Refused(r)) = get_run_journal(&t, &id) else {
+    let Err(Error::Refused(r)) = journal_page(&t, &id, None, None, None) else {
         panic!("a refusal")
     };
     assert_eq!(r.kind(), ErrorKind::NotFound);
@@ -4466,9 +4548,27 @@ fn an_ordinary_journal_keeps_its_complete_first_page() {
         s.outcome(complete_step(&lease, position, output.as_bytes()), &key(1))
             .unwrap();
     }
-    let page = get_run_journal(&s.tables, &run.to_string()).unwrap();
-    assert_eq!(page.len(), 18, "ordinary journal lost recorded steps");
-    assert_eq!(page.last().unwrap().number, 18);
+    let page = journal_page(&s.tables, &run.to_string(), None, None, None).unwrap();
+    assert_eq!(
+        numbers(&page),
+        (1..=13).collect::<Vec<_>>(),
+        "five outputs beside the input"
+    );
+    assert!(page.next.is_some());
+    let rest = journal_page(
+        &s.tables,
+        &run.to_string(),
+        None,
+        None,
+        page.next.as_deref(),
+    )
+    .unwrap();
+    assert_eq!(
+        numbers(&rest),
+        (14..=18).collect::<Vec<_>>(),
+        "the rest, no step lost"
+    );
+    assert_eq!(rest.next, None);
 }
 
 #[test]
@@ -4498,14 +4598,14 @@ fn a_full_fork_records_ranges_and_never_moves_a_steps_output() {
     assert_eq!(s.step_reads.get(), reads);
     assert_eq!(s.steps.len(), 1000, "only the original steps own outcomes");
     assert_eq!(s.carried.len(), 1000);
-    let page = get_run_journal(&s.tables, &fork.to_string()).unwrap();
+    let page = journal_page(&s.tables, &fork.to_string(), None, None, None).unwrap();
     // Creation has a nonempty input, so five half-MiB outcomes fit beside it, and six do not.
     assert_eq!(
-        page.len(),
-        6,
+        numbers(&page),
+        [1, 2, 3, 4, 5, 6],
         "large fork journal exceeds its payload budget"
     );
-    assert_eq!(page.last().unwrap().number, 6);
+    assert!(page.next.is_some(), "the carried steps after the page");
     let stored = s.log.last().unwrap().clone();
     let Entry::RunForked(record) = &stored else {
         panic!("fork record")
@@ -5616,4 +5716,374 @@ fn a_failed_read_fails_the_explanation() {
     s.outcome(fail_step(&lease, 1, "declined", false), &key(1))
         .unwrap();
     fails(&s, s.time, &["function", "step"]);
+}
+
+/// The numbers of a page's entries.
+fn numbers(page: &JournalPage) -> Vec<u32> {
+    page.entries.iter().map(|e| e.number).collect()
+}
+
+/// What a page's 3 MiB counts of each kind: an input, an output, or an error's code and message,
+/// in bytes.
+#[test]
+fn a_journal_entry_counts_its_inputs_outputs_and_errors_in_bytes() {
+    let error = |code: Option<&str>| RunError {
+        code: code.map(str::to_owned),
+        message: "é!".into(),
+        step: Some(StepRef {
+            position: 1,
+            name: "a long step name".into(),
+        }),
+    };
+    let at = Timestamp::from_millis(T);
+    let event: EventId = "0190b5f0-0000-7000-8000-000000000001".parse().unwrap();
+    let created = |origin| JournalKind::Created {
+        function: "charge".into(),
+        code: "v1".into(),
+        origin,
+    };
+    let began = |input| JournalKind::StepBegan {
+        execution: 1,
+        position: 1,
+        name: "reserve".into(),
+        once: true,
+        input,
+    };
+    for (kind, bytes) in [
+        (created(Origin::Input(b"[1, 2]".to_vec())), 6),
+        (created(Origin::Event(event)), 0),
+        (
+            JournalKind::Claimed {
+                execution: 1,
+                lease_until: at,
+                lost_leases: Some(3),
+            },
+            0,
+        ),
+        (
+            JournalKind::Released {
+                execution: 1,
+                due_at: at,
+            },
+            0,
+        ),
+        (began(Some(b"\"abc\"".to_vec())), 5),
+        (began(None), 0),
+        (
+            JournalKind::StepCompleted {
+                execution: 1,
+                position: 1,
+                output: b"1234".to_vec(),
+            },
+            4,
+        ),
+        (
+            JournalKind::StepFailed {
+                execution: 1,
+                position: 1,
+                error: error(Some("déclined")),
+                attempt: 1,
+                due_at: Some(at),
+            },
+            9 + 3,
+        ),
+        (
+            JournalKind::BodyFailed {
+                execution: 1,
+                error: error(None),
+                attempt: 1,
+                due_at: at,
+            },
+            3,
+        ),
+        (
+            JournalKind::Completed {
+                execution: 1,
+                output: b"[ ]".to_vec(),
+            },
+            3,
+        ),
+        (
+            JournalKind::Failed {
+                execution: 1,
+                error: error(Some("x")),
+                lost_leases: None,
+                body_failures: 0,
+            },
+            1 + 3,
+        ),
+        (
+            JournalKind::ForkTo {
+                run: event.to_string().parse().unwrap(),
+                step: 2,
+            },
+            0,
+        ),
+        (
+            JournalKind::ForkFrom {
+                function: "charge".into(),
+                code: "v2".into(),
+                origin: Origin::Input(b"[1]".to_vec()),
+                source: ironflowx_execution::ForkSource {
+                    run_id: event.to_string().parse().unwrap(),
+                    step: 2,
+                },
+            },
+            3,
+        ),
+        (
+            JournalKind::Carried {
+                position: 1,
+                name: "reserve".into(),
+                once: false,
+                input: Some(b"\"ab\"".to_vec()),
+                output: Some(b"12".to_vec()),
+                error: Some(error(Some("x"))),
+                origin: event.to_string().parse().unwrap(),
+            },
+            4 + 2 + 1 + 3,
+        ),
+    ] {
+        let entry = JournalEntry {
+            number: 1,
+            at,
+            by: key(1),
+            kind,
+        };
+        assert_eq!(entry.payload_bytes(), bytes, "{:?}", entry.kind);
+    }
+}
+
+/// With no limit a page is the next 20 entries: of 19, 20 or 21, as many as there are up to 20,
+/// and a cursor only when one is left, which the next page starts after.
+#[test]
+fn a_journal_page_is_twenty_entries_with_no_limit() {
+    let (mut s, lease) = claimed();
+    let lease = lease.to_string();
+    let run = the_run(&s).id.to_string();
+    // `created` and `claimed`, then two per step.
+    let mut stored = 2;
+    for position in 1..=10 {
+        for cmd in [
+            begin(&lease, position, "s"),
+            complete_step(&lease, position, b"1"),
+        ] {
+            s.outcome(cmd, &key(1)).unwrap();
+            stored += 1;
+            if stored >= 19 {
+                let page = journal_page(&s.tables, &run, None, None, None).unwrap();
+                let expected: Vec<u32> = (1..=stored.min(20)).collect();
+                assert_eq!(numbers(&page), expected, "of {stored}");
+                assert_eq!(page.next.is_some(), stored > 20, "of {stored}");
+            }
+        }
+    }
+    assert_eq!(stored, 22);
+    let first = journal_page(&s.tables, &run, None, None, None).unwrap();
+    let next = first.next.as_deref();
+    assert_eq!(next, Some(format!("{}.{run}.20", token(1)).as_str()));
+    let second = journal_page(&s.tables, &run, None, None, next).unwrap();
+    assert_eq!((numbers(&second), second.next), (vec![21, 22], None));
+}
+
+/// A run of 202 entries: 1, 20 and 200 as a limit give that many, 201 gives 200, and each next
+/// page starts after the last and has a cursor only when an entry is left.
+#[test]
+fn a_journal_page_limit_is_clamped_at_200() {
+    let (mut s, lease) = claimed();
+    let lease = lease.to_string();
+    let run = the_run(&s).id.to_string();
+    for position in 1..=100 {
+        s.outcome(begin(&lease, position, "s"), &key(1)).unwrap();
+        s.outcome(complete_step(&lease, position, b"1"), &key(1))
+            .unwrap();
+    }
+    for (limit, first) in [(1, 1), (20, 20), (200, 200), (201, 200)] {
+        let page = journal_page(&s.tables, &run, None, Some(limit), None).unwrap();
+        let expected: Vec<u32> = (1..=first).collect();
+        assert_eq!(numbers(&page), expected, "limit {limit}");
+        let next = page.next.as_deref();
+        let rest = journal_page(&s.tables, &run, None, Some(201), next).unwrap();
+        let last = (first + 200).min(202);
+        let expected: Vec<u32> = (first + 1..=last).collect();
+        assert_eq!(numbers(&rest), expected, "after {limit}");
+        assert_eq!(rest.next.is_some(), last < 202, "after {limit}");
+    }
+}
+
+/// A position gives that step's entries only, on every page; one never reached, an empty page;
+/// 0 is `Invalid` with reason `position_out_of_range`, and nothing else is.
+#[test]
+fn a_journal_read_by_position_is_that_steps_entries() {
+    let (mut s, lease) = claimed();
+    let lease = lease.to_string();
+    let run = the_run(&s).id.to_string();
+    // 3 and 4 step 1, 5 and 6 step 2, and step 3's begin at 7.
+    s.outcome(begin(&lease, 1, "reserve"), &key(1)).unwrap();
+    s.outcome(complete_step(&lease, 1, b"1"), &key(1)).unwrap();
+    s.outcome(begin(&lease, 2, "pay"), &key(1)).unwrap();
+    s.outcome(complete_step(&lease, 2, b"2"), &key(1)).unwrap();
+    s.outcome(begin(&lease, 3, "ship"), &key(1)).unwrap();
+    let page = journal_page(&s.tables, &run, Some(2), None, None).unwrap();
+    assert_eq!((numbers(&page), page.next), (vec![5, 6], None));
+    let first = journal_page(&s.tables, &run, Some(2), Some(1), None).unwrap();
+    assert_eq!(numbers(&first), [5]);
+    let next = first.next.as_deref();
+    assert_eq!(next, Some(format!("{}.{run}.5", token(1)).as_str()));
+    let second = journal_page(&s.tables, &run, Some(2), Some(1), next).unwrap();
+    assert_eq!((numbers(&second), second.next), (vec![6], None));
+    let empty = journal_page(&s.tables, &run, Some(9), None, None).unwrap();
+    assert_eq!(
+        empty,
+        JournalPage {
+            entries: vec![],
+            next: None
+        }
+    );
+    let max = journal_page(&s.tables, &run, Some(u32::MAX), None, None).unwrap();
+    assert_eq!(max.entries, []);
+    let Err(Error::Refused(r)) = journal_page(&s.tables, &run, Some(0), None, None) else {
+        panic!("position 0 was read");
+    };
+    assert_eq!(
+        (r.kind(), r.message(), r.reason()),
+        (
+            ErrorKind::Invalid,
+            "a position is at least 1",
+            Some("position_out_of_range")
+        )
+    );
+}
+
+/// A cursor that does not decode, is another incarnation's, or is another run's, is `Invalid`
+/// with no reason, as every list's cursor is.
+#[test]
+fn a_journal_cursor_is_this_incarnations_and_this_runs() {
+    let (mut s, lease) = claimed();
+    let run = the_run(&s).id.to_string();
+    s.outcome(begin(&lease.to_string(), 1, "s"), &key(1))
+        .unwrap();
+    let other = "0190b5f0-0000-7000-8000-000000000999";
+    let (t, t2) = (token(1), token(2));
+    let upper = run.to_uppercase();
+    for cursor in [
+        String::new(),
+        "x".into(),
+        format!("{t}"),
+        format!("{t}.1"),
+        format!("{t}.{run}"),
+        format!("{t}.{run}."),
+        format!("{t}.{run}.x"),
+        format!("{t}.{run}.01"),
+        format!("{t}.{run}.+1"),
+        format!("{t}.{run}.-1"),
+        format!("{t}.{run}.4294967296"),
+        format!("{t}.{upper}.1"),
+        format!("{t}.{other}.1"),
+        format!("{t2}.{run}.1"),
+        format!("{t}..{run}.1"),
+    ] {
+        let read = journal_page(&s.tables, &run, None, None, Some(&cursor));
+        let Err(Error::Refused(r)) = read else {
+            panic!("{cursor:?} was read: {read:?}");
+        };
+        assert_eq!(
+            (r.kind(), r.message(), r.reason()),
+            (ErrorKind::Invalid, "invalid cursor", None),
+            "{cursor:?}"
+        );
+    }
+    // The run's own cursor, at 0 and at the greatest number: from the first entry, and none.
+    let first = journal_page(&s.tables, &run, None, None, Some(&format!("{t}.{run}.0")));
+    assert_eq!(numbers(&first.unwrap()), [1, 2, 3]);
+    let past = format!("{t}.{run}.{}", u32::MAX);
+    let past = journal_page(&s.tables, &run, None, None, Some(&past)).unwrap();
+    assert_eq!(
+        past,
+        JournalPage {
+            entries: vec![],
+            next: None
+        }
+    );
+}
+
+/// The order of the checks: a run ID that does not parse, then the cursor, then the position,
+/// then whether the run exists.
+#[test]
+fn a_journal_read_checks_the_id_then_the_cursor_then_the_position_then_the_run() {
+    let (s, lease) = claimed();
+    let run = lease.run.to_string();
+    let unknown = "0190b5f0-0000-7000-8000-000000000999";
+    let refusal = |id: &str, position, cursor| {
+        let Err(Error::Refused(r)) = journal_page(&s.tables, id, position, None, cursor) else {
+            panic!("{id} was read");
+        };
+        (r.kind(), r.reason())
+    };
+    let not_found = (ErrorKind::NotFound, None);
+    let cursor = (ErrorKind::Invalid, None);
+    let position = (ErrorKind::Invalid, Some("position_out_of_range"));
+    assert_eq!(refusal("not a run", Some(0), Some("x")), not_found);
+    assert_eq!(refusal(&run, Some(0), Some("x")), cursor);
+    assert_eq!(refusal(unknown, Some(0), None), position);
+    assert_eq!(refusal(unknown, None, Some("x")), cursor);
+    assert_eq!(refusal(unknown, Some(1), None), not_found);
+}
+
+/// A page's first entry takes its execution from the latest claim before it, and a failure's
+/// attempt counts the failures before it of its step that count, or of the body, on a page by
+/// position too: a step failed in each of three executions, then the body in a fourth.
+#[test]
+fn a_journal_page_takes_execution_and_attempt_from_the_rows_before_it() {
+    let (mut s, lease) = claimed();
+    let first = lease.to_string();
+    let run = the_run(&s).id.to_string();
+    s.outcome(begin(&first, 1, "pay"), &key(1)).unwrap();
+    s.outcome(fail_step(&first, 1, "declined", false), &key(1))
+        .unwrap();
+    let second = claim_due(&mut s, &key(2));
+    s.outcome(begin(&second, 1, "pay"), &key(2)).unwrap();
+    s.outcome(fail_step(&second, 1, "declined", false), &key(2))
+        .unwrap();
+    let third = claim_due(&mut s, &key(2));
+    s.outcome(begin(&third, 1, "pay"), &key(2)).unwrap();
+    s.outcome(fail_step(&third, 1, "declined", false), &key(2))
+        .unwrap();
+    let fourth = claim_due(&mut s, &key(1));
+    s.outcome(fail_body(&fourth, false), &key(1)).unwrap();
+    let whole = journal(&s);
+    let attempts = |entries: &[JournalEntry]| {
+        let of = |e: &JournalEntry| match e.kind {
+            JournalKind::StepFailed {
+                execution, attempt, ..
+            }
+            | JournalKind::BodyFailed {
+                execution, attempt, ..
+            } => Some((e.number, execution, attempt)),
+            _ => None,
+        };
+        entries.iter().filter_map(of).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        attempts(&whole),
+        [(4, 1, 1), (7, 2, 2), (10, 3, 3), (12, 4, 1)]
+    );
+    // From the last failure of the step on: every row before it is before the page.
+    let cursor = format!("{}.{run}.9", token(1));
+    let page = journal_page(&s.tables, &run, None, None, Some(&cursor)).unwrap();
+    assert_eq!(attempts(&page.entries), [(10, 3, 3), (12, 4, 1)]);
+    let page = journal_page(&s.tables, &run, Some(1), None, Some(&cursor)).unwrap();
+    assert_eq!(attempts(&page.entries), [(10, 3, 3)]);
+    let cursor = format!("{}.{run}.11", token(1));
+    let page = journal_page(&s.tables, &run, None, None, Some(&cursor)).unwrap();
+    assert_eq!(attempts(&page.entries), [(12, 4, 1)]);
+    // The rows before a page are read for it: a read that fails is the store's error. A first
+    // page has none to read.
+    let failing = Failing {
+        store: &s,
+        read: "journal_before",
+    };
+    let read = journal_page(&failing, &run, None, None, Some(&cursor));
+    assert_eq!(read, Err(Error::Store("journal_before failed".into())));
+    assert!(journal_page(&failing, &run, None, None, None).is_ok());
 }

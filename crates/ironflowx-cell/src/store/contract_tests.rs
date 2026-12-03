@@ -80,7 +80,8 @@ impl ExecutionView for SqlTables {
         fn last_run_sequence() -> u64;
         fn claimable(pairs: &[(String, String)], now: Timestamp, opened: Timestamp, skip: u32) -> Option<Run>;
         fn recorded_origin(run: RunId, position: u32) -> Option<RunId>;
-        fn journal_rows(run: RunId, after: u32, limit: u32) -> Vec<JournalRow>;
+        fn journal_rows(run: RunId, position: Option<u32>, after: u32, budget: &mut PageBudget) -> Vec<JournalRow>;
+        fn journal_before(run: RunId, through: u32, positions: &[u32]) -> JournalBefore;
         fn held(function: &str, code: &str, now: Timestamp, opened: Timestamp) -> u64;
         fn queued_because(run: RunId) -> QueuedBecause;
     }
@@ -121,6 +122,108 @@ fn queued(t: &mut SqlTables, sequence: u32, function: &str, due: i64) -> RunId {
     )
     .unwrap();
     run
+}
+
+/// A damaged row before a page fails the read of what the page takes from it: a claim's
+/// execution, or a failure's code.
+#[test]
+fn sql_a_damaged_row_before_a_page_fails_it() {
+    let mut t = SqlTables::empty();
+    let (run, _) = begin_first_step(&mut t);
+    let at = Timestamp::from_millis(200);
+    let by = emitter();
+    let claimed = Recorded::Claimed {
+        execution: 1,
+        lease_until: Timestamp::from_millis(10_100),
+        lost_leases: None,
+    };
+    t.journal(run, at, &by, &claimed).unwrap();
+    let failed = Recorded::StepFailed {
+        position: 1,
+        error: RunError {
+            code: Some("declined".into()),
+            message: "no".into(),
+            step: None,
+        },
+        due_at: Some(at),
+    };
+    t.journal(run, at, &by, &failed).unwrap();
+    let before = t.journal_before(run, 3, &[1]).unwrap();
+    assert_eq!(
+        (before.execution, before.step_failures),
+        (1, vec![(1, Some("declined".into()), 1)])
+    );
+    for damage in [
+        "UPDATE journal SET execution = 'x' WHERE kind = 'claimed'",
+        "UPDATE journal SET error_code = X'FF' WHERE kind = 'step_failed'",
+    ] {
+        t.0.execute_batch("SAVEPOINT damage").unwrap();
+        t.0.execute_batch(damage).unwrap();
+        assert!(t.journal_before(run, 3, &[1]).is_err(), "{damage}");
+        t.0.execute_batch("ROLLBACK TO damage; RELEASE damage")
+            .unwrap();
+    }
+}
+
+/// The read asks a page's budget by lengths alone, before it reads a row: of each kind's
+/// input, output or error, in bytes, and nothing of a kind with none.
+#[test]
+fn sql_a_journal_rows_size_is_its_payload_in_bytes() {
+    let mut t = SqlTables::empty();
+    let (run, step) = begin_first_step(&mut t);
+    let at = Timestamp::from_millis(200);
+    let by = emitter();
+    let error = RunError {
+        code: Some("é".into()),
+        message: "ü 1".into(),
+        step: None,
+    };
+    let claimed = Recorded::Claimed {
+        execution: 1,
+        lease_until: Timestamp::from_millis(10_100),
+        lost_leases: None,
+    };
+    t.journal(run, at, &by, &claimed).unwrap();
+    let second = Step {
+        position: 2,
+        input: Some("ünput".into()),
+        ..step.clone()
+    };
+    t.begin_step(run, &second).unwrap();
+    t.journal(run, at, &by, &Recorded::StepBegan { position: 2 })
+        .unwrap();
+    t.complete_step(run, 2, b"output").unwrap();
+    t.journal(run, at, &by, &Recorded::StepCompleted { position: 2 })
+        .unwrap();
+    t.fail_step(run, 1, &error, true).unwrap();
+    let failed = Recorded::StepFailed {
+        position: 1,
+        error: error.clone(),
+        due_at: None,
+    };
+    t.journal(run, at, &by, &failed).unwrap();
+    let body = Recorded::BodyFailed {
+        error: error.clone(),
+        due_at: at,
+    };
+    t.journal(run, at, &by, &body).unwrap();
+    t.journal(run, at, &by, &Recorded::Released).unwrap();
+    t.complete_run(run, b"the run's output", at).unwrap();
+    t.journal(run, at, &by, &Recorded::Completed).unwrap();
+    let ended = Recorded::Failed {
+        error,
+        lost_leases: None,
+    };
+    t.journal(run, at, &by, &ended).unwrap();
+    let mut sizes = t.0.prepare(JOURNAL_SIZES).unwrap();
+    let rows = sizes.query_map(params![run.to_string(), 0, None::<u32>], |r| {
+        Ok((r.get::<_, u32>(0)?, r.get::<_, usize>(2)?))
+    });
+    let sizes: Vec<_> = rows.unwrap().map(Result::unwrap).collect();
+    // created's "null"; claimed; the begin's 6 bytes in 5 characters; the output; each failure's
+    // 6 bytes in 4 characters; released; the run's output; the run's failure.
+    let expected = [4, 0, 6, 6, 6, 6, 0, 16, 6];
+    assert_eq!(sizes, (1..).zip(expected).collect::<Vec<_>>());
 }
 
 fn begin_first_step(t: &mut SqlTables) -> (RunId, Step) {
@@ -386,7 +489,7 @@ fn a_fork_fold_is_atomic_at_each_setter() {
         let mut tables = SqlTables::empty();
         let (source, _) = begin_first_step(&mut tables);
         tables.complete_step(source, 1, b"[ 7 ]").unwrap();
-        let before = tables.journal_rows(source, 0, 100).unwrap();
+        let before = journal_all(&tables, source);
         let fork = run_id(2);
         let entry = Entry::RunForked(RunForked {
             run: fork,
@@ -417,7 +520,7 @@ fn a_fork_fold_is_atomic_at_each_setter() {
         );
         tx.rollback().unwrap();
         assert_eq!(tables.run(fork).unwrap(), None);
-        assert_eq!(tables.journal_rows(source, 0, 100).unwrap(), before);
+        assert_eq!(journal_all(&tables, source), before);
     }
 }
 
@@ -575,8 +678,10 @@ fn fork_reads_refuse_damaged_links_and_outcomes() {
     ] {
         tables.0.execute_batch("SAVEPOINT damage").unwrap();
         tables.0.execute_batch(sql).unwrap();
+        let token = "00000000000000000000000000000001".parse().unwrap();
+        let read = ironflowx_execution::get_run_journal;
         assert!(
-            ironflowx_execution::get_run_journal(&tables, &run.to_string()).is_err(),
+            read(&tables, token, &run.to_string(), None, None, None).is_err(),
             "{sql}"
         );
         tables
@@ -601,4 +706,10 @@ fn fork_reads_refuse_damaged_links_and_outcomes() {
         .execute_batch("UPDATE carried_steps SET origin='bad'")
         .unwrap();
     assert!(tables.recorded_origin(fork, 1).is_err());
+}
+
+/// Every journal row of `run`, a page budget of 200 entries at a time.
+fn journal_all(tables: &SqlTables, run: RunId) -> Vec<JournalRow> {
+    let mut budget = PageBudget::new(std::num::NonZeroU32::new(200));
+    tables.journal_rows(run, None, 0, &mut budget).unwrap()
 }

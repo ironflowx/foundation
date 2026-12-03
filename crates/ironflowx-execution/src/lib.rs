@@ -35,7 +35,7 @@ use ironflowx_core::{
     Emitter, EventId, IncarnationToken, Lease, RunId, SequencedTime, Timestamp, cursor,
 };
 /// The types this crate's API names from event rules, so a caller needs no `ironflowx-events`.
-pub use ironflowx_events::{EngineEmit, Error, Event, NewEvent, Refusal};
+pub use ironflowx_events::{EngineEmit, Error, Event, NewEvent, PageBudget, Refusal};
 use ironflowx_events::{EngineEvent, check_key, check_name, check_value, engine_event};
 
 pub use codec::{decode, encode};
@@ -555,6 +555,28 @@ pub enum Recorded {
     },
 }
 
+impl Recorded {
+    /// The step it is about, if any: `position` reads these (O3). A body failure names no step,
+    /// and a fork's entries name the source's step, not one of this run's.
+    pub const fn position(&self) -> Option<u32> {
+        match self {
+            Self::StepBegan { position }
+            | Self::StepCompleted { position }
+            | Self::StepFailed { position, .. }
+            | Self::Carried { position, .. } => Some(*position),
+            Self::ForkTo { .. }
+            | Self::ForkFrom { .. }
+            | Self::Relabelled { .. }
+            | Self::Created { .. }
+            | Self::Claimed { .. }
+            | Self::Released
+            | Self::BodyFailed { .. }
+            | Self::Completed
+            | Self::Failed { .. } => None,
+        }
+    }
+}
+
 /// A stored journal entry: its number in its run, from 1, and its record's time and attribution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JournalRow {
@@ -574,6 +596,64 @@ pub struct JournalEntry {
     /// Who made its record.
     pub by: Emitter,
     pub kind: JournalKind,
+}
+
+impl JournalEntry {
+    /// What a journal page's 3 MiB counts of it, in bytes: its input (`created`, `forked`,
+    /// `step_began`), its output (`step_completed`, `completed`), its error's code and message
+    /// (each failure), or a carried step's input, output and error.
+    pub fn payload_bytes(&self) -> usize {
+        let error = |e: &RunError| e.code.as_ref().map_or(0, String::len) + e.message.len();
+        match &self.kind {
+            JournalKind::Carried {
+                input,
+                output,
+                error: e,
+                ..
+            } => {
+                input.as_ref().map_or(0, Vec::len)
+                    + output.as_ref().map_or(0, Vec::len)
+                    + e.as_ref().map_or(0, error)
+            }
+            JournalKind::Created { origin, .. } | JournalKind::ForkFrom { origin, .. } => {
+                match origin {
+                    Origin::Input(input) => input.len(),
+                    Origin::Event(_) => 0,
+                }
+            }
+            JournalKind::StepBegan { input, .. } => input.as_ref().map_or(0, Vec::len),
+            JournalKind::StepCompleted { output, .. } | JournalKind::Completed { output, .. } => {
+                output.len()
+            }
+            JournalKind::StepFailed { error: e, .. }
+            | JournalKind::BodyFailed { error: e, .. }
+            | JournalKind::Failed { error: e, .. } => error(e),
+            JournalKind::ForkTo { .. }
+            | JournalKind::Relabelled { .. }
+            | JournalKind::Claimed { .. }
+            | JournalKind::Released { .. } => 0,
+        }
+    }
+}
+
+/// One page of a run's journal, oldest first. `next` continues after its last entry; `None` on
+/// the last page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JournalPage {
+    pub entries: Vec<JournalEntry>,
+    pub next: Option<String>,
+}
+
+/// What a run's journal rows up to a number say of the rows after it, which
+/// [`get_run_journal`] works an entry's execution and attempt out from.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JournalBefore {
+    /// The execution of the latest claim; 0 before any.
+    pub execution: u32,
+    /// How many body failures there were.
+    pub body_failures: u32,
+    /// Each step asked about: its failures with each error code, as `(position, code, count)`.
+    pub step_failures: Vec<(u32, Option<String>, u32)>,
 }
 
 /// What a journal entry says happened, with that kind's fields (architecture.md, "The journal").
@@ -814,13 +894,18 @@ pub trait ExecutionView {
         opened: Timestamp,
         skip: u32,
     ) -> Result<Option<Run>, Self::Error>;
-    /// Up to `limit` of the run's journal entries numbered above `after`, in number order. Entries
-    /// it would read whose run is gone are a store that lost its row: an error.
+    /// The run's journal rows numbered above `after`, in number order; with `position`, that
+    /// step's rows and every claim, whose execution the rows after it take. Ask `budget` about
+    /// each row but a claim read for a position, with the bytes of its input, output or error as
+    /// [`JournalEntry::payload_bytes`] counts them, before reading it, and stop at the first it
+    /// refuses: so a store never reads the row that ends a page. Rows it would
+    /// read whose run is gone are a store that lost its row: an error.
     fn journal_rows(
         &self,
         run: RunId,
+        position: Option<u32>,
         after: u32,
-        limit: u32,
+        budget: &mut PageBudget,
     ) -> Result<Vec<JournalRow>, Self::Error>;
     /// How many runs of `function` on `code` an execution holds at `now`: running, with a lease a
     /// claim may not take yet ([`lapses_at`] after `now`, for a ledger opened at `opened`).
@@ -835,6 +920,14 @@ pub trait ExecutionView {
     /// `fork_from`, `released`, `relabelled`, `body_failed`, or a `step_failed` with a due time.
     /// A run that has none has a lost journal, and the store has failed.
     fn queued_because(&self, run: RunId) -> Result<QueuedBecause, Self::Error>;
+    /// What the run's journal rows numbered `through` and below say: the latest claim's
+    /// execution, the body failures, and the failures of each step at `positions`, by code.
+    fn journal_before(
+        &self,
+        run: RunId,
+        through: u32,
+        positions: &[u32],
+    ) -> Result<JournalBefore, Self::Error>;
 }
 
 /// The read store, as `fold` writes it.
@@ -2520,46 +2613,80 @@ pub fn get_run<V: ExecutionView>(view: &V, id: &str) -> Result<Run, Error<V::Err
     view.run(id).map_err(Error::Store)?.ok_or_else(not_found)
 }
 
-/// The first page of a run's journal, oldest first: up to 20 entries (#325 adds the rest). Each
-/// entry's execution is that of the latest claim at or before it, and a failure's attempt counts
-/// the failures before it of the same step that count, or of the body. An unknown ID, or one that
-/// does not parse, is `NotFound`; entries left without their run are the view's error.
+/// A page of a run's journal, oldest first, and with `position` only that step's entries: each
+/// of its begins, failures and its completion (O3). `limit` is 20 when `None` and at most 200, and
+/// a page stops before its inputs, outputs and errors pass 3 MiB, with at least one entry if any
+/// is left: the events page's rule (D159). Each entry's execution is that of the latest claim at
+/// or before it, and a failure's attempt counts the failures before it of the same step that
+/// count, or of the body. In this order: a run ID that does not parse is `NotFound`; a cursor that
+/// does not decode, names an incarnation other than `token`, or is another run's, is `Invalid`; a
+/// `position` of 0 is `Invalid` with reason `position_out_of_range`; an unknown run is
+/// `NotFound`. A position the run never reached is an empty page. Entries left
+/// without their run are the view's error.
 ///
 /// # Errors
 ///
-/// `NotFound`, or the view's error.
+/// `NotFound`, `Invalid`, or the view's error.
 ///
 /// # Panics
 ///
 /// If the store holds a completion without its output.
 pub fn get_run_journal<V: ExecutionView>(
     view: &V,
+    token: IncarnationToken,
     id: &str,
-) -> Result<Vec<JournalEntry>, Error<V::Error>> {
+    position: Option<u32>,
+    limit: Option<NonZeroU32>,
+    cursor: Option<&str>,
+) -> Result<JournalPage, Error<V::Error>> {
     let not_found = || refused(Refusal::not_found("run not found"));
     let id: RunId = id.parse().map_err(|_| not_found())?;
+    let after = cursor
+        .map(|c| journal_cursor(c, token, id).ok_or_else(|| invalid("invalid cursor")))
+        .transpose()?
+        .unwrap_or(0);
+    if position == Some(0) {
+        let r = Refusal::invalid("a position is at least 1").with_reason("position_out_of_range");
+        return Err(refused(r));
+    }
     let Some(run) = view.run(id).map_err(Error::Store)? else {
         // Entries left without their run are a store that lost a row, which the read reports.
-        view.journal_rows(id, 0, 1).map_err(Error::Store)?;
+        let mut one = PageBudget::new(NonZeroU32::new(1));
+        view.journal_rows(id, None, 0, &mut one)
+            .map_err(Error::Store)?;
         return Err(not_found());
     };
+    let mut budget = PageBudget::new(limit);
     let rows = view
-        .journal_rows(run.id, 0, DEFAULT_PAGE)
+        .journal_rows(run.id, position, after, &mut budget)
         .map_err(Error::Store)?;
-    let mut execution = 0;
-    let mut step_failures = std::collections::BTreeMap::<u32, u32>::new();
-    let mut body_failures = 0;
-    let mut entries = Vec::with_capacity(rows.len());
-    // Limit the raw JSON in the prefix. The wire escapes it again, and each of the twenty
-    // entries also has bounded names, error text and envelope fields.
-    let has_carried = rows
+    // The rows before the page: the claim a first row's execution is, and each failure before it
+    // of a step on the page, or of the body.
+    let failed: BTreeSet<u32> = rows
         .iter()
-        .any(|row| matches!(row.recorded, Recorded::Carried { .. }));
-    let mut remaining = if has_carried {
-        3 * 1024 * 1024
-    } else {
-        usize::MAX
+        .filter_map(|row| match row.recorded {
+            Recorded::StepFailed { position, .. } => Some(position),
+            _ => None,
+        })
+        .collect();
+    let before = match after {
+        0 => JournalBefore::default(),
+        _ => {
+            let positions: Vec<u32> = failed.into_iter().collect();
+            view.journal_before(run.id, after, &positions)
+                .map_err(Error::Store)?
+        }
     };
+    let mut execution = before.execution;
+    let mut step_failures = std::collections::BTreeMap::<u32, u32>::new();
+    for (position, code, count) in before.step_failures {
+        // As `fold` counts it: an engine's failure of a step is no attempt of its own.
+        if !code.as_deref().is_some_and(is_engine_code) {
+            *step_failures.entry(position).or_default() += count;
+        }
+    }
+    let mut body_failures = before.body_failures;
+    let mut entries = Vec::with_capacity(rows.len());
     for row in rows {
         let kind = match row.recorded {
             Recorded::ForkTo { run, step } => JournalKind::ForkTo { run, step },
@@ -2592,6 +2719,10 @@ pub fn get_run_journal<V: ExecutionView>(
                 lost_leases,
             } => {
                 execution = claimed;
+                if position.is_some() {
+                    // Read for the execution of the step's entries after it, not to show.
+                    continue;
+                }
                 JournalKind::Claimed {
                     execution,
                     lease_until,
@@ -2666,28 +2797,6 @@ pub fn get_run_journal<V: ExecutionView>(
                 body_failures: run.body_failures,
             },
         };
-        let bytes = match &kind {
-            JournalKind::Created {
-                origin: Origin::Input(input),
-                ..
-            }
-            | JournalKind::ForkFrom {
-                origin: Origin::Input(input),
-                ..
-            } => input.len(),
-            JournalKind::Carried { input, output, .. } => {
-                input.as_ref().map_or(0, Vec::len) + output.as_ref().map_or(0, Vec::len)
-            }
-            JournalKind::StepBegan { input, .. } => input.as_ref().map_or(0, Vec::len),
-            JournalKind::StepCompleted { output, .. } | JournalKind::Completed { output, .. } => {
-                output.len()
-            }
-            _ => 0,
-        };
-        let Some(left) = remaining.checked_sub(bytes) else {
-            break;
-        };
-        remaining = left;
         entries.push(JournalEntry {
             number: row.number,
             at: row.at,
@@ -2695,7 +2804,19 @@ pub fn get_run_journal<V: ExecutionView>(
             kind,
         });
     }
-    Ok(entries)
+    // Refused: an entry is left. So a full last page carries no cursor.
+    let last = entries.last().filter(|_| budget.refused());
+    let next = last.map(|e| cursor::write(token, format_args!("{id}.{}", e.number)));
+    Ok(JournalPage { entries, next })
+}
+
+/// The last number a journal cursor names, if it is `token`'s and `run`'s as
+/// [`get_run_journal`] writes one: `<run>.<number>` after the token, the number with no sign and
+/// no leading zero.
+fn journal_cursor(c: &str, token: IncarnationToken, run: RunId) -> Option<u32> {
+    let (cursor_run, number) = cursor::read(c, token)?.rsplit_once('.')?;
+    let parsed: u32 = number.parse().ok()?;
+    (cursor_run == run.to_string() && number == parsed.to_string()).then_some(parsed)
 }
 
 /// The run a journal adds up to: what [`get_run`] reads, but for the lease's deadline after a

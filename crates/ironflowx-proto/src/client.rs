@@ -784,7 +784,7 @@ impl Operations for Client {
         Ok(page)
     }
 
-    /// Reads a run's journal, oldest first: up to 20 entries within the payload budget.
+    /// Reads a page of a run's journal, or of one step's entries, oldest first.
     ///
     /// # Errors
     ///

@@ -1,8 +1,6 @@
 # The journal in release 0.5: the entries about one run, in order, through
 # Operations. Conventions, adapters and what is out of scope: README.md. The
 # rules these scenarios sample: ../architecture.md, "The journal".
-# @pending marks what is not built yet: the runner reports it, and fails if it passes. A read by
-# position, a limit and a cursor arrive with #325.
 
 Feature: Reading what a run did
 
@@ -44,7 +42,7 @@ Feature: Reading what a run did
     Then it holds 3 step_began and 3 step_failed entries, the failures with attempts 1 to 3 and each its own message
     And the last one is final
 
-  @JRN-003 @release-0.5 @local @pending
+  @JRN-003 @release-0.5 @local
   Scenario: Every failure of a step is in the journal, not only the last
     Given "charge" was put with max_attempts 13
     And 13 executions each failed step 1 "pay" with code "declined" and a message that names its number
@@ -97,7 +95,7 @@ Feature: Reading what a run did
 
   # ---- Reading it ----
 
-  @JRN-010 @release-0.5 @pending
+  @JRN-010 @release-0.5
   Scenario: A journal can be read for one step
     Given an execution completed steps 1 "reserve", 2 "pay" and 3 "ship"
     When the operator reads the run's journal for position 2
@@ -107,13 +105,14 @@ Feature: Reading what a run did
     When the operator reads the run's journal for position 0
     Then the read is refused as invalid, with the reason position_out_of_range
 
-  @JRN-011 @release-0.5 @pending
+  @JRN-011 @release-0.5
   Scenario: A journal pages by cursor, and a page stops at 3 MiB of payload
     Given an execution completed 30 steps with small outputs
     When the operator reads the run's journal with no limit
     Then the page holds entries 1 to 20 and has a next page
     When the operator follows the next cursor with a limit of 200
     Then the page holds the rest and has no next page
+    And replaying the entries gives the run as the operator gets it
     Given another execution completed 8 steps, each with an output of 500,000 bytes
     When the operator reads that run's journal with a limit of 200
     Then the page stops before its payloads pass 3 MiB, and has a next page
@@ -144,7 +143,7 @@ Feature: Reading what a run did
     When the operator reads the journal of a run that does not exist
     Then the read is refused as not found
 
-  @JRN-017 @release-0.5 @pending
+  @JRN-017 @release-0.5
   Scenario: Another run's cursor is refused
     Given two runs of "charge", each with more than 20 entries
     When the operator reads the second run's journal with the first run's next cursor
@@ -156,7 +155,7 @@ Feature: Reading what a run did
     When the operator reads the run's journal
     Then its last entry is body_failed, with execution 1, code "bug", attempt 1 and the time the run is due
 
-  @JRN-016 @release-0.5 @pending
+  @JRN-016 @release-0.5
   Scenario: A failure outside any step is in no step's journal
     Given an execution completed step 1 "reserve", then failed the run with code "bug", to be retried
     When the operator reads the run's journal

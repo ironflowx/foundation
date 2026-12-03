@@ -155,7 +155,7 @@ pub trait Operations: Send + Sync {
         req: ListRunsRequest,
     ) -> impl Future<Output = Result<RunPage, OpError>> + Send;
 
-    /// Reads a run's journal, oldest first: up to 20 entries within the payload budget.
+    /// Reads a page of a run's journal, or of one step's entries, oldest first.
     fn get_run_journal(
         &self,
         cx: &Call,
@@ -787,11 +787,20 @@ pub struct GetRunRequest {
     pub run_id: String,
 }
 
-/// Which run's journal to read.
+/// Which run's journal to read, and which page of it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GetRunJournalRequest {
     /// The ID as text; one that does not parse is answered `NotFound`.
     pub run_id: String,
+    /// Only the entries of the step at this position: its begins, failures and completion. A
+    /// position the run never reached is an empty page; 0 is `Invalid`, with reason
+    /// `position_out_of_range`.
+    pub position: Option<u32>,
+    /// `None` takes the journal's default of 20; zero cannot be expressed. A page also stops
+    /// before its inputs, outputs and errors pass 3 MiB, with at least one entry.
+    pub limit: Option<NonZeroU32>,
+    /// The `next` of the previous page of this run's journal; `None` starts at its first entry.
+    pub cursor: Option<String>,
 }
 
 /// Which run to explain.
@@ -891,10 +900,12 @@ pub struct RelabelRunResponse {
     pub changed: bool,
 }
 
-/// A run's journal: up to 20 entries within the payload budget, oldest first.
+/// A page of a run's journal, oldest first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunJournal {
     pub entries: Vec<JournalEntry>,
+    /// The cursor for the next page; `None` on the last page.
+    pub next: Option<String>,
 }
 
 /// One entry of a run's journal.

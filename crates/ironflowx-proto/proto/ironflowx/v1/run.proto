@@ -43,10 +43,11 @@ service RunService {
     option idempotency_level = NO_SIDE_EFFECTS;
     option (ironflowx.v1.cli) = "runs journal";
     option (ironflowx.v1.summary) =
-      "Read what a run did, oldest first: each creation, claim, release, relabel, step begun, "
-      "output, failure and end, numbered from 1 with its time and the key that made it. The oldest "
-      "entries that fit the page";
-    option (ironflowx.v1.example) = "{\"run_id\": \"0190b5f0-0000-7000-8000-000000000001\"}";
+      "Read a page of what a run did, oldest first: each creation, claim, release, relabel, "
+      "step begun, output, failure and end, numbered from 1 with its time and the key that "
+      "made it; by position, one step's. Only a page without next is the last";
+    option (ironflowx.v1.example) =
+      "{\"run_id\": \"0190b5f0-0000-7000-8000-000000000001\", \"position\": 2}";
   }
   // Moves a run that has not ended to another code label.
   rpc RelabelRun(RelabelRunRequest) returns (RelabelRunResponse) {
@@ -340,11 +341,21 @@ message RunEnd {
 
 message GetRunJournalRequest {
   string run_id = 1 [json_name = "run_id"];
+  // Only the entries of the step at this position, from 1: its begins, failures and completion.
+  // A position the run never reached is an empty page. Absent: every entry.
+  optional uint32 position = 2;
+  // At least 1. Absent: 20; above 200: 200. A page also stops before its inputs, outputs and
+  // errors pass 3 MiB, with at least one entry.
+  optional uint32 limit = 3;
+  // The `next` of the previous page of this run's journal. Absent: from its first entry.
+  optional string cursor = 4;
 }
 
 message GetRunJournalResponse {
-  // Oldest first: up to 20 entries within the payload budget.
+  // Oldest first.
   repeated JournalEntry entries = 1;
+  // The cursor for the next page. Absent on the last page.
+  optional string next = 2;
 }
 
 // One entry of a run's journal: a change to the run, with its kind's fields.

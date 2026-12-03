@@ -194,9 +194,10 @@ impl Fixed {
         }
     }
 
-    fn get_run_journal(_req: GetRunJournalRequest) -> RunJournal {
+    fn get_run_journal(req: GetRunJournalRequest) -> RunJournal {
         RunJournal {
             entries: Vec::new(),
+            next: req.cursor,
         }
     }
 

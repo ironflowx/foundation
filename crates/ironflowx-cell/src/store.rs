@@ -6,8 +6,8 @@ use std::path::Path;
 use ironflowx_core::{ContentType, Emitter, EnvRef, EventId, RunId, Timestamp};
 use ironflowx_events::{Event, EventTables, EventsView, PageBudget};
 use ironflowx_execution::{
-    Definition, ExecutionTables, ExecutionView, Function, JournalRow, ListedError, Origin,
-    QueuedBecause, Recorded, RetryTarget, Run, RunError, RunSummary, Status, Step, StepRef,
+    Definition, ExecutionTables, ExecutionView, Function, JournalBefore, JournalRow, ListedError,
+    Origin, QueuedBecause, Recorded, RetryTarget, Run, RunError, RunSummary, Status, Step, StepRef,
 };
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, Type, ValueRef};
 use rusqlite::{Connection, OptionalExtension, Transaction, params, params_from_iter};
@@ -1144,6 +1144,28 @@ const JOURNAL_COLUMNS: &str = "number, at, by, kind, function, code, execution, 
      error_step_name, (SELECT related_run FROM journal_links l WHERE l.run_id=journal.run_id \
      AND l.number=journal.number), from_code, ended FROM journal";
 
+/// Each journal row a page may read: its number, whether it is a claim, and its payload in bytes,
+/// as `JournalEntry::payload_bytes` counts it, from lengths alone.
+const JOURNAL_SIZES: &str = "SELECT j.number, j.kind = 'claimed', CASE j.kind
+    WHEN 'created' THEN ifnull(length(r.input), 0)
+    WHEN 'fork_from' THEN ifnull(length(r.input), 0)
+    WHEN 'carried' THEN ifnull(length(c.input), 0) + ifnull(length(c.output), 0)
+        + ifnull(length(CAST(c.error_code AS BLOB)), 0)
+        + ifnull(length(CAST(c.error_message AS BLOB)), 0)
+    WHEN 'step_began' THEN ifnull(length(s.input), 0)
+    WHEN 'step_completed' THEN ifnull(length(s.output), 0)
+    WHEN 'completed' THEN ifnull(length(r.output), 0)
+    WHEN 'claimed' THEN 0 WHEN 'released' THEN 0 WHEN 'fork_to' THEN 0 WHEN 'relabelled' THEN 0
+    ELSE ifnull(length(CAST(j.error_code AS BLOB)), 0)
+        + ifnull(length(CAST(j.error_message AS BLOB)), 0) END
+    FROM journal j LEFT JOIN runs r ON r.id = j.run_id
+    LEFT JOIN steps s ON s.run_id = j.run_id AND s.position = j.position
+    LEFT JOIN journal_links l ON l.run_id = j.run_id AND l.number = j.number AND j.kind = 'carried'
+    LEFT JOIN steps c ON c.run_id = l.related_run AND c.position = j.position
+    WHERE j.run_id = ?1 AND j.number > ?2 AND (?3 IS NULL OR j.kind = 'claimed'
+        OR j.position = ?3 AND j.kind NOT IN ('fork_to', 'fork_from'))
+    ORDER BY j.number";
+
 fn row_journal(r: &rusqlite::Row<'_>) -> rusqlite::Result<JournalRow> {
     let kind: String = r.get(3)?;
     let error = || -> rusqlite::Result<RunError> {
@@ -1599,20 +1621,33 @@ impl ExecutionView for ReadStore<'_> {
     fn journal_rows(
         &self,
         run: RunId,
+        position: Option<u32>,
         after: u32,
-        limit: u32,
+        budget: &mut PageBudget,
     ) -> Result<Vec<JournalRow>, StoreError> {
-        let sql = format!(
-            "SELECT {JOURNAL_COLUMNS} WHERE run_id = ?1 AND number > ?2 ORDER BY number LIMIT ?3"
-        );
         store_err((|| {
-            let mut rows = self.0.prepare(&sql)?;
-            let rows = rows.query_map(params![run.to_string(), after, limit], row_journal)?;
-            let rows: Vec<_> = rows.collect::<rusqlite::Result<_>>()?;
+            // The row's payload first, from lengths alone: SQLite takes a blob's length from its
+            // row's header, so the row that ends the page is never read.
+            let mut sizes = self.0.prepare(JOURNAL_SIZES)?;
+            let sql = format!("SELECT {JOURNAL_COLUMNS} WHERE run_id = ?1 AND number = ?2");
+            let mut row = self.0.prepare(&sql)?;
+            let id = run.to_string();
+            let mut rows = Vec::new();
+            // Both statements read one snapshot, the open query's.
+            let mut sized = sizes.query(params![id, after, position])?;
+            while let Some(size) = sized.next()? {
+                // A claim read for the execution of the step's rows after it asks nothing.
+                let claim_for_position = position.is_some() && size.get::<_, bool>(1)?;
+                if !claim_for_position && !budget.take(size.get(2)?) {
+                    break;
+                }
+                let number: u32 = size.get(0)?;
+                rows.push(row.query_row(params![id, number], row_journal)?);
+            }
             // Entries without their run are a store that lost its row.
             if !rows.is_empty() {
                 let sql = "SELECT 1 FROM runs WHERE id = ?1";
-                self.0.query_row(sql, [run.to_string()], |_| Ok(()))?;
+                self.0.query_row(sql, [&id], |_| Ok(()))?;
             }
             Ok(rows)
         })())
@@ -1630,6 +1665,43 @@ impl ExecutionView for ReadStore<'_> {
             }
             Ok(rows)
         })
+    }
+
+    fn journal_before(
+        &self,
+        run: RunId,
+        through: u32,
+        positions: &[u32],
+    ) -> Result<JournalBefore, StoreError> {
+        store_err((|| {
+            let id = run.to_string();
+            let (execution, body_failures) = self.0.query_row(
+                "SELECT ifnull(MAX(CASE kind WHEN 'claimed' THEN execution END), 0),
+                 COUNT(CASE kind WHEN 'body_failed' THEN 1 END)
+                 FROM journal WHERE run_id = ?1 AND number <= ?2",
+                params![id, through],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let mut failures = self.0.prepare(
+                "SELECT position, error_code, COUNT(*) FROM journal
+                 WHERE run_id = ?1 AND number <= ?2 AND kind = 'step_failed' AND position = ?3
+                 GROUP BY error_code",
+            )?;
+            let mut step_failures = Vec::new();
+            for position in positions {
+                let rows = failures.query_map(params![id, through, position], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?;
+                for row in rows {
+                    step_failures.push(row?);
+                }
+            }
+            Ok(JournalBefore {
+                execution,
+                body_failures,
+                step_failures,
+            })
+        })())
     }
 
     fn triggered(&self, event: &str) -> Result<Vec<(String, String)>, StoreError> {

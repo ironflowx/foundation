@@ -266,11 +266,22 @@ impl ForkWorld {
         answer
     }
 
-    /// The run's journal as `cx` reads it.
+    /// The run's journal as `cx` reads it: every page, following `next`.
     async fn journal_as(&self, cx: &Call, run_id: String) -> Result<Vec<JournalEntry>, OpError> {
-        let req = GetRunJournalRequest { run_id };
-        let page = self.ops().get_run_journal(cx, req).await?;
-        Ok(page.entries)
+        let (mut entries, mut cursor) = (Vec::new(), None);
+        loop {
+            let req = GetRunJournalRequest {
+                run_id: run_id.clone(),
+                cursor,
+                ..GetRunJournalRequest::default()
+            };
+            let page = self.ops().get_run_journal(cx, req).await?;
+            entries.extend(page.entries);
+            match page.next {
+                Some(next) => cursor = Some(next),
+                None => return Ok(entries),
+            }
+        }
     }
 
     async fn journal(&self) -> Vec<JournalEntry> {

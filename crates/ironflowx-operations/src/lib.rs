@@ -610,25 +610,32 @@ impl Operations for Engine {
             .map_err(events::read_error)
     }
 
-    /// Reads a run's journal, oldest first: up to 20 entries within the payload budget.
-    /// It appends nothing (OPR-3).
+    /// Reads a page of a run's journal, or of one step's entries, oldest first. It appends
+    /// nothing (OPR-3).
     ///
     /// # Errors
     ///
-    /// As [`Engine::get_function`], of a run ID.
+    /// As [`Engine::get_function`], of a run ID; `Invalid` for a cursor that is not this run's
+    /// from this engine, and for a position of 0, with reason `position_out_of_range`.
     async fn get_run_journal(
         &self,
         cx: &Call,
         req: GetRunJournalRequest,
     ) -> Result<RunJournal, OpError> {
         let a = self.admit(cx, Operation::GetRunJournal).await?;
-        let entries = self
+        let cursor = req.cursor.as_deref();
+        let page = self
             .ledger(&a)
-            .get_run_journal(&req.run_id)
+            .get_run_journal(&req.run_id, req.position, req.limit, cursor)
             .await
             .map_err(events::read_error)?;
         Ok(RunJournal {
-            entries: entries.into_iter().map(execution::journal_entry).collect(),
+            entries: page
+                .entries
+                .into_iter()
+                .map(execution::journal_entry)
+                .collect(),
+            next: page.next,
         })
     }
 

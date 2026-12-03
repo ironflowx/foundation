@@ -9,8 +9,9 @@ use std::fmt::Debug;
 use ironflowx_core::{Emitter, IncarnationToken, RunId, Timestamp};
 
 use crate::{
-    Definition, ExecutionTables, ExecutionView, Function, JournalRow, Origin, QueuedBecause,
-    Recorded, RetryTarget, Run, RunError, RunFilter, Status, Step, StepRef, list_runs,
+    Definition, ExecutionTables, ExecutionView, Function, JournalBefore, JournalRow, Origin,
+    PageBudget, QueuedBecause, Recorded, RetryTarget, Run, RunError, RunFilter, Status, Step,
+    StepRef, list_runs,
 };
 
 /// Checks the same setters and reads on each implementation. `make` opens empty tables.
@@ -30,6 +31,7 @@ where
     claims(&mut make());
     run_sequence_bounds(&mut make());
     journals(&mut make());
+    journal_pages(&mut make());
     runs_by_code(&mut make());
     relabels(&mut make());
     explain_reads(&mut make());
@@ -1017,8 +1019,23 @@ fn memory_tables_follow_the_contract() {
     run(MemoryTables::default);
 }
 
+/// The rows `journal_rows` reads with a fresh budget of `limit`, and whether it refused one.
+fn read_rows(
+    t: &impl ExecutionView<Error: Debug>,
+    run: RunId,
+    position: Option<u32>,
+    after: u32,
+    limit: u32,
+) -> (Vec<JournalRow>, bool) {
+    let mut budget = PageBudget::new(std::num::NonZeroU32::new(limit));
+    let rows = t.journal_rows(run, position, after, &mut budget).unwrap();
+    (rows, budget.refused())
+}
+
 /// Every kind of journal entry is stored as told, each run numbered on its own from 1, and read
-/// back in number order from past a number, up to a limit.
+/// back in number order from past a number, up to a limit; with a position, that step's and every
+/// claim. What the rows up to a number say: the latest claim, the body failures, and each asked
+/// step's failures by code.
 fn journals(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: Debug>)) {
     let id = queued(1, 100).id;
     let other = queued(2, 100).id;
@@ -1084,38 +1101,321 @@ fn journals(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: D
         }
     }
     assert_eq!(
-        t.journal_rows(id, 0, 200).unwrap(),
-        want,
+        read_rows(t, id, None, 0, 200),
+        (want.clone(), false),
         "every entry, in order"
     );
     assert_eq!(
-        t.journal_rows(id, 3, 2).unwrap(),
-        want[3..5],
+        read_rows(t, id, None, 3, 2),
+        (want[3..5].to_vec(), true),
         "after a number, up to a limit"
     );
     assert_eq!(
-        t.journal_rows(other, 0, 200).unwrap(),
-        [JournalRow {
-            number: 1,
-            at: at(5),
-            by: by(9),
-            recorded: kinds[0].clone(),
-        }],
+        read_rows(t, id, None, 10, 2),
+        (want[10..].to_vec(), false),
+        "the last rows, the limit not reached"
+    );
+    assert_eq!(
+        read_rows(t, other, None, 0, 200),
+        (
+            vec![JournalRow {
+                number: 1,
+                at: at(5),
+                by: by(9),
+                recorded: kinds[0].clone(),
+            }],
+            false
+        ),
         "each run numbered from 1"
     );
     assert_eq!(
-        t.journal_rows(queued(3, 100).id, 0, 200).unwrap(),
-        [],
+        read_rows(t, queued(3, 100).id, None, 0, 200),
+        (vec![], false),
         "a run with no entry has an empty journal"
     );
     // Entries whose run is gone are a store that lost its row; past them, nothing is read.
     let lost = queued(4, 100).id;
     t.journal(lost, at(1), &by(1), &kinds[0]).unwrap();
     assert!(
-        t.journal_rows(lost, 0, 200).is_err(),
+        t.journal_rows(lost, None, 0, &mut PageBudget::new(None))
+            .is_err(),
         "entries without their run"
     );
-    assert_eq!(t.journal_rows(lost, 1, 200).unwrap(), [], "none past them");
+    assert_eq!(
+        read_rows(t, lost, None, 1, 200),
+        (vec![], false),
+        "none past them"
+    );
+    let numbers = |(rows, refused): (Vec<JournalRow>, bool)| {
+        (rows.iter().map(|r| r.number).collect::<Vec<_>>(), refused)
+    };
+    assert_eq!(
+        numbers(read_rows(t, id, Some(2), 0, 200)),
+        (vec![2, 3, 7, 8], false),
+        "step 2's rows, and every claim, which asks nothing of the limit"
+    );
+    assert_eq!(
+        numbers(read_rows(t, id, Some(2), 0, 1)),
+        (vec![2, 3, 7], true),
+        "a limit of 1 by position: its claims, then one row of the step"
+    );
+    assert_eq!(
+        numbers(read_rows(t, id, Some(1), 5, 200)),
+        (vec![6], false),
+        "by position, after a number"
+    );
+    assert_eq!(
+        numbers(read_rows(t, id, Some(9), 0, 200)),
+        (vec![2, 3], false),
+        "a position never reached: no row of it"
+    );
+    assert_eq!(
+        t.journal_before(id, 8, &[2, 1]).unwrap(),
+        JournalBefore {
+            execution: 2,
+            body_failures: 0,
+            step_failures: vec![(2, None, 1), (2, Some("declined".into()), 1)],
+        },
+        "through the step's two failures"
+    );
+    assert_eq!(
+        t.journal_before(id, 9, &[]).unwrap(),
+        JournalBefore {
+            execution: 2,
+            body_failures: 1,
+            step_failures: vec![],
+        },
+        "through the body failure, asking of no step"
+    );
+    assert_eq!(
+        t.journal_before(id, 2, &[2]).unwrap(),
+        JournalBefore {
+            execution: 1,
+            body_failures: 0,
+            step_failures: vec![],
+        },
+        "through the first claim"
+    );
+    assert_eq!(
+        t.journal_before(id, 0, &[2]).unwrap(),
+        JournalBefore::default(),
+        "before every row"
+    );
+}
+
+/// A page stops before its rows' payloads pass 3 MiB, with at least one row: the bytes of a
+/// run's input and output, a step's input and output, and an error's code and message, as
+/// `JournalEntry::payload_bytes` counts them. Exactly 3 MiB fits.
+fn journal_pages(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: Debug>)) {
+    const MIB: usize = 1024 * 1024;
+    // 1 `created`, with its run's 14 bytes of input, and 2 `claimed`; then per step, its begin,
+    // with no input, and its completion with an output of the bytes given; then a failure of a
+    // further step, whose begin is not noted: 4 bytes of error in 2 characters.
+    fn journal_with(
+        t: &mut impl ExecutionTables<Error: Debug>,
+        n: u32,
+        outputs: &[usize],
+    ) -> RunId {
+        let run = queued(n, 100);
+        let id = run.id;
+        t.create_run(&run).unwrap();
+        let created = Recorded::Created {
+            function: "charge".into(),
+            code: "v1".into(),
+        };
+        t.journal(id, at(1), &by(1), &created).unwrap();
+        t.claim(id, 1, at(10_100), 10, &by(2)).unwrap();
+        let claimed = Recorded::Claimed {
+            execution: 1,
+            lease_until: at(10_100),
+            lost_leases: None,
+        };
+        t.journal(id, at(2), &by(2), &claimed).unwrap();
+        let mut position = 0;
+        for &bytes in outputs {
+            position += 1;
+            let begun = Step {
+                input: None,
+                ..step(position)
+            };
+            t.begin_step(id, &begun).unwrap();
+            let began = Recorded::StepBegan { position };
+            t.journal(id, at(3), &by(2), &began).unwrap();
+            t.complete_step(id, position, &vec![b'1'; bytes]).unwrap();
+            let completed = Recorded::StepCompleted { position };
+            t.journal(id, at(4), &by(2), &completed).unwrap();
+        }
+        position += 1;
+        let error = RunError {
+            code: Some("é".into()),
+            message: "ü".into(),
+            step: None,
+        };
+        t.begin_step(id, &step(position)).unwrap();
+        t.fail_step(id, position, &error, true).unwrap();
+        let failed = Recorded::StepFailed {
+            position,
+            error,
+            due_at: None,
+        };
+        t.journal(id, at(5), &by(2), &failed).unwrap();
+        id
+    }
+    let numbers = |(rows, refused): (Vec<JournalRow>, bool)| {
+        (rows.iter().map(|r| r.number).collect::<Vec<_>>(), refused)
+    };
+    let input = 14;
+    let exact = journal_with(t, 1, &[MIB - input, MIB, MIB - 4]);
+    assert_eq!(
+        numbers(read_rows(t, exact, None, 0, 200)),
+        ((1..=9).collect(), false),
+        "exactly 3 MiB, the error's 4 bytes the last"
+    );
+    let over = journal_with(t, 2, &[MIB - input, MIB, MIB - 3]);
+    assert_eq!(
+        numbers(read_rows(t, over, None, 0, 200)),
+        ((1..=8).collect(), true),
+        "a byte over 3 MiB, by the error's bytes, not its characters"
+    );
+    assert_eq!(
+        numbers(read_rows(t, over, None, 8, 200)),
+        (vec![9], false),
+        "the next page holds the failure"
+    );
+    let output = journal_with(t, 3, &[MIB - input, MIB, MIB + 1]);
+    assert_eq!(
+        numbers(read_rows(t, output, None, 0, 200)),
+        ((1..=7).collect(), true),
+        "a byte over 3 MiB, by an output"
+    );
+    let alone = journal_with(t, 4, &[3 * MIB + 1]);
+    assert_eq!(
+        numbers(read_rows(t, alone, None, 0, 200)),
+        ((1..=3).collect(), true),
+        "an entry over 3 MiB does not join a page"
+    );
+    assert_eq!(
+        numbers(read_rows(t, alone, None, 3, 200)),
+        (vec![4], true),
+        "an entry over 3 MiB, alone on its page"
+    );
+    assert_eq!(
+        numbers(read_rows(t, alone, Some(1), 0, 200)),
+        (vec![2, 3], true),
+        "by position: the begin, then not the completion over 3 MiB"
+    );
+    assert_eq!(
+        numbers(read_rows(t, alone, Some(1), 3, 200)),
+        (vec![4], false),
+        "by position: the completion over 3 MiB, alone"
+    );
+    // A fork's `forked` counts its run's input, a `carried` its step's input, output and
+    // error; neither `forked` entry, which store the fork's step, is that step's.
+    let source = running(t, 11);
+    // Its 5 bytes of input count too.
+    t.begin_step(source, &step(1)).unwrap();
+    t.complete_step(source, 1, &vec![b'1'; 3 * MIB - input - 5 - 3])
+        .unwrap();
+    t.begin_step(
+        source,
+        &Step {
+            input: None,
+            ..step(2)
+        },
+    )
+    .unwrap();
+    let error = RunError {
+        code: Some("é".into()),
+        message: "ü".into(),
+        step: None,
+    };
+    t.fail_step(source, 2, &error, true).unwrap();
+    let origin = crate::ForkSource {
+        run_id: source,
+        step: 3,
+    };
+    let fork = crate::RunForked {
+        run: queued(12, 20).id,
+        sequence: 12,
+        function: "charge".into(),
+        code: "v2".into(),
+        source: origin,
+        origins: vec![crate::OriginRange {
+            through: 2,
+            origin: source,
+        }],
+    };
+    t.create_fork(&fork, at(20), &by(3)).unwrap();
+    let to = Recorded::ForkTo {
+        run: fork.run,
+        step: 3,
+    };
+    t.journal(source, at(20), &by(3), &to).unwrap();
+    let from = Recorded::ForkFrom {
+        code: "v2".into(),
+        source: origin,
+    };
+    t.journal(fork.run, at(20), &by(3), &from).unwrap();
+    for position in [1, 2] {
+        t.carry_step(fork.run, position, source).unwrap();
+        let carried = Recorded::Carried {
+            position,
+            origin: source,
+        };
+        t.journal(fork.run, at(20), &by(3), &carried).unwrap();
+    }
+    t.claim(fork.run, 1, at(10_100), 10, &by(2)).unwrap();
+    let claimed = Recorded::Claimed {
+        execution: 1,
+        lease_until: at(10_100),
+        lost_leases: None,
+    };
+    t.journal(fork.run, at(21), &by(2), &claimed).unwrap();
+    t.begin_step(
+        fork.run,
+        &Step {
+            input: None,
+            ..step(3)
+        },
+    )
+    .unwrap();
+    t.journal(
+        fork.run,
+        at(22),
+        &by(2),
+        &Recorded::StepBegan { position: 3 },
+    )
+    .unwrap();
+    t.complete_step(fork.run, 3, b"1").unwrap();
+    let completed = Recorded::StepCompleted { position: 3 };
+    t.journal(fork.run, at(23), &by(2), &completed).unwrap();
+    assert_eq!(
+        numbers(read_rows(t, fork.run, None, 0, 200)),
+        (vec![1, 2], true),
+        "a byte over 3 MiB, by the carried failure's error"
+    );
+    assert_eq!(
+        numbers(read_rows(t, fork.run, None, 2, 200)),
+        (vec![3, 4, 5, 6], false),
+        "the rest of the fork's journal"
+    );
+    for (position, rows) in [(1, vec![2, 4]), (2, vec![3, 4]), (3, vec![4, 5, 6])] {
+        assert_eq!(
+            numbers(read_rows(t, fork.run, Some(position), 0, 200)),
+            (rows, false),
+            "the fork's step {position}, and every claim"
+        );
+    }
+    assert_eq!(
+        numbers(read_rows(t, fork.run, Some(3), 0, 1)),
+        (vec![4, 5], true),
+        "a claim read for a position takes none of the limit"
+    );
+    assert_eq!(
+        numbers(read_rows(t, source, Some(3), 0, 200)),
+        (vec![], false),
+        "the source's `forked` is no step of its own"
+    );
 }
 
 fn forks(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: Debug>)) {
@@ -1215,7 +1515,7 @@ fn relabels(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: D
         },
         "a running run relabelled"
     );
-    let rows = t.journal_rows(id, 0, 200).unwrap();
+    let (rows, _) = read_rows(t, id, None, 0, 200);
     assert_eq!(
         rows,
         [JournalRow {
@@ -1249,7 +1549,7 @@ fn relabels(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: D
         },
         "a queued run keeps its due time and retry"
     );
-    let row = t.journal_rows(waiting.id, 0, 200).unwrap().remove(0);
+    let row = read_rows(t, waiting.id, None, 0, 200).0.remove(0);
     assert_eq!(row.recorded, recorded, "no execution ended");
     let queued_now = read_run(t, waiting.id);
     assert!(
