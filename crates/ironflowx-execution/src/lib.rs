@@ -258,7 +258,7 @@ impl Step {
 pub enum Command {
     PutFunction(Definition),
     /// A run of `function`, with `input`, JSON text (`null` when `None`). A start with an
-    /// idempotency key that started a run of the same function answers that run.
+    /// idempotency key that started or forked a run of the same function answers that run.
     StartRun {
         function: String,
         input: Option<Vec<u8>>,

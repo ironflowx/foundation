@@ -575,8 +575,8 @@ impl Operations for Engine {
 
     /// Starts a run of a function, attributed to the calling key: queued, due at once, with the
     /// function's code label and the input sent, `null` when none was. A start with an
-    /// idempotency key that started a run of the same function appends nothing and answers that
-    /// run, `duplicate: true`.
+    /// idempotency key that started or forked a run of the same function appends nothing and
+    /// answers that run, `duplicate: true`.
     ///
     /// # Errors
     ///
