@@ -1138,7 +1138,7 @@ runner and crash-test harness stay in the workspace for verification.
 |---|---|---|---|
 | `segment-log-core` | Pinned exactly (D16), from crates.io (MIT) | `SegmentLog::open`, `append` → `Pending::wait`, `read(from, max)`, `watermark`, `stream_head` | See below |
 | `rusqlite` | A caret range (0.43.x), `bundled` (D26), which compiles SQLite with a C compiler; its `libsqlite3-sys` links `sqlite3`, so an embedder's graph can hold no other version of it | Read store; the control plane | One transaction per folded record; one per control-plane change. `length()` of a blob reads none of its overflow pages (D73) |
-| `serde_json` | Pinned exactly (D26); the 127 depth limit is checked against it | Event rules, and through them execution rules' inputs and outputs | D12 |
+| `serde_json` | Pinned exactly (D26); the 127 depth limit is checked against it | Event rules, and through them execution rules' inputs and outputs; `ironflowx-proto`'s wire, to check an explanation's `next` requests, its keys only (D154) | D12 |
 | `serde_core` | A caret range | Event rules' JSON visitor | D12 |
 | `uuid` | A caret range; `v7` in `ironflowx-cell` and `ironflowx-operations` only | Event, environment, tenant, project, key, run and record IDs | |
 | `getrandom` | A caret range (D26) | `new_env_ref`; a key's secret | OS random source |

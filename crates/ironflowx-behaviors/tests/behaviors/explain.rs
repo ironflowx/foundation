@@ -5,8 +5,9 @@ use cucumber::{given, then, when};
 use ironflowx_core::{Clock, ErrorKind, Scope, Timestamp};
 use ironflowx_proto::{
     BeginStepRequest, CompleteStepRequest, CompleteStepResponse, ExplainRunRequest, Explanation,
-    FailRunRequest, FailStepRequest, ForkRunRequest, ForkSource, HeartbeatRequest, Next, OpError,
-    Operation, Operations, PutFunctionRequest, RelabelRunRequest, RunStatus, StepRef,
+    FailRunRequest, FailStepRequest, ForkRunRequest, ForkSource, GetRunRequest, HeartbeatRequest,
+    Next, OpError, Operation, Operations, PutFunctionRequest, RelabelRunRequest, RunStatus,
+    StepRef,
 };
 
 use super::{Call, Runs, call, scopes};
@@ -564,7 +565,7 @@ async fn completed_at(w: &mut Runs) {
 }
 
 #[then("the two answers for each run are the same")]
-fn same_twice(w: &mut Runs) {
+async fn same_twice(w: &mut Runs) {
     let reasons: Vec<&str> = w
         .explain
         .twice
@@ -584,6 +585,30 @@ fn same_twice(w: &mut Runs) {
     for (first, second) in &w.explain.twice {
         assert_eq!(first, second);
     }
+    // The failed run's facts, as #330 answers them: when it ended, its error and step 1 "pay",
+    // and the execution that failed it; no next (`ForkRun` is #331).
+    let failed = &w.explain.twice[1].0;
+    let bootstrap = call(w.bootstrap.as_ref().expect("the bootstrap key"));
+    let req = GetRunRequest {
+        run_id: failed.run_id.to_string(),
+    };
+    let run = w.ops().get_run(&bootstrap, req).await.unwrap();
+    let error = failed.error.as_ref().expect("an error");
+    let step = error.step.as_ref().expect("a step");
+    assert_eq!(
+        (error.code.as_deref(), step.position, step.name.as_str()),
+        (Some("declined"), 1, "pay")
+    );
+    assert_eq!(
+        (
+            failed.ended_at,
+            &failed.error,
+            failed.execution,
+            &failed.next
+        ),
+        (run.ended_at, &run.error, Some(1), &vec![])
+    );
+    assert!(failed.ended_at.is_some(), "{failed:?}");
 }
 
 #[then(regex = r"^the explanation is refused as (permission denied|not found)$")]
