@@ -1061,7 +1061,7 @@ fn offered(e: &crate::Explanation, n: &crate::Next) -> bool {
     reason && label && fields && wanted && n.scope == Scope::Write
 }
 
-/// A fork as the engine offers it (D160): a write that forks this run, failed, from the step
+/// A fork as the engine offers it (D161): a write that forks this run, failed, from the step
 /// its error names, from 1 after `ironflowx.too_many_steps`, and else from a step in 1–1,001, on
 /// the function's label; its request decodes as a door decodes one, a field once, and holds
 /// nothing more. A reason of a later release on a failed run may offer one too.
