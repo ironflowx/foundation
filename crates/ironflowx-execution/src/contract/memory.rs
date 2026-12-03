@@ -14,6 +14,7 @@ pub struct MemoryTables {
     pub events: BTreeMap<String, Event>,
     pub functions: BTreeMap<String, Function>,
     pub runs: BTreeMap<String, Run>,
+    pub carried: BTreeMap<(String, u32), RunId>,
     pub steps: BTreeMap<(String, u32), Step>,
     pub start_keys: BTreeMap<String, RunId>,
     /// Each run's journal, in number order.
@@ -113,9 +114,26 @@ impl ExecutionView for MemoryTables {
         Ok(runs.into_iter().take(limit as usize).map(summary).collect())
     }
 
+    fn recorded_origin(&self, run: RunId, position: u32) -> Result<Option<RunId>, String> {
+        let key = (run.to_string(), position);
+        if let Some(origin) = self.carried.get(&key) {
+            return Ok(Some(*origin));
+        }
+        let step = self
+            .steps
+            .get(&key)
+            .ok_or_else(|| format!("step {position} of {run} is lost"))?;
+        Ok(step.resolved().then_some(run))
+    }
+
     fn step(&self, run: RunId, position: u32) -> Result<Step, String> {
         self.step_reads.set(self.step_reads.get() + 1);
-        let step = self.steps.get(&(run.to_string(), position)).cloned();
+        let origin = self
+            .carried
+            .get(&(run.to_string(), position))
+            .copied()
+            .unwrap_or(run);
+        let step = self.steps.get(&(origin.to_string(), position)).cloned();
         step.ok_or_else(|| format!("step {position} of {run} is lost"))
     }
 
@@ -223,6 +241,62 @@ impl ExecutionTables for MemoryTables {
         }
         self.functions.insert(f.definition.name.clone(), function);
         Ok(())
+    }
+
+    fn carry_step(&mut self, run: RunId, position: u32, origin: RunId) -> Result<(), String> {
+        let key = (run.to_string(), position);
+        if self.carried.contains_key(&key) {
+            return Err("carried step already exists".into());
+        }
+        self.carried.insert(key, origin);
+        Ok(())
+    }
+
+    fn create_fork(
+        &mut self,
+        fork: &crate::RunForked,
+        time: Timestamp,
+        by: &Emitter,
+    ) -> Result<(), String> {
+        let crate::RunForked {
+            run,
+            sequence,
+            function,
+            code,
+            source,
+            ..
+        } = fork;
+
+        let origin = self
+            .runs
+            .get(&source.run_id.to_string())
+            .ok_or("fork source lost")?
+            .origin
+            .clone();
+        self.create_run(&Run {
+            id: *run,
+            sequence: *sequence,
+            function: function.to_owned(),
+            code: code.to_owned(),
+            forked_from: Some(*source),
+            origin,
+            status: Status::Queued,
+            created_by: by.clone(),
+            created_at: time,
+            due_at: Some(time),
+            execution: 0,
+            lease_until: None,
+            lease_seconds: 0,
+            claimed_by: None,
+            lost_leases: 0,
+            body_failures: 0,
+            retry: None,
+            steps: source.step - 1,
+            step: None,
+            output: None,
+            error: None,
+            ended_at: None,
+        })
     }
 
     fn create_run(&mut self, run: &Run) -> Result<(), String> {

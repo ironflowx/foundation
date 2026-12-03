@@ -124,7 +124,9 @@ CREATE TABLE runs (
     error_step_name TEXT,
     body_failures INTEGER NOT NULL DEFAULT 0,
     -- NULL after release or claim; 0 for a body retry; 1 or more for a step.
-    retry_target INTEGER
+    retry_target INTEGER,
+    fork_source TEXT,
+    fork_step INTEGER
 );
 -- The claim's query: a pair queued by due time, and running by lease deadline, which its two
 -- running branches, before and past the open's protection, share.
@@ -137,6 +139,12 @@ CREATE INDEX runs_by_function_status ON runs (function, status, sequence);
 CREATE INDEX runs_by_status ON runs (status, sequence);
 -- A start's idempotency key and the run it created, for as long as the run lasts.
 CREATE TABLE start_keys (key TEXT PRIMARY KEY, run_id TEXT NOT NULL);
+CREATE TABLE carried_steps (
+    run_id TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    origin TEXT NOT NULL,
+    PRIMARY KEY (run_id, position)
+);
 CREATE TABLE steps (
     run_id TEXT NOT NULL,
     position INTEGER NOT NULL,
@@ -172,6 +180,13 @@ CREATE TABLE journal (
     error_message TEXT,
     error_step_position INTEGER,
     error_step_name TEXT,
+    PRIMARY KEY (run_id, number)
+);
+-- Keep the original journal insert shape readable and writable on rollback before the first fork.
+CREATE TABLE journal_links (
+    run_id TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    related_run TEXT NOT NULL,
     PRIMARY KEY (run_id, number)
 );
 ";
@@ -268,6 +283,7 @@ fn existing(path: &Path, env: EnvRef, watermark: u64) -> Option<Connection> {
         conn.prepare(&format!("SELECT {RUN_COLUMNS} LIMIT 0"))?;
         // `run_id` too, which the step lookup reads beside the columns it returns.
         conn.prepare(&format!("SELECT run_id, {STEP_COLUMNS} LIMIT 0"))?;
+        conn.prepare("SELECT run_id, position, origin FROM carried_steps LIMIT 0")?;
         conn.prepare("SELECT key, run_id FROM start_keys LIMIT 0")?;
         // A store from before 0.5 lacks the journal: rebuilt, it gains every run's (O19). So is
         // one a writer before the journal has folded into since (D143).
@@ -474,9 +490,38 @@ impl ExecutionTables for Tables<'_> {
         Ok(())
     }
 
+    fn create_fork(
+        &mut self,
+        fork: &ironflowx_execution::RunForked,
+        time: Timestamp,
+        by: &Emitter,
+    ) -> rusqlite::Result<()> {
+        let ironflowx_execution::RunForked {
+            run,
+            sequence,
+            function,
+            code,
+            source,
+            ..
+        } = fork;
+
+        one(self.0.execute("INSERT INTO runs
+            (id,sequence,function,code,status,input,event_id,created_at,created_by,due_at,
+             execution,lease_seconds,lost_leases,steps,fork_source,fork_step)
+            SELECT ?1,?2,?3,?4,'queued',input,event_id,?5,?6,?5,0,0,0,?7-1,id,?7 FROM runs WHERE id=?8",
+            params![run.to_string(), sequence, function, code, Millis(time), by.to_string(), source.step, source.run_id.to_string()])?)
+    }
+
+    fn carry_step(&mut self, run: RunId, position: u32, origin: RunId) -> rusqlite::Result<()> {
+        one(self.0.execute(
+            "INSERT INTO carried_steps (run_id,position,origin) VALUES (?1,?2,?3)",
+            params![run.to_string(), position, origin.to_string()],
+        )?)
+    }
+
     fn create_run(&mut self, r: &Run) -> rusqlite::Result<()> {
         self.0.execute(
-            &format!("INSERT INTO runs ({RUN_FIELDS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)"),
+            &format!("INSERT INTO runs ({RUN_FIELDS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)"),
             params![
                 r.id.to_string(),
                 r.sequence,
@@ -512,6 +557,8 @@ impl ExecutionTables for Tables<'_> {
                     RetryTarget::Body => 0,
                     RetryTarget::Step(position) => position,
                 }),
+                r.forked_from.map(|f| f.run_id.to_string()),
+                r.forked_from.map(|f| f.step),
             ],
         )?;
         Ok(())
@@ -706,8 +753,47 @@ impl ExecutionTables for Tables<'_> {
         by: &Emitter,
         entry: &Recorded,
     ) -> rusqlite::Result<()> {
+        let related = match entry {
+            Recorded::ForkTo { run, .. } => Some(*run),
+            Recorded::ForkFrom { source, .. } => Some(source.run_id),
+            Recorded::Carried { origin, .. } => Some(*origin),
+            _ => None,
+        };
         let (kind, function, code, execution, lease_until, lost_leases, position, due_at, error) =
             match entry {
+                Recorded::ForkTo { step, .. } => (
+                    "fork_to",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(*step),
+                    None,
+                    None,
+                ),
+                Recorded::ForkFrom { code, source } => (
+                    "fork_from",
+                    None,
+                    Some(code),
+                    None,
+                    None,
+                    None,
+                    Some(source.step),
+                    None,
+                    None,
+                ),
+                Recorded::Carried { position, .. } => (
+                    "carried",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(*position),
+                    None,
+                    None,
+                ),
                 Recorded::Created { function, code } => (
                     "created",
                     Some(function),
@@ -815,10 +901,10 @@ impl ExecutionTables for Tables<'_> {
                 }
             };
         let step = error.and_then(|e| e.step.as_ref());
-        self.0.execute(
+        let number: u32 = self.0.query_row(
             "INSERT INTO journal VALUES (?1,
              (SELECT COALESCE(MAX(number), 0) + 1 FROM journal WHERE run_id = ?1),
-             ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+             ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15) RETURNING number",
             params![
                 run.to_string(),
                 Millis(at),
@@ -836,7 +922,14 @@ impl ExecutionTables for Tables<'_> {
                 step.map(|s| s.position),
                 step.map(|s| &s.name),
             ],
+            |row| row.get(0),
         )?;
+        if let Some(related) = related {
+            self.0.execute(
+                "INSERT INTO journal_links VALUES (?1, ?2, ?3)",
+                params![run.to_string(), number, related.to_string()],
+            )?;
+        }
         Ok(())
     }
 }
@@ -941,11 +1034,11 @@ const FUNCTION_COLUMNS: &str = "name, code, max_attempts, first_delay_seconds, \
 
 const RUN_FIELDS: &str = "id, sequence, function, code, status, input, event_id, created_at, \
     created_by, due_at, execution, lease_until, lease_seconds, claimed_by, lost_leases, steps, step, \
-    output, error_code, error_message, ended_at, error_step_position, error_step_name, body_failures, retry_target";
+    output, error_code, error_message, ended_at, error_step_position, error_step_name, body_failures, retry_target, fork_source, fork_step";
 
 const RUN_COLUMNS: &str = "id, sequence, function, code, status, input, event_id, created_at, \
     created_by, due_at, execution, lease_until, lease_seconds, claimed_by, lost_leases, steps, step, \
-    output, error_code, error_message, ended_at, error_step_position, error_step_name, body_failures, retry_target FROM runs";
+    output, error_code, error_message, ended_at, error_step_position, error_step_name, body_failures, retry_target, fork_source, fork_step FROM runs";
 
 /// A list's query: the runs that match each filter that is set, below `:before` if it is,
 /// newest first, `:limit` of them. It reads through one index, of its most selective filters: an
@@ -995,7 +1088,8 @@ const SUMMARY_COLUMNS: &str = "id, sequence, function, code, status, input IS NO
 
 const JOURNAL_COLUMNS: &str = "number, at, by, kind, function, code, execution, lease_until, \
      lost_leases, position, due_at, error_code, error_message, error_step_position, \
-     error_step_name FROM journal";
+     error_step_name, (SELECT related_run FROM journal_links l WHERE l.run_id=journal.run_id \
+     AND l.number=journal.number) FROM journal";
 
 fn row_journal(r: &rusqlite::Row<'_>) -> rusqlite::Result<JournalRow> {
     let kind: String = r.get(3)?;
@@ -1011,6 +1105,21 @@ fn row_journal(r: &rusqlite::Row<'_>) -> rusqlite::Result<JournalRow> {
     };
     let time = |i| r.get::<_, Millis>(i).map(|m| m.0);
     let recorded = match kind.as_str() {
+        "fork_to" => Recorded::ForkTo {
+            run: r.get::<_, Text<RunId>>(15)?.0,
+            step: r.get(9)?,
+        },
+        "fork_from" => Recorded::ForkFrom {
+            code: r.get(5)?,
+            source: ironflowx_execution::ForkSource {
+                run_id: r.get::<_, Text<RunId>>(15)?.0,
+                step: r.get(9)?,
+            },
+        },
+        "carried" => Recorded::Carried {
+            position: r.get(9)?,
+            origin: r.get::<_, Text<RunId>>(15)?.0,
+        },
         "created" => Recorded::Created {
             function: r.get(4)?,
             code: r.get(5)?,
@@ -1057,6 +1166,18 @@ fn row_journal(r: &rusqlite::Row<'_>) -> rusqlite::Result<JournalRow> {
 
 const STEP_COLUMNS: &str = "position, name, once, input, execution, output, error_code, error_message, failures, error_step_position, error_step_name FROM steps";
 
+// A local step may still be open. A carried step needs one outcome and matching origins
+// before either BeginStep or ForkRun may use it.
+const STEP_AT: &str = "WHERE run_id = COALESCE(
+    (SELECT origin FROM carried_steps WHERE run_id=?1 AND position=?2), ?1) AND position = ?2
+    AND (output IS NULL OR error_message IS NULL)
+    AND (run_id=?1 OR output IS NOT NULL OR error_message IS NOT NULL)
+    AND (error_step_position IS NULL) = (error_step_name IS NULL)
+    AND (error_step_position IS NULL OR error_message IS NOT NULL)
+    AND run_id = COALESCE((
+        SELECT l.related_run FROM journal_links l JOIN journal j USING (run_id, number)
+        WHERE (l.run_id, l.number, j.kind, j.position) = (?1, ?2+1, 'carried', ?2)), ?1)";
+
 /// A status as stored, which only `Status::as_str` writes.
 struct StoredStatus(Status);
 
@@ -1070,6 +1191,13 @@ impl FromSql for StoredStatus {
 
 fn row_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
     Ok(Run {
+        forked_from: match r.get::<_, Option<Text<RunId>>>(25)? {
+            Some(id) => Some(ironflowx_execution::ForkSource {
+                run_id: id.0,
+                step: r.get(26)?,
+            }),
+            None => None,
+        },
         id: r.get::<_, Text<RunId>>(0)?.0,
         sequence: r.get(1)?,
         function: r.get(2)?,
@@ -1337,8 +1465,42 @@ impl ExecutionView for ReadStore<'_> {
         })())
     }
 
+    fn recorded_origin(&self, run: RunId, position: u32) -> Result<Option<RunId>, StoreError> {
+        // Check the metadata BeginStep and the carried journal entry decode. Check blob types so
+        // even a large input or output stays in its row.
+        let sql = format!(
+            "SELECT run_id, name, once, typeof(input), typeof(output), error_code, error_message,
+                    error_step_position, error_step_name, execution, failures FROM steps {STEP_AT}"
+        );
+        store_err(
+            self.0
+                .query_row(&sql, params![run.to_string(), position], |row| {
+                    let origin = row.get::<_, Text<RunId>>(0)?.0;
+                    row.get::<_, String>(1)?;
+                    row.get::<_, bool>(2)?;
+                    let input_type: String = row.get(3)?;
+                    let output_type: String = row.get(4)?;
+                    let error = error_text(row, 5, 6)?;
+                    row.get::<_, Option<u32>>(7)?;
+                    row.get::<_, Option<String>>(8)?;
+                    row.get::<_, u32>(9)?;
+                    row.get::<_, u32>(10)?;
+                    if matches!(input_type.as_str(), "null" | "blob")
+                        && matches!(output_type.as_str(), "null" | "blob")
+                    {
+                        return Ok((output_type == "blob" || error.is_some()).then_some(origin));
+                    }
+                    Err(rusqlite::Error::FromSqlConversionFailure(
+                        4,
+                        Type::Text,
+                        "invalid recorded step outcome".into(),
+                    ))
+                }),
+        )
+    }
+
     fn step(&self, run: RunId, position: u32) -> Result<Step, StoreError> {
-        let sql = format!("SELECT {STEP_COLUMNS} WHERE run_id = ?1 AND position = ?2");
+        let sql = format!("SELECT {STEP_COLUMNS} {STEP_AT}");
         let step = self
             .0
             .query_row(&sql, params![run.to_string(), position], |r| {
@@ -1386,6 +1548,20 @@ impl ExecutionView for ReadStore<'_> {
             }
             Ok(rows)
         })())
+        .and_then(|rows| {
+            for row in &rows {
+                if let Recorded::Carried { position, origin } = row.recorded
+                    && self.recorded_origin(run, position)? != Some(origin)
+                {
+                    return Err(StoreError(rusqlite::Error::FromSqlConversionFailure(
+                        15,
+                        Type::Text,
+                        "carried entry and recorded origin disagree".into(),
+                    )));
+                }
+            }
+            Ok(rows)
+        })
     }
 
     fn triggered(&self, event: &str) -> Result<Vec<(String, String)>, StoreError> {

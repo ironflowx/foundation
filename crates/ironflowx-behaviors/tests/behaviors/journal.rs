@@ -123,6 +123,45 @@ fn rules_entry(e: &JournalEntry) -> execution::JournalEntry {
         }),
     };
     let kind = match &e.kind {
+        JournalKind::ForkTo { run, step } => K::ForkTo {
+            run: *run,
+            step: *step,
+        },
+        JournalKind::ForkFrom {
+            function,
+            code,
+            input,
+            event_id,
+            source,
+        } => K::ForkFrom {
+            function: function.clone(),
+            code: code.clone(),
+            source: execution::ForkSource {
+                run_id: source.run_id,
+                step: source.step,
+            },
+            origin: match event_id {
+                Some(id) => execution::Origin::Event(*id),
+                None => execution::Origin::Input(input.clone().unwrap()),
+            },
+        },
+        JournalKind::Carried {
+            position,
+            name,
+            once,
+            input,
+            output,
+            error: e,
+            origin,
+        } => K::Carried {
+            position: *position,
+            name: name.clone(),
+            once: *once,
+            input: input.clone(),
+            output: output.clone(),
+            error: e.as_ref().map(error),
+            origin: *origin,
+        },
         JournalKind::Created {
             function,
             code,
@@ -221,7 +260,7 @@ fn rules_entry(e: &JournalEntry) -> execution::JournalEntry {
 }
 
 /// The run `entries` replay to, as `GetRun` shows a run.
-fn replayed(run_id: RunId, entries: &[JournalEntry]) -> Run {
+pub(crate) fn replayed(run_id: RunId, entries: &[JournalEntry]) -> Run {
     let r = execution::replay(run_id, entries.iter().map(rules_entry))
         .expect("a journal begins with its creation");
     let (event_id, input) = match r.origin {
@@ -230,6 +269,10 @@ fn replayed(run_id: RunId, entries: &[JournalEntry]) -> Run {
     };
     Run {
         run_id: r.id,
+        forked_from: r.forked_from.map(|f| ironflowx_proto::ForkSource {
+            run_id: f.run_id,
+            step: f.step,
+        }),
         function: r.function,
         code: r.code,
         status: match r.status {
@@ -264,6 +307,8 @@ fn replayed(run_id: RunId, entries: &[JournalEntry]) -> Run {
 
 fn kind_name(kind: &JournalKind) -> &'static str {
     match kind {
+        JournalKind::ForkTo { .. } | JournalKind::ForkFrom { .. } => "forked",
+        JournalKind::Carried { .. } => "carried",
         JournalKind::Created { .. } => "created",
         JournalKind::Claimed { .. } => "claimed",
         JournalKind::Released { .. } => "released",

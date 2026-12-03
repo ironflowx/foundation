@@ -23,6 +23,8 @@ pub const MAX_EMBEDDER_NAME_BYTES: usize = 128;
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 /// A function's name, and a code label, each.
 pub const MAX_FUNCTION_NAME_BYTES: usize = 128;
+/// The most steps a run can begin. A fork may start just past the last step.
+pub const MAX_STEPS: u32 = 1_000;
 /// A step's name.
 pub const MAX_STEP_NAME_BYTES: usize = 256;
 /// A step's input, as sent. Its output, and a run's, take [`MAX_DATA_BYTES`].

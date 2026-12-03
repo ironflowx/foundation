@@ -16,6 +16,12 @@ service RunService {
     option (ironflowx.v1.example) =
       "{\"function\": \"refund\", \"input\": \"{\\\"order\\\": 7}\", \"idempotency_key\": \"refund-7\"}";
   }
+  // Creates a run from the source's input and recorded steps before from_step.
+  rpc ForkRun(ForkRunRequest) returns (ForkRunResponse) {
+    option (ironflowx.v1.cli) = "runs fork";
+    option (ironflowx.v1.summary) = "Fork a run, carrying the recorded steps before from_step. Uses the function's current code unless code is supplied";
+    option (ironflowx.v1.example) = "{\"run_id\": \"0190b5f0-0000-7000-8000-000000000001\", \"from_step\": 2}";
+  }
   // Reads one run by ID.
   rpc GetRun(GetRunRequest) returns (Run) {
     option idempotency_level = NO_SIDE_EFFECTS;
@@ -38,10 +44,50 @@ service RunService {
     option (ironflowx.v1.cli) = "runs journal";
     option (ironflowx.v1.summary) =
       "Read what a run did, oldest first: each creation, claim, release, step begun, output, "
-      "failure and end, numbered from 1 with its time and the key that made it. The first 20 "
-      "entries";
+      "failure and end, numbered from 1 with its time and the key that made it. The oldest "
+      "entries that fit the page";
     option (ironflowx.v1.example) = "{\"run_id\": \"0190b5f0-0000-7000-8000-000000000001\"}";
   }
+}
+
+message ForkRunRequest {
+  string run_id = 1 [json_name = "run_id"];
+  uint32 from_step = 2 [json_name = "from_step"];
+  optional string code = 3;
+}
+
+message ForkRunResponse {
+  string run_id = 1 [json_name = "run_id"];
+  bool duplicate = 2;
+}
+
+message ForkSource {
+  string run_id = 1 [json_name = "run_id"];
+  uint32 step = 2;
+}
+
+message ForkTarget {
+  string run_id = 1 [json_name = "run_id"];
+}
+
+message JournalForked {
+  ForkSource from = 1;
+  ForkTarget to = 2;
+  optional uint32 step = 3;
+  optional string function = 4;
+  optional string code = 5;
+  optional string input = 6 [(ironflowx.v1.json_text) = true];
+  optional string event_id = 7 [json_name = "event_id"];
+}
+
+message JournalCarried {
+  uint32 position = 1;
+  string name = 2;
+  bool once = 3;
+  string origin = 4;
+  optional string input = 5 [(ironflowx.v1.json_text) = true];
+  optional string output = 6 [(ironflowx.v1.json_text) = true];
+  RunError error = 7;
 }
 
 message StartRunRequest {
@@ -89,7 +135,7 @@ message ListRunsResponse {
 message Run {
   string run_id = 1 [json_name = "run_id"];
   string function = 2;
-  // The function's code label when the run was created.
+  // The run's code label. A fork may select an explicit label at creation.
   string code = 3;
   // "queued", "running", "completed", "failed".
   string status = 4;
@@ -119,13 +165,14 @@ message Run {
   optional string event_id = 17 [json_name = "event_id"];
   // Failures reported outside steps.
   uint32 body_failures = 18 [json_name = "body_failures"];
+  ForkSource forked_from = 19 [json_name = "forked_from"];
 }
 
 // A run as a list shows it: without its input or output, and its error without its message.
 message RunSummary {
   string run_id = 1 [json_name = "run_id"];
   string function = 2;
-  // The function's code label when the run was created.
+  // The run's code label. A fork may select an explicit label at creation.
   string code = 3;
   // "queued", "running", "completed", "failed".
   string status = 4;
@@ -190,7 +237,7 @@ message GetRunJournalRequest {
 }
 
 message GetRunJournalResponse {
-  // Oldest first: the run's first 20 entries.
+  // Oldest first: up to 20 entries within the payload budget.
   repeated JournalEntry entries = 1;
 }
 
@@ -213,6 +260,8 @@ message JournalEntry {
     JournalBodyFailed body_failed = 10 [json_name = "body_failed"];
     JournalCompleted completed = 11;
     JournalFailed failed = 12;
+    JournalForked forked = 13;
+    JournalCarried carried = 14;
   }
 }
 

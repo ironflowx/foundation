@@ -31,6 +31,7 @@ const BODY_FAILED: u8 = 17;
 const STEP_FAILURE_REPORTED: u8 = 18;
 /// A start's idempotency key and the run it names.
 const START_KEY: u8 = 19;
+const RUN_FORKED: u8 = 21;
 
 /// Appends `entry` to `out`, led by its kind byte.
 pub fn encode(Stored(entry): &Stored, out: &mut Vec<u8>) {
@@ -46,6 +47,26 @@ pub fn encode(Stored(entry): &Stored, out: &mut Vec<u8>) {
             }
             for field in [d.max_attempts, d.first_delay_seconds, d.max_delay_seconds] {
                 e.opt_u32(field);
+            }
+        }
+        Entry::RunForked(crate::RunForked {
+            run,
+            sequence,
+            function,
+            code,
+            source,
+            origins,
+        }) => {
+            e.byte(RUN_FORKED);
+            e.0.extend_from_slice(&run.to_bytes());
+            e.0.extend_from_slice(&sequence.to_le_bytes());
+            e.bytes(function.as_bytes());
+            e.bytes(code.as_bytes());
+            e.0.extend_from_slice(&source.run_id.to_bytes());
+            e.u32(source.step);
+            for range in origins {
+                e.u32(range.through);
+                e.0.extend_from_slice(&range.origin.to_bytes());
             }
         }
         Entry::RunCreated {
@@ -265,6 +286,39 @@ pub fn decode(bytes: &mut &[u8]) -> Option<Stored> {
                 max_attempts: d.opt_u32()?,
                 first_delay_seconds: d.opt_u32()?,
                 max_delay_seconds: d.opt_u32()?,
+            })
+        }
+        RUN_FORKED => {
+            let run = RunId::from_bytes(d.take()?)?;
+            let sequence = u64::from_le_bytes(d.take()?);
+            let function = d.text()?;
+            let code = d.text()?;
+            let run_id = RunId::from_bytes(d.take()?)?;
+            let step = d.u32()?;
+            if !(1..=crate::MAX_STEPS + 1).contains(&step) || run == run_id {
+                return None;
+            }
+            let mut origins = Vec::new();
+            let mut last = 0;
+            while last < step - 1 {
+                let through = d.u32()?;
+                if through <= last || through >= step {
+                    return None;
+                }
+                let origin = RunId::from_bytes(d.take()?)?;
+                if origin == run {
+                    return None;
+                }
+                origins.push(crate::OriginRange { through, origin });
+                last = through;
+            }
+            Entry::RunForked(crate::RunForked {
+                run,
+                sequence,
+                function,
+                code,
+                source: crate::ForkSource { run_id, step },
+                origins,
             })
         }
         kind @ (RUN_CREATED | RUN_TRIGGERED) => Entry::RunCreated {

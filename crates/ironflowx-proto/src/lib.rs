@@ -134,6 +134,13 @@ pub trait Operations: Send + Sync {
         req: StartRunRequest,
     ) -> impl Future<Output = Result<StartRunResponse, OpError>> + Send;
 
+    /// Creates a run carrying its source's recorded steps before `from_step`.
+    fn fork_run(
+        &self,
+        cx: &Call,
+        req: ForkRunRequest,
+    ) -> impl Future<Output = Result<ForkRunResponse, OpError>> + Send;
+
     /// Reads one run by ID.
     fn get_run(
         &self,
@@ -148,7 +155,7 @@ pub trait Operations: Send + Sync {
         req: ListRunsRequest,
     ) -> impl Future<Output = Result<RunPage, OpError>> + Send;
 
-    /// Reads a run's journal, oldest first: its first 20 entries.
+    /// Reads a run's journal, oldest first: up to 20 entries within the payload budget.
     fn get_run_journal(
         &self,
         cx: &Call,
@@ -281,6 +288,8 @@ macro_rules! for_each_operation {
                     => FunctionPage | ListFunctionsResponse, scope Read, reads;
             }
             RunService {
+                fork_run ForkRun: ForkRunRequest | wire::ForkRunRequest
+                    => ForkRunResponse | ForkRunResponse, scope Write, changes;
                 start_run StartRun: StartRunRequest | wire::StartRunRequest
                     => StartRunResponse | StartRunResponse, scope Write, changes;
                 get_run GetRun: GetRunRequest | wire::GetRunRequest
@@ -727,6 +736,24 @@ pub struct StartRunRequest {
     pub idempotency_key: Option<String>,
 }
 
+/// A fork uses the source run's input and the outcomes before `from_step`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForkRunRequest {
+    pub run_id: String,
+    pub from_step: u32,
+    pub code: Option<String>,
+}
+
+/// The ID of the new run.
+pub type ForkRunResponse = StartRunResponse;
+
+/// The immediate source of a fork and the first step it may perform again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ForkSource {
+    pub run_id: RunId,
+    pub step: u32,
+}
+
 /// The answer to a start.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartRunResponse {
@@ -749,7 +776,7 @@ pub struct GetRunJournalRequest {
     pub run_id: String,
 }
 
-/// A run's journal: its first 20 entries, oldest first.
+/// A run's journal: up to 20 entries within the payload budget, oldest first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunJournal {
     pub entries: Vec<JournalEntry>,
@@ -770,6 +797,26 @@ pub struct JournalEntry {
 /// What a journal entry says happened, with that kind's fields.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JournalKind {
+    ForkTo {
+        run: RunId,
+        step: u32,
+    },
+    ForkFrom {
+        function: String,
+        code: String,
+        input: Option<Vec<u8>>,
+        event_id: Option<EventId>,
+        source: ForkSource,
+    },
+    Carried {
+        position: u32,
+        name: String,
+        once: bool,
+        input: Option<Vec<u8>>,
+        output: Option<Vec<u8>>,
+        error: Option<RunError>,
+        origin: RunId,
+    },
     /// An event or a direct start created the run: it names its event or carries its input.
     Created {
         function: String,
@@ -785,7 +832,10 @@ pub enum JournalKind {
         lost_leases: Option<u32>,
     },
     /// The executor gave the run back.
-    Released { execution: u32, due_at: Timestamp },
+    Released {
+        execution: u32,
+        due_at: Timestamp,
+    },
     /// A step was begun, for the first time or again by a later execution.
     StepBegan {
         execution: u32,
@@ -817,7 +867,10 @@ pub enum JournalKind {
         due_at: Timestamp,
     },
     /// The run ended with its output, JSON text.
-    Completed { execution: u32, output: Vec<u8> },
+    Completed {
+        execution: u32,
+        output: Vec<u8>,
+    },
     /// The run ended with an error; `lost_leases` when the tenth lost lease ended it.
     /// `body_failures`: the run's failures outside any step, as it ended.
     Failed {
@@ -859,7 +912,7 @@ pub struct RunPage {
 pub struct RunSummary {
     pub run_id: RunId,
     pub function: String,
-    /// The function's code label when the run was created.
+    /// The label selected at creation. A fork can select an explicit code label.
     pub code: String,
     pub status: RunStatus,
     /// The event that created the run; `None` for a started run.
@@ -897,9 +950,10 @@ pub enum RunStatus {
 /// A run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Run {
+    pub forked_from: Option<ForkSource>,
     pub run_id: RunId,
     pub function: String,
-    /// The function's code label when the run was created.
+    /// The label selected at creation. A fork can select an explicit code label.
     pub code: String,
     pub status: RunStatus,
     /// A started run's input, JSON text; `None` for a run an event created.

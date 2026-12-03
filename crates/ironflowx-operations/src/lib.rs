@@ -543,6 +543,33 @@ impl Operations for Engine {
         })
     }
 
+    /// Queues a new run with the source's input and its recorded steps before the fork point.
+    ///
+    /// # Errors
+    ///
+    /// An unknown source returns `NotFound`. An invalid code label, an out-of-range fork
+    /// point, or an earlier step without an outcome returns `Invalid`.
+    async fn fork_run(
+        &self,
+        cx: &Call,
+        req: ironflowx_proto::ForkRunRequest,
+    ) -> Result<ironflowx_proto::ForkRunResponse, OpError> {
+        let cmd = ironflowx_execution::Command::Fork {
+            run_id: req.run_id,
+            from_step: req.from_step,
+            code: req.code,
+        };
+        let outcome = self
+            .execute(
+                cx,
+                Operation::ForkRun,
+                cmd,
+                "the fork may have committed. Retrying may create another run",
+            )
+            .await?;
+        Ok(execution::start_answer(outcome))
+    }
+
     /// Starts a run of a function, attributed to the calling key: queued, due at once, with the
     /// function's code label and the input sent, `null` when none was. A start with an
     /// idempotency key that started a run of the same function appends nothing and answers that
@@ -582,7 +609,8 @@ impl Operations for Engine {
             .map_err(events::read_error)
     }
 
-    /// Reads a run's journal, oldest first: its first 20 entries. It appends nothing (OPR-3).
+    /// Reads a run's journal, oldest first: up to 20 entries within the payload budget.
+    /// It appends nothing (OPR-3).
     ///
     /// # Errors
     ///

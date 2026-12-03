@@ -27,7 +27,7 @@ use std::ops::RangeInclusive;
 
 use ironflowx_core::limits::{
     MAX_DATA_BYTES, MAX_ERROR_CODE_BYTES, MAX_ERROR_MESSAGE_BYTES, MAX_FUNCTION_NAME_BYTES,
-    MAX_STEP_INPUT_BYTES, MAX_STEP_NAME_BYTES,
+    MAX_STEP_INPUT_BYTES, MAX_STEP_NAME_BYTES, MAX_STEPS,
 };
 use ironflowx_core::{
     Emitter, EventId, IncarnationToken, Lease, RunId, SequencedTime, Timestamp, cursor,
@@ -52,8 +52,6 @@ const DEFAULT_PAGE: u32 = 20;
 const MAX_PAGE: u32 = 200;
 /// The most `name@code` pairs a claim names.
 const MAX_PAIRS: usize = 100;
-/// The most steps a run begins.
-const MAX_STEPS: u32 = 1_000;
 /// The longest lease a claim asks for, in seconds; so the longest an open delays a claim.
 pub const MAX_LEASE_SECONDS: u32 = 900;
 const LEASE_SECONDS: RangeInclusive<u32> = 10..=MAX_LEASE_SECONDS;
@@ -133,10 +131,25 @@ pub enum Origin<E = EventId> {
     Input(Vec<u8>),
 }
 
+/// The source and first step a fork may perform again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ForkSource {
+    pub run_id: RunId,
+    pub step: u32,
+}
+
+/// One contiguous range, ending at `through` inclusive, from the run that recorded its outcomes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OriginRange {
+    pub through: u32,
+    pub origin: RunId,
+}
+
 /// A run, as the read store holds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Run {
     pub id: RunId,
+    pub forked_from: Option<ForkSource>,
     /// Creation order: a number per environment from 1.
     pub sequence: u64,
     pub function: String,
@@ -242,6 +255,12 @@ pub enum Command {
         input: Option<Vec<u8>>,
         idempotency_key: Option<String>,
     },
+    /// Creates a new run carrying the source's recorded steps before `from_step`.
+    Fork {
+        run_id: String,
+        from_step: u32,
+        code: Option<String>,
+    },
     /// Takes at most one due run of the pairs it names. It never waits (#226 adds the wait).
     Claim {
         functions: Vec<String>,
@@ -294,11 +313,12 @@ pub enum Command {
 
 /// One entry of a record. It carries every value [`decide`] computed. [`fold`] derives table
 /// values from the entry and its record using fixed rules. Retry policy is read during
-/// [`decide`]. Time and attribution come from the record. No entry about a run but `RunCreated`
-/// carries a code label (RUN-7).
+/// [`decide`]. Time and attribution come from the record. Only run creation and fork entries
+/// carry code labels (RUN-7).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Entry {
     FunctionPut(Definition),
+    RunForked(RunForked),
     /// Queued, due at once.
     RunCreated {
         run: RunId,
@@ -366,6 +386,17 @@ pub enum Entry {
         key: String,
         run: RunId,
     },
+}
+
+/// The new run and the origin of each carried position, as decided before append.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunForked {
+    pub run: RunId,
+    pub sequence: u64,
+    pub function: String,
+    pub code: String,
+    pub source: ForkSource,
+    pub origins: Vec<OriginRange>,
 }
 
 /// A run's completion. Only [`decide`] makes one, in the [`Decision`] that holds its end event
@@ -444,6 +475,18 @@ impl PartialEq<Entry> for Stored {
 /// [`get_run_journal`] works them out as it reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Recorded {
+    ForkTo {
+        run: RunId,
+        step: u32,
+    },
+    ForkFrom {
+        code: String,
+        source: crate::ForkSource,
+    },
+    Carried {
+        position: u32,
+        origin: RunId,
+    },
     Created {
         function: String,
         code: String,
@@ -504,6 +547,25 @@ pub struct JournalEntry {
 /// What a journal entry says happened, with that kind's fields (architecture.md, "The journal").
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JournalKind {
+    ForkTo {
+        run: RunId,
+        step: u32,
+    },
+    ForkFrom {
+        function: String,
+        code: String,
+        origin: Origin,
+        source: crate::ForkSource,
+    },
+    Carried {
+        position: u32,
+        name: String,
+        once: bool,
+        input: Option<Vec<u8>>,
+        output: Option<Vec<u8>>,
+        error: Option<RunError>,
+        origin: RunId,
+    },
     /// An event or a direct start created the run.
     Created {
         function: String,
@@ -672,6 +734,8 @@ pub trait ExecutionView {
         limit: u32,
     ) -> Result<Vec<Function>, Self::Error>;
     fn run(&self, id: RunId) -> Result<Option<Run>, Self::Error>;
+    /// First recording run of a counted position, or None if its step is still open.
+    fn recorded_origin(&self, run: RunId, position: u32) -> Result<Option<RunId>, Self::Error>;
     /// The run a start's idempotency key names, and its function: a store that holds the key but
     /// lacks its run has failed.
     fn started(&self, key: &str) -> Result<Option<(RunId, String)>, Self::Error>;
@@ -722,6 +786,15 @@ pub trait ExecutionTables {
     /// Inserts the function, or replaces the one of its name.
     fn put_function(&mut self, function: &Function) -> Result<(), Self::Error>;
     fn create_run(&mut self, run: &Run) -> Result<(), Self::Error>;
+    /// Inserts a fresh queued run using the source row's input or event ID.
+    fn create_fork(
+        &mut self,
+        fork: &RunForked,
+        time: Timestamp,
+        by: &Emitter,
+    ) -> Result<(), Self::Error>;
+    /// Stores a reference to a recorded step without moving its outcome.
+    fn carry_step(&mut self, run: RunId, position: u32, origin: RunId) -> Result<(), Self::Error>;
     /// The run is running under `execution` until `lease_until`, a lease of `lease_seconds`, held
     /// by `by`.
     fn claim(
@@ -828,6 +901,11 @@ pub fn decide<V: ExecutionView>(
             idempotency_key.as_deref(),
             draws,
         ),
+        Command::Fork {
+            run_id,
+            from_step,
+            code,
+        } => fork_run(view, run_id, *from_step, code.as_deref(), draws),
         Command::Claim {
             functions,
             lease_seconds,
@@ -954,6 +1032,82 @@ pub fn decide<V: ExecutionView>(
             }
         }
     }
+}
+
+fn fork_run<V: ExecutionView>(
+    view: &V,
+    run_id: &str,
+    from_step: u32,
+    code: Option<&str>,
+    draws: Draws<'_>,
+) -> Result<Decision, Error<V::Error>> {
+    if !(1..=MAX_STEPS + 1).contains(&from_step) {
+        return Err(refused(
+            Refusal::invalid(format!("from_step must be between 1 and {}", MAX_STEPS + 1))
+                .with_reason("from_step_out_of_range"),
+        ));
+    }
+    if let Some(code) = code {
+        label("a code label", code)?;
+    }
+    let source = get_run(view, run_id)?;
+    let mut origins: Vec<OriginRange> = Vec::new();
+    for position in 1..from_step {
+        let origin = if position <= source.steps {
+            view.recorded_origin(source.id, position)
+                .map_err(Error::Store)?
+        } else {
+            None
+        }
+        .ok_or_else(|| {
+            refused(
+                Refusal::invalid("a preceding step has no recorded outcome")
+                    .with_reason("steps_not_recorded")
+                    .with_hint(format!("fork from step {position} or earlier")),
+            )
+        })?;
+        if let Some(last) = origins.last_mut().filter(|last| last.origin == origin) {
+            last.through = position;
+        } else {
+            origins.push(OriginRange {
+                through: position,
+                origin,
+            });
+        }
+    }
+    let code = match code {
+        Some(code) => code.to_owned(),
+        None => {
+            view.function(&source.function)
+                .map_err(Error::Store)?
+                .ok_or_else(|| refused(Refusal::not_found("function not found")))?
+                .definition
+                .code
+        }
+    };
+    let sequence = view
+        .last_run_sequence()
+        .map_err(Error::Store)?
+        .checked_add(1)
+        .ok_or_else(|| invalid("run sequences are used up"))?;
+    let run = draws.run_ids.next().expect("draws yield a run ID per run");
+    answer(
+        Outcome::RunStarted {
+            run,
+            duplicate: false,
+        },
+        vec![Entry::RunForked(RunForked {
+            run,
+            sequence,
+            function: source.function,
+            code,
+            source: ForkSource {
+                run_id: source.id,
+                step: from_step,
+            },
+            origins,
+        })],
+    )
 }
 
 /// `StartRun`: every rule, then the function exists, then the key (architecture.md, "Creating
@@ -1913,6 +2067,7 @@ pub fn fold<T: ExecutionTables>(
 /// The run an entry is about, if any.
 const fn entry_run(entry: &Entry) -> Option<RunId> {
     match entry {
+        Entry::RunForked(fork) => Some(fork.run),
         Entry::FunctionPut(_) | Entry::StartKey { .. } => None,
         Entry::RunCreated { run, .. }
         | Entry::Claimed { run, .. }
@@ -1933,6 +2088,7 @@ const fn entry_run(entry: &Entry) -> Option<RunId> {
 /// or failure holds it), a report's bookkeeping, a put or a start key.
 fn journal_entry(entry: &Entry, lost_leases: Option<u32>) -> Option<(RunId, Recorded)> {
     let recorded = match entry {
+        Entry::RunForked(_) => return None,
         Entry::FunctionPut(_)
         | Entry::StartKey { .. }
         | Entry::LeaseRenewed { .. }
@@ -1998,6 +2154,51 @@ fn apply<T: ExecutionTables>(
             put_at: time,
             put_by: by.clone(),
         }),
+        Entry::RunForked(fork) => {
+            tables.create_fork(fork, time, by)?;
+            let RunForked {
+                run,
+                source,
+                code,
+                origins,
+                ..
+            } = fork;
+            tables.journal(
+                source.run_id,
+                time,
+                by,
+                &Recorded::ForkTo {
+                    run: *run,
+                    step: source.step,
+                },
+            )?;
+            tables.journal(
+                *run,
+                time,
+                by,
+                &Recorded::ForkFrom {
+                    code: code.clone(),
+                    source: *source,
+                },
+            )?;
+            let mut first = 1;
+            for range in origins {
+                for position in first..=range.through {
+                    tables.carry_step(*run, position, range.origin)?;
+                    tables.journal(
+                        *run,
+                        time,
+                        by,
+                        &Recorded::Carried {
+                            position,
+                            origin: range.origin,
+                        },
+                    )?;
+                }
+                first = range.through + 1;
+            }
+            Ok(())
+        }
         Entry::RunCreated {
             run,
             sequence,
@@ -2005,6 +2206,7 @@ fn apply<T: ExecutionTables>(
             code,
             origin,
         } => tables.create_run(&Run {
+            forked_from: None,
             id: *run,
             sequence: *sequence,
             function: function.clone(),
@@ -2193,8 +2395,37 @@ pub fn get_run_journal<V: ExecutionView>(
     let mut step_failures = std::collections::BTreeMap::<u32, u32>::new();
     let mut body_failures = 0;
     let mut entries = Vec::with_capacity(rows.len());
+    // Limit the raw JSON in the prefix. The wire escapes it again, and each of the twenty
+    // entries also has bounded names, error text and envelope fields.
+    let has_carried = rows
+        .iter()
+        .any(|row| matches!(row.recorded, Recorded::Carried { .. }));
+    let mut remaining = if has_carried {
+        3 * 1024 * 1024
+    } else {
+        usize::MAX
+    };
     for row in rows {
         let kind = match row.recorded {
+            Recorded::ForkTo { run, step } => JournalKind::ForkTo { run, step },
+            Recorded::ForkFrom { code, source } => JournalKind::ForkFrom {
+                code,
+                source,
+                function: run.function.clone(),
+                origin: run.origin.clone(),
+            },
+            Recorded::Carried { position, origin } => {
+                let step = view.step(origin, position).map_err(Error::Store)?;
+                JournalKind::Carried {
+                    position,
+                    origin,
+                    name: step.name,
+                    once: step.once,
+                    input: step.input,
+                    output: step.output,
+                    error: step.error,
+                }
+            }
             Recorded::Created { function, code } => JournalKind::Created {
                 function,
                 code,
@@ -2275,6 +2506,28 @@ pub fn get_run_journal<V: ExecutionView>(
                 body_failures: run.body_failures,
             },
         };
+        let bytes = match &kind {
+            JournalKind::Created {
+                origin: Origin::Input(input),
+                ..
+            }
+            | JournalKind::ForkFrom {
+                origin: Origin::Input(input),
+                ..
+            } => input.len(),
+            JournalKind::Carried { input, output, .. } => {
+                input.as_ref().map_or(0, Vec::len) + output.as_ref().map_or(0, Vec::len)
+            }
+            JournalKind::StepBegan { input, .. } => input.as_ref().map_or(0, Vec::len),
+            JournalKind::StepCompleted { output, .. } | JournalKind::Completed { output, .. } => {
+                output.len()
+            }
+            _ => 0,
+        };
+        let Some(left) = remaining.checked_sub(bytes) else {
+            break;
+        };
+        remaining = left;
         entries.push(JournalEntry {
             number: row.number,
             at: row.at,
@@ -2291,22 +2544,24 @@ pub fn get_run_journal<V: ExecutionView>(
 /// and shares no code with [`fold`]'s run tables.
 pub fn replay(run: RunId, entries: impl IntoIterator<Item = JournalEntry>) -> Option<Run> {
     let mut entries = entries.into_iter();
-    let JournalEntry {
-        at,
-        by,
-        kind:
-            JournalKind::Created {
-                function,
-                code,
-                origin,
-            },
-        ..
-    } = entries.next()?
-    else {
-        return None;
+    let JournalEntry { at, by, kind, .. } = entries.next()?;
+    let (function, code, origin, forked_from) = match kind {
+        JournalKind::Created {
+            function,
+            code,
+            origin,
+        } => (function, code, origin, None),
+        JournalKind::ForkFrom {
+            function,
+            code,
+            origin,
+            source,
+        } => (function, code, origin, Some(source)),
+        _ => return None,
     };
     let mut r = Run {
         id: run,
+        forked_from,
         sequence: 0,
         function,
         code,
@@ -2330,7 +2585,9 @@ pub fn replay(run: RunId, entries: impl IntoIterator<Item = JournalEntry>) -> Op
     };
     for JournalEntry { at, by, kind, .. } in entries {
         match kind {
-            JournalKind::Created { .. } => return None,
+            JournalKind::Created { .. } | JournalKind::ForkFrom { .. } => return None,
+            JournalKind::ForkTo { .. } => {}
+            JournalKind::Carried { position, .. } => r.steps = position,
             JournalKind::Claimed {
                 execution,
                 lease_until,

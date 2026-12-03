@@ -112,6 +112,7 @@ enum Kind {
     BodyFailureReported = 17,
     StepFailureReported = 18,
     StartKey = 19,
+    RunForked = 21,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -239,6 +240,7 @@ impl Model {
             "RUN-6 duplicate run ID"
         );
         self.runs.push(Run {
+            forked_from: None,
             id,
             sequence: u64::try_from(self.runs.len()).unwrap() + 1,
             function: function.to_owned(),
@@ -296,6 +298,44 @@ impl Model {
         run
     }
 
+    async fn fork(&mut self, who: usize, source: RunId, from_step: u32, code: &str) -> RunId {
+        let parent = self.run(source).clone();
+        let answer = self
+            .send(
+                who,
+                Command::Fork {
+                    run_id: source.to_string(),
+                    from_step,
+                    code: Some(code.to_owned()),
+                },
+            )
+            .await
+            .unwrap();
+        let Answer::RunStarted {
+            run,
+            duplicate: false,
+        } = answer
+        else {
+            panic!("Fork answered {answer:?}");
+        };
+        self.created(run, &parent.function, parent.origin.clone(), who);
+        let child = self.run_mut(run);
+        child.code = code.to_owned();
+        child.forked_from = Some(ironflowx_execution::ForkSource {
+            run_id: source,
+            step: from_step,
+        });
+        child.steps = from_step - 1;
+        for position in 1..from_step {
+            let original = self.steps[&(source, position)].clone();
+            self.steps.insert((run, position), original);
+        }
+        self.committed(who, &[Kind::RunForked], vec![]);
+        self.check_run(source).await;
+        self.check_run(run).await;
+        run
+    }
+
     async fn check_run(&self, id: RunId) {
         assert_eq!(
             self.ledger.get_run(&id.to_string()).await,
@@ -303,6 +343,22 @@ impl Model {
             "RUN-7/8/9/10/11 GetRun of sequence {}",
             self.run(id).sequence,
         );
+        if self.run(id).forked_from.is_some() {
+            let entries = self.ledger.get_run_journal(&id.to_string()).await.unwrap();
+            // The public journal returns its first page. Replay a complete history.
+            if entries.len() < 20 {
+                let replayed = ironflowx_execution::replay(id, entries).unwrap();
+                let run = self.run(id);
+                assert_eq!(
+                    Run {
+                        sequence: run.sequence,
+                        lease_until: run.lease_until,
+                        ..replayed
+                    },
+                    *run
+                );
+            }
+        }
     }
 
     fn run(&self, id: RunId) -> &Run {

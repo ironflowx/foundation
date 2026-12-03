@@ -169,10 +169,16 @@ An exact event name a function lists; at most 10 per function, and at most 20 fu
 A function's `max_attempts`, `first_delay_seconds` and `max_delay_seconds`, each held only if it was put; a default is applied when the policy is used.
 
 **Run**:
-One durable invocation of a function, created by an event or started directly. Its status is `queued`, `running`, `completed` or `failed`, and changes only when a record commits.
+One durable invocation of a function, created by an event, started directly, or forked from another run. Its status is `queued`, `running`, `completed` or `failed`, and changes only when a record commits.
 
 **Origin** (of a run):
 What created it: an event, which the run names by ID and its claim carries whole, or a direct start, whose input it holds.
+
+**Fork**:
+A new run of the source's function with the same input or event ID. Its `forked_from` names the source run and the step from which work can begin again.
+
+**Carried step**:
+A step before the fork point. It names its origin, the run that first recorded its outcome. An executor receives that outcome when it asks for the step by its recorded name.
 
 **Start key**:
 A direct start's idempotency key. Start keys are a space of their own, beside events' keys, and each names one run of one function for as long as the run lasts: a start again with it answers that run as a duplicate, and a start of another function with it is a conflict.
@@ -224,7 +230,7 @@ A named unit of work inside a run whose outcome is recorded once. Its place in t
 A step's output, or its final failure, which never changes; asking about the step again returns it, an output byte for byte. The first outcome stands.
 
 **Once** (step):
-A step no second execution begins. One an earlier execution began and left open fails with `ironflowx.unknown_outcome` instead of running again.
+A step no second execution of its run begins. One an earlier execution began and left open fails with `ironflowx.unknown_outcome` instead of running again.
 
 **Attempt**:
 A try at a step or the body that ends in a reported outcome. Failed attempts count against the current retry policy separately for each step and for the body. Losing or releasing a lease spends no attempt.

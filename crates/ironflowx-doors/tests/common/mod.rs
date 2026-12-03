@@ -372,6 +372,7 @@ pub fn journal() -> RunJournal {
 /// Each field at or near its edge, and no two alike.
 pub fn run() -> Run {
     Run {
+        forked_from: None,
         run_id: run_id(),
         function: "charge".into(),
         code: "v1".into(),
@@ -629,6 +630,10 @@ mod answers {
         _: &ListFunctionsRequest,
     ) -> fn(Whoami) -> FunctionPage {
         |_| function_page()
+    }
+
+    pub(super) fn fork_run(_: &Recording, _: &ForkRunRequest) -> fn(Whoami) -> ForkRunResponse {
+        |_| started()
     }
 
     pub(super) fn start_run(_: &Recording, _: &StartRunRequest) -> fn(Whoami) -> StartRunResponse {

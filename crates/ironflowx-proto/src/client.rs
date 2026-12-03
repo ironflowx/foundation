@@ -724,6 +724,24 @@ impl Operations for Client {
         answered(Operation::StartRun, Some(hint), answer)
     }
 
+    async fn fork_run(
+        &self,
+        cx: &Call,
+        req: crate::ForkRunRequest,
+    ) -> Result<crate::ForkRunResponse, OpError> {
+        let req = fits(req.into())?;
+        let reply = self
+            .runs
+            .fork_run_with_options(req, self.options(cx))
+            .await
+            .map(UnaryResponse::into_owned);
+        answered(
+            Operation::ForkRun,
+            Some("the fork may have committed. Retrying may create another run"),
+            reply,
+        )
+    }
+
     /// Reads one run by ID.
     ///
     /// # Errors
@@ -763,7 +781,7 @@ impl Operations for Client {
         Ok(page)
     }
 
-    /// Reads a run's journal, oldest first: its first 20 entries.
+    /// Reads a run's journal, oldest first: up to 20 entries within the payload budget.
     ///
     /// # Errors
     ///

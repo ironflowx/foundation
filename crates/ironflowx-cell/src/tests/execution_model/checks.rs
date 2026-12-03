@@ -256,7 +256,24 @@ impl Model {
         self.queries().await;
         let (opened, now) = (self.opened, self.now());
         self.claim_queries(opened, now);
+        // Compare every stored entry, including both sides of a fork beyond the first page.
+        let journals = |model: &Self| {
+            let conn = model.ledger.store.lock().unwrap();
+            let view = ReadStore(&conn);
+            model
+                .runs
+                .iter()
+                .map(|run| {
+                    (
+                        view.journal_rows(run.id, 0, u32::MAX).unwrap(),
+                        ironflowx_execution::get_run_journal(&view, &run.id.to_string()).unwrap(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = journals(&self);
         let rebuilt = self.reopen(true).await;
+        assert_eq!(journals(&rebuilt), before, "OPR-6 journals after rebuild");
         rebuilt.queries().await;
         rebuilt.claim_queries(opened, now);
         rebuilt.ledger.close().await;

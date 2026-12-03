@@ -26,6 +26,7 @@ where
     retries(&mut make());
     ended_runs(&mut make());
     start_keys(&mut make());
+    forks(&mut make());
     claims(&mut make());
     run_sequence_bounds(&mut make());
     journals(&mut make());
@@ -44,6 +45,7 @@ fn by(n: u32) -> Emitter {
 
 fn queued(n: u32, due: i64) -> Run {
     Run {
+        forked_from: None,
         id: format!("0190b5f0-0000-7000-8000-{n:012}").parse().unwrap(),
         sequence: n.into(),
         function: "charge".into(),
@@ -1111,4 +1113,72 @@ fn journals(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: D
         "entries without their run"
     );
     assert_eq!(t.journal_rows(lost, 1, 200).unwrap(), [], "none past them");
+}
+
+fn forks(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: Debug>)) {
+    let source = running(t, 1);
+    t.begin_step(source, &step(1)).unwrap();
+    assert_eq!(t.recorded_origin(source, 1).unwrap(), None);
+    t.complete_step(source, 1, b"[ 42 ]").unwrap();
+    let other = running(t, 3);
+    t.begin_step(other, &step(1)).unwrap();
+    assert_eq!(t.recorded_origin(other, 1).unwrap(), None);
+    assert_eq!(t.recorded_origin(source, 1).unwrap(), Some(source));
+    t.retry(source, &body_error(), at(12), RetryTarget::Body)
+        .unwrap();
+    t.claim(source, 2, at(13), 10, &by(2)).unwrap();
+    t.lose_lease(source, 1).unwrap();
+    let counts = read_run(t, source);
+    assert_eq!((counts.body_failures, counts.lost_leases), (1, 1));
+    let before = read_run(t, source);
+    let origin = crate::ForkSource {
+        run_id: source,
+        step: 2,
+    };
+    let fork = crate::RunForked {
+        run: queued(2, 20).id,
+        sequence: 2,
+        function: "charge".into(),
+        code: "v2".into(),
+        source: origin,
+        origins: vec![crate::OriginRange {
+            through: 1,
+            origin: source,
+        }],
+    };
+    t.create_fork(&fork, at(20), &by(3)).unwrap();
+    t.journal(
+        fork.run,
+        at(20),
+        &by(3),
+        &Recorded::ForkFrom {
+            code: fork.code.clone(),
+            source: origin,
+        },
+    )
+    .unwrap();
+    t.carry_step(fork.run, 1, source).unwrap();
+    t.journal(
+        fork.run,
+        at(20),
+        &by(3),
+        &Recorded::Carried {
+            position: 1,
+            origin: source,
+        },
+    )
+    .unwrap();
+    let mut expected = queued(2, 20);
+    expected.code = "v2".into();
+    expected.steps = 1;
+    expected.created_at = at(20);
+    expected.forked_from = Some(origin);
+    expected.created_by = by(3);
+    assert_eq!(read_run(t, fork.run), expected);
+    assert_eq!(read_run(t, source), before);
+    assert_eq!(t.recorded_origin(fork.run, 1).unwrap(), Some(source));
+    assert_eq!(t.step(fork.run, 1).unwrap(), t.step(source, 1).unwrap());
+    assert!(t.create_fork(&fork, at(21), &by(4)).is_err());
+    assert!(t.carry_step(fork.run, 1, source).is_err());
+    assert_eq!(read_run(t, fork.run), expected);
 }
