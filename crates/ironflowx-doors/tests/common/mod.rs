@@ -70,6 +70,9 @@ pub fn batch() -> EmitBatchResponse {
 /// Data and metadata that any JSON encoder but a copy would change.
 pub const DATA: &str =
     "\t{ \"b\": 1.50,\r\n \"a\": [9007199254740993, \"\\u00e9é\\\\\\\"\", 1e2] } ";
+/// The relabel the engine offers [`explained`]'s run, as no encoder but a copy would write it.
+pub const RELABEL: &str =
+    " {\"if_unheld\" :true,\"code\":\"v3\", \"run_id\":\"0190b5f0-0000-7000-8000-000000000006\"}";
 pub const METADATA: &str = "{\"z\":\"\u{7f}\u{2028}😀\\ud83d\\ude00\\/\" , \"a\":-0}";
 
 pub fn event() -> Event {
@@ -410,7 +413,7 @@ pub fn explained() -> Explanation {
         next: vec![
             Next {
                 operation: "RelabelRun".into(),
-                request: DATA.into(),
+                request: RELABEL.into(),
                 scope: Scope::Write,
                 effect: "moves the run\u{1} ✗".into(),
             },
@@ -418,7 +421,7 @@ pub fn explained() -> Explanation {
                 operation: "AnOperationFromALaterRelease".into(),
                 request: METADATA.into(),
                 scope: Scope::Read,
-                effect: String::new(),
+                effect: "\u{2028}".into(),
             },
         ],
     }

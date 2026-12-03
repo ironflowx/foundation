@@ -1784,12 +1784,20 @@ fn an_explanation_crosses_whole_or_does_not_decode() {
             run_id: ID.parse().unwrap(),
             step: 2,
         }),
-        next: vec![ironflowx_proto::Next {
-            operation: "RelabelRun".into(),
-            request: "{}".into(),
-            scope: Scope::Write,
-            effect: "moves it".into(),
-        }],
+        next: vec![
+            ironflowx_proto::Next {
+                operation: "RelabelRun".into(),
+                request: format!(r#" {{"if_unheld": true, "code":"v2" ,"run_id":"{ID}"}}"#),
+                scope: Scope::Write,
+                effect: "moves it".into(),
+            },
+            ironflowx_proto::Next {
+                operation: "AnOperationFromALaterRelease".into(),
+                request: "{}".into(),
+                scope: Scope::Read,
+                effect: "helps".into(),
+            },
+        ],
     };
     let sent = wire::Explanation::from(explained.clone());
     assert_eq!(
@@ -1797,7 +1805,10 @@ fn an_explanation_crosses_whole_or_does_not_decode() {
         Ok(explained.clone())
     );
     type Spoil = fn(&mut wire::Explanation);
-    let changes: [(&str, Spoil); 17] = [
+    fn relabel(e: &mut wire::Explanation, request: String) {
+        e.next[0].request = Some(request);
+    }
+    let changes: [(&str, Spoil); 24] = [
         ("run ID", |e| e.run_id = "x".into()),
         ("status", |e| e.status = "done".into()),
         ("since", |e| e.since.get_or_insert_default().nanos = 1),
@@ -1819,6 +1830,31 @@ fn an_explanation_crosses_whole_or_does_not_decode() {
         ("no operation", |e| e.next[0].operation = String::new()),
         ("fork source", |e| {
             e.forked_from.get_or_insert_default().run_id = "x".into()
+        }),
+        ("no effect", |e| e.next[1].effect = String::new()),
+        ("relabel read", |e| e.next[0].scope = "read".into()),
+        ("relabel empty", |e| e.next[0].request = Some("{}".into())),
+        ("relabel unguarded", |e| {
+            relabel(e, format!(r#"{{"run_id":"{ID}","code":"v2"}}"#))
+        }),
+        ("relabel guard off", |e| {
+            relabel(
+                e,
+                format!(r#"{{"run_id":"{ID}","code":"v2","if_unheld":false}}"#),
+            )
+        }),
+        ("relabel elsewhere", |e| {
+            relabel(
+                e,
+                r#"{"run_id":"0190b5f0-0000-7000-8000-000000000000","code":"v2","if_unheld":true}"#
+                    .into(),
+            )
+        }),
+        ("relabel to another label", |e| {
+            relabel(
+                e,
+                format!(r#"{{"run_id":"{ID}","code":"v1","if_unheld":true}}"#),
+            )
         }),
         ("second next", |e| {
             let mut bad = e.next[0].clone();

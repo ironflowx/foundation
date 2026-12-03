@@ -974,13 +974,18 @@ impl From<crate::Explanation> for Explanation {
     }
 }
 
-/// Whether an explanation can be read: a reason, a label and each next's operation named, and a
-/// reason of this release on the status it explains, with every fact it always has. A reason of
-/// a later release passes on its name alone.
+/// Whether an explanation can be read: a reason, a label and each next's operation and effect
+/// named, a relabel only as the engine offers it, and a reason of this release on the status it
+/// explains, with every fact it always has. A reason of a later release passes on its name alone.
 fn has_its_facts(e: &crate::Explanation) -> bool {
     use crate::RunStatus::{Completed, Failed, Queued, Running};
     let named = !e.reason.is_empty() && !e.code.is_empty();
-    if !named || e.next.iter().any(|n| n.operation.is_empty()) {
+    let usable = |n: &crate::Next| {
+        !n.operation.is_empty()
+            && !n.effect.is_empty()
+            && (n.operation != "RelabelRun" || offered(e, n))
+    };
+    if !named || !e.next.iter().all(usable) {
         return false;
     }
     match e.reason.as_str() {
@@ -1017,6 +1022,18 @@ fn has_its_facts(e: &crate::Explanation) -> bool {
         }
         _ => true,
     }
+}
+
+/// A relabel as the engine offers it (D157): a write that moves this run to its function's label,
+/// only while no claim holds it.
+fn offered(e: &crate::Explanation, n: &crate::Next) -> bool {
+    let request = serde_json::from_str::<serde_json::Value>(&n.request).ok();
+    let wanted = serde_json::json!({
+        "run_id": e.run_id.to_string(),
+        "code": e.function_code,
+        "if_unheld": true,
+    });
+    n.scope == Scope::Write && e.function_code.is_some() && request == Some(wanted)
 }
 
 /// A reason is read as text, whatever it is: a later release adds reasons, and a client reads

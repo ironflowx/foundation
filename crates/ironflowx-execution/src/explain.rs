@@ -133,8 +133,8 @@ pub struct Explanation {
 /// # Panics
 ///
 /// If the store holds a run its status does not fit: queued with no due time, running with no
-/// lease, ended with no end time, or failed with no error; or a run whose function it lacks,
-/// which no command removes.
+/// lease, ended with no end time, or failed with no error; or a run waiting for a claim, in a
+/// retry delay or with a lapsed lease whose function it lacks, which no command removes.
 pub fn explain<V: ExecutionView>(
     view: &V,
     id: &str,
@@ -251,10 +251,8 @@ fn retry_delay<V: ExecutionView>(
     run: &Run,
     due_at: Timestamp,
 ) -> Result<Reason, Error<V::Error>> {
-    let max_attempts = run_function(view, run)?
-        .definition
-        .max_attempts
-        .unwrap_or(DEFAULT_MAX_ATTEMPTS);
+    let policy = run_function(view, run)?.definition.max_attempts;
+    let max_attempts = policy.unwrap_or(DEFAULT_MAX_ATTEMPTS);
     let (step, attempt) = match run.retry {
         Some(RetryTarget::Step(position)) => {
             let step = view.step(run.id, position).map_err(Error::Store)?;

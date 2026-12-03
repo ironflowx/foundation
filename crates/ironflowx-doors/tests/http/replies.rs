@@ -1,6 +1,6 @@
 //! Independent protobuf expectations for the recording adapter's replies.
 
-use crate::common::{CREATED, DATA, KEY, METADATA};
+use crate::common::{CREATED, DATA, KEY, METADATA, RELABEL};
 use ironflowx_proto::wire;
 
 const RUN: &str = "0190b5f0-0000-7000-8000-000000000006";
@@ -191,7 +191,7 @@ pub fn explained() -> wire::Explanation {
         next: vec![
             wire::Next {
                 operation: "RelabelRun".into(),
-                request: Some(DATA.into()),
+                request: Some(RELABEL.into()),
                 scope: "write".into(),
                 effect: "moves the run\u{1} ✗".into(),
                 ..Default::default()
@@ -200,6 +200,7 @@ pub fn explained() -> wire::Explanation {
                 operation: "AnOperationFromALaterRelease".into(),
                 request: Some(METADATA.into()),
                 scope: "read".into(),
+                effect: "\u{2028}".into(),
                 ..Default::default()
             },
         ],
