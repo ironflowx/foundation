@@ -1135,6 +1135,37 @@ fn a_page_of_runs_crosses_whole_or_does_not_decode() {
     }
 }
 
+/// A journal's request crosses whole, a position of 0 among them, which the engine refuses; a
+/// zero limit is refused before it is sent on.
+#[test]
+fn a_journal_request_crosses_whole() {
+    use ironflowx_proto::GetRunJournalRequest;
+    for position in [None, Some(0), Some(3)] {
+        let req = GetRunJournalRequest {
+            run_id: "not an ID".into(),
+            position,
+            limit: NonZeroU32::new(7),
+            cursor: Some("c".into()),
+        };
+        let sent = wire::GetRunJournalRequest::try_from(req.clone()).unwrap();
+        assert_eq!(GetRunJournalRequest::try_from(sent), Ok(req));
+    }
+    let empty = wire::GetRunJournalRequest::try_from(GetRunJournalRequest::default()).unwrap();
+    assert_eq!(
+        GetRunJournalRequest::try_from(empty),
+        Ok(GetRunJournalRequest::default())
+    );
+    let zero = wire::GetRunJournalRequest {
+        limit: Some(0),
+        ..Default::default()
+    };
+    let e = GetRunJournalRequest::try_from(zero).unwrap_err();
+    assert_eq!(
+        (e.kind, e.message.as_str()),
+        (ErrorKind::Invalid, "a limit is at least 1")
+    );
+}
+
 /// A list's request crosses whole; a status that is not one of the four, or a zero limit, is
 /// refused before it is sent on.
 #[test]
@@ -1599,6 +1630,15 @@ fn a_journal_entry_that_disagrees_with_itself_does_not_decode() {
     for (why, wire) in cases {
         assert_eq!(JournalEntry::try_from(wire), Err(Undecodable), "{why}");
     }
+    // A page crosses whole with its next cursor, and without one.
+    for next in [Some("t.r.1".to_owned()), None] {
+        let page = ironflowx_proto::RunJournal {
+            entries: vec![entry(completed.clone())],
+            next,
+        };
+        let wire = wire::GetRunJournalResponse::from(page.clone());
+        assert_eq!(ironflowx_proto::RunJournal::try_from(wire), Ok(page));
+    }
 }
 
 #[test]
@@ -1639,6 +1679,7 @@ fn fork_journal_entries_validate_ancestry_and_recorded_outcomes() {
     let good: Vec<_> = kinds.into_iter().map(entry).collect();
     let page = RunJournal {
         entries: good.clone(),
+        next: None,
     };
     assert_eq!(
         RunJournal::try_from(wire::GetRunJournalResponse::from(page.clone())),

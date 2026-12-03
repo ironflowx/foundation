@@ -261,6 +261,10 @@ pub fn run(triggered: bool) -> wire::Run {
     }; created_at = 3, due_at = 4, lease_until = 5, ended_at = 6)
 }
 
+/// A journal page's next cursor: an incarnation token, a run and the page's last number.
+pub const JOURNAL_NEXT: &str =
+    "0123456789abcdef0123456789abcdef.0190b5f0-0000-7000-8000-000000000001.7";
+
 pub fn journal() -> wire::GetRunJournalResponse {
     use wire::journal_entry::Kind;
     let key = format!("key:{}", &KEY[4..40]);
@@ -399,6 +403,7 @@ pub fn journal() -> wire::GetRunJournalResponse {
     });
     wire::GetRunJournalResponse {
         entries: entries.collect(),
+        next: Some(JOURNAL_NEXT.into()),
         ..Default::default()
     }
 }

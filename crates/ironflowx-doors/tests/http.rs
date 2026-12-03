@@ -202,7 +202,8 @@ async fn an_operation_is_served_at_its_rpc() {
         r#"GetRunRequest { run_id: "" }"#.to_owned(),
         "ListRunsRequest { function: None, code: None, status: None, event_id: None, limit: None, cursor: None }"
             .to_owned(),
-        r#"GetRunJournalRequest { run_id: "" }"#.to_owned(),
+        r#"GetRunJournalRequest { run_id: "", position: None, limit: None, cursor: None }"#
+            .to_owned(),
         r#"ExplainRunRequest { run_id: "" }"#.to_owned(),
         r#"RelabelRunRequest { run_id: "", code: "", if_unheld: false }"#.to_owned(),
         "ClaimRunRequest { functions: [], lease_seconds: None, wait_seconds: None }".to_owned(),
@@ -686,10 +687,16 @@ async fn record_run_operations(protocol: &str, addr: SocketAddr, recording: &Rec
                 runs,
                 get_run_journal_with_options,
                 api::GetRunJournalRequest {
-                    run_id: "no ID".into()
+                    run_id: "no ID".into(),
+                    position: Some(2),
+                    limit: NonZeroU32::new(7),
+                    cursor: Some(replies::JOURNAL_NEXT.into()),
                 },
                 wire::GetRunJournalRequest {
                     run_id: "no ID".into(),
+                    position: Some(2),
+                    limit: Some(7),
+                    cursor: Some(replies::JOURNAL_NEXT.into()),
                     ..Default::default()
                 },
                 replies::journal(),

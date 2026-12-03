@@ -4,8 +4,9 @@ use std::collections::BTreeMap;
 use ironflowx_core::{Emitter, EventId, RunId, Timestamp};
 
 use crate::{
-    Event, ExecutionTables, ExecutionView, Function, JournalRow, ListedError, Origin,
-    QueuedBecause, Recorded, RetryTarget, Run, RunError, RunSummary, Status, Step,
+    Event, ExecutionTables, ExecutionView, Function, JournalBefore, JournalRow, ListedError,
+    Origin, PageBudget, QueuedBecause, Recorded, RetryTarget, Run, RunError, RunSummary, Status,
+    Step,
 };
 
 /// In-memory execution tables for this repository's tests.
@@ -180,16 +181,66 @@ impl ExecutionView for MemoryTables {
         Ok(due.into_iter().nth(skip as usize).cloned())
     }
 
-    fn journal_rows(&self, run: RunId, after: u32, limit: u32) -> Result<Vec<JournalRow>, String> {
-        let rows = self.journals.get(&run.to_string()).into_iter().flatten();
-        let rows: Vec<_> = rows
-            .filter(|row| row.number > after)
-            .take(limit as usize)
-            .cloned()
-            .collect();
+    fn journal_rows(
+        &self,
+        run: RunId,
+        position: Option<u32>,
+        after: u32,
+        budget: &mut PageBudget,
+    ) -> Result<Vec<JournalRow>, String> {
+        let id = run.to_string();
+        let error = |e: &RunError| e.code.as_ref().map_or(0, String::len) + e.message.len();
+        let step = |position| self.steps.get(&(id.clone(), position));
+        let carried = |origin: &RunId, position| self.steps.get(&(origin.to_string(), position));
+        let run = self.runs.get(&id);
+        // As `JournalEntry::payload_bytes` counts it, of the rows it would read.
+        let bytes = |recorded: &Recorded| match recorded {
+            Recorded::Carried { position, origin } => carried(origin, *position).map_or(0, |s| {
+                s.input.as_ref().map_or(0, Vec::len)
+                    + s.output.as_ref().map_or(0, Vec::len)
+                    + s.error.as_ref().map_or(0, error)
+            }),
+            Recorded::Created { .. } | Recorded::ForkFrom { .. } => match run.map(|r| &r.origin) {
+                Some(Origin::Input(input)) => input.len(),
+                Some(Origin::Event(_)) | None => 0,
+            },
+            Recorded::StepBegan { position } => step(*position)
+                .and_then(|s| s.input.as_ref())
+                .map_or(0, Vec::len),
+            Recorded::StepCompleted { position } => step(*position)
+                .and_then(|s| s.output.as_ref())
+                .map_or(0, Vec::len),
+            Recorded::Completed => run.and_then(|r| r.output.as_ref()).map_or(0, Vec::len),
+            Recorded::StepFailed { error: e, .. }
+            | Recorded::BodyFailed { error: e, .. }
+            | Recorded::Failed { error: e, .. } => error(e),
+            Recorded::ForkTo { .. }
+            | Recorded::Relabelled { .. }
+            | Recorded::Claimed { .. }
+            | Recorded::Released => 0,
+        };
+        let mut rows = Vec::new();
+        // By position, the latest claim not yet read, as the SQL read keeps it.
+        let mut claim = None;
+        for row in self.journals.get(&id).into_iter().flatten() {
+            if row.number <= after {
+                continue;
+            }
+            match position {
+                Some(_) if matches!(row.recorded, Recorded::Claimed { .. }) => {
+                    claim = Some(row);
+                    continue;
+                }
+                Some(p) if row.recorded.position() != Some(p) => continue,
+                _ if !budget.take(bytes(&row.recorded)) => break,
+                _ => {}
+            }
+            rows.extend(claim.take().cloned());
+            rows.push(row.clone());
+        }
         // As the SQL read: entries it would read without their run are a lost row.
-        if !rows.is_empty() && !self.runs.contains_key(&run.to_string()) {
-            return Err(format!("run {run} is lost"));
+        if !rows.is_empty() && run.is_none() {
+            return Err(format!("run {id} is lost"));
         }
         Ok(rows)
     }
@@ -233,6 +284,34 @@ impl ExecutionView for MemoryTables {
                 | Recorded::Failed { .. } => None,
             })
             .ok_or_else(|| format!("the journal of {id} is lost"))
+    }
+
+    fn journal_before(
+        &self,
+        run: RunId,
+        through: u32,
+        positions: &[u32],
+    ) -> Result<JournalBefore, String> {
+        let mut before = JournalBefore::default();
+        let mut failures = BTreeMap::<(u32, Option<String>), u32>::new();
+        let rows = self.journals.get(&run.to_string()).into_iter().flatten();
+        for row in rows.take_while(|row| row.number <= through) {
+            match &row.recorded {
+                Recorded::Claimed { execution, .. } => before.execution = *execution,
+                Recorded::BodyFailed { .. } => before.body_failures += 1,
+                Recorded::StepFailed {
+                    position, error, ..
+                } if positions.contains(position) => {
+                    *failures.entry((*position, error.code.clone())).or_default() += 1;
+                }
+                _ => {}
+            }
+        }
+        before.step_failures = failures
+            .into_iter()
+            .map(|((position, code), count)| (position, code, count))
+            .collect();
+        Ok(before)
     }
 }
 

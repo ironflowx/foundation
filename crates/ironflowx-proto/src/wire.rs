@@ -898,7 +898,12 @@ impl TryFrom<GetRunJournalRequest> for crate::GetRunJournalRequest {
     type Error = OpError;
 
     fn try_from(r: GetRunJournalRequest) -> Result<Self, OpError> {
-        Ok(Self { run_id: r.run_id })
+        Ok(Self {
+            run_id: r.run_id,
+            position: r.position,
+            limit: read_limit(r.limit)?,
+            cursor: r.cursor,
+        })
     }
 }
 
@@ -908,6 +913,9 @@ impl TryFrom<crate::GetRunJournalRequest> for GetRunJournalRequest {
     fn try_from(r: crate::GetRunJournalRequest) -> Result<Self, OpError> {
         Ok(Self {
             run_id: r.run_id,
+            position: r.position,
+            limit: r.limit.map(NonZeroU32::get),
+            cursor: r.cursor,
             ..Self::default()
         })
     }
@@ -1167,6 +1175,7 @@ impl From<crate::RunJournal> for GetRunJournalResponse {
     fn from(a: crate::RunJournal) -> Self {
         Self {
             entries: a.entries.into_iter().map(JournalEntry::from).collect(),
+            next: a.next,
             ..Self::default()
         }
     }
@@ -1179,6 +1188,7 @@ impl TryFrom<GetRunJournalResponse> for crate::RunJournal {
         let entries = a.entries.into_iter().map(TryInto::try_into);
         Ok(Self {
             entries: entries.collect::<Result<_, _>>()?,
+            next: a.next,
         })
     }
 }

@@ -379,6 +379,9 @@ pub fn journal() -> RunJournal {
     });
     RunJournal {
         entries: entries.collect(),
+        next: Some(
+            "0123456789abcdef0123456789abcdef.0190b5f0-0000-7000-8000-000000000001.7".into(),
+        ),
     }
 }
 

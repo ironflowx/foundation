@@ -397,6 +397,7 @@ async fn a_journal_names_each_entrys_maker() {
     assert_eq!(claimed.expect("the run is due").lease.run, run_id);
     let req = GetRunJournalRequest {
         run_id: run_id.to_string(),
+        ..GetRunJournalRequest::default()
     };
     let journal = engine.get_run_journal(&app_call, req).await.unwrap();
     let key = format!("key:{}", key_id(&engine, &admin).await)
@@ -438,7 +439,10 @@ async fn a_relabel_is_made_by_the_embedder() {
         (answer.changed, answer.run.code.as_str(), answer.run.status),
         (true, "v2", RunStatus::Queued)
     );
-    let req = GetRunJournalRequest { run_id };
+    let req = GetRunJournalRequest {
+        run_id,
+        ..GetRunJournalRequest::default()
+    };
     let last = engine.get_run_journal(&admin, req).await.unwrap().entries;
     let last = last.last().unwrap();
     assert_eq!(last.by, app());

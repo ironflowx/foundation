@@ -135,6 +135,7 @@ async fn call(engine: &Engine, op: Operation, cx: &Call, t: &Targets) -> Result<
         Operation::GetRunJournal => {
             let req = GetRunJournalRequest {
                 run_id: t.run_id.clone(),
+                ..GetRunJournalRequest::default()
             };
             engine.get_run_journal(cx, req).await.map(drop)
         }

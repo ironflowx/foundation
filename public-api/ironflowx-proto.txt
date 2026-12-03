@@ -619,6 +619,9 @@ impl core::fmt::Debug for ironflowx_proto::GetFunctionRequest
 pub fn ironflowx_proto::GetFunctionRequest::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for ironflowx_proto::GetFunctionRequest
 pub struct ironflowx_proto::GetRunJournalRequest
+pub ironflowx_proto::GetRunJournalRequest::cursor: core::option::Option<alloc::string::String>
+pub ironflowx_proto::GetRunJournalRequest::limit: core::option::Option<core::num::nonzero::NonZeroU32>
+pub ironflowx_proto::GetRunJournalRequest::position: core::option::Option<u32>
 pub ironflowx_proto::GetRunJournalRequest::run_id: alloc::string::String
 impl core::clone::Clone for ironflowx_proto::GetRunJournalRequest
 pub fn ironflowx_proto::GetRunJournalRequest::clone(&self) -> Self
@@ -980,6 +983,7 @@ pub fn ironflowx_proto::RunError::fmt(&self, &mut core::fmt::Formatter<'_>) -> c
 impl core::marker::StructuralPartialEq for ironflowx_proto::RunError
 pub struct ironflowx_proto::RunJournal
 pub ironflowx_proto::RunJournal::entries: alloc::vec::Vec<ironflowx_proto::JournalEntry>
+pub ironflowx_proto::RunJournal::next: core::option::Option<alloc::string::String>
 impl core::clone::Clone for ironflowx_proto::RunJournal
 pub fn ironflowx_proto::RunJournal::clone(&self) -> Self
 impl core::cmp::Eq for ironflowx_proto::RunJournal

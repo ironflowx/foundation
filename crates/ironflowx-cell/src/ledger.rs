@@ -13,7 +13,7 @@ use std::time::Duration;
 use ironflowx_core::{Clock, Emitter, EnvRef, EventId, RunId, SequencedTime, SubmitAs, Timestamp};
 use ironflowx_events::{Error, Event, EventPage, ItemOutcome, Record, Refusal};
 use ironflowx_execution::{
-    Command, Draws, Explanation, Function, FunctionPage, JournalEntry, Run, RunFilter, RunPage,
+    Command, Draws, Explanation, Function, FunctionPage, JournalPage, Run, RunFilter, RunPage,
 };
 use rusqlite::Connection;
 use segment_log_core::{
@@ -496,21 +496,34 @@ impl Ledger {
             .await
     }
 
-    /// The first page of the run's journal, oldest first, once the read store holds every write
-    /// acknowledged before this call. It appends nothing (OPR-3).
+    /// A page of the run's journal, oldest first, and with `position` only that step's entries,
+    /// once the read store holds every write acknowledged before this call. `limit` is 20 when
+    /// `None` and at most 200, and a page stops before its payloads pass 3 MiB, with at least one
+    /// entry if any is left; `cursor` is a page's `next` from this ledger, for this run. A
+    /// position the run never reached is an empty page. A read appends nothing (OPR-3).
     ///
     /// # Errors
     ///
-    /// `Refused` with `NotFound` for an unknown or malformed ID; `Unavailable` if the ledger
-    /// failed.
+    /// `Refused` with `NotFound` for an unknown or malformed ID; with `Invalid` for a cursor that
+    /// does not decode, names another incarnation or is another run's, and with `Invalid` and
+    /// reason `position_out_of_range` for a `position` of 0; `Unavailable` if the ledger failed.
     ///
     /// # Panics
     ///
     /// Outside a tokio runtime.
-    pub async fn get_run_journal(&self, id: &str) -> Result<Vec<JournalEntry>, ReadError> {
-        let id = id.to_owned();
-        self.read(move |v| ironflowx_execution::get_run_journal(v, &id))
-            .await
+    pub async fn get_run_journal(
+        &self,
+        id: &str,
+        position: Option<u32>,
+        limit: Option<NonZeroU32>,
+        cursor: Option<&str>,
+    ) -> Result<JournalPage, ReadError> {
+        let (token, id, cursor) = (self.env.token(), id.to_owned(), cursor.map(str::to_owned));
+        self.read(move |v| {
+            let cursor = cursor.as_deref();
+            ironflowx_execution::get_run_journal(v, token, &id, position, limit, cursor)
+        })
+        .await
     }
 
     /// Why the run is where it is, and what would move it, once the read store holds every write

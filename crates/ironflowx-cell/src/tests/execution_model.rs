@@ -345,20 +345,18 @@ impl Model {
             self.run(id).sequence,
         );
         if self.run(id).forked_from.is_some() {
-            let entries = self.ledger.get_run_journal(&id.to_string()).await.unwrap();
-            // The public journal returns its first page. Replay a complete history.
-            if entries.len() < 20 {
-                let replayed = ironflowx_execution::replay(id, entries).unwrap();
-                let run = self.run(id);
-                assert_eq!(
-                    Run {
-                        sequence: run.sequence,
-                        lease_until: run.lease_until,
-                        ..replayed
-                    },
-                    *run
-                );
-            }
+            // Every page of the public journal: a complete history.
+            let entries = super::whole_journal(&self.ledger, &id.to_string(), 200).await;
+            let replayed = ironflowx_execution::replay(id, entries).unwrap();
+            let run = self.run(id);
+            assert_eq!(
+                Run {
+                    sequence: run.sequence,
+                    lease_until: run.lease_until,
+                    ..replayed
+                },
+                *run
+            );
         }
         let explained = self.ledger.explain(&id.to_string()).await;
         assert_eq!(

@@ -208,6 +208,9 @@ A call that renews the leases it names, each answered on its own, in one record.
 A run's journal is the entries about it, in commit order, numbered from 1 with no gap: its creation, each claim, release and relabel, each step's begin, output and failure, a failure outside any step, and its end. Each entry has the time of its record and who made it. A lease renewal is not an entry. `GetRunJournal` reads it, and replaying it gives the run but for its lease deadline.
 _Avoid_: History, audit log, where the journal is meant
 
+**Journal page**:
+What one `GetRunJournal` answers: up to its limit of entries, oldest first, stopping before 3 MiB of payload, and a cursor to the next page unless it is the last. With a position, only that step's entries.
+
 **Release**:
 An executor's giving its run back: the run is due now, and nothing is counted against it.
 

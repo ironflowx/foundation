@@ -13,13 +13,67 @@ use ironflowx_proto::{
     WhoamiRequest,
 };
 
+use std::num::NonZeroU32;
+
 use super::{Runs, call, scopes};
 
 impl Runs {
+    /// The run's whole journal as the operator reads it, following `next` to the last page.
     async fn journal_of(&mut self, run_id: String) -> Result<RunJournal, OpError> {
+        let mut whole = RunJournal {
+            entries: Vec::new(),
+            next: None,
+        };
+        let mut cursor = None;
+        loop {
+            let page = self.page_of(run_id.clone(), None, None, cursor).await?;
+            whole.entries.extend(page.entries);
+            match page.next {
+                Some(next) => cursor = Some(next),
+                None => return Ok(whole),
+            }
+        }
+    }
+
+    /// A page of the run's journal as the operator reads it.
+    async fn page_of(
+        &mut self,
+        run_id: String,
+        position: Option<u32>,
+        limit: Option<u32>,
+        cursor: Option<String>,
+    ) -> Result<RunJournal, OpError> {
         let operator = self.builder().await;
-        let req = GetRunJournalRequest { run_id };
+        let req = GetRunJournalRequest {
+            run_id,
+            position,
+            limit: limit.map(|l| NonZeroU32::new(l).unwrap()),
+            cursor,
+        };
         self.ops().get_run_journal(&operator, req).await
+    }
+
+    /// Reads a page of the scenario's run's journal: the read, and its next cursor.
+    async fn read_page(
+        &mut self,
+        position: Option<u32>,
+        limit: Option<u32>,
+        cursor: Option<String>,
+    ) {
+        let run_id = self.run_id.clone().expect("a run");
+        if cursor.is_none() {
+            self.paged.clear();
+        }
+        let page = self.page_of(run_id, position, limit, cursor).await;
+        self.next = page.as_ref().ok().and_then(|p| p.next.clone());
+        if let Ok(page) = &page {
+            self.paged.extend(page.entries.iter().cloned());
+        }
+        self.journal = Some(page);
+    }
+
+    fn numbers(&self) -> Vec<u32> {
+        self.entries().iter().map(|e| e.number).collect()
     }
 
     async fn read_journal(&mut self) -> RunJournal {
@@ -405,6 +459,23 @@ async fn replays(w: &mut Runs) {
     assert_eq!(deadline(replayed), deadline(run));
 }
 
+#[then("replaying the pages read gives the run as the operator gets it")]
+async fn replays_pages(w: &mut Runs) {
+    let run_id = w.run_id.clone().unwrap();
+    let run = w.run_as_operator(run_id).await;
+    let replayed = replayed(run.run_id, &w.paged);
+    let deadline = |r: Run| Run {
+        lease_until: None,
+        ..r
+    };
+    assert_eq!(deadline(replayed), deadline(run));
+}
+
+#[when("the operator reads the first page of the run's journal")]
+async fn reads_first_page(w: &mut Runs) {
+    w.read_page(None, None, None).await;
+}
+
 #[given(regex = r#"^an execution began step 1 "reserve" with input (\{.*\})$"#)]
 async fn began_with_input(w: &mut Runs, input: String) {
     w.start().await;
@@ -744,6 +815,7 @@ async fn each_as_it_was(w: &mut Runs) {
 async fn executor_reads(w: &mut Runs) {
     let req = GetRunJournalRequest {
         run_id: w.run_id.clone().unwrap(),
+        ..GetRunJournalRequest::default()
     };
     let read = w.ops().get_run_journal(&w.executor(), req).await;
     w.journal = Some(read);
@@ -754,15 +826,17 @@ async fn reader_reads(w: &mut Runs) {
     let reader = call(&w.create(scopes("read")).await);
     let req = GetRunJournalRequest {
         run_id: w.run_id.clone().unwrap(),
+        ..GetRunJournalRequest::default()
     };
     let read = w.ops().get_run_journal(&reader, req).await;
     w.journal = Some(read);
 }
 
-#[then(regex = r"^the read is refused as (permission denied|not found)$")]
+#[then(regex = r"^the read is refused as (permission denied|not found|invalid)$")]
 async fn read_refused(w: &mut Runs, kind: String) {
     let kind = match kind.as_str() {
         "permission denied" => ErrorKind::PermissionDenied,
+        "invalid" => ErrorKind::Invalid,
         _ => ErrorKind::NotFound,
     };
     let read = w.journal.as_ref().expect("a journal read");
@@ -778,6 +852,232 @@ async fn holds_one(w: &mut Runs) {
 async fn reads_missing(w: &mut Runs) {
     let missing = "0190b5f0-0000-7000-8000-000000000999".to_owned();
     w.journal = Some(w.journal_of(missing).await);
+}
+
+// ---- By position, and by page (#325) ----
+
+#[given(regex = r#"^"charge" was put with max_attempts (\d+)$"#)]
+async fn put_attempts(w: &mut Runs, attempts: u32) {
+    let req = PutFunctionRequest {
+        name: "charge".into(),
+        code: "v1".into(),
+        max_attempts: Some(attempts),
+        ..PutFunctionRequest::default()
+    };
+    w.put_def(req).await.unwrap();
+}
+
+#[given(
+    regex = r#"^(\d+) executions each failed step 1 "pay" with code "declined" and a message that names its number$"#
+)]
+async fn failed_each_retried(w: &mut Runs, executions: u32) {
+    w.start().await;
+    w.claim_it().await;
+    for n in 1..=executions {
+        if n > 1 {
+            w.retry_claimed().await;
+        }
+        w.begin_with(1, "pay", None).await;
+        let message = format!("declined, attempt {n}");
+        let req = FailStepRequest {
+            lease: w.lease(),
+            position: 1,
+            code: Some("declined".into()),
+            message: message.clone(),
+            final_failure: false,
+            retry_after_seconds: None,
+        };
+        w.report_step(req).await;
+        // The last attempt's failure is the step's outcome, though reported as retryable.
+        match w.step_failure.clone() {
+            Some(FailStepResponse::Retry { .. }) if n < executions => {}
+            Some(FailStepResponse::Failed { error }) if n == executions => {
+                let recorded = RunError {
+                    code: Some("declined".into()),
+                    message,
+                    step: Some(StepRef {
+                        position: 1,
+                        name: "pay".into(),
+                    }),
+                };
+                assert_eq!(error, recorded);
+            }
+            other => panic!("execution {n} of {executions} answered {other:?}"),
+        }
+    }
+}
+
+#[when(
+    regex = r"^the operator reads the run's journal for position (\d+)(?: with a limit of (\d+))?$"
+)]
+async fn reads_position(w: &mut Runs, position: u32, limit: String) {
+    let limit = (!limit.is_empty()).then(|| limit.parse().unwrap());
+    w.read_page(Some(position), limit, None).await;
+}
+
+#[when("the operator reads it again with no limit and follows the next cursor")]
+async fn reads_again_by_pages(w: &mut Runs) {
+    let whole = w.journal.clone().expect("a journal read").unwrap();
+    w.read_page(Some(1), None, None).await;
+    let first = w.journal.clone().unwrap().unwrap();
+    let next = w.next.clone().expect("a next page");
+    w.read_page(Some(1), None, Some(next)).await;
+    let second = w.journal.clone().unwrap().unwrap();
+    w.journals = vec![whole, first, second];
+}
+
+#[then("the two pages hold the same 26 entries")]
+async fn two_pages_same(w: &mut Runs) {
+    let [whole, first, second] = &w.journals[..] else {
+        panic!("three reads");
+    };
+    assert_eq!((first.entries.len(), second.next.clone()), (20, None));
+    let paged = [first.entries.clone(), second.entries.clone()].concat();
+    assert_eq!(paged, whole.entries);
+}
+
+#[given(regex = r#"^an execution completed steps 1 "reserve", 2 "pay" and 3 "ship"$"#)]
+async fn completed_three(w: &mut Runs) {
+    w.start().await;
+    w.claim_it().await;
+    for (position, name) in [(1, "reserve"), (2, "pay"), (3, "ship")] {
+        w.completes(position, name, b"1").await;
+    }
+}
+
+#[then(regex = r#"^it holds the step_began and step_completed entries of "pay" and no other$"#)]
+async fn pay_only(w: &mut Runs) {
+    let kinds: Vec<_> = w.entries().iter().map(|e| e.kind.clone()).collect();
+    assert_eq!(
+        kinds,
+        [
+            JournalKind::StepBegan {
+                execution: 1,
+                position: 2,
+                name: "pay".into(),
+                once: false,
+                input: None,
+            },
+            JournalKind::StepCompleted {
+                execution: 1,
+                position: 2,
+                output: b"1".to_vec(),
+            },
+        ]
+    );
+    assert_eq!(w.next, None);
+}
+
+#[then("the page is empty")]
+async fn page_empty(w: &mut Runs) {
+    assert_eq!((w.entries().len(), w.next.clone()), (0, None));
+}
+
+#[then(regex = r"^the read is refused as invalid, with the reason position_out_of_range$")]
+async fn position_refused(w: &mut Runs) {
+    let read = w.journal.as_ref().expect("a journal read");
+    let refused = read.as_ref().map_err(|e| (e.kind, e.reason.clone()));
+    let expected = (ErrorKind::Invalid, Some("position_out_of_range".to_owned()));
+    assert_eq!(refused, Err(expected), "{read:?}");
+}
+
+#[given(
+    regex = r"^(?:another|an) execution completed (\d+) steps(?: with small outputs|, each with an output of ([\d,]+) bytes)$"
+)]
+async fn completed_steps(w: &mut Runs, steps: u32, bytes: String) {
+    let bytes: usize = match bytes.as_str() {
+        "" => 1,
+        b => b.replace(',', "").parse().unwrap(),
+    };
+    // A JSON string of that many bytes, quotes included.
+    let output = match bytes {
+        1 => b"1".to_vec(),
+        n => format!("\"{}\"", "a".repeat(n - 2)).into_bytes(),
+    };
+    w.start().await;
+    w.claim_it().await;
+    for position in 1..=steps {
+        w.completes(position, &format!("s{position}"), &output)
+            .await;
+    }
+}
+
+#[when(regex = r"^the operator reads the run's journal with no limit$")]
+async fn reads_no_limit(w: &mut Runs) {
+    w.read_page(None, None, None).await;
+}
+
+#[then(regex = r"^the page holds entries 1 to 20 and has a next page$")]
+async fn first_twenty(w: &mut Runs) {
+    assert_eq!(w.numbers(), (1..=20).collect::<Vec<_>>());
+    assert!(w.next.is_some());
+}
+
+#[when(regex = r"^the operator follows the next cursor with a limit of (\d+)$")]
+async fn follows_next(w: &mut Runs, limit: u32) {
+    let next = w.next.clone().expect("a next page");
+    w.read_page(None, Some(limit), Some(next)).await;
+}
+
+#[then(regex = r"^the page holds the rest and has no next page$")]
+async fn the_rest(w: &mut Runs) {
+    // `created` and `claimed`, then a begin and a completion per step.
+    let last = 2 + 2 * w.run().await.steps;
+    assert_eq!(w.numbers(), (21..=last).collect::<Vec<_>>());
+    assert_eq!(w.next, None);
+}
+
+#[when(regex = r"^the operator reads that run's journal with a limit of (\d+)$")]
+async fn reads_that_with_limit(w: &mut Runs, limit: u32) {
+    w.read_page(None, Some(limit), None).await;
+}
+
+#[then(regex = r"^the page stops before its payloads pass 3 MiB, and has a next page$")]
+async fn stops_at_3_mib(w: &mut Runs) {
+    // Six outputs of 500,000 bytes fit and a seventh would pass 3 MiB: the page ends with the
+    // seventh step's begin, which carries no input.
+    assert_eq!(w.numbers(), (1..=15).collect::<Vec<_>>());
+    let outputs: usize = w
+        .entries()
+        .iter()
+        .map(|e| match &e.kind {
+            JournalKind::StepCompleted { output, .. } => output.len(),
+            _ => 0,
+        })
+        .sum();
+    assert_eq!(outputs, 3_000_000);
+    assert!(outputs + 500_000 > 3 * 1024 * 1024);
+    assert!(matches!(
+        w.entries().last().unwrap().kind,
+        JournalKind::StepBegan { position: 7, .. }
+    ));
+    assert!(w.next.is_some());
+}
+
+#[given(regex = r#"^two runs of "charge", each with more than 20 entries$"#)]
+async fn two_long_runs(w: &mut Runs) {
+    for _ in 0..2 {
+        w.start().await;
+        w.claim_it().await;
+        for position in 1..=10 {
+            w.completes(position, &format!("s{position}"), b"1").await;
+        }
+    }
+}
+
+#[when(regex = r"^the operator reads the second run's journal with the first run's next cursor$")]
+async fn reads_with_first_runs_cursor(w: &mut Runs) {
+    let first = w.started[w.started.len() - 2].clone();
+    let page = w.page_of(first, None, None, None).await.unwrap();
+    let next = page.next.expect("more than 20 entries");
+    w.read_page(None, None, Some(next)).await;
+}
+
+#[then(regex = r"^reading the journal for position 1 does not hold it$")]
+async fn position_holds_no_body_failure(w: &mut Runs) {
+    w.read_page(Some(1), None, None).await;
+    let kinds: Vec<_> = w.entries().iter().map(|e| kind_name(&e.kind)).collect();
+    assert_eq!(kinds, ["step_began", "step_completed"]);
 }
 
 /// Every `read.db` under `dir`, with its WAL files.

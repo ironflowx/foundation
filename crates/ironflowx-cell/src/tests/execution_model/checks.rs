@@ -263,12 +263,7 @@ impl Model {
             model
                 .runs
                 .iter()
-                .map(|run| {
-                    (
-                        view.journal_rows(run.id, 0, u32::MAX).unwrap(),
-                        ironflowx_execution::get_run_journal(&view, &run.id.to_string()).unwrap(),
-                    )
-                })
+                .map(|run| view_journal(&view, run.id))
                 .collect::<Vec<_>>()
         };
         let before = journals(&self);
@@ -325,5 +320,29 @@ impl Model {
             assert_eq!(actual, expected, "RUN-2/6/11 record {index}");
         }
         assert_eq!(records.next(), None, "RUN-1/2/3/11 extra record");
+    }
+}
+
+/// A run's journal rows and every page of its entries, read through `view` alone.
+fn view_journal(
+    view: &ReadStore<'_>,
+    run: RunId,
+) -> (
+    Vec<ironflowx_execution::JournalRow>,
+    Vec<ironflowx_execution::JournalEntry>,
+) {
+    let all = std::num::NonZeroU32::new(u32::MAX);
+    let mut budget = ironflowx_execution::PageBudget::new(all);
+    let rows = view.journal_rows(run, None, 0, &mut budget).unwrap();
+    let token = "00000000000000000000000000000001".parse().unwrap();
+    let (mut entries, mut cursor) = (Vec::new(), None::<String>);
+    loop {
+        let read = ironflowx_execution::get_run_journal;
+        let page = read(view, token, &run.to_string(), None, None, cursor.as_deref()).unwrap();
+        entries.extend(page.entries);
+        match page.next {
+            Some(next) => cursor = Some(next),
+            None => return (rows, entries),
+        }
     }
 }

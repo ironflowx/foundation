@@ -222,8 +222,9 @@ pub trait EventsView {
     ) -> Result<Vec<Event>, Self::Error>;
 }
 
-/// What a page of events may still hold (D73). Only [`list_events`] makes one, so no read is
-/// unbounded.
+/// What a page may still hold: a page of events (D73), or of a run's journal (D159). Every one
+/// holds at most 200 items and stops before its items' bytes pass 3 MiB: exactly 3 MiB fits, and
+/// the first item fits whatever its size, so no read is unbounded and every page moves on.
 #[derive(Debug)]
 pub struct PageBudget {
     limit: u32,
@@ -233,6 +234,21 @@ pub struct PageBudget {
 }
 
 impl PageBudget {
+    /// A page of `limit` items: 20 when `None`, and at most 200.
+    pub fn new(limit: Option<NonZeroU32>) -> Self {
+        Self {
+            limit: limit.map_or(20, |l| l.get().min(200)),
+            count: 0,
+            bytes: 0,
+            refused: false,
+        }
+    }
+
+    /// Whether it refused an item, so one is left after the page.
+    pub const fn refused(&self) -> bool {
+        self.refused
+    }
+
     /// Whether the page holds the next event too, `bytes` of data and metadata together. Once
     /// one is refused, so is every later one.
     pub fn take(&mut self, bytes: usize) -> bool {
@@ -724,12 +740,7 @@ pub fn list_events<V: EventsView>(
                 .ok_or_else(|| Error::Refused(Refusal::invalid("invalid cursor")))
         })
         .transpose()?;
-    let mut budget = PageBudget {
-        limit: limit.map_or(20, |l| l.get().min(200)),
-        count: 0,
-        bytes: 0,
-        refused: false,
-    };
+    let mut budget = PageBudget::new(limit);
     let events = view
         .events_before(before, name, &mut budget)
         .map_err(Error::Store)?;

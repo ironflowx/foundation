@@ -205,6 +205,9 @@ async fn ask_one(client: &Client, cx: &Call, op: Operation) -> Result<String, Op
         Operation::GetRunJournal => {
             let request = GetRunJournalRequest {
                 run_id: "no ID".into(),
+                position: Some(0),
+                limit: NonZeroU32::new(2),
+                cursor: Some("c".into()),
             };
             let answer = client.get_run_journal(cx, request).await;
             answer.map(|a| format!("{a:?}"))
@@ -382,7 +385,7 @@ async fn each_operation_crosses_to_the_engine_and_back() {
         format!(r#"StartRunRequest {{ function: "f", input: Some({:?}), idempotency_key: Some("clé") }}"#, DATA.as_bytes()),
         r#"GetRunRequest { run_id: "no ID" }"#.to_owned(),
         r#"ListRunsRequest { function: Some("f"), code: Some("v1"), status: Some(Failed), event_id: Some("no ID"), limit: Some(2), cursor: Some("c") }"#.to_owned(),
-        r#"GetRunJournalRequest { run_id: "no ID" }"#.to_owned(),
+        r#"GetRunJournalRequest { run_id: "no ID", position: Some(0), limit: Some(2), cursor: Some("c") }"#.to_owned(),
         r#"ExplainRunRequest { run_id: "0190b5f0-0000-7000-8000-000000000006" }"#.to_owned(),
         r#"RelabelRunRequest { run_id: "no ID", code: "v2", if_unheld: true }"#.to_owned(),
         r#"ClaimRunRequest { functions: ["f@v1"], lease_seconds: Some(10), wait_seconds: Some(0) }"#.to_owned(),
@@ -1186,7 +1189,7 @@ async fn a_call_no_engine_answers_says_whether_it_may_have_run() {
                 Operation::ListEvents => Some("EventPage { events: [], next: None }"),
                 Operation::ListFunctions => Some("FunctionPage { functions: [], next: None }"),
                 Operation::ListRuns => Some("RunPage { runs: [], next: None }"),
-                Operation::GetRunJournal => Some("RunJournal { entries: [] }"),
+                Operation::GetRunJournal => Some("RunJournal { entries: [], next: None }"),
                 Operation::ListEnvironments => Some("[]"),
                 _ => None,
             };

@@ -327,7 +327,7 @@ impl Ledger {
     async fn list_functions(&self, limit: Option<NonZeroU32>, cursor: Option<&str>) -> Result<FunctionPage, ReadError>;   // as list_events
     async fn get_run(&self, id: &str) -> Result<Run, ReadError>;   // Refused(NotFound) for an unknown or malformed ID
     async fn list_runs(&self, filter: RunFilter, limit: Option<NonZeroU32>, cursor: Option<&str>) -> Result<RunPage, ReadError>;   // as list_events
-    async fn get_run_journal(&self, id: &str) -> Result<Vec<JournalEntry>, ReadError>;   // the first journal page; Refused(NotFound) as get_run
+    async fn get_run_journal(&self, id: &str, position: Option<u32>, limit: Option<NonZeroU32>, cursor: Option<&str>) -> Result<JournalPage, ReadError>;   // as list_events; Refused(NotFound) as get_run
     async fn explain(&self, id: &str) -> Result<(Explanation, Timestamp), ReadError>;   // one snapshot; now is the later of its last record and the open's clock read after it, and the open time a claim reads
     fn changes(&self) -> Changes;   // changed() resolves once each commit is folded and from a failure on, never after a close; taken before a read, it misses nothing after that read's snapshot
     // When a run `claim` may take is due, in the read store as it is (it waits for no fold): Some(ZERO) now, Some(d) in d, None when no run of its pairs is queued or running.
@@ -371,7 +371,9 @@ fn list_events<V: EventsView>(view: &V, token: IncarnationToken, limit: Option<N
 // EventsView also has event_by_key, last_sequence and event.
 // The budget is asked about each match in turn, before it is loaded; the first it refuses ends the read
 fn EventsView::events_before(&self, before: Option<u64>, name: Option<&str>, budget: &mut PageBudget) -> Result<Vec<Event>, Self::Error>;
-fn PageBudget::take(&mut self, bytes: usize) -> bool;   // only list_events makes a PageBudget
+fn PageBudget::new(limit: Option<NonZeroU32>) -> PageBudget;   // 20, at most 200; list_events and get_run_journal make one
+fn PageBudget::take(&mut self, bytes: usize) -> bool;   // false past the limit or 3 MiB, but for the first item; and every later one
+fn PageBudget::refused(&self) -> bool;   // an item is left after the page
 // Error<E> Refused(Refusal) | Store(E)   // E: the view's own read error
 
 // ironflowx-execution: pure. The writer supplies Draws: one ID per new run and one jitter draw per retry.
@@ -410,7 +412,9 @@ fn list_runs<V: ExecutionView>(view: &V, token: IncarnationToken, filter: &RunFi
 // RunFilter { function, code, status, event_id }: each set one must match; the function and event ID as text;
 // a code label keeps a label's rules (Invalid, checked after the cursor) and matches the runs on it now
 // RunSummary: a run less its input, output and error message (ListedError { code, step }); its event's ID or none
-fn get_run_journal<V: ExecutionView>(view: &V, id: &str) -> Result<Vec<JournalEntry>, Error<V::Error>>;   // oldest first, 20
+fn get_run_journal<V: ExecutionView>(view: &V, token: IncarnationToken, id: &str, position: Option<u32>,
+          limit: Option<NonZeroU32>, cursor: Option<&str>) -> Result<JournalPage, Error<V::Error>>;   // JournalPage { entries, next }
+// JournalEntry::payload_bytes: what a journal page's 3 MiB counts of an entry: its input, its output, or its error's code and message
 fn explain<V: ExecutionView>(view: &V, id: &str, now: SequencedTime, opened: SequencedTime) -> Result<Explanation, Error<V::Error>>;   // NotFound as get_run
 // Explanation { run, status, code, reason: Reason, forked_from: Option<ForkSource>, next: Vec<Next> }; Reason, one variant per reason with its facts; Next { operation, request, scope, effect }
 fn replay(run: RunId, entries: impl IntoIterator<Item = JournalEntry>) -> Option<Run>;   // None unless it begins with `created`
@@ -422,9 +426,12 @@ fn decode(bytes: &mut &[u8]) -> Option<Stored>;   // a decoded RunCompleted join
 // run_event(id) (the event a run names: none is the store's failure), last_run_sequence,
 // claimable(pairs, now, opened, skip)   // MAX_LEASE_SECONDS: 900
 // started(key) (the run a start key names, and its function: a key without its run is the store's failure),
-// runs_before(function, code, status, event, before, limit) (newest first), journal_rows(run, after, limit) (by number),
+// runs_before(function, code, status, event, before, limit) (newest first),
 // held(function, code, now, opened) (how many runs of the pair are running with a lease a claim may not take),
-// queued_because(run) (the latest entry that left the run queued: none is the store's failure)
+// queued_because(run) (the latest entry that left the run queued: none is the store's failure),
+// journal_rows(run, position, after, budget) (by number; with a position, that step's rows, each after the latest claim before it not yet read; each row
+//   but such a claim asked of the budget by its payload's length before it is read, until it refuses one),
+// journal_before(run, through, positions) (the latest claim's execution, the body failures, and each asked step's failures by code)
 // ExecutionTables: put_function, create_run, create_fork, carry_step, claim, renew, lose_lease, release, begin_step, complete_step,
 // fail_step(run, position, error, counts), retry(run, error, due_at, target), terminal_failure_reported,
 // complete_run, fail_run, start_key, journal(run, at, by, recorded), relabel(run, code, ended)   // a second outcome for a step is the store's error (RUN-3)
@@ -489,7 +496,7 @@ A function is a definition in the ledger; a run is one durable invocation of it;
 | `GetRun` | `read` | The run: status, its event's ID or its input, creation, due time while queued, execution number, lease deadline while running, steps begun and the open one's name, body failures, leases lost in a row, the last error with the step it names, output and end once completed. An unknown or malformed ID is `NotFound`, `run not found` |
 | `ListRuns` | `read` | A page of runs, newest first by run sequence, each as `GetRun` reads it less its input, its output and its error's message (`RunSummary`, whose `error` is a `ListedError`: its code when it has one, and the step it names; a run with an error lists one, `{}` when it has neither, and a run with none lists none), filtered by `function`, `code`, `status` and `event_id`: a run is listed when it matches each one that is set (D115, D139). `code` keeps the runs on that label now. A function, a code label or an event ID that names nothing, or an event ID that does not parse, lists none, an empty page; a status that is not one of the four is `Invalid`, and so is a code label outside a label's rules, with a put's message and no reason, checked after the cursor. An engine from before `code` ignores it (D79) and lists every label: the client refuses a page by code label that holds a run on another label as `Unavailable`, `the engine listed a run on another code label than the one asked for`, with the hint `an engine from before ListRuns' code ignores it: upgrade it`. A page from such an engine whose runs all happen to be on the label asked for is taken: for a valid `code`, its runs are the same as the filtered page's, the newest of a larger list, but it can carry a `next` where the filtered page has none, and a page after it can be refused, ending the walk. A malformed `code`, which an upgraded engine refuses as `Invalid`, lists every label there: an empty page when there are no runs, else most likely a refused one. So engines are upgraded before callers filter by label (D139). 20 when no limit is asked, at most 200. Its cursor is `<incarnation token>.<last run sequence>`, the events cursor's form, so one reads as the other; it is checked first, as an events cursor is: one that does not decode, or names another incarnation, is `Invalid`, `invalid cursor`, whatever the filters. It stays valid across a reopen and a rebuilt `read.db`, and a page goes on below its sequence whatever is created since. Only the last page lacks `next`, also when it is full. A page reads through one index, of its most selective filters: an event ID's; else a function's, with its status if one is set; else a code label's (`runs_by_code`, `runs_by_code_status`), with its status if one is set; else a status's. A listed error is its code and the step it names, as `GetRun`'s error records them; the read store tells an error by its message, which a list does not read |
 | `ForkRun` | `write` | Creates a run of the source's function, carrying the recorded steps before `from_step`. Returns its run ID and `duplicate: false`. See [Forking a run](#forking-a-run). |
-| `GetRunJournal` | `read` | The run's journal, oldest first: up to 20 entries within the payload budget, each with its number, `at`, `by` and its kind's fields ([The journal](#the-journal)). An unknown or malformed ID is `NotFound`, `run not found`. A read appends nothing (OPR-3). A position, a limit and a cursor are not built yet ([#325](https://github.com/ironflowx/foundation/issues/325)) |
+| `GetRunJournal` | `read` | A page of the run's journal, oldest first, each entry with its number, `at`, `by` and its kind's fields; with `position`, only that step's entries; `limit` and `cursor` as `ListEvents` ([The journal](#the-journal)). An unknown or malformed ID is `NotFound`, `run not found`. A read appends nothing (OPR-3) |
 | `RelabelRun` | `write` | Changes the code label of a run that has not ended, by the rules of [Relabel](#relabel), and answers the run as `GetRun` reads it and `changed`, false when it was on that label already. An ended run is `Conflict` whatever the label; a live run already on it answers `changed: false`. `if_unheld` refuses a change of label while an execution holds the run |
 | `ExplainRun` | `read` | Why the run is where it is: one reason, its facts and the operations that would move it ([Explain](#explain)). An unknown run ID, or one that does not parse, is `NotFound`, `run not found`. A read appends nothing |
 | `ClaimRun` | `execute` | Names 1–100 different `name@code` pairs and takes at most one run of them: `queued` and due, or `running` with a lease whose deadline, and the open's time plus the lease's length, have both been reached (Opening, below); the earliest due first, a lapsed lease due at the later of the two, then the first created (RUN-7). The execution number goes up by one, the status becomes `running`, and the lease runs `lease_seconds` (10–900, 60 when absent), held by the calling key. The claim carries the run's event whole, as `GetEvent` reads it, or a started run's input (D101). Taking a `running` run counts one lost lease; the tenth in a row fails the run instead (below), and the claim goes on to the next run in the same record, failing at most 100 before it stops, empty. It waits up to `wait_seconds` (0–20, 20 when absent) for one to be claimable (below). Nothing claimable by the end: no claim, and nothing appended |
@@ -657,7 +664,16 @@ Every entry has `at`, the event-clock time of its record, and `by`, who made it,
 
 **Where it is kept.** In `read.db`'s `journal` table, folded from records (D140). One row per entry, by run and number, with its kind, `at`, `by` and the kind's fields. A `step_failed` or `body_failed` row holds its error, the only home of that error in the read store. A `step_began` or `step_completed` row points at its step's row for the input and output instead of holding them again. `fold` works out every row from the stored entry and its record (D137): a claim's or a failure's `lost_leases` from the `LeaseLost` before it in the same record. The table numbers each row, the next in its run. A read derives each entry's execution from the latest `claimed` row before it, and a failure's attempt from the counting failures before it at that position, or the body failures before it. Open rebuilds a store whose `journal` table does not prepare, so a 0.4 store gains every journal from the log (OPR-2, D142), and one a 0.4 binary has folded records into since, whose journal lacks their entries: `meta.journaled`, which only a fold that keeps the journal advances, then trails the applied position (D143). Entries whose run's row is gone are a store that lost the row: the read fails with the store's error rather than answering `NotFound`.
 
-`GetRunJournal` returns the oldest 20 entries. When this prefix includes carried steps, the page stops before its raw JSON inputs and outputs would exceed 3 MiB. A read by position, a caller-supplied limit and a continuation cursor arrive with [#325](https://github.com/ironflowx/foundation/issues/325).
+`GetRunJournal` reads a page of entries, with each step's input and output joined from its row, by these rules (D159):
+
+| Rule | |
+|---|---|
+| Order | Oldest first. It is a history, and the first page is where a reader starts |
+| Page | 20 entries when no `limit` is given, 200 at most, and it stops before its payloads pass 3 MiB, with at least one entry if any is left: the events page's rule, by the same `PageBudget`. An entry's payload is its input (`created`, a fork's `forked`, `step_began`), its output (`step_completed`, `completed`), its error's code and message (`step_failed`, `body_failed`, `failed`), or a `carried` step's input, output and error, in bytes; exactly 3 MiB fits. No entry is over 3 MiB through the engine, since an input or output is at most 512 KiB, but the rule holds one alone on its page. The read store asks about each row by the lengths of its columns before it reads the row or its step, so it never reads the entry that ends a page, and a damaged row past a page does not fail it: a damaged row fails the page that holds it, and a later page that takes an execution or a failure's code from it. Only the last page lacks `next`, also when it is full |
+| `position` | Only the entries of that step, on every page: each of its begins, its failures and its completion, or its `carried` entry in a fork (O3). A body failure names no step and is not among them, nor is either `forked` entry, which names the source's step. A position the run never reached is an empty page; 0 is `Invalid` with reason `position_out_of_range` |
+| Execution and attempt | Worked out as for a whole journal, whatever the page: the read takes the latest claim before the page, and each failure before it of a step on the page, or of the body, from `journal_before`; a page by position reads the latest claim before each of its step's rows, and shows none |
+| Cursor | `<incarnation token>.<run ID>.<last number>`, the run ID as `GetRun` prints it and the number with no sign or leading zero. One that does not decode, names another incarnation, or is another run's, is `Invalid` with no reason, as every list's cursor is. A caller repeats the same `position` with `next` to go on with the same step |
+| Checks | The run ID's form, then the cursor, then the position, then whether the run exists |
 
 <a id="explain"></a>
 
@@ -825,6 +841,7 @@ below omit the reason. A reason contains no values from the request.
 | `check_emit`, `emit`, `emit_batch` (whole call), through a door | `content_type_unknown` | A content type that is not `text/event-stream`, `application/json` included |
 | `relabel_run` | `run_ended` | The run has completed or failed (`Conflict`) |
 | Same | `run_held` | `if_unheld` is set, the label would change, and an execution holds the run (`Conflict`) |
+| `get_run_journal` | `position_out_of_range` | A `position` of 0 |
 
 The listed reasons accompany `Invalid`, but where a row names another kind. Validation reports the first refusal under the
 existing rule order. An otherwise valid repeated event idempotency key still returns the

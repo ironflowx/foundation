@@ -13,8 +13,8 @@ use segment_log_core::{ExpectedRevision, NewRecord, Options, SegmentLog, Submit}
 use crate::record::Entries;
 use crate::store::ReadStore;
 use crate::{
-    Ledger, LedgerState, ManualClock, OpenError, Outcome, ReadError, Submission, SubmitError,
-    new_env_ref, record,
+    JournalEntry, JournalPage, Ledger, LedgerState, ManualClock, OpenError, Outcome, ReadError,
+    Submission, SubmitError, new_env_ref, record,
 };
 
 const T: i64 = 1_800_000_000_000;
@@ -499,7 +499,7 @@ async fn a_journal_survives_every_rebuild_and_its_read_appends_nothing() {
         }
         let mut journals = Vec::new();
         for run in &runs {
-            journals.push(ledger.get_run_journal(run).await.unwrap());
+            journals.push(whole_journal(&ledger, run, 1).await);
         }
         let lengths: Vec<usize> = journals.iter().map(Vec::len).collect();
         assert_eq!(lengths, [5, 5, 4, 3, 4], "{damage:?}");
@@ -507,7 +507,7 @@ async fn a_journal_survives_every_rebuild_and_its_read_appends_nothing() {
         let watermark = log_records(dir.path()).1;
         let ledger = open(dir.path(), env).await;
         for run in &runs {
-            ledger.get_run_journal(run).await.unwrap();
+            whole_journal(&ledger, run, 200).await;
         }
         ledger.close().await;
         assert_eq!(
@@ -530,7 +530,7 @@ async fn a_journal_survives_every_rebuild_and_its_read_appends_nothing() {
         }
         let ledger = open(dir.path(), env).await;
         for (run, journal) in runs.iter().zip(&journals) {
-            let read = ledger.get_run_journal(run).await.unwrap();
+            let read = whole_journal(&ledger, run, 200).await;
             assert_eq!(&read, journal, "{damage:?}");
         }
         ledger.close().await;
@@ -561,7 +561,7 @@ async fn a_journal_without_its_run_fails_the_read() {
         db.execute_batch(damage).unwrap();
         drop(db);
         let ledger = open(dir.path(), env).await;
-        let read = ledger.get_run_journal(&run).await;
+        let read = ledger.get_run_journal(&run, None, None, None).await;
         if lost {
             assert!(
                 matches!(read, Err(ReadError::Unavailable)),
@@ -573,6 +573,215 @@ async fn a_journal_without_its_run_fails_the_read() {
             assert!(not_found, "{damage}: {read:?}");
         }
         ledger.close().await;
+    }
+}
+
+/// Every entry of the run's journal, read page by page, `limit` at a time.
+async fn whole_journal(ledger: &Ledger, run: &str, limit: u32) -> Vec<JournalEntry> {
+    let limit = std::num::NonZeroU32::new(limit);
+    let (mut entries, mut cursor) = (Vec::new(), None::<String>);
+    loop {
+        let page = ledger.get_run_journal(run, None, limit, cursor.as_deref());
+        let page = page.await.unwrap();
+        entries.extend(page.entries);
+        match page.next {
+            Some(next) => cursor = Some(next),
+            None => return entries,
+        }
+    }
+}
+
+/// A run of "charge", with `input`, claimed, whose steps each complete with a JSON string of
+/// the bytes given; then one more step, begun with no input and completed with `"a"`.
+async fn journaled(ledger: &Ledger, input: &[u8], outputs: &[usize]) -> ironflowx_core::RunId {
+    use ironflowx_execution::Command;
+    let ironflowx_execution::Outcome::RunStarted { run, .. } =
+        execute(ledger, start_with("charge", Some(input), None))
+            .await
+            .unwrap()
+    else {
+        panic!("a start");
+    };
+    assert_eq!(claim_of(ledger, &["charge@v1"]).await, Some(run));
+    let lease = format!("{run}.1");
+    let begin = |position| Command::BeginStep {
+        lease: lease.clone(),
+        position,
+        name: format!("s{position}"),
+        once: false,
+        input: None,
+    };
+    let mut position = 0;
+    for &bytes in outputs.iter().chain([&3]) {
+        position += 1;
+        execute(ledger, begin(position)).await.unwrap();
+        let output = format!("\"{}\"", "a".repeat(bytes - 2)).into_bytes();
+        let complete = Command::CompleteStep {
+            lease: lease.clone(),
+            position,
+            output: Some(output),
+        };
+        execute(ledger, complete).await.unwrap();
+    }
+    run
+}
+
+fn page_numbers(page: &JournalPage) -> Vec<u32> {
+    page.entries.iter().map(|e| e.number).collect()
+}
+
+/// A page stops before its payloads pass 3 MiB: of a run's 1-byte input and six outputs of the
+/// most a step's output may be, the last entry of exactly 3 MiB is on the page, with the begin
+/// after it, which carries none, and not the 3-byte output after that; a byte more, and the page
+/// stops before the sixth output. No entry is
+/// over 3 MiB alone: a step's output is at most 512 KiB (`MAX_DATA_BYTES`), so the tables
+/// contract suite checks that case.
+#[tokio::test]
+async fn a_journal_page_stops_before_3_mib_of_payload() {
+    use ironflowx_core::limits::MAX_DATA_BYTES;
+    assert_eq!(6 * MAX_DATA_BYTES, 3 * 1024 * 1024);
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = open(dir.path(), new_env_ref()).await;
+    execute(&ledger, put("charge", "v1", &[])).await.unwrap();
+    // 1 created, 2 claimed, then 3 to 14 the six steps, 15 and 16 the seventh.
+    let mut outputs = [MAX_DATA_BYTES; 6];
+    outputs[0] -= 1;
+    let exact = journaled(&ledger, b"1", &outputs).await.to_string();
+    outputs[0] += 1;
+    let over = journaled(&ledger, b"1", &outputs).await.to_string();
+    for (run, last) in [(exact, 15), (over, 13)] {
+        let page = ledger
+            .get_run_journal(&run, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(page_numbers(&page), (1..=20.min(last)).collect::<Vec<_>>());
+        let limit = std::num::NonZeroU32::new(200);
+        let page = ledger
+            .get_run_journal(&run, None, limit, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            page_numbers(&page),
+            (1..=last).collect::<Vec<_>>(),
+            "{last}"
+        );
+        let rest = ledger.get_run_journal(&run, None, limit, page.next.as_deref());
+        let rest = rest.await.unwrap();
+        let expected: Vec<u32> = (last + 1..=16).collect();
+        assert_eq!((page_numbers(&rest), rest.next), (expected, None), "{last}");
+    }
+    ledger.close().await;
+}
+
+/// 1, 20, 200 and 201 as a limit, of a run's 204 entries; a cursor from another incarnation,
+/// from another run, or that does not decode, is `Invalid` with no reason. 0 cannot be a limit
+/// here: the door refuses it (`ironflowx-proto`'s wire tests).
+#[tokio::test]
+async fn a_journal_page_has_its_limit_and_this_runs_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = new_env_ref();
+    let ledger = open(dir.path(), env).await;
+    execute(&ledger, put("charge", "v1", &[])).await.unwrap();
+    let run = journaled(&ledger, b"1", &[3; 100]).await.to_string();
+    let other = journaled(&ledger, b"1", &[3; 10]).await.to_string();
+    for (limit, first) in [(1, 1), (20, 20), (200, 200), (201, 200)] {
+        let limit = std::num::NonZeroU32::new(limit);
+        let page = ledger
+            .get_run_journal(&run, None, limit, None)
+            .await
+            .unwrap();
+        assert_eq!(page_numbers(&page), (1..=first).collect::<Vec<_>>());
+        let next = page.next.expect("an entry is left");
+        assert_eq!(next, format!("{}.{run}.{first}", env.token()));
+        let rest = ledger
+            .get_run_journal(&run, None, limit, Some(&next))
+            .await
+            .unwrap();
+        assert_eq!(rest.entries[0].number, first + 1, "{limit:?}");
+        let theirs = ledger
+            .get_run_journal(&other, None, None, Some(&next))
+            .await;
+        let elsewhere = format!("{}.{run}.{first}", new_env_ref().token());
+        let elsewhere = ledger
+            .get_run_journal(&run, None, None, Some(&elsewhere))
+            .await;
+        for read in [theirs, elsewhere] {
+            let Err(ReadError::Refused(r)) = read else {
+                panic!("read: {read:?}");
+            };
+            assert_eq!(
+                (r.kind(), r.message(), r.reason()),
+                (ErrorKind::Invalid, "invalid cursor", None)
+            );
+        }
+    }
+    for cursor in ["", "x", &format!("{}.{run}.x", env.token())] {
+        let read = ledger.get_run_journal(&run, None, None, Some(cursor)).await;
+        let Err(ReadError::Refused(r)) = read else {
+            panic!("{cursor:?} read: {read:?}");
+        };
+        assert_eq!(
+            (r.kind(), r.reason()),
+            (ErrorKind::Invalid, None),
+            "{cursor:?}"
+        );
+    }
+    ledger.close().await;
+}
+
+/// A damaged row fails the page that holds its entry, not the page before: the read asks the
+/// budget before it reads an entry or its step, so it never reads the one that ends a page.
+#[tokio::test]
+async fn a_damaged_entry_fails_only_its_page() {
+    use ironflowx_execution::Command;
+    let dir = tempfile::tempdir().unwrap();
+    let env = new_env_ref();
+    let ledger = open(dir.path(), env).await;
+    execute(&ledger, put("charge", "v1", &[])).await.unwrap();
+    let run = started(&ledger, "charge").await;
+    assert_eq!(claim_of(&ledger, &["charge@v1"]).await, Some(run));
+    let begin = Command::BeginStep {
+        lease: format!("{run}.1"),
+        position: 1,
+        name: "pay".into(),
+        once: false,
+        input: None,
+    };
+    execute(&ledger, begin).await.unwrap();
+    let run = run.to_string();
+    ledger.close().await;
+    // The `claimed` entry, 2, loses its lease's deadline; the step that `step_began`, 3, points
+    // at has a `once` that is no boolean.
+    for (damage, limit) in [
+        ("UPDATE journal SET lease_until = NULL WHERE number = 2", 1),
+        ("UPDATE steps SET once = 'x'", 2),
+    ] {
+        let db = tempfile::NamedTempFile::new().unwrap();
+        std::fs::copy(dir.path().join("read.db"), db.path()).unwrap();
+        let conn = rusqlite::Connection::open(db.path()).unwrap();
+        conn.execute_batch(damage).unwrap();
+        let read = |cursor: Option<&str>| {
+            ironflowx_execution::get_run_journal(
+                &ReadStore(&conn),
+                env.token(),
+                &run,
+                None,
+                std::num::NonZeroU32::new(limit),
+                cursor,
+            )
+        };
+        let first = read(None).unwrap();
+        assert_eq!(
+            page_numbers(&first),
+            (1..=limit).collect::<Vec<_>>(),
+            "{damage}"
+        );
+        let next = first.next.expect("an entry is left");
+        let second = read(Some(&next));
+        assert!(
+            matches!(second, Err(ironflowx_execution::Error::Store(_))),
+            "{damage}: {second:?}"
+        );
     }
 }
 
@@ -3065,7 +3274,13 @@ async fn a_damaged_relabel_column_fails_its_read() {
         let view = ReadStore(&conn);
         (
             view.run(run).is_ok(),
-            view.journal_rows(run, 0, u32::MAX).is_ok(),
+            view.journal_rows(
+                run,
+                None,
+                0,
+                &mut ironflowx_execution::PageBudget::new(std::num::NonZeroU32::new(200)),
+            )
+            .is_ok(),
         )
     };
     assert_eq!(reads(""), (true, true), "the undamaged store reads");
