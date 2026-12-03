@@ -698,13 +698,11 @@ async fn every_state(ledger: &Ledger) -> Vec<ironflowx_core::RunId> {
 /// The explanations of `runs`, each with the time it was explained at.
 async fn explanations(
     ledger: &Ledger,
-    clock: &ManualClock,
     runs: &[ironflowx_core::RunId],
 ) -> Vec<(crate::Explanation, Timestamp)> {
     let mut all = Vec::new();
     for run in runs {
-        let clock = std::sync::Arc::new(clock.clone());
-        all.push(ledger.explain(&run.to_string(), clock).await.unwrap());
+        all.push(ledger.explain(&run.to_string()).await.unwrap());
     }
     all
 }
@@ -723,7 +721,7 @@ async fn an_explanation_is_committed_state() {
     ledger.close().await;
     let (_, before) = log_records(dir.path());
     let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
-    let first = explanations(&ledger, &clock, &runs).await;
+    let first = explanations(&ledger, &runs).await;
     let reasons: Vec<_> = first.iter().map(|(e, _)| e.reason.as_str()).collect();
     assert_eq!(
         reasons,
@@ -739,13 +737,8 @@ async fn an_explanation_is_committed_state() {
         first.iter().all(|(_, at)| *at == clock.now()),
         "explained now"
     );
-    assert_eq!(explanations(&ledger, &clock, &runs).await, first);
-    let unknown = ledger
-        .explain(
-            "0190b5f0-0000-7000-8000-000000000999",
-            std::sync::Arc::new(clock.clone()),
-        )
-        .await;
+    assert_eq!(explanations(&ledger, &runs).await, first);
+    let unknown = ledger.explain("0190b5f0-0000-7000-8000-000000000999").await;
     assert!(matches!(unknown, Err(ReadError::Refused(r)) if r.kind() == ErrorKind::NotFound));
     ledger.close().await;
     assert_eq!(
@@ -756,7 +749,7 @@ async fn an_explanation_is_committed_state() {
     // The clock stands still, so the reopen's time is the first open's.
     std::fs::remove_file(dir.path().join("read.db")).unwrap();
     let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
-    assert_eq!(explanations(&ledger, &clock, &runs).await, first, "rebuilt");
+    assert_eq!(explanations(&ledger, &runs).await, first, "rebuilt");
     ledger.close().await;
 }
 
@@ -775,14 +768,14 @@ async fn a_reopen_holds_a_lapsed_lease_again_for_its_length() {
     let held = runs[3];
     // The default lease is 60 seconds; past its deadline, it has lapsed.
     clock.step(61_000);
-    let before = explanations(&ledger, &clock, &runs).await;
+    let before = explanations(&ledger, &runs).await;
     let Reason::LeaseLapsed { lease_until, .. } = before[3].0.reason.clone() else {
         panic!("lapsed: {:?}", before[3]);
     };
     ledger.close().await;
     let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
     let opened = clock.now();
-    let after = explanations(&ledger, &clock, &runs).await;
+    let after = explanations(&ledger, &runs).await;
     assert_eq!(
         after[3].0.reason,
         Reason::Leased {
@@ -813,10 +806,10 @@ async fn a_reopen_holds_a_lapsed_lease_again_for_its_length() {
     };
     assert_eq!(others(&after, 1), others(&before, 0));
     clock.step(59_999);
-    let one = explanations(&ledger, &clock, &[held]).await;
+    let one = explanations(&ledger, &[held]).await;
     assert_eq!(one[0].0.reason.as_str(), "leased", "a millisecond before");
     clock.step(1);
-    let one = explanations(&ledger, &clock, &[held]).await;
+    let one = explanations(&ledger, &[held]).await;
     let Reason::LeaseLapsed { claimable_at, .. } = one[0].0.reason else {
         panic!("lapsed: {one:?}");
     };

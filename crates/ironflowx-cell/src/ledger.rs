@@ -6,7 +6,7 @@ use std::fs::File;
 use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread;
 use std::time::Duration;
 
@@ -37,12 +37,23 @@ pub struct Ledger {
     pub(crate) store: Arc<Mutex<Connection>>,
     /// The event time of this open: a claim's read delays a running run by it, as the writer does.
     opened: Timestamp,
+    /// The clock the ledger was opened with, which the writer owns, so it drops as the writer ends:
+    /// an explanation reads the time from it.
+    clock: Weak<Mutex<Box<dyn Clock + Send>>>,
     /// Set by `Drop`: the writer takes no further submission.
     stopping: Arc<AtomicBool>,
     #[cfg(any(test, feature = "__fault-points"))]
     faults: Arc<faults::Faults>,
     // Keep the lock until the writer has joined and the read store has closed.
     _directory_lock: DirectoryLock,
+}
+
+/// One clock, the writer's and an explanation's.
+type SharedClock = Arc<Mutex<Box<dyn Clock + Send>>>;
+
+/// The clock's time; a clock that panicked once still reads.
+fn read_clock(clock: &SharedClock) -> Timestamp {
+    clock.lock().unwrap_or_else(PoisonError::into_inner).now()
 }
 
 /// What a caller asks the ledger to commit, of either rule module (D112).
@@ -288,10 +299,11 @@ impl Ledger {
         let faults = Arc::<faults::Faults>::default();
         let (jobs, queue) = mpsc::channel(QUEUE_CAPACITY);
         let stopping = Arc::<AtomicBool>::default();
+        let clock: SharedClock = Arc::new(Mutex::new(Box::new(clock)));
         let writer = Writer {
             log: recovered.log,
             store: store.clone(),
-            clock: Box::new(clock),
+            clock: clock.clone(),
             env,
             last_time: recovered.last_time,
             opened,
@@ -312,6 +324,7 @@ impl Ledger {
             progress,
             store,
             opened,
+            clock: Arc::downgrade(&clock),
             stopping,
             #[cfg(any(test, feature = "__fault-points"))]
             faults,
@@ -500,11 +513,10 @@ impl Ledger {
     }
 
     /// Why the run is where it is, and what would move it, once the read store holds every write
-    /// acknowledged before this call; and the event time it was explained at. `clock` is the one
-    /// the ledger was opened with: the time is the later of it, read with the snapshot held, and
-    /// the snapshot's last record (D7), and a lease is read against this open's time, both as a
-    /// claim reads them (OPR-4); another clock explains a time no claim reads. A read appends
-    /// nothing (OPR-3).
+    /// acknowledged before this call; and the event time it was explained at. The time is the later
+    /// of the clock the ledger was opened with, read with the snapshot held, and the snapshot's
+    /// last record (D7), and a lease is read against this open's time, both as a claim reads them
+    /// (OPR-4). A read appends nothing (OPR-3).
     ///
     /// # Errors
     ///
@@ -514,16 +526,14 @@ impl Ledger {
     /// # Panics
     ///
     /// Outside a tokio runtime.
-    pub async fn explain(
-        &self,
-        id: &str,
-        clock: Arc<dyn Clock + Send + Sync>,
-    ) -> Result<(Explanation, Timestamp), ReadError> {
+    pub async fn explain(&self, id: &str) -> Result<(Explanation, Timestamp), ReadError> {
         let (id, progress, opened) = (id.to_owned(), self.progress.clone(), self.opened);
+        // Gone only once the writer has ended, when the ledger is unavailable.
+        let clock = self.clock.upgrade().ok_or(ReadError::Unavailable)?;
         self.read(move |v| {
             // The fold moves it holding the store's lock, which this read holds.
             let last = progress.borrow().time;
-            let now = clock.now();
+            let now = read_clock(&clock);
             let now = last.map_or(now, |t| t.max(now));
             let at = SequencedTime::from_event_clock(now);
             let opened = SequencedTime::from_event_clock(opened);
@@ -818,7 +828,7 @@ impl Drop for AppendReply {
 struct Writer {
     log: SegmentLog,
     store: Arc<Mutex<Connection>>,
-    clock: Box<dyn Clock + Send>,
+    clock: SharedClock,
     env: EnvRef,
     /// The last committed event time; `None` before the first record.
     last_time: Option<Timestamp>,
@@ -896,7 +906,7 @@ impl Writer {
         by: &Emitter,
     ) -> Result<(Outcome, Option<Entries>), SubmitError> {
         // D7: the event clock never goes back.
-        let now = self.clock.now();
+        let now = read_clock(&self.clock);
         let now = self.last_time.map_or(now, |t| t.max(now));
         let Ok(conn) = self.store.lock() else {
             // Poisoned: a query panicked holding it.

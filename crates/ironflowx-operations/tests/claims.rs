@@ -116,37 +116,36 @@ fn fifty_waiting(f: &Fixture, clock: &Probe) -> Vec<tokio::task::JoinHandle<(Cla
     claims
 }
 
-/// OPR-11: no waiting claim enters an explanation: a run of another function explains the same
-/// with 50 claims waiting as with none, at one time.
+/// OPR-11: no waiting claim enters an explanation, not even 50 of the run's own pair: a run that
+/// comes due while they nap between reads (each reads every 5 s) waits for a claim held by none
+/// of them, and explains the same once they are gone. The clock goes back before the drain, so
+/// no claim takes the run on its way out (a claimable run comes first).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fifty_waiting_claims_change_no_explanation() {
     let clock = Probe::at(T);
     let f = fixture(clock.clone()).await;
-    let put = PutFunctionRequest {
-        name: "refund".into(),
-        code: "v1".into(),
-        ..PutFunctionRequest::default()
-    };
-    f.engine.put_function(&f.admin, put).await.unwrap();
-    let req = StartRunRequest {
-        function: "refund".into(),
-        ..StartRunRequest::default()
-    };
-    let run_id = f.engine.start_run(&f.admin, req).await.unwrap().run_id;
+    let run_id = f.start().await;
+    let due = T + 60_000;
+    // Due later with no record: a claim reads nothing until then, as after a retry's.
+    f.due_at(&run_id, due).await;
     let explain = || async {
         let req = ExplainRunRequest {
-            run_id: run_id.to_string(),
+            run_id: run_id.clone(),
         };
         f.engine.explain_run(&f.admin, req).await.unwrap()
     };
-    let alone = explain().await;
-    assert_eq!(alone.reason, "waiting_for_claim");
     let claims = fifty_waiting(&f, &clock);
-    assert_eq!(explain().await, alone);
+    clock.set(due);
+    let waited = explain().await;
+    assert_eq!(waited.reason, "waiting_for_claim");
+    assert_eq!(waited.leased_on_label, Some(0), "{waited:?}");
+    clock.set(T);
     f.engine.begin_drain();
     for claim in claims {
         assert!(unavailable(&claim.await.unwrap().0));
     }
+    clock.set(due);
+    assert_eq!(explain().await, waited);
     f.close().await;
 }
 

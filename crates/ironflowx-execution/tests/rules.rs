@@ -5299,7 +5299,8 @@ fn a_run_nobody_claimed_waits_for_a_claim() {
 
 /// XPL-004, XPL-017, OPR-4: a run between attempts is in a retry delay until its due time, then
 /// waits for a claim, queued because it was retried. A millisecond before the due time it is
-/// still in the delay. A body's retry names no step. The most attempts are the function's.
+/// still in the delay. A body's retry names no step. The most attempts are the function's. A
+/// release before the failure makes it the second execution, and still the first attempt.
 #[test]
 fn a_run_between_attempts_is_in_a_retry_delay_until_due() {
     for body in [false, true] {
@@ -5313,9 +5314,15 @@ fn a_run_between_attempts_is_in_a_retry_delay_until_due() {
         };
         s.outcome(Command::PutFunction(three), &key(1)).unwrap();
         s.outcome(start(), &key(1)).unwrap();
-        let Outcome::Claimed(Some(claim)) = s.outcome(claim(&["charge@v1"]), &key(1)).unwrap()
+        let Outcome::Claimed(Some(first)) = s.outcome(claim(&["charge@v1"]), &key(1)).unwrap()
         else {
             panic!("a claim");
+        };
+        s.outcome(release(&first.lease.to_string()), &key(1))
+            .unwrap();
+        let Outcome::Claimed(Some(claim)) = s.outcome(claim(&["charge@v1"]), &key(1)).unwrap()
+        else {
+            panic!("a second claim");
         };
         let lease = claim.lease.to_string();
         s.outcome(begin(&lease, 1, "pay"), &key(1)).unwrap();
@@ -5430,6 +5437,17 @@ fn a_held_run_is_leased_until_a_claim_may_take_it() {
         explain_at(&s, &id, deadline.as_millis() - 1).next,
         [],
         "no relabel while a lease protects the run"
+    );
+    // A lapsed lease a claim took is lost: the next lapse counts one before it.
+    s.time = deadline.as_millis();
+    let Outcome::Claimed(Some(_)) = s.outcome(claim(&["charge@v1"]), &key(1)).unwrap() else {
+        panic!("a claim of the lapsed run");
+    };
+    let again = the_run(&s).lease_until.unwrap();
+    let e = explain_at(&s, &id, again.as_millis());
+    assert!(
+        matches!(e.reason, Reason::LeaseLapsed { lost_leases: 1, .. }),
+        "{e:?}"
     );
 }
 

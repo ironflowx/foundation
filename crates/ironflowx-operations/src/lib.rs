@@ -641,7 +641,7 @@ impl Operations for Engine {
     async fn explain_run(&self, cx: &Call, req: ExplainRunRequest) -> Result<Explanation, OpError> {
         let a = self.admit(cx, Operation::ExplainRun).await?;
         self.ledger(&a)
-            .explain(&req.run_id, self.clock.clone())
+            .explain(&req.run_id)
             .await
             .map(|(e, _)| execution::explanation(e))
             .map_err(events::read_error)

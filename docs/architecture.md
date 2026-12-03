@@ -326,7 +326,7 @@ impl Ledger {
     async fn get_run(&self, id: &str) -> Result<Run, ReadError>;   // Refused(NotFound) for an unknown or malformed ID
     async fn list_runs(&self, filter: RunFilter, limit: Option<NonZeroU32>, cursor: Option<&str>) -> Result<RunPage, ReadError>;   // as list_events
     async fn get_run_journal(&self, id: &str) -> Result<Vec<JournalEntry>, ReadError>;   // the first journal page; Refused(NotFound) as get_run
-    async fn explain(&self, id: &str, clock: Arc<dyn Clock + Send + Sync>) -> Result<(Explanation, Timestamp), ReadError>;   // one snapshot; now is the later of its last record and the clock read after it, and the open time a claim reads
+    async fn explain(&self, id: &str) -> Result<(Explanation, Timestamp), ReadError>;   // one snapshot; now is the later of its last record and the open's clock read after it, and the open time a claim reads
     fn changes(&self) -> Changes;   // changed() resolves once each commit is folded and from a failure on, never after a close; taken before a read, it misses nothing after that read's snapshot
     // When a run `claim` may take is due, in the read store as it is (it waits for no fold): Some(ZERO) now, Some(d) in d, None when no run of its pairs is queued or running.
     // execution's claim_pairs, the read store's earliest due time of those pairs (for a running run, the later of its lease deadline and open time plus lease length, saturating), then the caller's `clock` (D126) read after the snapshot:

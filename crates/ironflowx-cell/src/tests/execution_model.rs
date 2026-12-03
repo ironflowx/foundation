@@ -23,7 +23,6 @@
 //!   including recorded outcomes and retry/release replies. Heartbeat checks mixed items.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
 
 use ironflowx_core::{Clock, Lease, RunId};
 use ironflowx_execution::{
@@ -361,10 +360,9 @@ impl Model {
                 );
             }
         }
-        let clock: Arc<dyn Clock + Send + Sync> = Arc::new(self.clock.clone());
-        let explained = self.ledger.explain(&id.to_string(), clock.clone()).await;
+        let explained = self.ledger.explain(&id.to_string()).await;
         assert_eq!(
-            self.ledger.explain(&id.to_string(), clock).await,
+            self.ledger.explain(&id.to_string()).await,
             explained,
             "OPR-4 two explanations at one time agree",
         );
