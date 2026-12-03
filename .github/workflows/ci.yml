@@ -109,6 +109,8 @@ jobs:
       - run: cargo test -p ironflowx-proto --locked --test client --features client-tls,rustls/ring
       # Feature unification can switch arbitrary_precision on in any embedder's build; numbers then reach the event rules' visitor as text, and a Value takes an object for a number.
       - run: cargo test -p ironflowx-events --locked --features serde_json/arbitrary_precision
+      # serde_json reads its own marker keys in a Value by these features; an explanation's next decodes whatever they are.
+      - run: cargo test -p ironflowx-proto --locked --all-features --test wire --features serde_json/arbitrary_precision,serde_json/raw_value
 
   # deny.toml lists the Linux and macOS targets, so one run covers both.
   deny:

@@ -1031,10 +1031,11 @@ fn offered(e: &crate::Explanation, n: &crate::Next) -> bool {
     let Some(code) = e.function_code.as_deref() else {
         return false;
     };
+    // Whatever its reason, an ended run is not relabelled (`run_ended`).
     let reason = !matches!(
         e.reason.as_str(),
         "retry_delay" | "leased" | "completed" | "failed"
-    );
+    ) && !matches!(e.status, RunStatus::Completed | RunStatus::Failed);
     let label = (1..=MAX_FUNCTION_NAME_BYTES).contains(&code.len())
         && code
             .bytes()

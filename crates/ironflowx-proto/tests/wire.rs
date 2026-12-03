@@ -1809,7 +1809,7 @@ fn an_explanation_crosses_whole_or_does_not_decode() {
     fn relabel(e: &mut wire::Explanation, request: String) {
         e.next[0].request = Some(request);
     }
-    let changes: [(&str, Spoil); 31] = [
+    let changes: [(&str, Spoil); 33] = [
         ("run ID", |e| e.run_id = "x".into()),
         ("status", |e| e.status = "done".into()),
         ("since", |e| e.since.get_or_insert_default().nanos = 1),
@@ -1822,9 +1822,9 @@ fn an_explanation_crosses_whole_or_does_not_decode() {
         ("maker", |e| e.held_by = Some(ID.into())),
         ("no request", |e| e.next[0].request = None),
         ("scope", |e| e.next[0].scope = "everything".into()),
-        ("request not JSON", |e| e.next[0].request = Some("{".into())),
+        ("request not JSON", |e| e.next[1].request = Some("{".into())),
         ("request not an object", |e| {
-            e.next[0].request = Some("[]".into())
+            e.next[1].request = Some("[]".into())
         }),
         ("no reason", |e| e.reason = String::new()),
         ("no label", |e| e.code = String::new()),
@@ -1906,6 +1906,10 @@ fn an_explanation_crosses_whole_or_does_not_decode() {
                 ),
             );
         }),
+        ("relabel of a completed run", |e| {
+            e.status = "completed".into()
+        }),
+        ("relabel of a failed run", |e| e.status = "failed".into()),
         ("second next", |e| {
             let mut bad = e.next[0].clone();
             bad.request = None;

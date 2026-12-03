@@ -51,6 +51,8 @@ step env IRONFLOWX_FACADE_FEATURES=client-tls cargo test -p ironflowx --locked -
 step env NO_CLIENT_TLS=1 cargo test -p ironflowx-proto --locked --test client
 step cargo test -p ironflowx-proto --locked --test client --features client-tls,rustls/ring
 step cargo test -p ironflowx-events --locked --features serde_json/arbitrary_precision
+step cargo test -p ironflowx-proto --locked --all-features --test wire \
+  --features serde_json/arbitrary_precision,serde_json/raw_value
 step cargo deny check
 step ci/purity.sh
 step rustup target add wasm32-unknown-unknown
