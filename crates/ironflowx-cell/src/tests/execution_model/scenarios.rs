@@ -789,8 +789,11 @@ async fn relabel_race(mut m: Model, rng: &mut Seed) -> Model {
         }
         // The put's checks found the explanation suggests exactly this relabel (`Model::nexts`).
         m.put(def("race", &new, &[])).await;
-        // The suggestion is read from `ExplainRun` before anything else happens to the run.
-        let (explanation, _) = m.ledger.explain(&id.to_string()).await.unwrap();
+        // The suggestion is read from `ExplainRun` before anything else happens to the run, and
+        // is the swept explanation at the model's time, scope included.
+        let (explanation, now) = m.ledger.explain(&id.to_string()).await.unwrap();
+        m.settle().await;
+        m.as_swept(id, &explanation, now);
         let suggested = explanation
             .next
             .iter()

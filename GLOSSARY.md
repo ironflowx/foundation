@@ -177,8 +177,15 @@ What created it: an event, which the run names by ID and its claim carries whole
 **Fork**:
 A new run of the source's function with the same input or event ID. Its `forked_from` names the source run and the step from which work can begin again. A fork may carry a start key, so a retried fork answers the run the first one made.
 
+**Source** (of a fork):
+The run a fork was made from, which `forked_from` names. A fork never changes it but for one `forked` entry in its journal.
+
 **Carried step**:
 A step before the fork point. It names its origin, the run that first recorded its outcome. An executor receives that outcome when it asks for the step by its recorded name.
+
+**Origin** (of a carried step):
+The run in which a carried step's outcome was first recorded. A fork of a fork names the origin, not the fork between, and reads the outcome there.
+_Avoid_: the origin of a run, which is what created it
 
 **Start key**:
 A direct start's or a fork's idempotency key. Start keys are a space of their own, beside events' keys, shared by starts and forks, and each names one run of one function for as long as the run lasts: a start or a fork of that function again with it answers that run as a duplicate, and a start or a fork of another function with it is a conflict (`idempotency_key_other_function`).

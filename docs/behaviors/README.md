@@ -77,13 +77,12 @@ The behavior runner and its feature files are workspace test inputs.
 | Left out | Where |
 |---|---|
 | Emits attributed to a run, paging back toward newer events, event totals, listing distinct event names | After 0.4 |
-| Step listing; event filters other than one exact name | 0.5 |
 | Sleep, step and run timeouts, engine-fired timers | 0.6 |
 | Cancelling a run, waiting for an event, invoking a function from a step | 0.7 |
 | WASM FaaS containers and pure WASM plugins | 0.8 |
 | Keys limited to some functions | 0.9 |
 | Concurrency limits, cron, debounce, priorities | 0.10 |
-| Wildcard and metadata-filtered triggers | 0.14 |
+| Wildcard and metadata-filtered triggers; event filters other than one exact name | 0.14 |
 | Deleting a run or its data | 0.15 |
 | A shared host helper: readiness, an access log, drain then close ([foundation#196](https://github.com/ironflowx/foundation/issues/196)) | After 0.4 |
 | Payloads over 512 KiB: data stored beside an event or run and referenced from it | After M0, a release of its own |
@@ -92,6 +91,7 @@ The behavior runner and its feature files are workspace test inputs.
 | Users, roles, policies, audit, a key's last use, more than one environment | 0.9 |
 | A key in a live-stream handshake | 0.15 |
 | Durability under abrupt process death | [The crash test](../invariants.md#crash-test) proves it |
+| The execution service as 0.4 has it: an executor cannot tell a fork or a relabelled run | OPR-9 in [Invariants](../invariants.md): `ci/execution-descriptor.sh`, and the app's `executors.feature` |
 | Execution request limits, lost lease replies and retry wakes | Integration tests under RUN-12, RUN-13 and RUN-16 in [Invariants](../invariants.md) |
 | The embedder's call as a scenario | In process only, and no door carries it, so the proto client adapter cannot run it: a test per operation in `ironflowx-operations`' `tests/embedder.rs` proves it (TEN-1, TEN-6, D121) |
 | What a restart does with its read store: keeps one that matches its log, rebuilds one that diverged from it whatever its last record holds, and refuses one ahead of it or a log in another format | LED-8 and LED-12: the deterministic tests and the crash test (`../invariants.md`) |

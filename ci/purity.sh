@@ -8,7 +8,8 @@
 # published build; the licence text in every published crate's package; ci/red.sh, which records
 # test checks landing red; ci/stable.sh, which runs a test many times under load; ci/app-ref.sh,
 # which reads the app branch conformance tests (D122); ci/survivors.sh, which mutates changed `?`s
-# and SQL (D129); and each check rejecting its fixture. The clippy job enforces the call bans on
+# and SQL (D129); ExecutionService's descriptor as v0.4.0's (OPR-9); and each check rejecting its
+# fixture. The clippy job enforces the call bans on
 # the real crates.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -421,6 +422,117 @@ read_ref=$(ci/app-ref.sh) || {
   echo "purity: ci/app-ref.sh does not read ci/app-ref"
   exit 1
 }
+
+# OPR-9: ExecutionService's descriptor is v0.4.0's, byte for byte. Each fixture is the proto crate's
+# file of today with one edit, in a root of its own searched first, so a fixture never hides a
+# legitimate change to the rest of the file; an edit that no longer applies fails here.
+proto=crates/ironflowx-proto/proto
+desc=$(mktemp -d)
+edit() {
+  local root="$desc/$1" file=$2
+  mkdir -p "$root/ironflowx/v1"
+  perl -0pe "$3" "$proto/ironflowx/v1/$file" >"$root/ironflowx/v1/$file"
+  if cmp -s "$proto/ironflowx/v1/$file" "$root/ironflowx/v1/$file"; then
+    echo "purity: the OPR-9 fixture $1 no longer changes $file"
+    exit 1
+  fi
+}
+rejects() {
+  local case=$1
+  shift
+  ci/must-reject.sh "$@" -- ci/execution-descriptor.sh "$desc/$case" "$proto"
+}
+# The patterns quote the proto, `$1` included, so they stay in single quotes.
+# shellcheck disable=SC2016
+{
+  edit added-rpc execution.proto \
+    's/(  rpc ReleaseRun\()/  rpc PeekRun(ReleaseRunRequest) returns (ReleaseRunResponse);\n$1/'
+  edit added-service execution.proto \
+    's/\z/\nservice ShadowService {\n  rpc Peek(ClaimRunRequest) returns (ClaimRunResponse);\n}\n/'
+  edit changed-summary execution.proto \
+    's/"Claim one due run of the functions named/"Claim a due run of the functions named/'
+  edit reordered-rpcs execution.proto \
+    's/(  rpc CompleteRun\(.*?\n  \}\n)((?:  \/\/[^\n]*\n)*)(  rpc FailRun\(.*?\n  \}\n)/$3$2$1/s'
+  edit claim-field execution.proto 's/(  Event event = 9;\n)/$1  optional string source = 10;\n/'
+  edit added-import execution.proto \
+    's/(import "ironflowx\/v1\/run.proto";\n)/$1import "ironflowx\/v1\/key.proto";\n/'
+  edit file-option execution.proto 's/(package ironflowx.v1;\n)/$1\noption deprecated = true;\n/'
+  # Types of other files that the service reaches: Claim.event, and RunError.step at two removes;
+  # the file a reached type is in; the custom options' definitions.
+  edit event-field event.proto \
+    's/(  optional string content_type = 9 \[json_name = "content_type"\];\n)/$1  optional string forked_from = 10;\n/'
+  edit step-ref run.proto \
+    's/(message StepRef \{\n  uint32 position = 1;\n  string name = 2;\n)/$1  uint32 attempt = 3;\n/'
+  edit reached-file-option error.proto \
+    's/(package ironflowx.v1;\n)/$1\noption java_package = "com.example";\n/'
+  edit extension-type options.proto 's/optional string summary = 50002;/optional bytes summary = 50002;/'
+  # The two fields added after v0.4.0 are exempt as they are, where they are, and only so.
+  edit exempt-gone error.proto 's/  optional string reason = 4;\n//'
+  edit exempt-renumbered event.proto 's/content_type = 9 /content_type = 10 /'
+  edit exempt-retyped event.proto 's/optional string content_type = 9/optional bytes content_type = 9/'
+  edit exempt-moved event.proto \
+    's/(  \/\/ "key:<key ID>", or "embedder:<name>".\n  string emitted_by = 8 [^\n]*\n)(  \/\/ What the data is[^\n]*\n  optional string content_type = 9 [^\n]*\n)/$2$1/'
+  # What it passes: a comment and a blank line; a field no execution message reaches; a new option.
+  edit comment execution.proto 's/\A/\/\/ A comment and a blank line are not the descriptor.\n\n/'
+  # The highest field number there is, which no field of ours takes.
+  edit unreached event.proto 's/(message EmitRequest \{\n)/$1  optional string extra = 536870911;\n/'
+  # StepRef moved to a file of its own, which run.proto imports publicly: the same message.
+  edit moved-type run.proto \
+    's/message StepRef \{\n  uint32 position = 1;\n  string name = 2;\n\}\n//; s/(import "ironflowx\/v1\/options.proto";\n)/$1import public "ironflowx\/v1\/step_ref.proto";\n/'
+  printf '%s\n' 'syntax = "proto3";' 'package ironflowx.v1;' \
+    'message StepRef {' '  uint32 position = 1;' '  string name = 2;' '}' \
+    >"$desc/moved-type/ironflowx/v1/step_ref.proto"
+  edit new-option options.proto \
+    's/\z/\nextend google.protobuf.MethodOptions {\n  optional string other = 50099;\n}\n/'
+}
+ci/execution-descriptor.sh
+for case in comment unreached new-option; do
+  ci/execution-descriptor.sh "$desc/$case" "$proto"
+done
+# Timestamp, reached through Claim.lease_until, vendored as protox has it, passes; as proto2, with
+# the same fields and options, it does not: only its file's syntax tells them apart.
+committed=ci/fixtures/execution-descriptor
+ci/execution-descriptor.sh "$committed/timestamp-proto3" "$proto"
+ci/must-reject.sh \
+  ".google.protobuf.Timestamp: its file google/protobuf/timestamp.proto differs in its header" -- \
+  ci/execution-descriptor.sh "$committed/timestamp-proto2" "$proto"
+# With no root it checks the set the proto crate exports; each defective export, served in its
+# place, is refused there: one a build script decoded into prost-types and encoded again, which
+# has lost the custom options; one without an import's file; one with execution.proto twice; one
+# with Event declared in two files; one whose options.proto lost its import of descriptor.proto;
+# one with options on the exempt content_type's synthetic oneof (ci/descriptor-check).
+cargo run --quiet --locked --manifest-path ci/descriptor-check/Cargo.toml -- \
+  --write-defective "$desc"
+exported() {
+  DESCRIPTOR_CHECK_EXPORTED="$desc/$1.binpb" ci/must-reject.sh "$2" -- ci/execution-descriptor.sh
+}
+exported without-options "service ExecutionService: rpc ClaimRun differs"
+exported without-dependency \
+  "ironflowx/v1/options.proto imports google/protobuf/descriptor.proto, which the set lacks"
+exported duplicate-file "the set holds ironflowx/v1/execution.proto twice"
+exported duplicate-symbol \
+  "a descriptor pool refuses the set: name 'ironflowx.v1.EmitRequest' is already defined"
+exported unresolved-import \
+  "a descriptor pool refuses the set: name 'google.protobuf.MethodOptions' is not defined"
+exported oneof-options ".ironflowx.v1.Event: differs"
+rejects added-rpc "service ExecutionService: rpc PeekRun is new"
+rejects added-service "service ShadowService is new"
+rejects changed-summary "service ExecutionService: rpc ClaimRun differs"
+rejects reordered-rpcs "service ExecutionService: the order differs"
+rejects claim-field "execution.proto: message Claim differs"
+rejects added-import "execution.proto: field 3 #6 is new"
+rejects file-option "execution.proto: field 8 #1 is new"
+rejects event-field ".ironflowx.v1.Event: differs"
+rejects step-ref ".ironflowx.v1.StepRef: differs"
+rejects reached-file-option \
+  ".ironflowx.v1.ErrorInfo: its file ironflowx/v1/error.proto differs in its header"
+rejects extension-type "extension .ironflowx.v1.summary: differs"
+rejects exempt-gone ".ironflowx.v1.ErrorInfo: its field reason = 4 (D134) is gone"
+rejects exempt-renumbered ".ironflowx.v1.Event: its field content_type = 9 (D138) is gone"
+rejects exempt-retyped ".ironflowx.v1.Event: differs"
+rejects exempt-moved ".ironflowx.v1.Event: differs"
+rejects moved-type ".ironflowx.v1.StepRef: moved from ironflowx/v1/run.proto to ironflowx/v1/step_ref.proto"
+rm -rf "$desc"
 
 # ci/survivors.sh, against ci/fixtures/survivors: its exact mutants and what became of each, the
 # file restored with a fresh mtime and no copy left; the changed lines alone of a git diff; and
