@@ -35,10 +35,21 @@ impl SubmitAs {
     ///
     /// # Errors
     ///
-    /// If `name` is empty, over [`MAX_EMBEDDER_NAME_BYTES`] bytes or holds a control, format or
-    /// line or paragraph separator character.
+    /// If `name` is empty, over [`MAX_EMBEDDER_NAME_BYTES`] bytes, holds a control, format or
+    /// line or paragraph separator character, or is `engine`, which is reserved for
+    /// [`Self::engine`] (D165).
     pub fn embedder(name: &str) -> Result<Self, ParseError> {
+        if name == ENGINE {
+            return Err(ParseError::new("embedder name"));
+        }
         embedder(name).map(Self)
+    }
+
+    /// The engine's own attribution, for work no request asked for, such as a fired timeout:
+    /// `embedder:engine`, a form every 0.5 reader parses. A clippy `disallowed-methods` entry
+    /// bans this call outside `ironflowx-operations` (D165).
+    pub fn engine() -> Self {
+        Self(Who::Embedder(ENGINE.to_owned()))
     }
 
     /// A key's attribution. A clippy `disallowed-methods` entry bans this call outside the
@@ -47,6 +58,10 @@ impl SubmitAs {
         Self(Who::Key(id))
     }
 }
+
+/// The embedder name only [`SubmitAs::engine`] writes. A stored maker with it still parses, so a
+/// log from an embedder that took the name before 0.6 opens and reads back as the engine.
+const ENGINE: &str = "engine";
 
 fn embedder(name: &str) -> Result<Who, ParseError> {
     let valid =
@@ -149,5 +164,25 @@ mod tests {
         assert_eq!(emitter.to_string().parse::<Emitter>(), Ok(emitter));
         let app = Emitter::from(SubmitAs::embedder("app").unwrap());
         assert_eq!(app.key_id(), None);
+    }
+
+    #[test]
+    fn the_engine_reads_back_as_the_reserved_embedder_engine() {
+        let engine = Emitter::from(SubmitAs::engine());
+        assert_eq!(
+            (engine.to_string(), engine.key_id()),
+            ("embedder:engine".to_owned(), None)
+        );
+        // A maker stored with that text, by the engine or by an embedder before 0.6, still parses.
+        assert_eq!("embedder:engine".parse::<Emitter>(), Ok(engine));
+    }
+
+    #[test]
+    fn no_embedder_may_take_the_engines_name() {
+        assert_eq!(
+            SubmitAs::embedder("engine"),
+            Err(ParseError::new("embedder name"))
+        );
+        assert!(SubmitAs::embedder("engines").is_ok());
     }
 }

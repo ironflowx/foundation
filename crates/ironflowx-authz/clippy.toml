@@ -13,6 +13,9 @@ disallowed-methods = [
   # A grant's attribution: core does not depend on authz, hence allow-invalid; a forged grant
   # (verify's inputs are public) must not reach a ledger submission.
   { path = "ironflowx_authz::Grant::submit_as", reason = "only the engine attributes a submission to a verified key (D36)", allow-invalid = true },
+  # The engine's own attribution. Inside core the path does not resolve, hence allow-invalid,
+  # and only core's own unit test calls it there.
+  { path = "ironflowx_core::SubmitAs::engine", reason = "only the engine attributes a submission to itself (D165)", allow-invalid = true },
   # The key digest's storage codec: even authz's own code cannot call it;
   # ci/no-digest-codec.sh backs this up by name.
   { path = "ironflowx_authz::KeyDigest::to_stored", reason = "only the control plane stores a key digest (TEN-4)", allow-invalid = true },

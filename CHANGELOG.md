@@ -2,6 +2,10 @@
 
 Each release lists what it adds and changes. All published crates share one version. Foundation crates are 0.x with no semver-stability promise.
 
+## Unreleased
+
+- **The engine as a maker** ([#357](https://github.com/ironflowx/foundation/issues/357)). `SubmitAs::engine()` attributes a submission to the engine itself, written and read back as `embedder:engine`, a form every 0.5 reader parses; clippy bans it in every crate but `ironflowx-operations`, and nothing calls it yet. **Breaking.** `SubmitAs::embedder("engine")`, and so `Engine::embedder_call("engine")`, is now an `invalid embedder name` error: an embedder that used the name picks another. A log it wrote before still opens, and its entries read back as the engine's (D165).
+
 ## 0.5.0 - Operate
 
 An operator reads what a run did, is told why it is where it is, and moves it on: the journal,

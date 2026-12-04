@@ -15,6 +15,7 @@ const BANS: &[(&str, &str)] = &[
     ),
     (KEY, "ironflowx-authz"),
     ("ironflowx_authz::Grant::submit_as", "ironflowx-operations"),
+    ("ironflowx_core::SubmitAs::engine", "ironflowx-operations"),
     ("ironflowx_authz::KeyDigest::to_stored", "ironflowx-store"),
     ("ironflowx_authz::KeyDigest::from_stored", "ironflowx-store"),
     (ENGINE, "ironflowx-execution"),

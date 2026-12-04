@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Usage: ci/purity.sh
-# LED-15, D17 and D36: the pure crates' dependency allowlists, the SequencedTime constructor
-# outside the ledger, SubmitAs::key outside the credentials crate, Grant::submit_as outside the
-# engine, engine_event outside event and execution rules (RUN-14), the key digest codec outside
-# the control plane (TEN-4), every crate-wide ban in every clippy.toml; the doors' engine crates
+# LED-15, D17, D36 and D165: the pure crates' dependency allowlists, the SequencedTime constructor
+# outside the ledger, SubmitAs::key outside the credentials crate, Grant::submit_as and
+# SubmitAs::engine outside the engine, engine_event outside event and execution rules (RUN-14),
+# the key digest codec outside the control plane (TEN-4), every crate-wide ban in every
+# clippy.toml; the doors' engine crates
 # (SRV-1); what the generator refuses (SRV-2, SRV-12); the crash test's fault points in no
 # published build; the licence text in every published crate's package; ci/red.sh, which records
 # test checks landing red; ci/stable.sh, which runs a test many times under load; ci/app-ref.sh,
@@ -191,6 +192,7 @@ done
     "crates/ironflowx-doors/clippy.toml: missing the ironflowx_events::engine_event ban" \
     "crates/ironflowx-proto/clippy.toml: missing the ironflowx_events::engine_event ban" \
     "crates/ironflowx-cell/clippy.toml: missing the ironflowx_core::SubmitAs::key ban" \
+    "crates/ironflowx-cell/clippy.toml: missing the ironflowx_core::SubmitAs::engine ban" \
     "crates/ironflowx-events/clippy.toml: missing the ironflowx_core::SequencedTime::from_event_clock ban" \
     "crates/ironflowx-authz/clippy.toml: its bans differ" \
     "crates/ironflowx-execution/clippy.toml: its bans differ" -- \
@@ -199,6 +201,8 @@ done
     cargo clippy --locked --manifest-path ci/fixtures/key-attribution-outside-authz/Cargo.toml -- -D warnings
   ci/must-reject.sh 'disallowed method `ironflowx_authz::Grant::submit_as`' -- \
     cargo clippy --locked --manifest-path ci/fixtures/grant-attribution-outside-engine/Cargo.toml -- -D warnings
+  ci/must-reject.sh 'disallowed method `ironflowx_core::SubmitAs::engine`' -- \
+    cargo clippy --locked --manifest-path ci/fixtures/engine-attribution-outside-engine/Cargo.toml -- -D warnings
   ci/must-reject.sh \
     "ci/fixtures/key-attribution-outside-authz/src/lib.rs" \
     "ci/fixtures/key-attribution-outside-authz/escaped/aliased.rs" \

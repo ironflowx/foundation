@@ -351,6 +351,7 @@ impl core::marker::StructuralPartialEq for ironflowx_core::SequencedTime
 pub struct ironflowx_core::SubmitAs(_)
 impl ironflowx_core::SubmitAs
 pub fn ironflowx_core::SubmitAs::embedder(&str) -> core::result::Result<Self, ironflowx_core::ParseError>
+pub fn ironflowx_core::SubmitAs::engine() -> Self
 pub const fn ironflowx_core::SubmitAs::key(ironflowx_core::KeyId) -> Self
 impl core::clone::Clone for ironflowx_core::SubmitAs
 pub fn ironflowx_core::SubmitAs::clone(&self) -> Self

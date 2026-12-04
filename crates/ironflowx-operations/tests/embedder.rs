@@ -293,6 +293,17 @@ async fn another_engines_grant_or_a_foreign_one_is_refused() {
     assert!(engine.embedder_call(&"x".repeat(128)).is_ok());
 }
 
+/// The engine's own maker, `embedder:engine`, is reserved: no embedder call can act as the
+/// engine (TMR-8, D165).
+#[tokio::test]
+async fn no_embedder_call_may_take_the_engines_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _, _) = open(dir.path()).await;
+    let refused = engine.embedder_call("engine").unwrap_err();
+    assert_eq!(refused.to_string(), "invalid embedder name");
+    assert!(engine.embedder_call("engines").is_ok());
+}
+
 fn charge() -> PutFunctionRequest {
     PutFunctionRequest {
         name: "charge".into(),
