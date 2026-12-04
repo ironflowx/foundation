@@ -20,6 +20,12 @@ ironflowx-events.workspace = true
 # Internal and unstable, outside the public API. For this repository's tests only.
 __tables-contract = []
 
+# The published package drops the path-only self dev-dependency below, so its `rules` test needs
+# the feature named: without it, Cargo skips the test instead of failing to compile it.
+[[test]]
+name = "rules"
+required-features = ["__tables-contract"]
+
 [dev-dependencies]
 # Enable the internal helpers for this crate's standalone integration tests as well.
 ironflowx-execution = { path = ".", features = ["__tables-contract"] }

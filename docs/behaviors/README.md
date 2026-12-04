@@ -84,7 +84,6 @@ The behavior runner and its feature files are workspace test inputs.
 | Concurrency limits, cron, debounce, priorities | 0.10 |
 | Wildcard and metadata-filtered triggers; event filters other than one exact name | 0.14 |
 | Deleting a run or its data | 0.15 |
-| A shared host helper: readiness, an access log, drain then close ([foundation#196](https://github.com/ironflowx/foundation/issues/196)) | After 0.4 |
 | Payloads over 512 KiB: data stored beside an event or run and referenced from it | After M0, a release of its own |
 | Parallel steps; deleting a function; triggers on the engine's own events | Not scheduled |
 | HTTP push executors; approval requests as an engine feature; language SDKs; code stored in the ledger | Not planned |
@@ -93,5 +92,6 @@ The behavior runner and its feature files are workspace test inputs.
 | Durability under abrupt process death | [The crash test](../invariants.md#crash-test) proves it |
 | The execution service as 0.4 has it: an executor cannot tell a fork or a relabelled run | OPR-9 in [Invariants](../invariants.md): `ci/execution-descriptor.sh`, and the app's `executors.feature` |
 | Execution request limits, lost lease replies and retry wakes | Integration tests under RUN-12, RUN-13 and RUN-16 in [Invariants](../invariants.md) |
+| Scenarios for the host helper's readiness, access log, and drain then close (D133) | `ironflowx-host`'s integration tests, `tests/readiness.rs`, `tests/logging.rs` and `tests/serve.rs` |
 | The embedder's call as a scenario | In process only, and no door carries it, so the proto client adapter cannot run it: a test per operation in `ironflowx-operations`' `tests/embedder.rs` proves it (TEN-1, TEN-6, D121) |
 | What a restart does with its read store: keeps one that matches its log, rebuilds one that diverged from it whatever its last record holds, and refuses one ahead of it or a log in another format | LED-8 and LED-12: the deterministic tests and the crash test (`../invariants.md`) |

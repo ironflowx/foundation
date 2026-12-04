@@ -490,7 +490,7 @@ A page holds 20 events unless asked otherwise, at most 200, and stops before its
 
 ## Execution rules
 
-A function is a definition in the ledger; a run is one durable invocation of it; an executor claims a run and asks the engine about each step. The operation table describes the 0.4 protocol. [Invariants](invariants.md) names the engine and door tests for request limits, repeats after lost replies, and waiting claims that take retries.
+A function is a definition in the ledger; a run is one durable invocation of it; an executor claims a run and asks the engine about each step. The operation table describes the protocol. [Invariants](invariants.md) names the engine and door tests for request limits, repeats after lost replies, and waiting claims that take retries.
 
 | Operation | Scope | Does |
 |---|---|---|
@@ -1168,7 +1168,7 @@ With `client-tls`, `Client` calls an `https` URL as it does an `http` one. It tr
 
 ## Host and CLI
 
-The `ironflowx` binary, `ironflowx serve` with its settings, data directory, `admin.key`, exit codes and server crash test, and the CLI it carries, are built and documented in [`ironflowx/ironflow`](https://github.com/ironflowx/ironflow) (D85). It depends on these crates at one commit until they are on crates.io at 0.4.0. Foundation's `conformance` job builds and runs its suite against each foundation change that is not only `docs/` and Markdown, at the app branch `ci/app-ref` names: `main`, or, for a change the app must follow, such as a new operation, scope or error kind, the app's matching branch, until the next foundation change sets it back (D122; `ci/README.md`).
+The `ironflowx` binary, `ironflowx serve` with its settings, data directory, `admin.key`, exit codes and server crash test, and the CLI it carries, are built and documented in [`ironflowx/ironflow`](https://github.com/ironflowx/ironflow) (D85). It pins these crates at one foundation commit, by git. Foundation's `conformance` job builds and runs its suite against each foundation change that is not only `docs/` and Markdown, at the app branch `ci/app-ref` names: `main`, or, for a change the app must follow, such as a new operation, scope or error kind, the app's matching branch, until the next foundation change sets it back (D122; `ci/README.md`).
 
 The opt-in `ironflowx-host` crate (D133) takes a bound TCP listener, an open engine and an
 Axum router. It mounts the RPCs and probes at independent prefixes and keeps the host's fallback.
@@ -1184,10 +1184,10 @@ connections and HTTP/2 streams and waits for their tasks to exit. It then closes
 waits for ledger and control-plane work already submitted, which can outlast the grace period. Dropping the handle requests the same
 shutdown. The runtime must remain alive for it to finish.
 
-Foundation 0.4.0 publishes the reusable libraries and the `ironflowx` facade at one version
-(D125). It is the first release of `ironflowx-execution` (execution rules),
-`ironflowx-doors` (including the `http` feature), and `ironflowx-codegen` (build-time CLI
-generation). Cargo publishes the workspace's library packages in dependency order. The behavior
+Foundation publishes the reusable libraries and the `ironflowx` facade at one version (D125).
+0.4.0 first released `ironflowx-execution` (execution rules), `ironflowx-doors` (including the
+`http` feature) and `ironflowx-codegen` (build-time CLI generation); 0.5.0 first releases
+`ironflowx-host` (D164). Cargo publishes the workspace's library packages in dependency order. The behavior
 runner and crash-test harness stay in the workspace for verification.
 
 ## Depends on
