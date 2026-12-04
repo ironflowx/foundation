@@ -21,15 +21,17 @@ Every part of the engine writes through one commit path. Foundation is that path
 Library crates: an engine that opens on a data directory and admits calls with a key or the embedding app's own grant, the HTTP door that serves it, and the proto client that calls it. The `ironflowx` binary, which serves an engine over Connect, gRPC and gRPC-Web, and its CLI are built in [`ironflowx/ironflow`](https://github.com/ironflowx/ironflow) from these crates (D85).
 
 - The first open bootstraps the engine: it mints the admin key, or takes the key you supply.
-- Create keys scoped `read`, `write`, `admin` or `execute`, read-only unless asked otherwise, with an optional expiry; list them, and revoke one.
-- Emit an event, or a batch of up to 100, with data, metadata, a version and an idempotency key; each records the key or embedder that emitted it.
+- Create keys scoped `read`, `write`, `admin` or `execute`, read-only unless asked otherwise, with an optional expiry; list them, by label if asked, and revoke one. With `if_label_absent`, a create is `Conflict` while an unrevoked key with no recorded expiry holds its label.
+- Emit an event, or a batch of up to 100, with data (JSON, or `text/event-stream` with its content type), metadata, a version and an idempotency key; each records the key or embedder that emitted it.
 - Repeat an emit with its idempotency key and get the original event's ID back, with nothing new stored.
-- Read an event by ID, or list events newest first, as soon as any emit returns.
+- Read an event by ID or idempotency key, or list events newest first, all of them or one exact name, as soon as any emit returns.
 - Define functions that start runs from events or direct requests. Executors claim leased runs,
   record step outcomes and replay them after a crash.
+- Operate a run. Read its journal, step by step and in pages. Ask why it is where it is, and which requests would move it on from the state the explanation read. Fork it from a step, with its function's code label or another, and repeat a fork safely with an idempotency key. Relabel a run that has not ended, and list runs by the code label they are on.
+- Refusals carry an error kind and, where the rules define one, a stable reason code.
 - Reopen after a crash with nothing acknowledged lost, and recover an admin key from the data directory when the last one is lost.
 
-An app that needs no keys opens a ledger directly.
+An app that needs no keys opens a ledger directly. An app that serves its engine over HTTP itself mounts the door's routes in its own router, and can use `ironflowx-host` for readiness, access logs and a drain before close.
 
 ## Architecture
 
@@ -74,7 +76,9 @@ tokio = { version = "1", default-features = false, features = ["rt"] }
 
 The 0.5 facade re-exports `core`, `proto`, `cell` and `operations`. The engine's own crates, `ironflowx-store`, `ironflowx-authz`, `ironflowx-events` and `ironflowx-execution`, are published to satisfy the engine's dependencies.
 
-[`examples/embed`](https://github.com/ironflowx/foundation/tree/main/examples/embed) bootstraps an engine with a seed it wrote to disk first, emits an event, reads it back with a read-only key and sees that key's emit refused, then restarts the engine and reads the event with the seed from disk and emits as the app itself using `Engine::embedder_call` ([Engine open](https://github.com/ironflowx/foundation/blob/main/docs/architecture.md#engine-open)). 0.5 opens a 0.4 data directory; older ledger and control-plane formats are refused ([changelog](https://github.com/ironflowx/foundation/blob/main/CHANGELOG.md)).
+[`examples/embed`](https://github.com/ironflowx/foundation/tree/main/examples/embed) bootstraps an engine with a seed it wrote to disk first, emits an event, reads it back with a read-only key and sees that key's emit refused, then restarts the engine and reads the event with the seed from disk and emits as the app itself using `Engine::embedder_call` ([Engine open](https://github.com/ironflowx/foundation/blob/main/docs/architecture.md#engine-open)). 0.5 opens a 0.4 data directory; older ledger and control-plane formats are refused, and going back to 0.4 after 0.5 wrote a content type, a fork or a relabel is not supported ([changelog](https://github.com/ironflowx/foundation/blob/main/CHANGELOG.md)). To try a rollback, close the engine, roll back a copy of the whole data directory, and keep the original (D153).
+
+[`examples/coffee-shop`](https://github.com/ironflowx/foundation/tree/main/examples/coffee-shop) is a web app outside the workspace: it serves an embedded engine with `ironflowx-host` and drives its runs with `ironflowx::proto::Client`.
 
 ### Call a served engine
 

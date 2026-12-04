@@ -44,8 +44,8 @@ The behavior runner and its feature files are workspace test inputs.
 
 ## Conventions
 
-- Each scenario has a stable ID (`@EVT-nnn`, `@ACC-nnn`, `@FUN-nnn` or `@EXE-nnn`) and the release tag that added it. The function and execution scenarios use `@release-0.4`, except EXE-055, which uses `@release-0.5`, as the journal scenarios do. IDs are never reused.
-- A quoted table cell is a JSON string literal after Gherkin unescaping. A data cell is the JSON sent, byte for byte.
+- Each scenario has a stable ID (`@EVT-nnn`, `@ACC-nnn`, `@FUN-nnn`, `@EXE-nnn`, `@JRN-nnn`, `@FRK-nnn` or `@XPL-nnn`) and the release tag that added it. The function and execution scenarios use `@release-0.4`, except EXE-055, which uses `@release-0.5`, as the event scenarios EVT-070–077 and the journal, fork, relabel and explain scenarios do. IDs are never reused.
+- A quoted table cell is a JSON string literal after Gherkin unescaping. A data cell is the JSON sent, byte for byte, but for event-stream data, whose cell is a quoted string whose bytes are sent (EVT-070–072).
 - A data or metadata cell that starts `built:` describes its input (`built: 128 nested arrays`, `built: a string holding the byte 0xFF`), and the step builds it: a feature file is UTF-8 and cannot hold an invalid byte itself. A description the step does not know fails the step; it is never sent as data.
 - Lengths count UTF-8 bytes. Sizes are the bytes of the JSON as sent. The size limits the scenarios name are the constants of `ironflowx_core::limits` (D120). `check_emit`, which answers as event rules answer an admitted emit, without a submit, is proven by a test in `ironflowx-operations` over each event rule's refusal (LED-3), not by a scenario.
 - In `events.feature`, "a fresh environment" is `Engine::open` on a temporary directory, "a client" is a call holding the bootstrap key, and "another client" is a call on the same engine holding a key the bootstrap key created with all four scopes. EVT-055's other incarnation is a bare `Ledger` with the same ID and a new token, written as an embedder (D36).
@@ -90,7 +90,7 @@ The behavior runner and its feature files are workspace test inputs.
 | Users, roles, policies, audit, a key's last use, more than one environment | 0.9 |
 | A key in a live-stream handshake | 0.15 |
 | Durability under abrupt process death | [The crash test](../invariants.md#crash-test) proves it |
-| The execution service as 0.4 has it: an executor cannot tell a fork or a relabelled run | OPR-9 in [Invariants](../invariants.md): `ci/execution-descriptor.sh`, and the app's `executors.feature` |
+| The execution service as 0.4 has it: an executor cannot tell a fork or a relabelled run, but that a `ReleaseRun` from an execution a relabel ended is `Conflict` (FRK-040) | OPR-9 in [Invariants](../invariants.md): `ci/execution-descriptor.sh`, and the app's `executors.feature` |
 | Execution request limits, lost lease replies and retry wakes | Integration tests under RUN-12, RUN-13 and RUN-16 in [Invariants](../invariants.md) |
 | Scenarios for the host helper's readiness, access log, and drain then close (D133) | `ironflowx-host`'s integration tests, `tests/readiness.rs`, `tests/logging.rs` and `tests/serve.rs` |
 | The embedder's call as a scenario | In process only, and no door carries it, so the proto client adapter cannot run it: a test per operation in `ironflowx-operations`' `tests/embedder.rs` proves it (TEN-1, TEN-6, D121) |
