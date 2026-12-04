@@ -608,7 +608,7 @@ dependencies = [
 
 [[package]]
 name = "ironflowx"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "ironflowx-cell",
  "ironflowx-core",
@@ -618,7 +618,7 @@ dependencies = [
 
 [[package]]
 name = "ironflowx-authz"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "base64 0.23.1",
  "ironflowx-core",
@@ -628,7 +628,7 @@ dependencies = [
 
 [[package]]
 name = "ironflowx-cell"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "getrandom",
  "ironflowx-core",
@@ -642,7 +642,7 @@ dependencies = [
 
 [[package]]
 name = "ironflowx-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "uuid",
  "zeroize",
@@ -650,7 +650,7 @@ dependencies = [
 
 [[package]]
 name = "ironflowx-doors"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "axum",
  "connectrpc",
@@ -662,7 +662,7 @@ dependencies = [
 
 [[package]]
 name = "ironflowx-events"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "ironflowx-core",
  "serde_core",
@@ -671,7 +671,7 @@ dependencies = [
 
 [[package]]
 name = "ironflowx-execution"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "ironflowx-core",
  "ironflowx-events",
@@ -679,7 +679,7 @@ dependencies = [
 
 [[package]]
 name = "ironflowx-host"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "axum",
  "hyper",
@@ -695,7 +695,7 @@ dependencies = [
 
 [[package]]
 name = "ironflowx-operations"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "getrandom",
  "ironflowx-authz",
@@ -711,7 +711,7 @@ dependencies = [
 
 [[package]]
 name = "ironflowx-proto"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "base64 0.22.1",
  "buffa",
@@ -728,7 +728,7 @@ dependencies = [
 
 [[package]]
 name = "ironflowx-store"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "ironflowx-authz",
  "ironflowx-core",
@@ -957,9 +957,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.18"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkg-config"

@@ -53,7 +53,7 @@ More diagrams (crates, modules and seams, crash recovery) and the details are in
 | ironflowx-operations | the engine: admits every call, then runs it on the ledger or the keys |
 | ironflowx | the crates an app uses, re-exported: `core`, `proto`, `cell` and `operations` |
 | ironflowx-doors | the HTTP door a host serves an engine through; published from 0.4 |
-| ironflowx-host | opt-in readiness, access logging and graceful shutdown for an embedded HTTP door |
+| ironflowx-host | opt-in readiness, access logging and graceful shutdown for an embedded HTTP door; published from 0.5 |
 | ironflowx-codegen | the generator: a CLI's commands, from the proto, at build time; published from 0.4 |
 
 ## Use it
@@ -68,13 +68,13 @@ Depend on the facade, with `tokio` for the runtime the engine and the ledger run
 
 ```toml
 [dependencies]
-ironflowx = "0.4"
+ironflowx = "0.5"
 tokio = { version = "1", default-features = false, features = ["rt"] }
 ```
 
-The 0.4 facade re-exports `core`, `proto`, `cell` and `operations`. The engine's own crates, `ironflowx-store`, `ironflowx-authz`, `ironflowx-events` and `ironflowx-execution`, are published to satisfy the engine's dependencies.
+The 0.5 facade re-exports `core`, `proto`, `cell` and `operations`. The engine's own crates, `ironflowx-store`, `ironflowx-authz`, `ironflowx-events` and `ironflowx-execution`, are published to satisfy the engine's dependencies.
 
-[`examples/embed`](https://github.com/ironflowx/foundation/tree/main/examples/embed) bootstraps an engine with a seed it wrote to disk first, emits an event, reads it back with a read-only key and sees that key's emit refused, then restarts the engine and reads the event with the seed from disk and emits as the app itself using `Engine::embedder_call` ([Engine open](https://github.com/ironflowx/foundation/blob/main/docs/architecture.md#engine-open)). Use a fresh data directory with 0.4. Older ledger and control-plane formats are refused ([changelog](https://github.com/ironflowx/foundation/blob/main/CHANGELOG.md)).
+[`examples/embed`](https://github.com/ironflowx/foundation/tree/main/examples/embed) bootstraps an engine with a seed it wrote to disk first, emits an event, reads it back with a read-only key and sees that key's emit refused, then restarts the engine and reads the event with the seed from disk and emits as the app itself using `Engine::embedder_call` ([Engine open](https://github.com/ironflowx/foundation/blob/main/docs/architecture.md#engine-open)). 0.5 opens a 0.4 data directory; older ledger and control-plane formats are refused ([changelog](https://github.com/ironflowx/foundation/blob/main/CHANGELOG.md)).
 
 ### Call a served engine
 
