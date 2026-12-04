@@ -150,14 +150,15 @@ impl Operation {
 }
 const fn required_scope(op: Operation) -> Option<Scope>;   // D37; None: any valid key
 pub use ironflowx_core::limits;   // the size limits of what a request sends (D120)
-// EmitRequest      { name: String, data: Option<Vec<u8>> /* one JSON value (D22); None stores null */,
+// EmitRequest      { name: String, data: Option<Vec<u8>> /* one JSON value (D22); None stores null, or no bytes under a content type */,
+//                    content_type: Option<ContentType> /* None: JSON; else text/event-stream (D138) */,
 //                    metadata: Option<Vec<u8>> /* one JSON object */, version: Option<i64> /* None stores 1 */,
 //                    idempotency_key: Option<String> /* None: no key */ }
 // EmitResponse     { event_id: EventId, duplicate: bool }
 // EmitBatchRequest { items: Vec<EmitRequest> }
 // EmitBatchResponse{ items: Vec<Result<EmitResponse, OpError>> }  // one per input, in input order
 // GetEventRequest  EventId(String) | IdempotencyKey(String)         // unknown selector value or malformed ID: NotFound
-// Event            { event_id, name, data: Vec<u8> /* the bytes as sent */, metadata: Option<Vec<u8>>, version: i64,
+// Event            { event_id, name, data: Vec<u8> /* the bytes as sent */, content_type: Option<ContentType>, metadata: Option<Vec<u8>>, version: i64,
 //                    idempotency_key: Option<String>, time: Timestamp, emitted_by: Emitter }
 // ListEventsRequest{ limit: Option<NonZeroU32> /* None 20, above 200 clamps to 200 */, cursor: Option<String>, name: Option<String> }
 // EventPage        { events: Vec<Event> /* newest first; data and metadata within 3 MiB, or one event (D73) */,
@@ -362,7 +363,8 @@ fn check_emit_ref(emit: EmitRef<'_>) -> Result<(), Refusal>;   // the same rules
 fn engine_event(event: EngineEvent) -> EngineEmit;   // EngineEmit is opaque: nothing else makes one; only execution rules call it (RUN-14)
 fn sequence<V: EventsView>(view: &V, emits: Vec<EngineEmit>,
           fresh: &mut impl Iterator<Item = EventId>) -> Result<Vec<NewEvent>, Error<V::Error>>;   // after every stored event, in order
-// Refusal: kind(), message(), hint() -> Option<&str>, with_hint(hint) -> Refusal; made by invalid(m), not_found(m),
+// Refusal: kind(), message(), hint() -> Option<&str>, with_hint(hint) -> Refusal, reason() -> Option<&'static str>,
+// with_reason(reason) -> Refusal (D134); made by invalid(m), not_found(m),
 // conflict(m), resource_exhausted(m): no constructor takes an ErrorKind, so a rule cannot answer a ledger's or
 // admission's kind
 fn check_name(name: &str) -> Result<(), Refusal>;   // an event name's rules, which execution rules apply to a trigger
@@ -390,7 +392,8 @@ fn decide<V: ExecutionView>(view: &V, cmd: &Command, by: &Emitter, now: Sequence
 //       | BeginStep { lease, position, name, once, input } | CompleteStep { lease, position, output }
 //       | FailStep { lease, position, code, message, final_failure, retry_after_seconds }
 //       | FailRun { lease, failed_step, code, message, final_failure, retry_after_seconds }
-//       | Complete { lease, steps, output } | Heartbeat { leases } | Release { lease }   // a lease and a name@code pair stay text
+//       | Complete { lease, steps, output } | Heartbeat { leases } | Release { lease }
+//       | Relabel { run, code, if_unheld }   // a lease and a name@code pair stay text
 // Decision::into_parts() -> (Outcome, Vec<Entry>, Vec<EngineEmit>)   // the ledger sequences the events into the same record
 // Entry FunctionPut(Definition) | RunCreated { run, sequence, function, code, origin }
 //     | RunForked { run, sequence, function, code, source, origins }
@@ -399,6 +402,7 @@ fn decide<V: ExecutionView>(view: &V, cmd: &Command, by: &Emitter, now: Sequence
 //     | StepBegan { run, position, name, once, input, execution }   // again for a step left open: only execution changes
 //     | StepCompleted { run, position, output } | StepFailed { run, position, error }   // a final failure, the step's outcome
 //     | RetryScheduled { run, error, due_at } | TerminalFailureReported { run, body }
+//     | RunRelabelled { run, from, to, ended }   // ended: it was running, and its execution is over
 //     | RunCompleted(RunCompleted) | RunFailed(RunFailed)   // private fields: only decide makes one, with its end event (RUN-2)
 // RunError { code: Option<String>, message, step: Option<StepRef { position, name }> }; RunEnd { run, status, error }
 //     | StartKey { key, run }   // after the RunCreated of a keyed start or the RunForked of a keyed fork, in its record (D102, D160)
@@ -422,7 +426,7 @@ fn get_run_journal<V: ExecutionView>(view: &V, token: IncarnationToken, id: &str
 // JournalEntry::payload_bytes: what a journal page's 3 MiB counts of an entry: its input, its output, or its error's code and message
 fn explain<V: ExecutionView>(view: &V, id: &str, now: SequencedTime, opened: SequencedTime) -> Result<Explanation, Error<V::Error>>;   // NotFound as get_run
 // Explanation { run, status, code, reason: Reason, forked_from: Option<ForkSource>, next: Vec<Next> }; Reason, one variant per reason with its facts; Next { operation, request, scope, effect }
-fn replay(run: RunId, entries: impl IntoIterator<Item = JournalEntry>) -> Option<Run>;   // None unless it begins with `created`
+fn replay(run: RunId, entries: impl IntoIterator<Item = JournalEntry>) -> Option<Run>;   // None unless it begins with `created` or a fork's `forked`; sequence 0, which no entry holds
 fn claim_pairs(claim: &Command) -> Result<Vec<(String, String)>, Refusal>;   // a claim's pairs, checked as decide checks the claim
 fn encode(entry: &Stored, out: &mut Vec<u8>);   // led by its kind, 1 to 19, 21 or 22; a kind's fields never change
 fn decode(bytes: &mut &[u8]) -> Option<Stored>;   // a decoded RunCompleted joins no decision
@@ -672,7 +676,7 @@ A journal is the entries about one run, in commit order (D140). `fold` writes ea
 | `completed` | The run ended with its output | `execution`, `output` |
 | `failed` | The run ended with an error, an executor's or the engine's | `execution`, `error`, `body_failures` (the run's failures outside any step as it ended, from its row: an error that names no step does not show whether its report counted, since a 0.4 writer stores a step's failure without its step); `lost_leases` when the tenth lost lease ended it |
 
-**A lease renewal is not an entry** (D141), by a heartbeat or by any other accepted call: a step that runs for an hour would add 180 that say nothing. The lease deadline is the one field of a run its journal does not give: a `claimed` entry holds the deadline the claim set, not the latest. `replay(run, entries)`, pure and sharing no code with `fold`'s tables, adds a journal up to the run `GetRun` reads, but for that deadline (OPR-1).
+**A lease renewal is not an entry** (D141), by a heartbeat or by any other accepted call: a step that runs for an hour would add 180 that say nothing. The lease deadline is the one field of a run its journal does not give: a `claimed` entry holds the deadline the claim set, not the latest. `replay(run, entries)`, pure and sharing no code with `fold`'s tables, adds a journal up to the run `GetRun` reads, but for that deadline (OPR-1); the `Run` it returns has sequence 0, which no entry holds and `GetRun` does not answer.
 
 Every entry has `at`, the event-clock time of its record, and `by`, who made it, `key:<key-id>` or `embedder:<name>`, from the verified grant (TEN-6). Numbers are dense: a run's entries are 1, 2, 3 and so on, and an entry never changes or goes. A started or triggered run has one entry, `created`, until something else happens to it: a claim, a relabel or a fork from it.
 

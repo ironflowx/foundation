@@ -117,8 +117,10 @@ when:
 - it changes a signature the app calls, or adds a field to a type the app's own code or tests
   build or destructure in full: `OpError`,
   `Opened`, `EmitRequest`, `EmitBatchRequest`, `CreateKeyRequest`, `RevokeKeyRequest`,
-  `GetEventRequest`, `ListEventsRequest`, `ListKeysRequest`, `EventPage`, `WhoamiRequest`,
-  `ListEnvironmentsRequest`, `Bootstrap` and `KeyParts`, as of 0.4;
+  `GetEventRequest`, `ListEventsRequest`, `ListKeysRequest`, `Event`, `EventPage`,
+  `WhoamiRequest`, `ListEnvironmentsRequest`, `PutFunctionRequest`, `StartRunRequest`,
+  `GetRunRequest`, `ClaimRunRequest`, `HeartbeatRequest`, `ExplainRunRequest`, `Bootstrap` and
+  `KeyParts`, as of 0.5;
 - it removes or moves a vendored helper file (`vendor/foundation` there), or changes a helper so
   that a name or value the app's tests use is removed, renamed or changed, or so that the helper
   needs a dependency the app's tests lack;
