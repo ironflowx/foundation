@@ -6879,11 +6879,9 @@ async fn after_a_reopen_steps_fire_in_effective_order() {
     ledger.close().await;
     clock.step(20_000);
     let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
-    assert_eq!(
-        ledger.next_deadline().await.map(|(next, _)| next),
-        Ok(at(40)),
-        "effective"
-    );
+    // The next deadline, and the event time the read judged it at.
+    let read_at = |next: i64, now: i64| Ok((at(next), Timestamp::from_millis(T + now * 1_000)));
+    assert_eq!(ledger.next_deadline().await, read_at(40, 20), "effective");
     let fire = || Command::Fire {
         limit: FireLimit::new(1).unwrap(),
     };
@@ -6904,10 +6902,7 @@ async fn after_a_reopen_steps_fire_in_effective_order() {
     );
     let open = ledger.get_run(&slow.to_string()).await.unwrap();
     assert!(!open.timed_out, "slow is still protected");
-    assert_eq!(
-        ledger.next_deadline().await.map(|(next, _)| next),
-        Ok(at(320))
-    );
+    assert_eq!(ledger.next_deadline().await, read_at(320, 40));
     clock.set(Timestamp::from_millis(T + 320_000));
     assert_eq!(execute(&ledger, fire()).await.unwrap(), fired(at(86_400)));
     let read = ledger.get_run(&slow.to_string()).await.unwrap();
@@ -6929,10 +6924,7 @@ async fn after_a_reopen_steps_fire_in_effective_order() {
         ],
         "the step rows after both fires"
     );
-    assert_eq!(
-        ledger.next_deadline().await.map(|(next, _)| next),
-        Ok(at(86_400))
-    );
+    assert_eq!(ledger.next_deadline().await, read_at(86_400, 320));
     let read = ledger.get_run(&far.to_string()).await.unwrap();
     assert!(!read.timed_out, "far is a day ahead");
     let before = snapshot(&ledger).await;
