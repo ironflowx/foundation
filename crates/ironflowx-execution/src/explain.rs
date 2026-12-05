@@ -131,6 +131,9 @@ pub struct Explanation {
     /// The run a fork was made from and the first step it may perform again, whatever its reason;
     /// `None` for a run that is not a fork.
     pub forked_from: Option<ForkSource>,
+    /// The run's deadline, whatever its reason; `None` for a run with none. One that has passed
+    /// and not fired is a fact, not a reason: the run stays where a claim would find it (T11).
+    pub deadline: Option<Timestamp>,
     pub next: Vec<Next>,
 }
 
@@ -226,6 +229,7 @@ pub fn explain<V: ExecutionView>(
         run: run.id,
         status: run.status,
         forked_from: run.forked_from,
+        deadline: run.deadline,
         code: run.code,
         reason,
         next,

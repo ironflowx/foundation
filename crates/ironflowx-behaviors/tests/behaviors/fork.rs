@@ -740,7 +740,8 @@ fn notes(w: &mut ForkWorld) {
             source: ForkSource {
                 run_id: s.run_id,
                 step: 2
-            }
+            },
+            deadline: None,
         }
     );
     assert_eq!(

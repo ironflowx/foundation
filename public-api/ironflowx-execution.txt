@@ -223,6 +223,7 @@ pub ironflowx_execution::JournalKind::Failed::execution: u32
 pub ironflowx_execution::JournalKind::Failed::lost_leases: core::option::Option<u32>
 pub ironflowx_execution::JournalKind::ForkFrom
 pub ironflowx_execution::JournalKind::ForkFrom::code: alloc::string::String
+pub ironflowx_execution::JournalKind::ForkFrom::deadline: core::option::Option<ironflowx_core::time::Timestamp>
 pub ironflowx_execution::JournalKind::ForkFrom::function: alloc::string::String
 pub ironflowx_execution::JournalKind::ForkFrom::origin: ironflowx_execution::Origin
 pub ironflowx_execution::JournalKind::ForkFrom::source: ironflowx_execution::ForkSource
@@ -511,6 +512,7 @@ pub ironflowx_execution::Draws::retry_jitter: &'a mut dyn core::iter::traits::it
 pub ironflowx_execution::Draws::run_ids: &'a mut dyn core::iter::traits::iterator::Iterator<Item = ironflowx_core::id::RunId>
 pub struct ironflowx_execution::Explanation
 pub ironflowx_execution::Explanation::code: alloc::string::String
+pub ironflowx_execution::Explanation::deadline: core::option::Option<ironflowx_core::time::Timestamp>
 pub ironflowx_execution::Explanation::forked_from: core::option::Option<ironflowx_execution::ForkSource>
 pub ironflowx_execution::Explanation::next: alloc::vec::Vec<ironflowx_execution::Next>
 pub ironflowx_execution::Explanation::reason: ironflowx_execution::Reason

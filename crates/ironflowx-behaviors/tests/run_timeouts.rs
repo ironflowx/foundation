@@ -3,18 +3,25 @@
 //! nothing is due (TMR-4, RUN-2, TMR-3); its entries and events read `embedder:engine`, and the
 //! 0.5 release's `Client` decodes a journal and an event page that hold them (TMR-8). A drain
 //! refuses a fire. Overdue runs drain in batches of the limit, by run ID on a shared deadline, and
-//! a batch that is not full leaves none due (TMR-2).
+//! a batch that is not full leaves none due (TMR-2). A claim may take an overdue run that has not
+//! fired, and the next fire fences that execution; explain past a deadline agrees with a claim and
+//! appends nothing (OPR-4); a timed-out run's fork, sent as explain offers it, gets a fresh
+//! deadline (TMR-6, OPR-5).
+
+#[path = "support/log.rs"]
+mod ledger_log;
 
 use std::sync::Arc;
 
 use ironflowx_cell::ManualClock;
-use ironflowx_core::{Emitter, RunId, Timestamp};
+use ironflowx_core::{Clock, Emitter, ErrorKind, RunId, Timestamp};
 use ironflowx_doors::{Readiness, Slot, WaitingOn, router};
 use ironflowx_operations::{Engine, FireError, FireLimit, Fired};
 use ironflowx_proto::{
-    Call, ClaimRunRequest, CompleteRunRequest, EmitBatchRequest, EmitRequest, GetRunJournalRequest,
-    GetRunRequest, JournalKind, ListEventsRequest, ListRunsRequest, Operations, PutFunctionRequest,
-    RunStatus, StartRunRequest,
+    BeginStepRequest, BeginStepResponse, Call, ClaimRunRequest, CompleteRunRequest,
+    CompleteStepRequest, EmitBatchRequest, EmitRequest, ExplainRunRequest, ForkRunRequest,
+    GetRunJournalRequest, GetRunRequest, HeartbeatRequest, JournalKind, ListEventsRequest,
+    ListRunsRequest, Operations, PutFunctionRequest, RunStatus, StartRunRequest,
 };
 use tokio::net::TcpListener;
 
@@ -65,9 +72,8 @@ async fn start(o: &Opened) -> RunId {
     o.engine.start_run(&o.admin, start).await.unwrap().run_id
 }
 
-/// A function with a 60 s run timeout and two runs of it, made at `T`: the first held by an
-/// execution, whose lease it returns, the second queued.
-async fn two_runs(o: &Opened) -> (RunId, String, RunId) {
+/// Puts "charge" on "v1" with a 60 s run timeout.
+async fn put_timed(o: &Opened) {
     let put = PutFunctionRequest {
         name: "charge".into(),
         code: "v1".into(),
@@ -76,16 +82,45 @@ async fn two_runs(o: &Opened) -> (RunId, String, RunId) {
         ..Default::default()
     };
     o.engine.put_function(&o.admin, put).await.unwrap();
-    let held = start(o).await;
+}
+
+/// A claim of `run`, which must take it as execution 1, with a 300 s lease: its lease.
+async fn claim(o: &Opened, run: RunId) -> String {
     let claim = ClaimRunRequest {
         functions: vec!["charge@v1".into()],
         lease_seconds: Some(300),
         wait_seconds: Some(0),
     };
     let claim = o.engine.claim_run(&o.admin, claim).await.unwrap().unwrap();
-    assert_eq!(claim.lease.run, held);
+    assert_eq!((claim.lease.run, claim.lease.execution), (run, 1));
+    claim.lease.to_string()
+}
+
+/// A function with a 60 s run timeout and two runs of it, made at `T`: the first held by an
+/// execution, whose lease it returns, the second queued.
+async fn two_runs(o: &Opened) -> (RunId, String, RunId) {
+    put_timed(o).await;
+    let held = start(o).await;
+    let lease = claim(o, held).await;
     let queued = start(o).await;
-    (held, claim.lease.to_string(), queued)
+    (held, lease, queued)
+}
+
+async fn explain(o: &Opened, run: RunId) -> ironflowx_proto::Explanation {
+    let req = ExplainRunRequest {
+        run_id: run.to_string(),
+    };
+    o.engine.explain_run(&o.admin, req).await.unwrap()
+}
+
+async fn begin(o: &Opened, lease: &str, position: u32, name: &str) -> BeginStepResponse {
+    let req = BeginStepRequest {
+        lease: lease.to_owned(),
+        position,
+        name: name.into(),
+        ..Default::default()
+    };
+    o.engine.begin_step(&o.admin, req).await.unwrap()
 }
 
 async fn fire(o: &Opened, limit: u16) -> Fired {
@@ -102,9 +137,10 @@ async fn end_events(o: &Opened) -> Vec<ironflowx_proto::Event> {
     page.events
 }
 
-/// TMR-4 and RUN-2 on `run`: failed by its run timeout at its deadline, its journal ending it
-/// once, by the engine, and one `ironflowx.run.failed` event naming it, emitted by the engine.
-async fn timed_out_once(o: &Opened, run: RunId, execution: u32) {
+/// TMR-4 and RUN-2 on `run`: failed by its run timeout, ended at `ended_at`, the fire's time, its
+/// journal ending it once, by the engine, and one `ironflowx.run.failed` event naming it, emitted
+/// by the engine.
+async fn timed_out_once(o: &Opened, run: RunId, execution: u32, ended_at: i64) {
     let read = GetRunRequest {
         run_id: run.to_string(),
     };
@@ -121,7 +157,7 @@ async fn timed_out_once(o: &Opened, run: RunId, execution: u32) {
             RunStatus::Failed,
             Some(TIMED_OUT),
             None,
-            Some(Timestamp::from_millis(DEADLINE))
+            Some(Timestamp::from_millis(ended_at))
         ),
     );
     assert_eq!(
@@ -212,8 +248,8 @@ async fn a_run_timeout_ends_a_queued_run_and_a_held_one_once() {
             next_due: None
         }
     );
-    timed_out_once(&o, held, 1).await;
-    timed_out_once(&o, queued, 0).await;
+    timed_out_once(&o, held, 1, DEADLINE).await;
+    timed_out_once(&o, queued, 0, DEADLINE).await;
     // The execution that held it fares as for any ended run: its complete answers the end, and
     // appends nothing.
     let complete = CompleteRunRequest {
@@ -226,7 +262,7 @@ async fn a_run_timeout_ends_a_queued_run_and_a_held_one_once() {
         (end.run_id, end.status, end.error.and_then(|e| e.code)),
         (held, RunStatus::Failed, Some(TIMED_OUT.to_owned()))
     );
-    timed_out_once(&o, held, 1).await;
+    timed_out_once(&o, held, 1, DEADLINE).await;
     o.engine.close().await;
 }
 
@@ -407,4 +443,167 @@ async fn a_05_client_reads_fired_entries() {
     assert!(server.await.unwrap_err().is_cancelled());
     slot.close();
     Arc::try_unwrap(engine).ok().unwrap().close().await;
+}
+
+/// A claim may take a queued run whose deadline has passed and not fired: explain says so first,
+/// as the claim does (OPR-4). The next fire fails the run and fences that execution: its begin and
+/// its completion answer the end, and its heartbeat is refused, each appending nothing (TMR-3,
+/// TMR-4).
+#[tokio::test]
+async fn a_claim_takes_an_overdue_run_and_the_next_fire_fences_that_execution() {
+    let o = open().await;
+    put_timed(&o).await;
+    let run = start(&o).await;
+    // Past the deadline, so a claim that refused an overdue run would fail here.
+    o.clock.set(Timestamp::from_millis(DEADLINE + 1));
+    let deadline = Some(Timestamp::from_millis(DEADLINE));
+    let waiting = explain(&o, run).await;
+    assert_eq!(
+        (waiting.reason.as_str(), waiting.deadline),
+        ("waiting_for_claim", deadline)
+    );
+    let lease = claim(&o, run).await;
+    let held = explain(&o, run).await;
+    assert_eq!((held.reason.as_str(), held.deadline), ("leased", deadline));
+    assert_eq!(
+        begin(&o, &lease, 1, "pay").await,
+        BeginStepResponse::Run {
+            attempt: 1,
+            timeout_at: None
+        }
+    );
+    assert_eq!(
+        fire(&o, 500).await,
+        Fired {
+            fired: 1,
+            next_due: None
+        }
+    );
+    timed_out_once(&o, run, 1, DEADLINE + 1).await;
+    let log = ledger_log::log(o._dir.path());
+    let BeginStepResponse::Ended(end) = begin(&o, &lease, 1, "pay").await else {
+        panic!("the begin of a timed-out run answers its end");
+    };
+    assert_eq!(
+        (end.run_id, end.status, end.error.and_then(|e| e.code)),
+        (run, RunStatus::Failed, Some(TIMED_OUT.to_owned()))
+    );
+    let complete = CompleteRunRequest {
+        lease: lease.clone(),
+        steps: 1,
+        output: None,
+    };
+    let end = o.engine.complete_run(&o.admin, complete).await.unwrap();
+    assert_eq!(
+        (end.run_id, end.status, end.error.and_then(|e| e.code)),
+        (run, RunStatus::Failed, Some(TIMED_OUT.to_owned()))
+    );
+    let beat = HeartbeatRequest {
+        leases: vec![lease],
+    };
+    let beat = o.engine.heartbeat(&o.admin, beat).await.unwrap();
+    let [Err(refused)] = beat.results.as_slice() else {
+        panic!(
+            "the heartbeat of a fenced execution refuses: {:?}",
+            beat.results
+        );
+    };
+    assert_eq!(
+        (refused.kind, refused.hint.as_deref()),
+        (ErrorKind::Conflict, Some("this execution is over"))
+    );
+    assert!(ledger_log::log(o._dir.path()) == log, "the calls appended");
+    timed_out_once(&o, run, 1, DEADLINE + 1).await;
+    o.engine.close().await;
+}
+
+/// Past a deadline and before the fire, explaining a queued run and a held one twice at one time
+/// answers the same, with the deadline as a fact, the reason a claim would find, and appends
+/// nothing (T11, OPR-4).
+#[tokio::test]
+async fn explaining_twice_past_a_deadline_before_the_fire_answers_the_same_and_appends_nothing() {
+    let o = open().await;
+    let (held, _, queued) = two_runs(&o).await;
+    o.clock.set(Timestamp::from_millis(DEADLINE + 1_000));
+    let log = ledger_log::log(o._dir.path());
+    for (run, reason) in [(queued, "waiting_for_claim"), (held, "leased")] {
+        let first = explain(&o, run).await;
+        let second = explain(&o, run).await;
+        assert_eq!(first, second, "{run}");
+        assert_eq!(
+            (first.reason.as_str(), first.deadline),
+            (reason, Some(Timestamp::from_millis(DEADLINE)))
+        );
+    }
+    assert!(ledger_log::log(o._dir.path()) == log, "explain appended");
+    assert_eq!(fire(&o, 500).await.fired, 2, "both were still due");
+    o.engine.close().await;
+}
+
+/// XPL-024's fork, its request sent as explain offers it and decoded as a door decodes one, is
+/// accepted (OPR-5): from the step left open, with a fresh deadline from the function's run
+/// timeout, on its `GetRun` and its journal's `forked` entry (TMR-6).
+#[tokio::test]
+async fn a_timed_out_runs_fork_sent_as_it_stands_gets_a_fresh_deadline() {
+    let o = open().await;
+    put_timed(&o).await;
+    let run = start(&o).await;
+    let lease = claim(&o, run).await;
+    assert_eq!(
+        begin(&o, &lease, 1, "reserve").await,
+        BeginStepResponse::Run {
+            attempt: 1,
+            timeout_at: None
+        }
+    );
+    let complete = CompleteStepRequest {
+        lease: lease.clone(),
+        position: 1,
+        output: Some(b"1".to_vec()),
+    };
+    o.engine.complete_step(&o.admin, complete).await.unwrap();
+    assert_eq!(
+        begin(&o, &lease, 2, "pay").await,
+        BeginStepResponse::Run {
+            attempt: 1,
+            timeout_at: None
+        }
+    );
+    o.clock.set(Timestamp::from_millis(DEADLINE));
+    assert_eq!(fire(&o, 500).await.fired, 1);
+    let explained = explain(&o, run).await;
+    let [next] = explained.next.as_slice() else {
+        panic!("one next: {:?}", explained.next);
+    };
+    assert_eq!(next.operation, "ForkRun");
+    let wire: ironflowx_proto::wire::ForkRunRequest = serde_json::from_str(&next.request).unwrap();
+    let req = ForkRunRequest::try_from(wire).unwrap();
+    assert_eq!(
+        (req.run_id.as_str(), req.from_step),
+        (run.to_string().as_str(), 2)
+    );
+    o.clock.step(30_000);
+    let forked = o.clock.now();
+    let fork = o.engine.fork_run(&o.admin, req).await.unwrap();
+    assert!(!fork.duplicate);
+    let deadline = Some(Timestamp::from_millis(forked.as_millis() + 60_000));
+    let read = GetRunRequest {
+        run_id: fork.run_id.to_string(),
+    };
+    let read = o.engine.get_run(&o.admin, read).await.unwrap();
+    assert_eq!(
+        (read.status, read.steps, read.created_at, read.deadline),
+        (RunStatus::Queued, 1, forked, deadline)
+    );
+    let journal = GetRunJournalRequest {
+        run_id: fork.run_id.to_string(),
+        ..Default::default()
+    };
+    let journal = o.engine.get_run_journal(&o.admin, journal).await.unwrap();
+    let first = journal.entries.first().map(|e| &e.kind);
+    assert!(
+        matches!(first, Some(JournalKind::ForkFrom { deadline: d, .. }) if *d == deadline),
+        "{first:?}"
+    );
+    o.engine.close().await;
 }

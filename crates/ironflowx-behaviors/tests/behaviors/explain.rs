@@ -928,6 +928,7 @@ fn fork_next_of_the_run(w: &mut Runs, from_step: u32) {
 }
 
 #[then(regex = r"^the one next is ForkRun with from_step (\d+)$")]
+#[then(regex = r"^the one next is ForkRun from step (\d+)$")]
 fn fork_next(w: &mut Runs, from_step: u32) {
     let next = w.one_next();
     let req = fork_request(next);
