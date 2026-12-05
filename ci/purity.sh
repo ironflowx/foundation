@@ -9,8 +9,10 @@
 # published build; the licence text in every published crate's package; ci/red.sh, which records
 # test checks landing red; ci/stable.sh, which runs a test many times under load; ci/app-ref.sh,
 # which reads the app branch conformance tests (D122); ci/survivors.sh, which mutates changed `?`s
-# and SQL (D129); ExecutionService's descriptor as v0.5.0's, but for 0.6's additions (OPR-9); and
-# each check rejecting its fixture. The clippy job enforces the call bans on the real crates.
+# and SQL (D129); ExecutionService's descriptor as v0.5.0's, but for 0.6's additions (OPR-9);
+# every field of the published proto set as ci/descriptor-check/fields.txt lists it, v0.5.0's among
+# them (TMR-11); and each check rejecting its fixture. The clippy job enforces the call bans on the
+# real crates.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -633,6 +635,46 @@ rejects until-retyped "execution.proto: message BeginStepRequest differs"
 rejects until-out-of-oneof "execution.proto: message BeginStepRequest differs"
 rejects new-message-changed "execution.proto: message Sleeping is new"
 rejects moved-type ".ironflowx.v1.StepRef: moved from ironflowx/v1/run.proto to ironflowx/v1/step_ref.proto"
+
+# TMR-11: every field of every message the proto set publishes is ci/descriptor-check/fields.txt's,
+# and v0.5.0's are among them as they were. Run.deadline (0.6), which ExecutionService does not
+# reach, renumbered, retyped and removed; a field added without the file; a comment passes.
+fields=ci/descriptor-check/fields.txt
+deadline='.ironflowx.v1.Run 20 deadline optional .google.protobuf.Timestamp json=deadline'
+# The patterns quote the proto, `$1` included, so they stay in single quotes.
+# shellcheck disable=SC2016
+{
+  edit deadline-renumbered run.proto 's/(Timestamp deadline = )20;/${1}72;/'
+  edit deadline-retyped run.proto 's/google.protobuf.Timestamp (deadline = 20;)/string $1/'
+  edit deadline-removed run.proto 's/  optional google.protobuf.Timestamp deadline = 20;\n//'
+  edit field-added run.proto 's/(Timestamp deadline = 20;\n)/$1  optional string note = 99;\n/'
+  # A field of v0.5.0 renumbered, Run.run_id, with the file written from it: still refused.
+  edit v05-renumbered run.proto 's/(message Run \{\n  string run_id = )1 /${1}71 /'
+}
+ci/proto-fields.sh
+ci/proto-fields.sh "$desc/comment" "$proto"
+ci/must-reject.sh "not in the proto: $deadline" \
+  "not in $fields: .ironflowx.v1.Run 72 deadline optional .google.protobuf.Timestamp" \
+  "run ci/proto-fields.sh --write" -- ci/proto-fields.sh "$desc/deadline-renumbered" "$proto"
+ci/must-reject.sh "not in the proto: $deadline" \
+  "not in $fields: .ironflowx.v1.Run 20 deadline optional string json=deadline" -- \
+  ci/proto-fields.sh "$desc/deadline-retyped" "$proto"
+ci/must-reject.sh "not in the proto: $deadline" "run ci/proto-fields.sh --write" -- \
+  ci/proto-fields.sh "$desc/deadline-removed" "$proto"
+ci/must-reject.sh "not in $fields: .ironflowx.v1.Run 99 note optional string json=note" \
+  "run ci/proto-fields.sh --write and commit $fields" -- \
+  ci/proto-fields.sh "$desc/field-added" "$proto"
+PROTO_FIELDS="$desc/v05-renumbered.txt" ci/proto-fields.sh --write "$desc/v05-renumbered" "$proto"
+PROTO_FIELDS="$desc/v05-renumbered.txt" ci/must-reject.sh \
+  "v0.5.0's field is gone or changed: .ironflowx.v1.Run 1 run_id optional string" \
+  "a field of v0.5.0 keeps its number, name, label and type" -- \
+  ci/proto-fields.sh "$desc/v05-renumbered" "$proto"
+# Refused for v0.5.0 alone: the file written from it matches.
+v05=$(PROTO_FIELDS="$desc/v05-renumbered.txt" ci/proto-fields.sh "$desc/v05-renumbered" "$proto" || true)
+if grep -q "not in" <<<"$v05"; then
+  echo "purity: the v0.5.0 fixture is refused against the file, not for v0.5.0"
+  exit 1
+fi
 rm -rf "$desc"
 
 # ci/survivors.sh, against ci/fixtures/survivors: its exact mutants and what became of each, the
