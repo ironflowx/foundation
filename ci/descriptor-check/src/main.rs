@@ -812,10 +812,11 @@ fn proto_files(roots: &[String]) -> Result<BTreeSet<String>> {
 /// declared in a file of `owned`: its message (an extension's, the one it extends), number, name
 /// (an extension's, in full), label, type (a named type with its kind, `map` for a map's entry, so
 /// a message turned enum or a map turned list differs), JSON name quoted, the oneof it is in,
-/// whether it is a proto3 `optional`, whether it has presence (proto2 or proto3 alike), and whether
-/// it is an extension, ordered by message and number. Field options do not count: OPR-9 compares
-/// them for what executors read. Imports from outside the roots, the well-known types, do not
-/// count either. A file of editions, whose presence its features set, is refused.
+/// whether it is a proto3 `optional`, whether it has presence (proto2 or proto3 alike; a singular
+/// extension always has), and whether it is an extension, ordered by message and number. Field
+/// options do not count: OPR-9 compares them for what executors read. Imports from outside the
+/// roots, the well-known types, do not count either. A file of editions, whose presence its
+/// features set, is refused.
 fn field_lines(set: &[u8], owned: &BTreeSet<String>) -> Result<Vec<String>> {
     use prost::Message;
     use prost_types::field_descriptor_proto::{Label, Type};
@@ -864,6 +865,7 @@ fn field_lines(set: &[u8], owned: &BTreeSet<String>) -> Result<Vec<String>> {
             && (context.proto2
                 || f.proto3_optional()
                 || f.oneof_index.is_some()
+                || f.extendee.is_some()
                 || matches!(f.r#type(), Type::Message | Type::Group));
         if presence {
             line.push_str(" presence");
@@ -989,6 +991,7 @@ fn write_fields(committed: &str, candidate: &[String]) -> Result<()> {
     }
     let text = format!("{FIELDS_HEADER}{}\n", lines.join("\n"));
     // Written whole beside it, then renamed over it: a write that fails leaves the file as it was.
+    // The temporary is removed on an error returned; a process killed mid-write leaves it behind.
     let temporary = format!("{committed}.{}.tmp", std::process::id());
     std::fs::write(&temporary, text)
         .and_then(|()| std::fs::rename(&temporary, committed))

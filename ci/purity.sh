@@ -665,13 +665,17 @@ leases='.ironflowx.v1.Run 15 lost_leases'
   edit environment-proto2 environment.proto \
     's/syntax = "proto3";/syntax = "proto2";/; s/^  (string|google\.protobuf\.Timestamp) /  optional $1 /mg'
 }
-for case in unimported google; do
+for case in unimported google extension3; do
   mkdir -p "$desc/$case/ironflowx/v1" "$desc/$case/google/protobuf"
 done
 printf '%s\n' 'syntax = "proto3";' 'package ironflowx.v1;' 'message Extra {' '  string x = 1;' '}' \
   >"$desc/unimported/ironflowx/v1/extra.proto"
 printf '%s\n' 'syntax = "proto3";' 'package google.protobuf;' 'message Independent {' \
   '  string x = 1;' '}' >"$desc/google/google/protobuf/independent.proto"
+# A singular proto3 extension has presence; a repeated one has none.
+printf '%s\n' 'syntax = "proto3";' 'package ironflowx.v1;' 'import "google/protobuf/descriptor.proto";' \
+  'extend google.protobuf.FieldOptions {' '  string note = 51111;' '  repeated string notes = 51112;' '}' \
+  >"$desc/extension3/ironflowx/v1/extra_options.proto"
 ci/proto-fields.sh
 ci/proto-fields.sh "$desc/comment" "$proto"
 not_listed="not in $fields:"
@@ -697,6 +701,9 @@ reject field-added "$not_listed .ironflowx.v1.Run 536870911 note optional string
 reject nested-added "$not_listed .ironflowx.v1.Run.Inner 1 x optional string"
 reject unimported "$not_listed .ironflowx.v1.Extra 1 x optional string"
 reject google "$not_listed .google.protobuf.Independent 1 x optional string"
+reject extension3 \
+  "$not_listed .google.protobuf.FieldOptions 51111 .ironflowx.v1.note optional string json=\"note\" presence extension" \
+  "$not_listed .google.protobuf.FieldOptions 51112 .ironflowx.v1.notes repeated string json=\"notes\" extension"
 reject environment-proto2 \
   "$not_listed .ironflowx.v1.Environment 2 name optional string json=\"name\" presence" \
   "v0.5.0's field is gone or changed: .ironflowx.v1.Environment 2 name optional string"
@@ -707,12 +714,20 @@ PROTO_FIELDS="$desc/pins.txt" ci/must-reject.sh \
   ci/proto-fields.sh --write "$desc/deadline-renumbered" "$proto"
 cmp "$fields" "$desc/pins.txt"
 # A write that fails leaves the file as it was: written whole beside it, then renamed over it.
-cp "$fields" "$desc/torn.txt"
-check=${CARGO_TARGET_DIR:-ci/descriptor-check/target}/debug/descriptor-check
+# The same write without the limit adds Run.note, so the limited one fails for the limit alone.
+check=$(cargo build --quiet --locked --manifest-path ci/descriptor-check/Cargo.toml \
+  --message-format=json | jq -r 'select(.target.name? == "descriptor-check") | .executable // empty')
 [ -x "$check" ] || {
-  echo "purity: no $check to run under a file size limit"
+  echo "purity: cargo names no descriptor-check binary to run under a file size limit"
   exit 1
 }
+cp "$fields" "$desc/unlimited.txt"
+"$check" --write-fields "$desc/unlimited.txt" "$desc/field-added" "$proto"
+grep -qF ".ironflowx.v1.Run 536870911 note " "$desc/unlimited.txt" || {
+  echo "purity: --write without a limit did not add Run.note"
+  exit 1
+}
+cp "$fields" "$desc/torn.txt"
 if (
   ulimit -f 1
   "$check" --write-fields "$desc/torn.txt" \
