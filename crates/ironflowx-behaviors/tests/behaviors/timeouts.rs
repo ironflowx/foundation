@@ -1,8 +1,12 @@
 //! `timeouts.feature`, on the scenario's `Runs`, function "charge". "The operator" and "the
 //! builder" are the builder's key. Under either adapter the clock is the scenario's `ManualClock`,
-//! and "the engine fires its timers" calls `fire_due` on the engine the test holds. An execution
+//! and "the engine fires its timers" calls `fire_due` on the engine the test holds; but TMR-038,
+//! through the door alone, serves a fresh engine on the machine's clock with `ironflowx-host`,
+//! whose timer driver fires it. An execution
 //! claims with a 30 second lease unless the scenario names one, so a 30 second step timeout is its
 //! own effective deadline; "its step timed out" moves the clock to that deadline and fires.
+
+use std::time::Duration;
 
 use cucumber::{given, then, when};
 use ironflowx_core::{Clock, Emitter, ErrorKind, Timestamp};
@@ -14,7 +18,7 @@ use ironflowx_proto::{
     StepRef,
 };
 
-use super::Runs;
+use super::{Adapter, Runs, scopes};
 
 const TIMED_OUT: &str = "ironflowx.run_timed_out";
 const STEP_TIMED_OUT: &str = "ironflowx.step_timed_out";
@@ -37,6 +41,9 @@ pub struct State {
     kept: Option<Timestamp>,
     /// The fork the operator made, and when.
     fork: Option<(String, Timestamp)>,
+    /// The engine is served with a host clock and its driver: the machine's clock, not the
+    /// scenario's, ends a run.
+    host_clock: bool,
 }
 
 impl State {
@@ -140,10 +147,15 @@ impl Runs {
             (run.status, error.code.as_deref(), error.step),
             (RunStatus::Failed, Some(TIMED_OUT), None)
         );
-        // Its deadline is its creation's time plus the timeout the scenario put first, and the
-        // fire ended it at the clock's time, which no step moves after the fire.
-        let now = self.clock.now();
+        // Its deadline is its creation's time plus the timeout the scenario put first.
         let deadline = self.first_deadline(&run);
+        if self.timeouts.host_clock {
+            // The served driver ended it by the machine's clock, which no step reads.
+            assert_eq!(run.deadline, Some(deadline));
+            return;
+        }
+        // The fire ended it at the clock's time, which no step moves after the fire.
+        let now = self.clock.now();
         assert_eq!((run.deadline, run.ended_at), (Some(deadline), Some(now)));
         // Due at the deadline itself (TMR-030): the clock moved there, unless a sleep's begin
         // ticked it a second on the way.
@@ -184,6 +196,24 @@ impl Runs {
         assert_eq!(run.deadline, Some(self.first_deadline(&run)));
         self.timeouts.kept = run.deadline;
     }
+}
+
+/// TMR-038, through the door alone (`@door:http`): the Background's engine is closed, and a fresh
+/// one on the machine's clock is served as a host serves it, with its timer driver; the
+/// Background's keys are made again on it.
+#[given("the engine is served with a host clock")]
+async fn served_with_host_clock(w: &mut Runs) {
+    w.ops.take().expect("the Background's engine").close().await;
+    let (hosted, key) = Adapter::hosted(&w.dir.path().join("hosted")).await;
+    (w.ops, w.bootstrap) = (Some(hosted), Some(key));
+    w.builder = Some(w.create(scopes("read write")).await);
+    w.executor = Some(w.create(scopes("execute")).await);
+    w.timeouts.host_clock = true;
+}
+
+#[when(regex = r"^(\d+) seconds pass with no call$")]
+async fn pass_with_no_call(_: &mut Runs, seconds: u64) {
+    tokio::time::sleep(Duration::from_secs(seconds)).await;
 }
 
 #[given(regex = r#"^function "(charge|remind)" with code "v1", run_timeout_seconds (\d+)$"#)]

@@ -136,8 +136,8 @@ pub struct ServeHandle {
 }
 
 impl ServeHandle {
-    /// Requests shutdown. The server ends claim waits, refuses new admissions and stops
-    /// accepting connections, then gives in-flight HTTP work the configured grace period.
+    /// Requests shutdown. The server ends claim waits and the timer driver, refuses new admissions
+    /// and stops accepting connections, then gives in-flight HTTP work the configured grace period.
     pub fn drain(&self) {
         self.stop.cancel();
     }
@@ -162,6 +162,8 @@ impl Drop for ServeHandle {
 }
 
 /// Starts an HTTP/1 and HTTP/2 server on the plain TCP listener and takes ownership of the engine.
+/// Beside it runs the engine's timer driver, [`Engine::drive_timers`], which fires timeouts with no
+/// request; a drain ends it, and the server joins it before it closes the engine.
 /// The host's router keeps its fallback and application routes.
 /// A host can take [`Engine::faulted`] before passing its engine here.
 ///
@@ -238,6 +240,11 @@ async fn run(
     stop: CancellationToken,
     drain_timeout: Duration,
 ) {
+    // The timer driver, beside the accept loop: it ends at the drain below (T12).
+    let driver = tokio::spawn({
+        let engine = engine.clone();
+        async move { engine.drive_timers().await }
+    });
     let graceful = CancellationToken::new();
     let streams = Streams::default();
     let mut connections = JoinSet::new();
@@ -272,9 +279,12 @@ async fn run(
         connections.shutdown().await;
         streams.tasks.wait().await;
     }
+    // A fault it ended with is the host's to see through `Engine::faulted`.
+    let _ = driver.await;
     slot.close();
-    // Drain cleared the slot's references and the transport has joined every task that
-    // could still have an admitted call or probe. The engine was never exposed to the router.
+    // Drain cleared the slot's references, the driver has ended, and the transport has joined
+    // every task that could still have an admitted call or probe. The engine was never exposed to
+    // the router.
     Arc::into_inner(engine)
         .expect("only the server owns the drained engine")
         .close()

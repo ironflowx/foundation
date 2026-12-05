@@ -926,8 +926,8 @@ fn feature_file(path: &'static str) -> Feature {
     feature
 }
 
-/// How many cases carry `tag` and not `@pending`, an outline once per example, on the engine and
-/// through the door (not `@local`). Read from the files, not from what ran, so a filter that
+/// How many cases carry `tag` and not `@pending`, an outline once per example, on the engine (not
+/// `@door:http`) and through the door (not `@local`). Read from the files, not from what ran, so a filter that
 /// takes more or fewer cases, or leaves out an adapter, does not match it. A case's tags are its
 /// scenario's and its `Examples` block's, as the run filters them.
 fn tagged_cases(tag: &str) -> (usize, usize) {
@@ -941,7 +941,9 @@ fn tagged_cases(tag: &str) -> (usize, usize) {
             if !has(tag) || has("pending") {
                 continue;
             }
-            cases.0 += 1;
+            if !has("door:http") {
+                cases.0 += 1;
+            }
             if !has("local") {
                 cases.1 += 1;
             }
@@ -1105,7 +1107,10 @@ async fn main() {
             runs.map(|(_, (_, passed), _)| passed).sum()
         };
         let cases = tagged_cases(&tag);
-        assert!(cases.0 > 0, "no case is tagged @{tag} and not @pending");
+        assert!(
+            cases.0 + cases.1 > 0,
+            "no case is tagged @{tag} and not @pending"
+        );
         assert_eq!(
             (on(false), on(true)),
             cases,

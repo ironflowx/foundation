@@ -1258,6 +1258,7 @@ dependencies = [
  "ironflowx-doors",
  "ironflowx-events",
  "ironflowx-execution",
+ "ironflowx-host",
  "ironflowx-operations",
  "ironflowx-proto 0.5.0",
  "ironflowx-proto 0.5.0 (git+https://github.com/ironflowx/foundation?tag=v0.5.0)",

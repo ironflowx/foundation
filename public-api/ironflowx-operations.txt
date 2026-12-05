@@ -70,6 +70,7 @@ pub fn ironflowx_operations::Engine::embedder_call(&self, &str) -> core::result:
 pub fn ironflowx_operations::Engine::faulted(&self) -> impl core::future::future::Future<Output = ironflowx_cell::ledger::Fault> + core::marker::Send + 'static + use<>
 pub async fn ironflowx_operations::Engine::health(&self) -> ironflowx_operations::Health
 impl ironflowx_operations::Engine
+pub async fn ironflowx_operations::Engine::drive_timers(&self) -> core::result::Result<(), ironflowx_cell::ledger::Fault>
 pub async fn ironflowx_operations::Engine::fire_due(&self, ironflowx_execution::FireLimit) -> core::result::Result<ironflowx_operations::Fired, ironflowx_operations::FireError>
 impl ironflowx_operations::Engine
 pub async fn ironflowx_operations::Engine::open(&std::path::Path, impl ironflowx_core::time::Clock + core::clone::Clone + core::marker::Send + core::marker::Sync + 'static, core::option::Option<&ironflowx_core::secret::Secret>) -> core::result::Result<ironflowx_operations::Opened, ironflowx_operations::EngineError>

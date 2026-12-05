@@ -94,9 +94,9 @@ async fn drain_lets_an_in_flight_claim_return_the_stopping_error() {
     let opened = Engine::open(directory.path(), clock.clone(), None)
         .await
         .unwrap();
-    // The first read verifies the key. The second is after the claim sampled drain
-    // and read due runs, in the poll that enters its wait.
-    let waiting = clock.after(2);
+    // The timer driver reads it twice as it starts, for the next deadline and to compare it,
+    // then sleeps 5 s.
+    let driver_read = clock.after(2);
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -110,6 +110,10 @@ async fn drain_lets_an_in_flight_claim_return_the_stopping_error() {
     .unwrap();
 
     timeout(WATCHDOG, async {
+        driver_read.await.unwrap();
+        // The first read verifies the key. The second is after the claim sampled drain
+        // and read due runs, in the poll that enters its wait.
+        let waiting = clock.after(2);
         let client = Client::new(&format!("http://{address}")).unwrap();
         let key = Call::with_key(opened.minted.unwrap());
         let request = ClaimRunRequest {
