@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # Usage: ci/no-engine-attribution.sh <dir>...
-# D165: SubmitAs::engine by name outside the engine and core's who.rs, where clippy cannot see it:
-# inside ironflowx-core, whose own path does not resolve, and in code behind an off feature.
-# shortcut: like ci/no-key-attribution.sh it skips doc examples, which clippy does not lint either,
-# so a doctest outside the engine may call it; upgrade if one ever needs to show the engine's maker.
+# D165: SubmitAs::engine by name, in code, doc examples and Markdown examples, outside the engine
+# crate, where clippy cannot see it: inside ironflowx-core, whose own path does not resolve, behind
+# an off feature, and in examples clippy does not lint. Core's who.rs may hold one use, its example.
+# A `::engine` counts where its path ends, so `base64::engine::general_purpose` passes.
+# shortcut: tokens, not paths. It refuses a terminal import of another `engine` (`use
+# base64::engine;`, `use crate::engine as eng;`), and misses `S::engine::<>()`, which clippy
+# refuses only in compiled code; neither form is in this repo. Upgrade if one ever needs to be.
 exec "$(dirname "$0")/ban-check/run" engine-attribution "$@"

@@ -22,7 +22,7 @@ ci/check-deps.sh crates/ironflowx-execution/Cargo.toml ci/purity/ironflowx-execu
 cargo test --locked --manifest-path ci/ban-check/Cargo.toml
 ci/no-event-clock-outside-ledger.sh crates
 ci/no-key-attribution.sh crates
-ci/no-engine-attribution.sh crates
+ci/no-engine-attribution.sh crates examples
 # A path that goes on after `::engine`, a field, a comment and a literal pass.
 ci/no-engine-attribution.sh ci/fixtures/engine-attribution-allowed
 ci/clippy-bans.sh .
@@ -199,7 +199,9 @@ done
     "crates/ironflowx-events/clippy.toml: missing the ironflowx_core::SequencedTime::from_event_clock ban" \
     "crates/ironflowx-authz/clippy.toml: its bans differ" \
     "crates/ironflowx-execution/clippy.toml: its bans differ" \
-    "examples/embed/clippy.toml: missing the ironflowx_core::SubmitAs::engine ban" -- \
+    "examples/embed/clippy.toml: missing the ironflowx_core::SubmitAs::engine ban" \
+    "examples/clippy.toml: missing the ironflowx_core::SubmitAs::engine ban" \
+    "crates/ironflowx-operations/clippy.toml: carries the ironflowx_core::SubmitAs::engine ban it is exempt from" -- \
     ci/clippy-bans.sh ci/fixtures/missing-ban
   ci/must-reject.sh 'disallowed method `ironflowx_core::SubmitAs::key`' -- \
     cargo clippy --locked --manifest-path ci/fixtures/key-attribution-outside-authz/Cargo.toml -- -D warnings
@@ -215,8 +217,12 @@ done
   ci/must-reject.sh \
     "engine-attribution-outside-engine/escaped/in_core.rs:5:" \
     "engine-attribution-outside-engine/escaped/in_core.rs:14:" \
+    "engine-attribution-outside-engine/escaped/doc_example.rs:3:" \
+    "engine-attribution-outside-engine/escaped/README.md:4:" \
     "engine-attribution-outside-engine/src/lib.rs:7:" -- \
     ci/no-engine-attribution.sh ci/fixtures/engine-attribution-outside-engine
+  ci/must-reject.sh "crates/ironflowx-core/src/who.rs: 2 uses, beyond its one helper" -- \
+    sh -c 'cd ci/fixtures/engine-attribution-twice && ../../no-engine-attribution.sh crates'
   ci/must-reject.sh \
     "on-by-default/Cargo.toml: published crate can enable __fault-points on on-by-default" \
     "through-dependency/Cargo.toml: published crate can enable __fault-points on ironflowx-cell" \
@@ -265,7 +271,7 @@ fi
 # ci/clippy-bans.sh counts a ban written path="..." whose reason holds a #: the operations fixture
 # carries every other ban so.
 bans=$(ci/clippy-bans.sh ci/fixtures/missing-ban || true)
-if grep -F "ironflowx-operations/clippy.toml" <<<"$bans" | grep -vqF "ironflowx_events::engine_event"; then
+if grep -F "ironflowx-operations/clippy.toml: missing" <<<"$bans" | grep -vqF "ironflowx_events::engine_event"; then
   echo "$bans"
   echo "purity: ci/clippy-bans.sh misses a ban in ci/fixtures/missing-ban/crates/ironflowx-operations"
   exit 1

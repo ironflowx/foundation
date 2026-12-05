@@ -30,10 +30,7 @@ impl Rule {
                 path.starts_with(crates.join("ironflowx-authz"))
                     || path == crates.join("ironflowx-core/src/who.rs")
             }
-            Self::Maker => {
-                path.starts_with(crates.join("ironflowx-operations"))
-                    || path == crates.join("ironflowx-core/src/who.rs")
-            }
+            Self::Maker => path.starts_with(crates.join("ironflowx-operations")),
             Self::Digest => {
                 path.starts_with(crates.join("ironflowx-store"))
                     || path == crates.join("ironflowx-authz/src/digest.rs")
@@ -52,7 +49,7 @@ impl Rule {
 
     fn scans(self, path: &Path) -> bool {
         let ext = path.extension().and_then(|s| s.to_str());
-        ext == Some("rs") || (self == Self::Engine && ext == Some("md"))
+        ext == Some("rs") || (matches!(self, Self::Engine | Self::Maker) && ext == Some("md"))
     }
 }
 
@@ -88,13 +85,16 @@ fn scan(rule: Rule, roots: &[PathBuf], output: &mut impl Write) -> Result<bool> 
             let lines = rust::matches(rule, path, &source)?;
             let relative = path.strip_prefix(&cwd).unwrap_or(path);
             let relative = relative.strip_prefix(".").unwrap_or(relative);
-            let capped = rule == Rule::Clock
+            // Each file's one helper, or core's one example of the engine's maker.
+            let capped = (rule == Rule::Clock
                 && [
                     "crates/ironflowx-events/tests/rules.rs",
                     "crates/ironflowx-execution/tests/rules.rs",
                 ]
                 .iter()
-                .any(|p| relative == Path::new(p));
+                .any(|p| relative == Path::new(p)))
+                || (rule == Rule::Maker
+                    && relative == Path::new("crates/ironflowx-core/src/who.rs"));
             if capped {
                 if lines.len() > 1 {
                     writeln!(

@@ -116,7 +116,7 @@ fn rust_block(kind: &CodeBlockKind<'_>) -> bool {
 }
 
 // CommonMark supplies both the example text (without list/quote prefixes) and its source range.
-fn markdown(source: &str, mut found: impl FnMut(usize)) {
+fn markdown(rule: Rule, source: &str, mut found: impl FnMut(usize)) {
     let newlines: Vec<_> = source.match_indices('\n').map(|(i, _)| i).collect();
     let mut code = String::new();
     let mut locations = Vec::new();
@@ -130,7 +130,7 @@ fn markdown(source: &str, mut found: impl FnMut(usize)) {
                 code.push_str(&text);
             }
             Event::End(TagEnd::CodeBlock) if active => {
-                identifiers(Rule::Engine, &code, |n| found(locations[n]));
+                identifiers(rule, &code, |n| found(locations[n]));
                 active = false;
                 code.clear();
                 locations.clear();
@@ -155,8 +155,8 @@ impl Docs {
         }
     }
 
-    fn finish(&mut self, found: &mut Vec<usize>) {
-        markdown(&self.markdown, |n| found.push(self.source_lines[n]));
+    fn finish(&mut self, rule: Rule, found: &mut Vec<usize>) {
+        markdown(rule, &self.markdown, |n| found.push(self.source_lines[n]));
         self.markdown.clear();
         self.source_lines.clear();
     }
@@ -204,7 +204,7 @@ fn attribute(docs: &mut Docs, attr: &[Token<'_>]) -> Result<()> {
     Ok(())
 }
 
-fn doc_examples(source: &str, found: &mut Vec<usize>) -> Result<()> {
+fn doc_examples(rule: Rule, source: &str, found: &mut Vec<usize>) -> Result<()> {
     let mut docs = Docs::default();
     let mut tokens = tokens(source)
         .filter(|t| {
@@ -261,25 +261,25 @@ fn doc_examples(source: &str, found: &mut Vec<usize>) -> Result<()> {
                     }
                     attribute(&mut docs, &attr)?;
                 } else {
-                    docs.finish(found);
+                    docs.finish(rule, found);
                 }
             }
-            _ if !docs.markdown.is_empty() => docs.finish(found),
+            _ if !docs.markdown.is_empty() => docs.finish(rule, found),
             _ => {}
         }
     }
-    docs.finish(found);
+    docs.finish(rule, found);
     Ok(())
 }
 
 pub(super) fn matches(rule: Rule, path: &Path, source: &str) -> Result<Vec<usize>> {
     let mut lines = Vec::new();
     if path.extension().is_some_and(|s| s == "md") {
-        markdown(source, |line| lines.push(line + 1));
+        markdown(rule, source, |line| lines.push(line + 1));
     } else {
         identifiers(rule, source, |line| lines.push(line + 1));
-        if rule == Rule::Engine {
-            doc_examples(source, &mut lines)?;
+        if matches!(rule, Rule::Engine | Rule::Maker) {
+            doc_examples(rule, source, &mut lines)?;
             lines.sort_unstable();
         }
     }

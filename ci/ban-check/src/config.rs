@@ -84,11 +84,13 @@ pub(super) fn check(root: &Path, out: &mut impl Write) -> Result<bool> {
         return Err(format!("{}: missing root Clippy config", root.display()).into());
     }
     // The standalone examples CI lints are crates too: a config of their own replaces the root's.
+    // A config in crates/ or examples/ itself is the one their members without one inherit.
     for dir in [crates.clone(), root.join("examples")] {
         let entries = match fs::read_dir(&dir) {
             Err(e) if e.kind() == ErrorKind::NotFound && dir != crates => continue,
             entries => entries?,
         };
+        files.extend(configs(&dir)?);
         for entry in entries {
             let entry = entry?;
             if fs::metadata(entry.path())?.is_dir() {
@@ -101,9 +103,17 @@ pub(super) fn check(root: &Path, out: &mut impl Write) -> Result<bool> {
         let crate_dir = path.parent().unwrap();
         let methods = table.get("disallowed-methods").and_then(Value::as_array);
         for &(ban, exempt) in BANS {
-            if crate_dir != crates.join(exempt)
-                && !methods.is_some_and(|entries| entries.iter().any(|v| method(v) == Some(ban)))
-            {
+            let carried =
+                methods.is_some_and(|entries| entries.iter().any(|v| method(v) == Some(ban)));
+            if crate_dir == crates.join(exempt) && carried {
+                // The one crate that may call it: a copied ban would refuse its own caller.
+                writeln!(
+                    out,
+                    "{}: carries the {ban} ban it is exempt from",
+                    path.display()
+                )?;
+                failed = true;
+            } else if crate_dir != crates.join(exempt) && !carried {
                 writeln!(out, "{}: missing the {ban} ban", path.display())?;
                 failed = true;
             }
