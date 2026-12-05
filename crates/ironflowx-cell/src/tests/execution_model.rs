@@ -23,10 +23,14 @@
 //!   including recorded outcomes and retry/release replies. Heartbeat checks mixed items.
 //! - Fork and relabel (0.5): of runs in every state, from any step, to any label, refused and
 //!   not, in the walk; a relabel an explanation suggests, after a claim, a renewal or neither.
-//! - Sleep (0.6): of random length in the walk, woken by a later claim after clock steps of
-//!   random length, and forked and relabelled while it sleeps or once it completed. After every
-//!   command, TMR-5 on every run: no execution holds a sleeping run, no claim takes it before its
-//!   due time, and a sleep completes once.
+//! - Sleep (0.6): of random length, by `sleep_seconds` or by a `sleep_until` ahead, in the walk,
+//!   woken by a later claim after clock steps of random length, and forked and relabelled while it
+//!   sleeps or once it completed; a `sleep_until` that has passed, which completes at once; sleeps
+//!   refused for their range or their step fields; and a sleep begun again, once due, with another
+//!   duration, a `sleep_until`, or no sleep field. After every command, TMR-5 on every run: no
+//!   execution holds a sleeping run, no claim takes it before its due time, and a sleep completes
+//!   once; TMR-6: a due time once set did not move; and a fork carries a completed sleep as null.
+//!   A refused sleep and a repeated begin of a sleep append nothing.
 //!
 //! After each command the model checks every run, not only the one the command touched: `GetRun`,
 //! its journal replayed (OPR-1), two explanations at one time (OPR-4), and each `next` the model
@@ -769,6 +773,7 @@ impl Model {
         let fresh: RunId = UNKNOWN_LEASE[..36].parse().unwrap();
         for run in &self.runs {
             let (id, sequence) = (run.id.to_string(), run.sequence);
+            self.sleeps_kept(&view, run);
             let found = get_run(&view, &id).ok();
             assert_eq!(found.as_ref(), Some(run), "GetRun of sequence {sequence}");
             let mut journals = self.journals.borrow_mut();
@@ -1076,6 +1081,7 @@ fn begin(lease: &str, position: u32, once: bool, input: &[u8]) -> Command {
         once,
         input: Some(input.to_vec()),
         sleep_seconds: None,
+        sleep_until: None,
     }
 }
 
@@ -1087,6 +1093,96 @@ fn sleep(lease: &str, position: u32, seconds: u32) -> Command {
         once: false,
         input: None,
         sleep_seconds: Some(seconds),
+        sleep_until: None,
+    }
+}
+
+fn sleep_until(lease: &str, position: u32, until: Timestamp) -> Command {
+    Command::BeginStep {
+        lease: lease.into(),
+        position,
+        name: step_ref(position).name,
+        once: false,
+        input: None,
+        sleep_seconds: None,
+        sleep_until: Some(until),
+    }
+}
+
+/// The longest sleep, in seconds, and so how far ahead a `sleep_until` may be.
+const MAX_SLEEP_SECONDS: u32 = 31_622_400;
+
+/// A begin of a sleep's step once it is due, picked at random: no sleep field, another duration,
+/// a `sleep_until` ahead, or one that has passed. Each answers by the sleep recorded.
+fn rebegin(lease: &str, position: u32, now: Timestamp, rng: &mut Seed) -> Command {
+    let now = now.as_millis();
+    match rng.pick(4) {
+        0 => begin(lease, position, false, b"null"),
+        1 => sleep(
+            lease,
+            position,
+            1 + u32::try_from(rng.pick(u64::from(MAX_SLEEP_SECONDS))).unwrap(),
+        ),
+        2 => {
+            let ahead = 1 + rng.pick(u64::from(MAX_SLEEP_SECONDS) * 1_000);
+            sleep_until(lease, position, time(now + i64::try_from(ahead).unwrap()))
+        }
+        _ => sleep_until(
+            lease,
+            position,
+            time(now - i64::try_from(rng.pick(60_001)).unwrap()),
+        ),
+    }
+}
+
+/// A sleep the engine refuses before the fence, picked at random, and its reason: out of range,
+/// both fields, or with `once` or an input.
+fn refused_sleep(
+    lease: &str,
+    position: u32,
+    now: Timestamp,
+    rng: &mut Seed,
+) -> (Command, &'static str) {
+    let far = now.as_millis() + i64::from(MAX_SLEEP_SECONDS) * 1_000;
+    let late = time(far + 1 + i64::try_from(rng.pick(1_000)).unwrap());
+    let seconds = 1 + u32::try_from(rng.pick(30)).unwrap();
+    let a_sleep = |rng: &mut Seed| {
+        if rng.pick(2) == 0 {
+            sleep(lease, position, seconds)
+        } else {
+            sleep_until(lease, position, plus(now, i64::from(seconds) * 1_000))
+        }
+    };
+    let out = "sleep_out_of_range";
+    let fields = "sleep_with_step_fields";
+    match rng.pick(6) {
+        0 => (sleep(lease, position, 0), out),
+        1 => {
+            let over = MAX_SLEEP_SECONDS + 1 + u32::try_from(rng.pick(1_000)).unwrap();
+            (sleep(lease, position, over), out)
+        }
+        2 => (sleep_until(lease, position, late), out),
+        3 => {
+            let mut both = sleep(lease, position, seconds);
+            if let Command::BeginStep { sleep_until, .. } = &mut both {
+                *sleep_until = Some(plus(now, 1_000));
+            }
+            (both, out)
+        }
+        4 => {
+            let mut cmd = a_sleep(rng);
+            if let Command::BeginStep { once, .. } = &mut cmd {
+                *once = true;
+            }
+            (cmd, fields)
+        }
+        _ => {
+            let mut cmd = a_sleep(rng);
+            if let Command::BeginStep { input, .. } = &mut cmd {
+                *input = Some(rng.bytes());
+            }
+            (cmd, fields)
+        }
     }
 }
 
@@ -1297,6 +1393,109 @@ impl Model {
     async fn slept(&mut self, who: usize, lease: &Lease, position: u32, seconds: u32) {
         let due_at = plus(self.now(), i64::from(seconds) * 1_000);
         let cmd = sleep(&lease.to_string(), position, seconds);
+        self.slept_by(who, lease, position, cmd, due_at).await;
+    }
+
+    /// Step `position` sleeps until `until`: ahead, as [`Self::slept`]; at the begin's time or
+    /// before it, the step completes at once with null, and the execution goes on.
+    async fn slept_until(&mut self, who: usize, lease: &Lease, position: u32, until: Timestamp) {
+        let cmd = sleep_until(&lease.to_string(), position, until);
+        if until > self.now() {
+            return self.slept_by(who, lease, position, cmd, until).await;
+        }
+        let null = Answer::StepBegun(Begun::Completed {
+            output: b"null".to_vec(),
+        });
+        self.answered(who, cmd, null).await;
+        let name = step_ref(position).name;
+        self.steps.insert(
+            (lease.run, position),
+            Step {
+                position,
+                name: name.clone(),
+                once: false,
+                input: None,
+                execution: lease.execution,
+                failures: 0,
+                output: Some(b"null".to_vec()),
+                error: None,
+                sleep_until: None,
+            },
+        );
+        let run = self.run_mut(lease.run);
+        run.steps = position;
+        run.step = None;
+        run.lost_leases = 0;
+        self.renew(lease);
+        let kinds = [Kind::StepBegan, Kind::StepCompleted, Kind::LeaseRenewed];
+        self.committed(who, &kinds, vec![]);
+        self.check_run(lease.run).await;
+    }
+
+    /// A sleep of step `position`, picked at random: for a number of seconds, until a time ahead,
+    /// until a time that has passed, or refused for its range or its step fields.
+    async fn sleep_any(&mut self, who: usize, lease: &Lease, position: u32, rng: &mut Seed) {
+        let text = lease.to_string();
+        let now = self.now().as_millis();
+        match rng.pick(4) {
+            0 => {
+                let seconds = 1 + u32::try_from(rng.pick(30)).unwrap();
+                self.slept(who, lease, position, seconds).await;
+            }
+            1 => {
+                let until = time(now + 1 + i64::try_from(rng.pick(30_000)).unwrap());
+                self.slept_until(who, lease, position, until).await;
+            }
+            2 => {
+                let until = time(now - i64::try_from(rng.pick(60_001)).unwrap());
+                self.slept_until(who, lease, position, until).await;
+            }
+            _ => {
+                let (cmd, reason) = refused_sleep(&text, position, self.now(), rng);
+                self.appends_nothing(who, cmd, Err(reason)).await;
+            }
+        }
+    }
+
+    /// `cmd` appends nothing, which is checked first, so a rule that takes what it must refuse
+    /// fails here; then it answers `expected`, or is refused as invalid with that reason.
+    async fn appends_nothing(&self, who: usize, cmd: Command, expected: Result<Answer, &str>) {
+        let before = self.applied().await;
+        let answer = self.send(who, cmd.clone()).await;
+        assert_eq!(
+            self.applied().await,
+            before,
+            "{cmd:?} appends nothing: {answer:?}"
+        );
+        match expected {
+            Ok(expected) => assert_eq!(answer, Ok(expected), "{cmd:?}"),
+            Err(reason) => {
+                let observed = answer.as_ref().err().map(|r| (r.kind(), r.reason()));
+                let expected = Some((ErrorKind::Invalid, Some(reason)));
+                assert_eq!(observed, expected, "{cmd:?}: {answer:?}");
+            }
+        }
+        self.settle().await;
+    }
+
+    /// The store's applied records, once it has folded every acknowledged write.
+    async fn applied(&self) -> u64 {
+        if let Some(run) = self.runs.first() {
+            self.ledger.get_run(&run.id.to_string()).await.unwrap();
+        }
+        crate::store::applied(&self.ledger.store.lock().unwrap()).unwrap()
+    }
+
+    /// Step `position` sleeps by `cmd`, until `due_at`: the run is queued until then, with no
+    /// lease, and the execution is over.
+    async fn slept_by(
+        &mut self,
+        who: usize,
+        lease: &Lease,
+        position: u32,
+        cmd: Command,
+        due_at: Timestamp,
+    ) {
         self.answered(who, cmd, Answer::StepBegun(Begun::Sleeping { due_at }))
             .await;
         let name = step_ref(position).name;
@@ -1324,15 +1523,21 @@ impl Model {
         self.check_run(lease.run).await;
     }
 
-    /// The execution that claimed a sleeping run once due begins the sleep: it completes with
-    /// output null. Begun again, as a sleep or not, it answers the same and appends nothing.
+    /// The execution that claimed a sleeping run once due begins the sleep, with another duration,
+    /// a `sleep_until` or no sleep field: it completes with output null, and the due time stays.
+    /// A refused sleep before it appends nothing; begun again, it answers the same and appends
+    /// nothing.
     async fn woke(&mut self, who: usize, lease: &Lease, position: u32, rng: &mut Seed) {
         let null = Answer::StepBegun(Begun::Completed {
             output: b"null".to_vec(),
         });
         let text = lease.to_string();
-        self.answered(who, begin(&text, position, false, b"null"), null.clone())
-            .await;
+        if rng.pick(4) == 0 {
+            let (cmd, reason) = refused_sleep(&text, position, self.now(), rng);
+            self.appends_nothing(who, cmd, Err(reason)).await;
+        }
+        let first = rebegin(&text, position, self.now(), rng);
+        self.answered(who, first, null.clone()).await;
         let step = self.steps.get_mut(&(lease.run, position)).unwrap();
         step.output = Some(b"null".to_vec());
         let run = self.run_mut(lease.run);
@@ -1341,9 +1546,39 @@ impl Model {
         self.renew(lease);
         self.committed(who, &[Kind::StepCompleted, Kind::LeaseRenewed], vec![]);
         self.check_run(lease.run).await;
-        let seconds = 1 + u32::try_from(rng.pick(30)).unwrap();
-        self.answered(who, sleep(&text, position, seconds), null)
-            .await;
+        let again = rebegin(&text, position, self.now(), rng);
+        self.appends_nothing(who, again, Ok(null)).await;
+    }
+
+    /// TMR-6 on `run` in the store: each of its sleeps keeps the due time its first begin set,
+    /// through relabels, wakes, repeated begins and reopens, and a fork's copy keeps it too. Each
+    /// completed sleep reads null, in its run and in a fork that carries it (TMR-010). Checked
+    /// before the journal's checks, which read the same step.
+    fn sleeps_kept(&self, view: &ReadStore<'_>, run: &Run) {
+        let sequence = run.sequence;
+        for position in 1..=run.steps {
+            let Some(model) = self
+                .steps
+                .get(&(run.id, position))
+                .filter(|step| step.sleep_until.is_some())
+            else {
+                continue;
+            };
+            let step = view.step(run.id, position).unwrap();
+            assert_eq!(
+                step.sleep_until, model.sleep_until,
+                "TMR-6 the due time of step {position} of sequence {sequence} did not move",
+            );
+            if model.output.is_some() {
+                let carried = run.forked_from.as_ref().is_some_and(|f| position < f.step);
+                assert_eq!(
+                    step.output.as_deref(),
+                    Some(b"null".as_slice()),
+                    "TMR-010 step {position} of sequence {sequence}, a completed sleep (carried \
+                     by a fork: {carried}), reads null",
+                );
+            }
+        }
     }
 
     /// TMR-5 on `id` in the store: no execution holds it while it sleeps, and each of its
@@ -1352,6 +1587,7 @@ impl Model {
         let conn = self.ledger.store.lock().unwrap();
         let view = ReadStore(&conn);
         let run = self.run(id);
+        self.sleeps_kept(&view, run);
         holds_no_sleep(&view, run, run.sequence);
         let slept = (1..=run.steps).any(|position| {
             self.steps

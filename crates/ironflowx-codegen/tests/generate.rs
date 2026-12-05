@@ -481,6 +481,13 @@ fn the_whole_proto_generates() {
         ),
         "{begin}"
     );
+    // T4: the CLI takes a sleep as `--sleep-seconds` or `--sleep-until`.
+    for field in ["sleep_seconds", "sleep_until"] {
+        assert!(
+            begin.contains(&format!("Field {{ name: \"{field}\"")),
+            "{field}: {begin}"
+        );
+    }
     let complete = line("executions complete-step");
     assert!(
         complete

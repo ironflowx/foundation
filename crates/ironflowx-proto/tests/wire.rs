@@ -2242,8 +2242,8 @@ fn an_explanation_crosses_whole_or_does_not_decode() {
     }
 }
 
-/// A sleep crosses whole: the request's seconds, the answer's due time, which it must have, and
-/// a journal's `step_began` with when the sleep is due.
+/// A sleep crosses whole: the request's seconds or time, the answer's due time, which it must
+/// have, and a journal's `step_began` with when the sleep is due.
 #[test]
 fn a_sleep_crosses_whole() {
     use ironflowx_proto::{BeginStepRequest, BeginStepResponse, JournalEntry, JournalKind};
@@ -2252,6 +2252,7 @@ fn a_sleep_crosses_whole() {
         position: 2,
         name: "nap".into(),
         sleep_seconds: Some(3600),
+        sleep_until: None,
         ..BeginStepRequest::default()
     };
     let sent = wire::BeginStepRequest::try_from(begin.clone()).unwrap();
@@ -2259,7 +2260,55 @@ fn a_sleep_crosses_whole() {
         sent.sleep,
         Some(wire::begin_step_request::Sleep::SleepSeconds(3600))
     );
-    assert_eq!(BeginStepRequest::try_from(sent), Ok(begin));
+    assert_eq!(BeginStepRequest::try_from(sent), Ok(begin.clone()));
+    // Or until a time, in the same oneof.
+    let until = Timestamp::from_millis(1_800_003_600_007);
+    let begin = BeginStepRequest {
+        sleep_seconds: None,
+        sleep_until: Some(until),
+        ..begin
+    };
+    let sent = wire::BeginStepRequest::try_from(begin.clone()).unwrap();
+    let Some(wire::begin_step_request::Sleep::SleepUntil(time)) = &sent.sleep else {
+        panic!("{:?}", sent.sleep);
+    };
+    assert_eq!((time.seconds, time.nanos), (1_800_003_600, 7_000_000));
+    assert_eq!(BeginStepRequest::try_from(sent.clone()), Ok(begin.clone()));
+    // A time finer than a millisecond is no time; the wire holds one sleep, so both are refused
+    // as the engine refuses them; and a time the wire cannot hold is not clamped to one it can.
+    let no_time = OpError {
+        kind: ErrorKind::Invalid,
+        message: "a time is in whole milliseconds and in years 0001 to 9999".into(),
+        hint: None,
+        reason: None,
+    };
+    let mut finer = sent;
+    if let Some(wire::begin_step_request::Sleep::SleepUntil(time)) = finer.sleep.as_mut() {
+        time.nanos += 1;
+    }
+    assert_eq!(BeginStepRequest::try_from(finer), Err(no_time.clone()));
+    let both = BeginStepRequest {
+        sleep_seconds: Some(60),
+        ..begin.clone()
+    };
+    let refused = wire::BeginStepRequest::try_from(both).unwrap_err();
+    assert_eq!(
+        (
+            refused.kind,
+            refused.reason.as_deref(),
+            refused.message.as_str()
+        ),
+        (
+            ErrorKind::Invalid,
+            Some("sleep_out_of_range"),
+            "a sleep is sleep_seconds or sleep_until, not both"
+        )
+    );
+    let past = BeginStepRequest {
+        sleep_until: Some(Timestamp::from_millis(i64::MAX)),
+        ..begin
+    };
+    assert_eq!(wire::BeginStepRequest::try_from(past), Err(no_time));
     let sleeping = BeginStepResponse::Sleeping {
         due_at: Timestamp::from_millis(1_800_003_600_000),
     };

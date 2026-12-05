@@ -259,7 +259,7 @@ When a queued run may be claimed: now for a new or released run, or one a relabe
 _Avoid_: deadline, which ends something whether or not anyone asks
 
 **Sleep**:
-A step that waits: `BeginStep` with `sleep_seconds` answers `sleeping { due_at }`, queues the run, due then, with no lease, and ends the execution with nothing counted. The execution that claims it once due finds the sleep completed, with output `null`. Its due time is set at its first begin.
+A step that waits: `BeginStep` with `sleep_seconds` (1 s to 366 days), or with `sleep_until` up to 366 days ahead, answers `sleeping { due_at }`, queues the run, due then, with no lease, and ends the execution with nothing counted. The execution that claims it once due finds the sleep completed, with output `null`. Its due time is set at its first begin. A `sleep_until` that has passed completes the step at once, with `null`.
 _Avoid_: delay, timer, where a sleep is meant
 
 **Step order**:

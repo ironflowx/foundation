@@ -429,6 +429,7 @@ async fn a_journal_survives_every_rebuild_and_its_read_appends_nothing() {
         once: false,
         input: Some(b"[ 1 ]".to_vec()),
         sleep_seconds: None,
+        sleep_until: None,
     };
     let fail = |run, final_failure| Command::FailStep {
         lease: lease(run),
@@ -612,6 +613,7 @@ async fn journaled(ledger: &Ledger, input: &[u8], outputs: &[usize]) -> ironflow
         once: false,
         input: None,
         sleep_seconds: None,
+        sleep_until: None,
     };
     let mut position = 0;
     for &bytes in outputs.iter().chain([&3]) {
@@ -749,6 +751,7 @@ async fn a_damaged_entry_fails_only_its_page() {
         once: false,
         input: None,
         sleep_seconds: None,
+        sleep_until: None,
     };
     execute(&ledger, begin).await.unwrap();
     let run = run.to_string();
@@ -830,6 +833,7 @@ async fn a_read_store_without_an_execution_table_is_rebuilt() {
             once: false,
             input: None,
             sleep_seconds: None,
+            sleep_until: None,
         };
         execute(&ledger, begin.clone()).await.unwrap();
         let keyed = start_with("charge", None, Some("k-1"));
@@ -882,6 +886,7 @@ async fn every_state(ledger: &Ledger) -> Vec<ironflowx_core::RunId> {
         once: false,
         input: None,
         sleep_seconds: None,
+        sleep_until: None,
     };
     let fail_body = |run, final_failure| Command::FailRun {
         lease: format!("{run}.1"),
@@ -3146,6 +3151,7 @@ async fn a_steps_output_sets_the_lost_leases_back_to_0() {
         once: false,
         input: None,
         sleep_seconds: None,
+        sleep_until: None,
     };
     execute(&ledger, begin).await.unwrap();
     let begun = ledger.get_run(&id).await.unwrap();
@@ -3246,6 +3252,7 @@ async fn a_replayed_step_appends_nothing() {
         once: false,
         input: None,
         sleep_seconds: None,
+        sleep_until: None,
     };
     let output = br#"{"id":  9007199254740993}"#.to_vec();
     let complete = Command::CompleteStep {
@@ -3536,6 +3543,7 @@ async fn a_lost_step_fails_the_ledger() {
         once: false,
         input: None,
         sleep_seconds: None,
+        sleep_until: None,
     };
     execute(&ledger, begin.clone()).await.unwrap();
     // A read waits for the fold of every acknowledged record, so the step is there to delete.
@@ -4108,6 +4116,7 @@ async fn a_fork_with_contradictory_source_outcomes_appends_nothing() {
             once: false,
             input: None,
             sleep_seconds: None,
+            sleep_until: None,
         },
     )
     .await
@@ -5229,6 +5238,7 @@ async fn a_restart_after_a_record_of_each_entry_kind_keeps_or_rebuilds_its_read_
                 once: false,
                 input: None,
                 sleep_seconds: None,
+                sleep_until: None,
             }),
             7 => Step::Execute(Command::CompleteStep {
                 lease: lease.clone(),
@@ -5273,6 +5283,7 @@ async fn a_restart_after_a_record_of_each_entry_kind_keeps_or_rebuilds_its_read_
                 once: true,
                 input: None,
                 sleep_seconds: None,
+                sleep_until: None,
             }),
             40 => Step::Execute(Command::FailRun {
                 lease: lease.clone(),
@@ -5302,6 +5313,7 @@ async fn a_restart_after_a_record_of_each_entry_kind_keeps_or_rebuilds_its_read_
                 once: false,
                 input: None,
                 sleep_seconds: Some(60),
+                sleep_until: None,
             }),
             _ => {
                 if i > 11 {
@@ -5734,6 +5746,7 @@ async fn a_failure_at_a_step_is_listed_with_its_step_across_a_rebuild() {
         once: false,
         input: None,
         sleep_seconds: None,
+        sleep_until: None,
     };
     execute(&ledger, begin("pay")).await.unwrap();
     let complete = Command::CompleteStep {
@@ -5852,6 +5865,7 @@ async fn the_log_keeps_each_report_with_its_error_time_and_execution() {
                     once: false,
                     input: None,
                     sleep_seconds: None,
+                    sleep_until: None,
                 };
                 let attempt = if execution == 4 { 3 } else { execution };
                 assert_eq!(
@@ -6031,6 +6045,7 @@ async fn malformed_error_fails_reads(set: &str) {
             once: false,
             input: None,
             sleep_seconds: None,
+            sleep_until: None,
         },
     )
     .await
@@ -6068,6 +6083,7 @@ async fn a_step_failure_survives_a_store_without_its_step_reference() {
         once: false,
         input: None,
         sleep_seconds: None,
+        sleep_until: None,
     };
     execute(&ledger, begin).await.unwrap();
     let fail = Command::FailStep {
@@ -6134,6 +6150,7 @@ async fn a_reported_retry_resets_lost_leases() {
                     once: false,
                     input: None,
                     sleep_seconds: None,
+                    sleep_until: None,
                 },
             )
             .await
@@ -6208,6 +6225,7 @@ async fn a_codeless_failure_is_listed_as_an_error_across_a_rebuild() {
         once: false,
         input: None,
         sleep_seconds: None,
+        sleep_until: None,
     };
     execute(&ledger, begin).await.unwrap();
     let fail_step = Command::FailStep {
@@ -6290,6 +6308,7 @@ async fn a_sleep_holds_no_lease_and_completes_once_at_the_committed_head() {
         once: false,
         input: None,
         sleep_seconds,
+        sleep_until: None,
     };
     let due = Timestamp::from_millis(T + 60_000);
     assert_eq!(

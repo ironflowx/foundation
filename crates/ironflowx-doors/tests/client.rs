@@ -259,6 +259,7 @@ async fn ask_one(client: &Client, cx: &Call, op: Operation) -> Result<String, Op
                 once: true,
                 input: Some(DATA.into()),
                 sleep_seconds: Some(60),
+                sleep_until: None,
             };
             let answer = client.begin_step(cx, request).await;
             answer.map(|a| format!("{a:?}"))
@@ -391,7 +392,7 @@ async fn each_operation_crosses_to_the_engine_and_back() {
         r#"ExplainRunRequest { run_id: "0190b5f0-0000-7000-8000-000000000006" }"#.to_owned(),
         r#"RelabelRunRequest { run_id: "no ID", code: "v2", if_unheld: true }"#.to_owned(),
         r#"ClaimRunRequest { functions: ["f@v1"], lease_seconds: Some(10), wait_seconds: Some(0) }"#.to_owned(),
-        format!(r#"BeginStepRequest {{ lease: "l", position: 2, name: "s", once: true, input: Some({:?}), sleep_seconds: Some(60) }}"#, DATA.as_bytes()),
+        format!(r#"BeginStepRequest {{ lease: "l", position: 2, name: "s", once: true, input: Some({:?}), sleep_seconds: Some(60), sleep_until: None }}"#, DATA.as_bytes()),
         format!(r#"CompleteStepRequest {{ lease: "l", position: 2, output: Some({:?}) }}"#, METADATA.as_bytes()),
         r#"FailStepRequest { lease: "l", position: 2, code: None, message: "failed", final_failure: false, retry_after_seconds: None }"#.to_owned(),
         r#"CompleteRunRequest { lease: "l", steps: 3, output: None }"#.to_owned(),

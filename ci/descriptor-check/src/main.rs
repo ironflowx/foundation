@@ -54,7 +54,16 @@ struct Added {
     oneof: Option<&'static str>,
 }
 
-const ADDED: [Added; 2] = [
+const ADDED: [Added; 3] = [
+    // T4: `google.protobuf.Timestamp sleep_until = 7 [json_name = "sleep_until"]`, in the oneof
+    // `sleep` that `sleep_seconds` brings, so it comes off first.
+    Added {
+        message: ".ironflowx.v1.BeginStepRequest",
+        number: 7,
+        name: "sleep_until",
+        encoded: "0a0b736c6565705f756e74696c18072001280b321a2e676f6f676c652e70726f746f6275662e54696d657374616d704800520b736c6565705f756e74696c",
+        oneof: None,
+    },
     // T4: `oneof sleep { uint32 sleep_seconds = 6 [json_name = "sleep_seconds"]; }`, its 1st oneof.
     Added {
         message: ".ironflowx.v1.BeginStepRequest",

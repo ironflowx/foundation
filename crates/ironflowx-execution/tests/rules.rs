@@ -152,6 +152,7 @@ fn begin(lease: &str, position: u32, name: &str) -> Command {
         once: false,
         input: None,
         sleep_seconds: None,
+        sleep_until: None,
     }
 }
 
@@ -1221,6 +1222,7 @@ fn begin_with(lease: &str, position: u32, name: &str, once: bool, input: Option<
         once,
         input: input.map(<[u8]>::to_vec),
         sleep_seconds: None,
+        sleep_until: None,
     }
 }
 
@@ -1615,6 +1617,7 @@ fn the_edges_of_a_put_a_claim_and_a_step_input() {
         once: false,
         input: Some(format!("\"{}\"", "x".repeat(len - 2)).into_bytes()),
         sleep_seconds: None,
+        sleep_until: None,
     };
     let refused = s
         .outcome(input(MAX_STEP_INPUT_BYTES + 1), &key(2))
@@ -6707,6 +6710,7 @@ fn sleep(lease: &str, position: u32, name: &str, seconds: u32) -> Command {
         once: false,
         input: None,
         sleep_seconds: Some(seconds),
+        sleep_until: None,
     }
 }
 
@@ -6826,6 +6830,297 @@ fn a_sleep_queues_the_run_until_its_due_time_and_completes_once() {
         Ok(Outcome::StepBegun(Begun::Run { attempt: 1 }))
     );
     assert_replays(&s);
+}
+
+fn sleep_until(lease: &str, position: u32, name: &str, until: i64) -> Command {
+    Command::BeginStep {
+        lease: lease.to_owned(),
+        position,
+        name: name.to_owned(),
+        once: false,
+        input: None,
+        sleep_seconds: None,
+        sleep_until: Some(Timestamp::from_millis(until)),
+    }
+}
+
+/// A store whose run slept in step 1 "nap" for an hour from `T + 1_000`, and was claimed again
+/// once due: the second lease, and the due time.
+fn woke() -> (Store, String, Timestamp) {
+    let (mut s, lease) = claimed();
+    s.time += 1_000;
+    let slept = s.outcome(sleep(&lease.to_string(), 1, "nap", 3600), &key(1));
+    let Ok(Outcome::StepBegun(Begun::Sleeping { due_at })) = slept else {
+        panic!("sleeping: {slept:?}");
+    };
+    s.time = due_at.as_millis();
+    let Outcome::Claimed(Some(claim)) = s.outcome(claim(&["charge@v1"]), &key(1)).unwrap() else {
+        panic!("a claim at the due time");
+    };
+    (s, claim.lease.to_string(), due_at)
+}
+
+/// TMR-5, T4: a begin of a step first begun as a sleep answers by the due time its first begin
+/// recorded, whatever it asks: with a longer sleep, with a `sleep_until` still ahead, or with no
+/// sleep field, it completes with null, once, and the due time does not move.
+#[test]
+fn a_second_begin_of_a_sleep_answers_by_the_recorded_due_time() {
+    type Ask = fn(&str, i64) -> Command;
+    let asks: [(&str, Ask); 3] = [
+        ("another duration", |lease, _| sleep(lease, 1, "nap", 7200)),
+        ("a sleep_until ahead", |lease, now| {
+            sleep_until(lease, 1, "nap", now + 86_400_000)
+        }),
+        ("no sleep field", |lease, _| begin(lease, 1, "nap")),
+    ];
+    for (asked, cmd) in asks {
+        let (mut s, lease, due) = woke();
+        s.time += 1_000;
+        let (outcome, entries, events) = s
+            .run_cmd(cmd(&lease, s.time), &key(1))
+            .unwrap()
+            .into_parts();
+        let null = Outcome::StepBegun(Begun::Completed {
+            output: b"null".to_vec(),
+        });
+        assert_eq!(outcome, null, "{asked}");
+        assert!(
+            matches!(
+                entries.as_slice(),
+                [Entry::StepCompleted { position: 1, output, .. }, Entry::LeaseRenewed { .. }]
+                    if output == b"null"
+            ),
+            "{asked}: {entries:?}"
+        );
+        assert!(events.is_empty(), "{asked}");
+        let r = the_run(&s);
+        assert_eq!(s.step(r.id, 1).unwrap().sleep_until, Some(due), "{asked}");
+        assert_eq!((r.status, r.execution), (Status::Running, 2), "{asked}");
+        // Asked again, it answers the recorded outcome and appends nothing.
+        let again = s.run_cmd(cmd(&lease, s.time), &key(1)).unwrap();
+        assert_eq!(
+            again.into_parts(),
+            (null, Vec::new(), Vec::new()),
+            "{asked}"
+        );
+        assert_replays(&s);
+    }
+}
+
+/// RUN-4, T4: a sleep is checked like any step. A begin of a sleep's position under another name
+/// fails the run with `ironflowx.step_order`, naming the sleep, with or without a sleep field.
+#[test]
+fn a_sleep_begun_under_another_name_fails_the_run_with_step_order() {
+    let asks: [fn(&str) -> Command; 2] = [
+        |lease| begin(lease, 1, "load"),
+        |lease| sleep(lease, 1, "load", 3600),
+    ];
+    for cmd in asks {
+        let (mut s, lease, _) = woke();
+        s.time += 1_000;
+        let error = RunError {
+            code: Some("ironflowx.step_order".into()),
+            message: r#"step 1 is "nap", not "load""#.into(),
+            step: step_ref(1, "nap"),
+        };
+        let ended = fails_run(&mut s, cmd(&lease), &error);
+        let end = failed_end(&s, &error);
+        assert_eq!(
+            ended,
+            Outcome::StepBegun(Begun::Ended(end)),
+            "{:?}",
+            cmd(&lease)
+        );
+        assert_replays(&s);
+    }
+}
+
+/// TMR-004, T4: a `sleep_until` ahead is the due time itself; one at the begin's time or before
+/// it completes the step at once with null, and the execution goes on holding the run.
+#[test]
+fn a_sleep_until_ahead_is_the_due_time_and_one_passed_completes_at_once() {
+    let (mut s, lease) = claimed();
+    let lease = lease.to_string();
+    s.time += 1_000;
+    let due = s.time + 3_600_000 + 7;
+    let slept = s.outcome(sleep_until(&lease, 1, "nap", due), &key(1));
+    let due = Timestamp::from_millis(due);
+    assert_eq!(
+        slept,
+        Ok(Outcome::StepBegun(Begun::Sleeping { due_at: due }))
+    );
+    let r = the_run(&s);
+    assert_eq!((r.status, r.due_at), (Status::Queued, Some(due)));
+    assert_eq!(s.step(r.id, 1).unwrap().sleep_until, Some(due));
+    assert_replays(&s);
+    for passed in [0, 60_000] {
+        let (mut s, lease) = claimed();
+        let lease = lease.to_string();
+        s.time += 1_000;
+        let until = s.time - passed;
+        let (outcome, entries, events) = s
+            .run_cmd(sleep_until(&lease, 1, "nap", until), &key(1))
+            .unwrap()
+            .into_parts();
+        assert_eq!(
+            outcome,
+            Outcome::StepBegun(Begun::Completed {
+                output: b"null".to_vec()
+            }),
+            "{passed}"
+        );
+        assert!(
+            matches!(
+                entries.as_slice(),
+                [
+                    Entry::StepBegan { position: 1, once: false, input: None, .. },
+                    Entry::StepCompleted { position: 1, output, .. },
+                    Entry::LeaseRenewed { .. },
+                ] if output == b"null"
+            ),
+            "{passed}: {entries:?}"
+        );
+        assert!(events.is_empty());
+        let r = the_run(&s);
+        let lease_until = Timestamp::from_millis(s.time + 60_000);
+        assert_eq!(
+            (r.status, r.execution, r.lease_until),
+            (Status::Running, 1, Some(lease_until)),
+            "{passed}"
+        );
+        assert_eq!(s.step(r.id, 1).unwrap().sleep_until, None, "{passed}");
+        assert_eq!(
+            s.outcome(begin(&lease, 2, "send"), &key(1)),
+            Ok(Outcome::StepBegun(Begun::Run { attempt: 1 })),
+            "{passed}"
+        );
+        assert_replays(&s);
+    }
+}
+
+/// T4, Limits: `sleep_seconds` is 1 to 31,622,400, and `sleep_until` at most that many seconds
+/// after the begin; outside that, or both at once, the begin is `Invalid` with reason
+/// `sleep_out_of_range`. A sleep with `once` or an input is `Invalid` with reason
+/// `sleep_with_step_fields`. Both are checked before the fence, and nothing is appended.
+#[test]
+fn a_sleep_out_of_range_or_with_step_fields_is_refused_before_the_fence() {
+    const MAX: u32 = 31_622_400;
+    fn at(s: &Store, seconds: i64) -> Option<Timestamp> {
+        Some(Timestamp::from_millis(s.time + seconds * 1_000))
+    }
+    type Fields = fn(&Store) -> (Option<u32>, Option<Timestamp>, bool, Option<Vec<u8>>);
+    let refused: [(&str, Fields, &str); 7] = [
+        (
+            "0 seconds",
+            |_| (Some(0), None, false, None),
+            "sleep_out_of_range",
+        ),
+        (
+            "a second too long",
+            |_| (Some(MAX + 1), None, false, None),
+            "sleep_out_of_range",
+        ),
+        (
+            "a millisecond too far ahead",
+            |s| {
+                (
+                    None,
+                    Some(Timestamp::from_millis(s.time + i64::from(MAX) * 1_000 + 1)),
+                    false,
+                    None,
+                )
+            },
+            "sleep_out_of_range",
+        ),
+        (
+            "367 days ahead",
+            |s| (None, at(s, 367 * 86_400), false, None),
+            "sleep_out_of_range",
+        ),
+        (
+            "both fields",
+            |s| (Some(60), at(s, 60), false, None),
+            "sleep_out_of_range",
+        ),
+        (
+            "once",
+            |_| (Some(60), None, true, None),
+            "sleep_with_step_fields",
+        ),
+        (
+            "an input",
+            |_| (Some(60), None, false, Some(b"1".to_vec())),
+            "sleep_with_step_fields",
+        ),
+    ];
+    let messages = [
+        (
+            "sleep_out_of_range",
+            "a sleep is sleep_seconds, 1 to 31622400, or sleep_until, at most 31622400 seconds \
+             ahead, not both",
+        ),
+        ("sleep_with_step_fields", "a sleep has no once and no input"),
+    ];
+    for (case, fields, reason) in refused {
+        let (mut s, lease) = claimed();
+        s.time += 1_000;
+        let (sleep_seconds, sleep_until, once, input) = fields(&s);
+        // A good lease, and one the fence would refuse: the checks come first.
+        for lease in [lease.to_string(), "not a lease".to_owned()] {
+            let cmd = Command::BeginStep {
+                lease,
+                position: 1,
+                name: "nap".into(),
+                once,
+                input: input.clone(),
+                sleep_seconds,
+                sleep_until,
+            };
+            let before = s.log.len();
+            let e = s.outcome(cmd, &key(1)).unwrap_err();
+            let message = messages.iter().find(|(r, _)| *r == reason).unwrap().1;
+            assert_eq!(
+                (e.kind(), e.reason(), e.message()),
+                (ErrorKind::Invalid, Some(reason), message),
+                "{case}"
+            );
+            assert_eq!(s.log.len(), before, "{case}");
+        }
+    }
+    // At each limit, the sleep is taken.
+    let taken: [(&str, Fields, i64); 3] = [
+        ("1 second", |_| (Some(1), None, false, None), 1_000),
+        (
+            "366 days",
+            |_| (Some(MAX), None, false, None),
+            i64::from(MAX) * 1_000,
+        ),
+        (
+            "366 days ahead",
+            |s| (None, at(s, i64::from(MAX)), false, None),
+            i64::from(MAX) * 1_000,
+        ),
+    ];
+    for (case, fields, after) in taken {
+        let (mut s, lease) = claimed();
+        s.time += 1_000;
+        let (sleep_seconds, sleep_until, once, input) = fields(&s);
+        let cmd = Command::BeginStep {
+            lease: lease.to_string(),
+            position: 1,
+            name: "nap".into(),
+            once,
+            input,
+            sleep_seconds,
+            sleep_until,
+        };
+        let due_at = Timestamp::from_millis(s.time + after);
+        assert_eq!(
+            s.outcome(cmd, &key(1)),
+            Ok(Outcome::StepBegun(Begun::Sleeping { due_at })),
+            "{case}"
+        );
+    }
 }
 
 /// Kind 26: the run, the sleep's position and its due time; cut anywhere, it is no entry.

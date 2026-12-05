@@ -258,6 +258,7 @@ async fn step_order(m: &mut Model, rng: &mut Seed) {
                 once: false,
                 input: None,
                 sleep_seconds: None,
+                sleep_until: None,
             };
             m.failed(
                 0,
@@ -746,10 +747,7 @@ async fn walk(m: &mut Model, rng: &mut Seed) {
                         (false, 1) => {
                             m.finished(who, lease, &rng.bytes()).await;
                         }
-                        (false, 2) => {
-                            let seconds = 1 + u32::try_from(rng.pick(30)).unwrap();
-                            m.slept(who, lease, position + 1, seconds).await;
-                        }
+                        (false, 2) => m.sleep_any(who, lease, position + 1, rng).await,
                         (false, _) => {
                             m.open_step(who, lease, position + 1, rng.pick(2) == 0, &rng.bytes())
                                 .await
@@ -948,7 +946,13 @@ async fn sleep_and_wake(m: &mut Model, rng: &mut Seed) {
         }
         let position = before + 1;
         let seconds = 1 + u32::try_from(rng.pick(30)).unwrap();
-        m.slept(0, &lease, position, seconds).await;
+        if rng.pick(2) == 0 {
+            m.slept(0, &lease, position, seconds).await;
+        } else {
+            let ahead = 1 + i64::try_from(rng.pick(u64::from(seconds) * 1_000)).unwrap();
+            m.slept_until(0, &lease, position, plus(m.now(), ahead))
+                .await;
+        }
         let due = m.run(id).due_at.unwrap();
         let text = lease.to_string();
         m.over(0, begin(&text, position + 1, false, b"null")).await;

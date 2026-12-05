@@ -160,6 +160,7 @@ impl Runs {
             once,
             input: None,
             sleep_seconds: None,
+            sleep_until: None,
         };
         self.ops().begin_step(&self.executor(), req).await.unwrap();
     }
@@ -402,6 +403,7 @@ async fn told_unknown(w: &mut Runs) {
         once: true,
         input: None,
         sleep_seconds: None,
+        sleep_until: None,
     };
     let begun = w.ops().begin_step(&another, req).await.unwrap();
     let BeginStepResponse::Failed { error } = begun else {

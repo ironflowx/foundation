@@ -329,6 +329,7 @@ async fn begin_as(w: &mut ForkWorld, position: u32, name: String, once: bool) ->
         once,
         input: None,
         sleep_seconds: None,
+        sleep_until: None,
     };
     w.ops().begin_step(&w.executor(), req).await.unwrap()
 }

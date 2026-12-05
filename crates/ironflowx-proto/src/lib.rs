@@ -1192,6 +1192,9 @@ pub struct BeginStepRequest {
     pub input: Option<Vec<u8>>,
     /// A sleep of this many seconds after the begin: the step's work is to wait, holding no lease.
     pub sleep_seconds: Option<u32>,
+    /// A sleep until then, in place of `sleep_seconds`. A time that has passed completes the step
+    /// at once.
+    pub sleep_until: Option<Timestamp>,
 }
 
 /// What a step call answers.

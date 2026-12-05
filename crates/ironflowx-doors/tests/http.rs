@@ -207,7 +207,7 @@ async fn an_operation_is_served_at_its_rpc() {
         r#"ExplainRunRequest { run_id: "" }"#.to_owned(),
         r#"RelabelRunRequest { run_id: "", code: "", if_unheld: false }"#.to_owned(),
         "ClaimRunRequest { functions: [], lease_seconds: None, wait_seconds: None }".to_owned(),
-        r#"BeginStepRequest { lease: "", position: 0, name: "", once: false, input: None, sleep_seconds: None }"#
+        r#"BeginStepRequest { lease: "", position: 0, name: "", once: false, input: None, sleep_seconds: None, sleep_until: None }"#
             .to_owned(),
         r#"CompleteStepRequest { lease: "", position: 0, output: None }"#.to_owned(),
         r#"FailStepRequest { lease: "", position: 0, code: None, message: "", final_failure: false, retry_after_seconds: None }"#.to_owned(),
@@ -768,6 +768,7 @@ async fn record_run_operations(protocol: &str, addr: SocketAddr, recording: &Rec
                     once: true,
                     input: Some(DATA.into()),
                     sleep_seconds: None,
+                    sleep_until: None,
                 },
                 wire::BeginStepRequest {
                     lease: "lease.7".into(),

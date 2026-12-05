@@ -36,7 +36,7 @@ Feature: A run sleeps
     When execution 2 begins step 2 "nap" again
     Then it answers completed with output null and nothing is appended
 
-  @TMR-004 @release-0.6 @pending
+  @TMR-004 @release-0.6
   Scenario: A sleep until a time that has passed completes at once
     Given an execution of a run of "remind"
     When it begins step 1 "nap" with sleep_until one minute ago
@@ -49,7 +49,7 @@ Feature: A run sleeps
     When the execution begins step 2 "nap" with sleep_seconds 60 and the run wakes and is claimed
     Then step 1's attempt count is 2, step 2's is 1, and the run has lost no lease
 
-  @TMR-006 @release-0.6 @pending
+  @TMR-006 @release-0.6
   Scenario Outline: A sleep out of range, or with fields a sleep cannot have, is refused
     Given an execution of a run of "remind"
     When it begins step 1 "nap" with <fields>
@@ -63,9 +63,14 @@ Feature: A run sleeps
       | sleep_until 367 days ahead            | sleep_out_of_range      |
       | sleep_seconds 60 and once             | sleep_with_step_fields  |
       | sleep_seconds 60 and an input         | sleep_with_step_fields  |
+
+    # timeout_seconds arrives with step timeouts.
+    @pending
+    Examples:
+      | fields                                 | reason                 |
       | sleep_seconds 60 and timeout_seconds 5 | sleep_with_step_fields |
 
-  @TMR-007 @release-0.6 @pending
+  @TMR-007 @release-0.6
   Scenario: A sleep that is still pending has no outcome, so a fork cannot carry it
     Given a run of "remind" sleeps in step 1 "nap" for 60 seconds
     When the operator reads the run's journal for position 1
@@ -73,7 +78,7 @@ Feature: A run sleeps
     When the operator forks the run from step 2
     Then the fork is refused as invalid with reason steps_not_recorded
 
-  @TMR-008 @release-0.6 @local @pending
+  @TMR-008 @release-0.6 @local
   Scenario: A sleep survives a reopen, and the store rebuilt from the log
     Given a run of "remind" sleeps in step 2 "nap" for 3600 seconds
     When the engine is reopened in place, with read.db deleted

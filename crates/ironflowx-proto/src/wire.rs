@@ -1794,15 +1794,22 @@ impl TryFrom<BeginStepRequest> for crate::BeginStepRequest {
     type Error = OpError;
 
     fn try_from(r: BeginStepRequest) -> Result<Self, OpError> {
+        use begin_step_request::Sleep;
+        let (sleep_seconds, sleep_until) = match r.sleep {
+            None => (None, None),
+            Some(Sleep::SleepSeconds(seconds)) => (Some(seconds), None),
+            Some(Sleep::SleepUntil(until)) => {
+                (None, Some(read_time(*until).map_err(|_| no_time())?))
+            }
+        };
         Ok(Self {
             lease: r.lease,
             position: r.position,
             name: r.name,
             once: r.once,
             input: r.input.map(String::into_bytes),
-            sleep_seconds: r.sleep.map(|sleep| match sleep {
-                begin_step_request::Sleep::SleepSeconds(seconds) => seconds,
-            }),
+            sleep_seconds,
+            sleep_until,
         })
     }
 }
@@ -1811,13 +1818,31 @@ impl TryFrom<crate::BeginStepRequest> for BeginStepRequest {
     type Error = OpError;
 
     fn try_from(r: crate::BeginStepRequest) -> Result<Self, OpError> {
+        use begin_step_request::Sleep;
         Ok(Self {
             lease: r.lease,
             position: r.position,
             name: r.name,
             once: r.once,
             input: json_text(r.input, "a step input is not UTF-8")?,
-            sleep: r.sleep_seconds.map(begin_step_request::Sleep::SleepSeconds),
+            sleep: match (r.sleep_seconds, r.sleep_until) {
+                (None, None) => None,
+                (Some(seconds), None) => Some(Sleep::SleepSeconds(seconds)),
+                (None, Some(until)) => match read_time(sent_time(until)) {
+                    // A time the wire cannot hold is not clamped to one it can.
+                    Ok(read) if read == until => {
+                        Some(Sleep::SleepUntil(Box::new(sent_time(until))))
+                    }
+                    _ => return Err(no_time()),
+                },
+                // The wire holds one: refused as the engine refuses both.
+                (Some(_), Some(_)) => {
+                    return Err(OpError {
+                        reason: Some("sleep_out_of_range".to_owned()),
+                        ..invalid("a sleep is sleep_seconds or sleep_until, not both")
+                    });
+                }
+            },
             ..Self::default()
         })
     }
