@@ -590,8 +590,9 @@ impl Ledger {
     /// every write acknowledged before this call: of a run that has not ended, or of a step
     /// deadline that counts, for this open (T9); `None` when there is neither. With it, the event
     /// time it read at, the later of the clock and the last record's (D7), as a fire takes it: a
-    /// deadline at or before it is due at the next fire, so the timer driver judges by it and not
-    /// by a later reading of a clock that may have gone back.
+    /// deadline at or before it is grounds to submit a fire, which the timer driver judges by it
+    /// and not by a later reading of a clock that may have gone back. The writer decides, at its
+    /// own time, what is still due.
     ///
     /// # Errors
     ///

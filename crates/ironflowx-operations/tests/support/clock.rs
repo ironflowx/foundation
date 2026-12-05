@@ -61,8 +61,13 @@ impl<C> Counted<C> {
 
     /// Waits until the readings off the writer's thread reach `count`.
     pub async fn read_off_writer(&self, count: usize) {
+        self.read_off_writer_within(count, WATCHDOG).await;
+    }
+
+    /// Waits until the readings off the writer's thread reach `count`, for at most `within`.
+    pub async fn read_off_writer_within(&self, count: usize, within: Duration) {
         let mut rx = self.off_writer.subscribe();
-        timeout(WATCHDOG, rx.wait_for(|n| *n >= count))
+        timeout(within, rx.wait_for(|n| *n >= count))
             .await
             .expect("the readings came")
             .unwrap();

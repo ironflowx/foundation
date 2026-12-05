@@ -121,7 +121,8 @@ impl Engine {
             };
             let (next, at) = read.map_err(|_| Fault)?;
             let now = self.clock.now();
-            // Due at the event time the read chose it by, as the writer will find something due.
+            // Passed at the event time the read chose it by: grounds to fire. The writer decides,
+            // at its own time, what is still due; a fire that finds nothing appends nothing.
             if next.is_some_and(|due| due <= at) {
                 match self.fire_due(FireLimit::MAX).await {
                     // Read again: a full batch may leave a deadline passed.

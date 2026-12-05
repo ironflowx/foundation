@@ -19,7 +19,7 @@ use ironflowx_core::{Clock, Timestamp};
 use ironflowx_operations::{Engine, HostClock};
 use ironflowx_proto::{
     BeginStepRequest, Call, ClaimRunRequest, EmitBatchRequest, EmitRequest, GetRunRequest,
-    Operations, PutFunctionRequest, Run, RunStatus, StartRunRequest,
+    ListEventsRequest, Operations, PutFunctionRequest, Run, RunStatus, StartRunRequest,
 };
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -157,13 +157,16 @@ async fn a_commit_that_sets_an_earlier_deadline_is_fired_on_time() {
 
 /// With the engine's clock still, a run's deadline a second ahead wakes the driver each second.
 /// Across four wake-ups nothing is due: the writer decides no submission and the log's bytes do
-/// not change. Then the deadline passes, and the next wake-up fires it: one submission.
+/// not change. Then the deadline passes, and the next wake-up fires it: one submission, counted
+/// once the wake-up after it, a second on for a run due a second later, has begun.
 #[tokio::test]
 async fn with_nothing_due_the_driver_submits_nothing_across_its_wake_ups() {
     let clock = ManualClock::new(Timestamp::from_millis(T));
     let o = open(clock.clone()).await;
     o.put("charge", 1).await;
+    o.put("idle", 2).await;
     let run_id = o.start("charge").await;
+    o.start("idle").await;
     let (bytes, submitted) = (log(o.dir.path()), o.clock.on_writer());
     // Each wake-up reads it twice, for the next deadline and to compare it.
     let read = o.clock.off_writer() + 2 * 4;
@@ -182,6 +185,9 @@ async fn with_nothing_due_the_driver_submits_nothing_across_its_wake_ups() {
         }
     });
     fired.await.expect("the driver fired it");
+    // Three readings on, the driver has read after the fire and decided: a fire it decided then
+    // is counted.
+    o.clock.read_off_writer(o.clock.off_writer() + 3).await;
     assert_eq!(o.clock.on_writer(), submitted + 1, "one fire");
     o.close(driver).await;
 }
@@ -221,7 +227,42 @@ async fn after_a_full_batch_the_driver_fires_again_at_once() {
         took < Duration::from_secs(4),
         "fired again {took:?} after it started"
     );
+    // Three readings on, the driver has read after the last fire and decided, once its 5 s wait
+    // with nothing pending, or two, has passed: a fire it decided then is counted.
+    let after = o.clock.off_writer() + 3;
+    o.clock
+        .read_off_writer_within(after, Duration::from_secs(20))
+        .await;
     assert_eq!(o.clock.on_writer(), submitted + 2, "two fires");
+    o.close(driver).await;
+}
+
+/// With no deadline pending, the driver wakes 5 s after its read, reads again, and has submitted
+/// nothing. One that fired with nothing pending would submit, and read
+/// again at once; one that slept longer would miss the bound.
+#[tokio::test]
+async fn with_no_deadline_the_driver_wakes_every_five_seconds_and_submits_nothing() {
+    let o = open(ManualClock::new(Timestamp::from_millis(T))).await;
+    // Read once, so the bootstrap's commits are folded: a later fold would wake the driver.
+    let list = ListEventsRequest::default();
+    o.engine.list_events(&o.admin, list).await.unwrap();
+    let submitted = o.clock.on_writer();
+    let read = o.clock.off_writer();
+    let driver = o.drive();
+    // Each wake-up reads it twice, for the next deadline and to compare it.
+    o.clock.read_off_writer(read + 2).await;
+    let waiting = Instant::now();
+    o.clock.read_off_writer(read + 4).await;
+    let took = waiting.elapsed();
+    assert_eq!(
+        o.clock.on_writer(),
+        submitted,
+        "submitted with nothing pending"
+    );
+    assert!(
+        (2_500..7_000).contains(&took.as_millis()),
+        "woke {took:?} after its read"
+    );
     o.close(driver).await;
 }
 
