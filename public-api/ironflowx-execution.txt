@@ -32,6 +32,7 @@ pub ironflowx_execution::Command::BeginStep::name: alloc::string::String
 pub ironflowx_execution::Command::BeginStep::once: bool
 pub ironflowx_execution::Command::BeginStep::position: u32
 pub ironflowx_execution::Command::BeginStep::sleep_seconds: core::option::Option<u32>
+pub ironflowx_execution::Command::BeginStep::sleep_until: core::option::Option<ironflowx_core::time::Timestamp>
 pub ironflowx_execution::Command::Claim
 pub ironflowx_execution::Command::Claim::functions: alloc::vec::Vec<alloc::string::String>
 pub ironflowx_execution::Command::Claim::lease_seconds: core::option::Option<u32>

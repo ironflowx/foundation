@@ -8,7 +8,7 @@ use cucumber::{given, then, when};
 use ironflowx_core::{Clock, ErrorKind, Timestamp};
 use ironflowx_proto::{
     BeginStepRequest, BeginStepResponse, ClaimRunRequest, CompleteStepRequest, FailRunRequest,
-    FailStepRequest, FailStepResponse, ForkRunRequest, JournalKind, Operations, RunStatus,
+    FailStepRequest, FailStepResponse, ForkRunRequest, JournalKind, OpError, Operations, RunStatus,
     StartRunRequest, StepRef,
 };
 
@@ -28,6 +28,8 @@ pub struct State {
     /// The ledger's log, and the run and its journal, before a call that must append nothing.
     log: Vec<(std::ffi::OsString, Vec<u8>)>,
     seen: Option<(ironflowx_proto::Run, Vec<ironflowx_proto::JournalEntry>)>,
+    /// A begin or a fork the engine refused.
+    refused: Option<OpError>,
 }
 
 impl Runs {
@@ -59,10 +61,29 @@ impl Runs {
             position,
             name: name.into(),
             sleep_seconds: seconds,
+            sleep_until: None,
             ..BeginStepRequest::default()
         };
         let answer = self.ops().begin_step(&self.executor(), req).await.unwrap();
         self.sleep.answers.push(answer);
+    }
+
+    /// Keeps the log, the run and its journal, for "nothing is appended".
+    async fn keep_seen(&mut self) {
+        self.sleep.log = self.folded_log().await;
+        self.sleep.seen = Some((self.run().await, self.read_journal().await.entries));
+    }
+
+    /// Nothing was appended since [`Self::keep_seen`]: what a remote client can see, then the
+    /// committed log, which this test's engine keeps.
+    async fn nothing_appended(&mut self) {
+        let now = (self.run().await, self.read_journal().await.entries);
+        assert_eq!(
+            self.sleep.seen.as_ref(),
+            Some(&now),
+            "the run or its journal changed"
+        );
+        assert!(self.sleep.log == self.folded_log().await, "the log changed");
     }
 
     async fn complete_load(&mut self) {
@@ -122,6 +143,12 @@ async fn completed_load(w: &mut Runs) {
     w.claim_remind().await;
     w.begin_sleep(1, "load", None).await;
     w.complete_load().await;
+}
+
+#[given(regex = r#"^an execution of a run of "remind"$"#)]
+async fn an_execution(w: &mut Runs) {
+    w.start_remind().await;
+    assert_eq!(w.claim_remind().await, 1);
 }
 
 #[given(regex = r#"^a run of "remind" sleeps in step (\d+) "nap" for (\d+) seconds$"#)]
@@ -285,8 +312,7 @@ async fn replays(w: &mut Runs) {
 
 #[when(regex = r#"^execution 2 begins step 2 "nap" again$"#)]
 async fn begins_again(w: &mut Runs) {
-    w.sleep.log = w.folded_log().await;
-    w.sleep.seen = Some((w.run().await, w.read_journal().await.entries));
+    w.keep_seen().await;
     w.begin_sleep(2, "nap", Some(3600)).await;
 }
 
@@ -305,6 +331,67 @@ async fn due_and_asks(w: &mut Runs) {
     w.reach_due();
     let run_id = w.run_id();
     w.ask(run_id).await;
+}
+
+#[when(regex = r#"^it begins step 1 "nap" with sleep_until one minute ago$"#)]
+async fn begins_sleep_passed(w: &mut Runs) {
+    w.tick();
+    let req = BeginStepRequest {
+        lease: w.lease(),
+        position: 1,
+        name: "nap".into(),
+        sleep_until: Some(Timestamp::from_millis(w.clock.now().as_millis() - 60_000)),
+        ..BeginStepRequest::default()
+    };
+    let answer = w.ops().begin_step(&w.executor(), req).await.unwrap();
+    w.sleep.answers.push(answer);
+}
+
+// The timeout row waits for step timeouts: this step does not match it, so it stays pending.
+#[when(
+    regex = r#"^it begins step 1 "nap" with (sleep_seconds (\d+)|sleep_until 367 days ahead|sleep_seconds 60 and once|sleep_seconds 60 and an input)$"#
+)]
+async fn begins_refused(w: &mut Runs, fields: String, seconds: String) {
+    w.keep_seen().await;
+    w.tick();
+    let mut req = BeginStepRequest {
+        lease: w.lease(),
+        position: 1,
+        name: "nap".into(),
+        sleep_seconds: Some(60),
+        ..BeginStepRequest::default()
+    };
+    match fields.as_str() {
+        "sleep_until 367 days ahead" => {
+            let at = w.clock.now().as_millis() + 367 * 86_400_000;
+            (req.sleep_seconds, req.sleep_until) = (None, Some(Timestamp::from_millis(at)));
+        }
+        "sleep_seconds 60 and once" => req.once = true,
+        "sleep_seconds 60 and an input" => req.input = Some(b"{}".to_vec()),
+        _ => req.sleep_seconds = Some(seconds.parse().unwrap()),
+    }
+    let refused = w.ops().begin_step(&w.executor(), req).await.unwrap_err();
+    w.sleep.refused = Some(refused);
+}
+
+#[when("the operator forks the run from step 2")]
+async fn forks_from_2(w: &mut Runs) {
+    w.keep_seen().await;
+    w.tick();
+    let operator = w.builder().await;
+    let req = ForkRunRequest {
+        run_id: w.run_id(),
+        from_step: 2,
+        code: None,
+        idempotency_key: None,
+    };
+    let refused = w.ops().fork_run(&operator, req).await.unwrap_err();
+    w.sleep.refused = Some(refused);
+}
+
+#[when("the engine is reopened in place, with read.db deleted")]
+async fn reopened_rebuilt(w: &mut Runs) {
+    super::journal::rebuilt(w).await;
 }
 
 // ---- Thens ----
@@ -379,14 +466,86 @@ async fn completes_once(w: &mut Runs) {
         output: b"null".to_vec(),
     };
     assert_eq!(w.answer(0), &null);
-    // What a remote client can see, then the committed log, which this test's engine keeps.
-    let now = (w.run().await, w.read_journal().await.entries);
+    w.nothing_appended().await;
+}
+
+#[then("the engine answers completed with output null")]
+fn answers_null(w: &mut Runs) {
+    let null = BeginStepResponse::Completed {
+        output: b"null".to_vec(),
+    };
+    assert_eq!(w.answer(0), &null);
+}
+
+#[then("the execution goes on holding the run")]
+async fn goes_on_holding(w: &mut Runs) {
+    let run = w.run().await;
+    let lease_until = Timestamp::from_millis(w.clock.now().as_millis() + 60_000);
     assert_eq!(
-        w.sleep.seen.as_ref(),
-        Some(&now),
-        "the run or its journal changed"
+        (run.status, run.execution, run.lease_until, run.due_at),
+        (RunStatus::Running, 1, Some(lease_until), None)
     );
-    assert!(w.sleep.log == w.folded_log().await, "the log changed");
+    w.begin_sleep(2, "send", None).await;
+    assert_eq!(w.answer(0), &BeginStepResponse::Run { attempt: 1 });
+}
+
+#[then(regex = r"^the (engine refuses it|fork is refused) as invalid with reason (\w+)$")]
+async fn refused_invalid(w: &mut Runs, refused: String, reason: String) {
+    let e = w.sleep.refused.as_ref().expect("a refusal");
+    assert_eq!(
+        (e.kind, e.reason.as_deref()),
+        (ErrorKind::Invalid, Some(reason.as_str())),
+        "{e:?}"
+    );
+    // TMR-006 says "nothing is appended" in a step of its own; TMR-007's fork does not.
+    if refused == "fork is refused" {
+        w.nothing_appended().await;
+    }
+}
+
+#[then("nothing is appended")]
+async fn nothing_appended(w: &mut Runs) {
+    w.nothing_appended().await;
+}
+
+#[then(
+    "it holds one step_began, with sleep_until 60 seconds after its begin, and no step_completed"
+)]
+fn pending_sleep_journal(w: &mut Runs) {
+    let began = w.sleep.began.expect("a sleep");
+    let due = Timestamp::from_millis(began.as_millis() + 60_000);
+    let kinds: Vec<_> = w.entries().iter().map(|e| &e.kind).collect();
+    let [began] = kinds.as_slice() else {
+        panic!("one entry: {kinds:?}");
+    };
+    let expected = JournalKind::StepBegan {
+        execution: 1,
+        position: 1,
+        name: "nap".into(),
+        once: false,
+        input: None,
+        sleep_until: Some(due),
+    };
+    assert_eq!(*began, &expected);
+}
+
+#[then("the run reads queued, due at the same time")]
+async fn reads_queued_same(w: &mut Runs) {
+    let run = w.run().await;
+    assert_eq!(
+        (run.status, run.due_at, run.lease_until, run.execution),
+        (RunStatus::Queued, w.sleep.due, None, 1)
+    );
+}
+
+#[then("when the clock reaches it, a claim takes the run")]
+async fn claim_when_due(w: &mut Runs) {
+    w.clock
+        .step(w.sleep.due.unwrap().as_millis() - w.clock.now().as_millis() - 1);
+    let early = w.claim(&w.executor(), &[PAIR]).await.unwrap();
+    assert_eq!(early, None, "claimed a millisecond early");
+    w.reach_due();
+    assert_eq!(w.claim_remind().await, 2);
 }
 
 #[then("step 1's attempt count is 2, step 2's is 1, and the run has lost no lease")]
