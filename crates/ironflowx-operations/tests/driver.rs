@@ -1,18 +1,20 @@
 //! The timer driver at the engine (T12): a commit that sets a deadline earlier than the one it
-//! sleeps on is fired on time, and with nothing due it submits nothing, so appends nothing, across
-//! its wake-ups. Its host's spawn and drain are `ironflowx-host`'s tests, and a ledger fault is
+//! sleeps on is fired on time; with nothing due it submits nothing, so appends nothing, across its
+//! wake-ups; after a full batch it fires again, by the batch and not by its clock; and a drain
+//! between its read and its fire ends it with no fault. Its host's spawn and drain are `ironflowx-host`'s tests, and a ledger fault is
 //! `tests/driver_fault.rs`.
 
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use ironflowx_cell::ManualClock;
 use ironflowx_core::{Clock, Timestamp};
 use ironflowx_operations::{Engine, HostClock};
 use ironflowx_proto::{
-    Call, GetRunRequest, Operations, PutFunctionRequest, Run, RunStatus, StartRunRequest,
+    Call, EmitBatchRequest, EmitRequest, GetRunRequest, Operations, PutFunctionRequest, Run,
+    RunStatus, StartRunRequest,
 };
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -22,12 +24,21 @@ const T: i64 = 1_800_000_000_000;
 const WATCHDOG: Duration = Duration::from_secs(10);
 
 /// A clock that counts its readings: off the ledger writer's thread, the driver's among them, and
-/// on it, one for each submission the writer decides.
+/// on it, one for each submission the writer decides. It can hold one reading off the writer's
+/// thread until the test lets it go.
 #[derive(Clone)]
 struct Counted<C> {
     clock: C,
     off_writer: Arc<watch::Sender<usize>>,
     on_writer: Arc<AtomicUsize>,
+    hold: Arc<Mutex<Option<Hold>>>,
+}
+
+/// Which reading off the writer's thread to hold; it says it is there, then waits to be let go.
+struct Hold {
+    reading: usize,
+    reached: tokio::sync::oneshot::Sender<()>,
+    go: mpsc::Receiver<()>,
 }
 
 impl<C> Counted<C> {
@@ -36,7 +47,21 @@ impl<C> Counted<C> {
             clock,
             off_writer: Arc::new(watch::channel(0).0),
             on_writer: Arc::default(),
+            hold: Arc::default(),
         }
+    }
+
+    /// Holds reading `reading` off the writer's thread: the receiver resolves once it is held, and
+    /// the sender lets it go.
+    fn hold(&self, reading: usize) -> (tokio::sync::oneshot::Receiver<()>, mpsc::Sender<()>) {
+        let (reached, held) = tokio::sync::oneshot::channel();
+        let (release, go) = mpsc::channel();
+        *self.hold.lock().unwrap() = Some(Hold {
+            reading,
+            reached,
+            go,
+        });
+        (held, release)
     }
 
     fn off_writer(&self) -> usize {
@@ -63,6 +88,14 @@ impl<C: Clock> Clock for Counted<C> {
             self.on_writer.fetch_add(1, Ordering::SeqCst);
         } else {
             self.off_writer.send_modify(|n| *n += 1);
+            let reading = *self.off_writer.borrow();
+            let mut hold = self.hold.lock().unwrap();
+            if hold.as_ref().is_some_and(|h| h.reading == reading) {
+                let Hold { reached, go, .. } = hold.take().unwrap();
+                drop(hold);
+                reached.send(()).unwrap();
+                go.recv().unwrap();
+            }
         }
         self.clock.now()
     }
@@ -91,13 +124,34 @@ async fn open<C: Clock + Clone + Send + Sync + 'static>(clock: C) -> Opened<C> {
 impl<C> Opened<C> {
     /// Puts `name` with a run timeout of `seconds`.
     async fn put(&self, name: &str, seconds: u32) {
+        self.put_triggered(name, seconds, Vec::new()).await;
+    }
+
+    async fn put_triggered(&self, name: &str, seconds: u32, triggers: Vec<String>) {
         let put = PutFunctionRequest {
             name: name.into(),
             code: "v1".into(),
             run_timeout_seconds: Some(seconds),
+            triggers,
             ..PutFunctionRequest::default()
         };
         self.engine.put_function(&self.admin, put).await.unwrap();
+    }
+
+    /// Emits `count` events named `name`, in one batch.
+    async fn emit(&self, name: &str, count: usize) {
+        let item = EmitRequest {
+            name: name.into(),
+            data: None,
+            content_type: None,
+            metadata: None,
+            version: None,
+            idempotency_key: None,
+        };
+        let batch = EmitBatchRequest {
+            items: vec![item; count],
+        };
+        self.engine.emit_batch(&self.admin, batch).await.unwrap();
     }
 
     async fn start(&self, name: &str) -> String {
@@ -194,6 +248,64 @@ async fn with_nothing_due_the_driver_submits_nothing_across_its_wake_ups() {
     fired.await.expect("the driver fired it");
     assert_eq!(o.clock.on_writer(), submitted + 1, "one fire");
     o.close(driver).await;
+}
+
+/// 500 runs due at `T + 1 s` and one at `T + 3 s`; the event clock stands at `T + 5 s` and the
+/// engine's clock at `T + 2 s`. The first fire takes the 500, a full batch, and leaves `next_due`
+/// at `T + 3 s`, ahead of the engine's clock but due at the writer: the driver fires again at once,
+/// and the last run fails. Sleeping to `next_due` by the clock, it would wait for good.
+#[tokio::test]
+async fn after_a_full_batch_the_driver_fires_again_at_once() {
+    let clock = ManualClock::new(Timestamp::from_millis(T));
+    let o = open(clock.clone()).await;
+    for i in 0..5 {
+        o.put_triggered(&format!("f{i}"), 1, vec!["order.placed".into()])
+            .await;
+    }
+    o.emit("order.placed", 100).await;
+    o.put("late", 3).await;
+    let late = o.start("late").await;
+    clock.set(Timestamp::from_millis(T + 5_000));
+    o.emit("order.noted", 1).await;
+    clock.set(Timestamp::from_millis(T + 2_000));
+    let submitted = o.clock.on_writer();
+    let driver = o.drive();
+    let fired = timeout(WATCHDOG, async {
+        while !timed_out(&o.run(&late).await) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    fired
+        .await
+        .expect("the driver fired the run after the full batch");
+    assert_eq!(o.clock.on_writer(), submitted + 2, "two fires");
+    o.close(driver).await;
+}
+
+/// The driver reads a passed deadline and is held at its comparison; a drain begins; let go, it
+/// decides to fire, the fire is refused, and the driver ends with no fault, the run not failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_drain_between_the_drivers_read_and_its_fire_ends_it_with_no_fault() {
+    let clock = ManualClock::new(Timestamp::from_millis(T));
+    let o = open(clock.clone()).await;
+    o.put("charge", 1).await;
+    let run_id = o.start("charge").await;
+    clock.set(Timestamp::from_millis(T + 1_000));
+    // Its first wake-up reads it for the next deadline, then to compare it: the second is held.
+    let (held, release) = o.clock.hold(o.clock.off_writer() + 2);
+    let driver = o.drive();
+    timeout(WATCHDOG, held).await.expect("held").unwrap();
+    o.engine.begin_drain();
+    release.send(()).unwrap();
+    let ended = timeout(WATCHDOG, driver).await.expect("the driver ended");
+    assert_eq!(ended.unwrap(), Ok(()));
+    assert_eq!(
+        o.run(&run_id).await.status,
+        RunStatus::Queued,
+        "nothing fired"
+    );
+    let engine = Arc::into_inner(o.engine).expect("only the test holds the engine");
+    engine.close().await;
 }
 
 /// The ledger segment names and their durable bytes in name order.

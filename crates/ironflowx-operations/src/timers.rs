@@ -113,10 +113,8 @@ impl Engine {
         let mut drain = self.drain.subscribe();
         let mut fire = false;
         loop {
-            if *drain.borrow() {
-                return Ok(());
-            }
-            // Taken before the read or the fire, so a commit after it wakes the wait below.
+            // Taken before the read or the fire, so a commit after it wakes the wait below. A drain
+            // ends it there, at once if one has begun, or at a fire, which a drain refuses.
             let mut changes = self.ledger.changes();
             let next = if fire {
                 match self.fire_due(FireLimit::MAX).await {

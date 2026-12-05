@@ -2,9 +2,9 @@
 //! builder" are the builder's key. Under either adapter the clock is the scenario's `ManualClock`,
 //! and "the engine fires its timers" calls `fire_due` on the engine the test holds; but TMR-038,
 //! through the door alone, serves a fresh engine on the machine's clock with `ironflowx-host`,
-//! whose timer driver fires it. An execution
-//! claims with a 30 second lease unless the scenario names one, so a 30 second step timeout is its
-//! own effective deadline; "its step timed out" moves the clock to that deadline and fires.
+//! whose timer driver fires it. An execution claims with a 30 second lease unless the scenario
+//! names one, so a 30 second step timeout is its own effective deadline; "its step timed out" moves
+//! the clock to that deadline and fires.
 
 use std::time::Duration;
 
