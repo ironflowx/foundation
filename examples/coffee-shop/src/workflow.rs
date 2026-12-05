@@ -105,6 +105,7 @@ pub fn function_definition(policy: RetryPolicy) -> PutFunctionRequest {
         first_delay_seconds: Some(policy.first_delay_seconds),
         max_delay_seconds: Some(policy.max_delay_seconds),
         run_timeout_seconds: None,
+        step_timeout_seconds: None,
     }
 }
 
@@ -648,7 +649,7 @@ async fn run_validate_step(
 
     let input = serde_json::to_vec(order).ok();
     match begin(ctx, lease, pos, name, false, input).await {
-        Ok(BeginStepResponse::Run { attempt }) => {
+        Ok(BeginStepResponse::Run { attempt, .. }) => {
             ctx.push_trace(
                 run_id,
                 trace(
@@ -727,7 +728,7 @@ async fn run_charge_step(
     .ok();
 
     match begin(ctx, lease, pos, name, once, input).await {
-        Ok(BeginStepResponse::Run { attempt }) => {
+        Ok(BeginStepResponse::Run { attempt, .. }) => {
             ctx.push_trace(
                 run_id,
                 trace(
@@ -840,7 +841,7 @@ async fn run_brew_step(
     .ok();
 
     match begin(ctx, lease, pos, name, false, input).await {
-        Ok(BeginStepResponse::Run { attempt }) => {
+        Ok(BeginStepResponse::Run { attempt, .. }) => {
             ctx.push_trace(
                 run_id,
                 trace(
@@ -976,7 +977,7 @@ async fn run_serve_step(
     .ok();
 
     match begin(ctx, lease, pos, name, false, input).await {
-        Ok(BeginStepResponse::Run { attempt }) => {
+        Ok(BeginStepResponse::Run { attempt, .. }) => {
             ctx.push_trace(
                 run_id,
                 trace(
