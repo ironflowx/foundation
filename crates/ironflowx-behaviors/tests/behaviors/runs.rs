@@ -60,10 +60,10 @@ pub const EXPLAIN_PENDING: (usize, usize) = (0, 0);
 /// `sleep.feature`.
 pub const SLEEP_RUNS: (usize, usize) = (8, 8);
 pub const SLEEP_PENDING: (usize, usize) = (9, 8);
-/// `timeouts.feature`: TMR-030, TMR-031 and TMR-039's run row are built; TMR-028, TMR-033 and
-/// TMR-037 are `@local`.
-pub const TIMEOUT_RUNS: (usize, usize) = (3, 3);
-pub const TIMEOUT_PENDING: (usize, usize) = (24, 21);
+/// `timeouts.feature`: TMR-030, TMR-031, TMR-033 and TMR-039's run row are built; TMR-028, TMR-033
+/// and TMR-037 are `@local`.
+pub const TIMEOUT_RUNS: (usize, usize) = (4, 3);
+pub const TIMEOUT_PENDING: (usize, usize) = (23, 21);
 
 const T: i64 = 1_800_000_000_000;
 
@@ -151,6 +151,7 @@ pub struct Runs {
     relabel: relabel::State,
     explain: explain::State,
     sleep: sleep::State,
+    timeouts: timeouts::State,
 }
 
 impl Served for Runs {
@@ -268,6 +269,7 @@ impl Runs {
             relabel: relabel::State::default(),
             explain: explain::State::default(),
             sleep: sleep::State::default(),
+            timeouts: timeouts::State::default(),
         }
     }
 

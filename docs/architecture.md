@@ -644,14 +644,16 @@ A deadline ends a run whether or not anyone asks. Nothing checks it at a call: `
 
 | Fire | |
 |---|---|
-| Call | `fire_due(limit)`, `limit` a `FireLimit` (1–500). Not an operation: no door, scope or CLI command reaches it, and it reads the engine's clock. A test or an embedder that drives time calls it; the driver that calls it on time is [#363](https://github.com/ironflowx/foundation/issues/363) |
+| Call | `fire_due(limit)`, `limit` a `FireLimit` (1–500): `FireLimit::new` answers `None` for 0 or over 500 and its field is private, so no other limit can be built (D172). Not an operation: no door, scope or CLI command reaches it, and it reads the engine's clock. A test or an embedder that drives time calls it; the driver that calls it on time is [#363](https://github.com/ironflowx/foundation/issues/363) |
 | Refused | A drain (`FireError::Draining`) or a ledger fault (`Unavailable`), before it looks for anything due; an append whose outcome is unknown is `Unknown` |
 | Submission | One, `Command::Fire { limit }`, attributed to `SubmitAs::engine()` (`embedder:engine`). `decide` calls `due` with the writer's own time and the open time, so a call the ledger accepted first counts (T7) |
 | Due | A queued or running run whose deadline is at or before the writer's time (`deadline <= now`) |
-| Order and batch | Earliest deadline first, then run ID as text; at most `limit` runs in one record |
+| Order and batch | Earliest deadline first, then run ID as text; at most `limit` runs in one record, with a `RunFailed` and an end event for each. A full batch stays far under the append cap (RUN-12) |
 | Each run | `RunFailed` with `ironflowx.run_timed_out` alone and the message `the run passed its deadline, <ms> ms after the epoch`, as the engine's other failures write it: no body failure is counted, leases lost in a row are kept, and its due time and retry target are cleared. Its end event is `ironflowx.run.failed`. A queued run and one an execution holds fail alike; that execution's calls then fare as for any ended run |
 | Nothing due | The decision holds nothing: nothing is appended, no event is emitted, and `fired` is 0 |
-| Answer | `Fired { fired, next_due }`: the runs failed, and the earliest deadline still pending after the batch, or none |
+| Answer | `Fired { fired, next_due }`: the runs failed, and the earliest deadline still pending after the batch, or none. After a full batch `next_due` may be in the past, and the next fire takes the next batch; after one that is not full nothing due is left, and `next_due` is none or ahead (TMR-2). So after a long outage, overdue run timeouts drain at 500 a record, one fire after another |
+
+Known limit: a million runs sharing one deadline drain at 500 a record, one record after another, until admission control and budgets (0.10 and 0.16).
 
 Step timeouts are [#361](https://github.com/ironflowx/foundation/issues/361) and [#362](https://github.com/ironflowx/foundation/issues/362). Until #359 an explanation names no deadline: a run past its deadline that has not fired yet is explained as it would be without one, so explain and a claim still agree, and a claim may take it; the next fire fails it.
 
@@ -1107,7 +1109,7 @@ A ledger's directory, `<dir>`:
 
 One value is kept outside the ledger: the event time of its open, in memory, which can only delay a claim of a `running` run (Opening). Leases, deadlines and counts are folded from records.
 
-A record's worst case, on a store within the caps, is an emit of 100 events with 4 MiB of data and metadata, each event triggering 20 functions (RUN-12): 100 × (about 600 bytes of fixed fields and lengths) + 4 MiB, and 2,000 runs of about 360 bytes each, with a deadline of about 50 more where the function has a run timeout, under 5 MiB. `a_full_batch_triggering_twenty_functions_each_is_one_record_under_the_cap` measures its fixture, with the longest names, labels, event name and keys, a run timeout on every function and the 4 MiB all in data: 5,056,720 bytes; another split of the 4 MiB between data and metadata moves it by a few hundred bytes.
+A record's worst case, on a store within the caps, is an emit of 100 events with 4 MiB of data and metadata, each event triggering 20 functions (RUN-12): 100 × (about 600 bytes of fixed fields and lengths) + 4 MiB, and 2,000 runs of about 360 bytes each, with a deadline of about 50 more where the function has a run timeout, under 5 MiB. `a_full_batch_triggering_twenty_functions_each_is_one_record_under_the_cap` measures its fixture, with the longest names, labels, event name and keys, a run timeout on every function and the 4 MiB all in data: 5,056,720 bytes; another split of the 4 MiB between data and metadata moves it by a few hundred bytes. A fire's worst case is far smaller: at most 500 runs, each a `RunFailed` with its error and an end event of its run ID, function, label and error; `a_full_fire_is_one_record_under_the_cap` measures 500 runs of functions with the longest names and labels, attributed to the longest embedder name: 333,232 bytes.
 
 ## Proto
 

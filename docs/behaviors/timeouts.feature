@@ -127,7 +127,7 @@ Feature: Nothing waits for ever
     When the clock moves 60 seconds and the engine fires its timers
     Then the run reads failed with "ironflowx.run_timed_out"
 
-  @TMR-033 @release-0.6 @pending
+  @TMR-033 @release-0.6
   @local
   Scenario: Overdue run timeouts fire at once after a reopen, earliest first, in batches
     Given function "charge" with code "v1", run_timeout_seconds 60

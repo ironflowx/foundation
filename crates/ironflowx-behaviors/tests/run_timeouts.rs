@@ -2,7 +2,8 @@
 //! each with one `RunFailed` and one end event, honours its limit, and appends nothing when
 //! nothing is due (TMR-4, RUN-2, TMR-3); its entries and events read `embedder:engine`, and the
 //! 0.5 release's `Client` decodes a journal and an event page that hold them (TMR-8). A drain
-//! refuses a fire.
+//! refuses a fire. Overdue runs drain in batches of the limit, by run ID on a shared deadline, and
+//! a batch that is not full leaves none due (TMR-2).
 
 use std::sync::Arc;
 
@@ -11,8 +12,9 @@ use ironflowx_core::{Emitter, RunId, Timestamp};
 use ironflowx_doors::{Readiness, Slot, WaitingOn, router};
 use ironflowx_operations::{Engine, FireError, FireLimit, Fired};
 use ironflowx_proto::{
-    Call, ClaimRunRequest, CompleteRunRequest, GetRunJournalRequest, GetRunRequest, JournalKind,
-    ListEventsRequest, Operations, PutFunctionRequest, RunStatus, StartRunRequest,
+    Call, ClaimRunRequest, CompleteRunRequest, EmitBatchRequest, EmitRequest, GetRunJournalRequest,
+    GetRunRequest, JournalKind, ListEventsRequest, ListRunsRequest, Operations, PutFunctionRequest,
+    RunStatus, StartRunRequest,
 };
 use tokio::net::TcpListener;
 
@@ -224,6 +226,117 @@ async fn a_run_timeout_ends_a_queued_run_and_a_held_one_once() {
         (held, RunStatus::Failed, Some(TIMED_OUT.to_owned()))
     );
     timed_out_once(&o, held, 1).await;
+    o.engine.close().await;
+}
+
+/// The run IDs of every `ironflowx.run.failed` event, oldest first: the order fires wrote them.
+async fn failed_in_order(o: &Opened) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut cursor = None;
+    loop {
+        let list = ListEventsRequest {
+            name: Some("ironflowx.run.failed".into()),
+            cursor,
+            ..Default::default()
+        };
+        let page = o.engine.list_events(&o.admin, list).await.unwrap();
+        for event in &page.events {
+            let data = String::from_utf8_lossy(&event.data);
+            let id = data
+                .strip_prefix(r#"{"run_id":""#)
+                .and_then(|rest| rest.split('"').next())
+                .expect("an end event names its run first");
+            ids.push(id.to_owned());
+        }
+        cursor = page.next;
+        if cursor.is_none() {
+            ids.reverse();
+            return ids;
+        }
+    }
+}
+
+/// TMR-2: 1,200 runs sharing one deadline, made by one emit of 100 events that 12 functions
+/// trigger, drain in three fires of 500: 500, 500, then 200, each batch the next run IDs as text,
+/// in that order. A run made a second later is not due; after the batch that is not full nothing
+/// due remains, and `next_due` is ahead: that run's deadline.
+#[tokio::test]
+async fn twelve_hundred_overdue_runs_drain_in_three_fires_by_run_id() {
+    let o = open().await;
+    for i in 0..12 {
+        let put = PutFunctionRequest {
+            name: format!("f{i:02}"),
+            code: "v1".into(),
+            triggers: vec!["order.placed".into()],
+            run_timeout_seconds: Some(60),
+            ..Default::default()
+        };
+        o.engine.put_function(&o.admin, put).await.unwrap();
+    }
+    let item = EmitRequest {
+        name: "order.placed".into(),
+        data: None,
+        content_type: None,
+        metadata: None,
+        version: None,
+        idempotency_key: None,
+    };
+    let batch = EmitBatchRequest {
+        items: vec![item; 100],
+    };
+    let emitted = o.engine.emit_batch(&o.admin, batch).await.unwrap();
+    assert!(emitted.items.iter().all(Result::is_ok), "{emitted:?}");
+    let mut ids = Vec::new();
+    let mut cursor = None;
+    loop {
+        let list = ListRunsRequest {
+            cursor,
+            ..Default::default()
+        };
+        let page = o.engine.list_runs(&o.admin, list).await.unwrap();
+        ids.extend(page.runs.iter().map(|r| r.run_id.to_string()));
+        cursor = page.next;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(ids.len(), 1_200);
+    ids.sort_unstable();
+    let put = PutFunctionRequest {
+        name: "charge".into(),
+        code: "v1".into(),
+        run_timeout_seconds: Some(60),
+        ..Default::default()
+    };
+    o.engine.put_function(&o.admin, put).await.unwrap();
+    o.clock.step(1_000);
+    let later = start(&o).await;
+    let (deadline, ahead) = (DEADLINE, Some(Timestamp::from_millis(DEADLINE + 1_000)));
+    o.clock.set(Timestamp::from_millis(deadline));
+    let full = Fired {
+        fired: 500,
+        next_due: Some(Timestamp::from_millis(deadline)),
+    };
+    assert_eq!(fire(&o, 500).await, full, "the first 500");
+    assert_eq!(failed_in_order(&o).await, ids[..500]);
+    assert_eq!(fire(&o, 500).await, full, "the next 500");
+    assert_eq!(failed_in_order(&o).await, ids[..1_000]);
+    let last = Fired {
+        fired: 200,
+        next_due: ahead,
+    };
+    assert_eq!(fire(&o, 500).await, last, "the other 200");
+    assert_eq!(failed_in_order(&o).await, ids);
+    let none = Fired {
+        fired: 0,
+        next_due: ahead,
+    };
+    assert_eq!(fire(&o, 500).await, none, "nothing due remains");
+    let read = GetRunRequest {
+        run_id: later.to_string(),
+    };
+    let read = o.engine.get_run(&o.admin, read).await.unwrap();
+    assert_eq!((read.status, read.deadline), (RunStatus::Queued, ahead));
     o.engine.close().await;
 }
 
