@@ -137,6 +137,7 @@ pub fn function() -> wire::Function {
         first_delay_seconds: Some(3),
         max_delay_seconds: Some(91),
         put_by: "embedder:a b".into(),
+        run_timeout_seconds: Some(31_622_400),
         ..Default::default()
     }; put_at = 2)
 }
@@ -156,6 +157,7 @@ pub fn functions() -> wire::ListFunctionsResponse {
         max_attempts: None,
         first_delay_seconds: None,
         max_delay_seconds: None,
+        run_timeout_seconds: None,
         ..function()
     };
     wire::ListFunctionsResponse {
@@ -258,7 +260,7 @@ pub fn run(triggered: bool) -> wire::Run {
         body_failures: 2,
         error: Some(error(!triggered)).into(),
         ..Default::default()
-    }; created_at = 3, due_at = 4, lease_until = 5, ended_at = 6)
+    }; created_at = 3, due_at = 4, lease_until = 5, ended_at = 6, deadline = 7)
 }
 
 /// A journal page's next cursor: an incarnation token, a run and the page's last number.
@@ -269,12 +271,12 @@ pub fn journal() -> wire::GetRunJournalResponse {
     use wire::journal_entry::Kind;
     let key = format!("key:{}", &KEY[4..40]);
     let kinds: Vec<Kind> = vec![
-        wire::JournalCreated {
+        times!(wire::JournalCreated {
             function: "charge".into(),
             code: "v1".into(),
             input: Some(DATA.into()),
             ..Default::default()
-        }
+        }; deadline = 1)
         .into(),
         wire::JournalCreated {
             function: "charge".into(),

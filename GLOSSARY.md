@@ -168,6 +168,17 @@ An exact event name a function lists; at most 10 per function, and at most 20 fu
 **Retry policy**:
 A function's `max_attempts`, `first_delay_seconds` and `max_delay_seconds`, each held only if it was put; a default is applied when the policy is used.
 
+**Run timeout**:
+A function's `run_timeout_seconds`: how long a run of it may take from its creation before the engine fails it with `ironflowx.run_timed_out`.
+
+**Deadline** (of a run):
+Its creation record's event time plus its function's run timeout, fixed when the run is made. The engine fails a run that has not ended once its deadline has passed, whether or not anyone asks: a deadline is fired, a due time is checked.
+_Avoid_: due time, which only makes a queued run claimable
+
+**Fire**:
+`Engine::fire_due`: one submission, as the engine, that fails the runs whose deadline has passed, at most its limit of them, and answers how many and the next deadline left. Not an operation.
+_Avoid_: timer, tick
+
 **Run**:
 One durable invocation of a function, created by an event, started directly, or forked from another run. Its status is `queued`, `running`, `completed` or `failed`, and changes only when a record commits.
 

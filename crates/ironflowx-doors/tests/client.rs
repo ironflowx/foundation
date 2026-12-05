@@ -161,6 +161,7 @@ async fn ask_one(client: &Client, cx: &Call, op: Operation) -> Result<String, Op
                 max_attempts: Some(0),
                 first_delay_seconds: Some(u32::MAX),
                 max_delay_seconds: None,
+                run_timeout_seconds: Some(0),
             };
             let answer = client.put_function(cx, request).await;
             answer.map(|a| format!("{a:?}"))
@@ -381,7 +382,7 @@ async fn each_operation_crosses_to_the_engine_and_back() {
         r#"CreateKeyRequest { scopes: {Write}, expires_at: Some(Timestamp { millis: 1800000000001 }), label: Some("clé"), if_label_absent: true }"#.to_owned(),
         r#"ListKeysRequest { limit: Some(7), cursor: Some("c"), label: Some("clé") }"#.to_owned(),
         r#"RevokeKeyRequest { key_id: "no ID" }"#.to_owned(),
-        r#"PutFunctionRequest { name: "charge", code: "v1", triggers: ["a", "b"], max_attempts: Some(0), first_delay_seconds: Some(4294967295), max_delay_seconds: None }"#.to_owned(),
+        r#"PutFunctionRequest { name: "charge", code: "v1", triggers: ["a", "b"], max_attempts: Some(0), first_delay_seconds: Some(4294967295), max_delay_seconds: None, run_timeout_seconds: Some(0) }"#.to_owned(),
         r#"GetFunctionRequest { name: "f" }"#.to_owned(),
         r#"ListFunctionsRequest { limit: Some(2), cursor: Some("c") }"#.to_owned(),
         r#"ForkRunRequest { run_id: "source", from_step: 2, code: Some("v2"), idempotency_key: Some("clé") }"#.to_owned(),

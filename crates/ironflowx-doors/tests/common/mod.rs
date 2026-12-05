@@ -169,6 +169,7 @@ pub fn function() -> Function {
         max_delay_seconds: Some(91),
         put_at: Timestamp::from_millis(1_700_000_000_002),
         put_by: "embedder:a b".parse().unwrap(),
+        run_timeout_seconds: Some(31_622_400),
     }
 }
 
@@ -180,6 +181,7 @@ pub fn function_page() -> FunctionPage {
         max_attempts: None,
         first_delay_seconds: None,
         max_delay_seconds: None,
+        run_timeout_seconds: None,
         ..function()
     };
     FunctionPage {
@@ -274,12 +276,14 @@ pub fn journal() -> RunJournal {
             code: "v1".into(),
             input: Some(DATA.into()),
             event_id: None,
+            deadline: Some(t(1)),
         },
         JournalKind::Created {
             function: "charge".into(),
             code: "v2".into(),
             input: None,
             event_id: Some(EVENT_ID.parse().unwrap()),
+            deadline: None,
         },
         JournalKind::Claimed {
             execution: u32::MAX,
@@ -462,6 +466,7 @@ pub fn run() -> Run {
         error: Some(error()),
         ended_at: Some(Timestamp::from_millis(1_700_000_000_006)),
         event_id: None,
+        deadline: Some(Timestamp::from_millis(1_700_000_000_007)),
     }
 }
 

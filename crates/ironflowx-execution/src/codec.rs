@@ -35,7 +35,11 @@ const RUN_FORKED: u8 = 21;
 /// A relabel: the run, its label before and after, and whether it ended an execution. Kind 21 is
 /// the fork's (O19).
 const RUN_RELABELLED: u8 = 22;
-/// A sleep: the run, the step's position and the due time. Kinds 23 to 25 are the deadlines' (T13).
+/// A function's timeouts: its name, then a step timeout and a run timeout, each optional (T13).
+const FUNCTION_TIMEOUTS: u8 = 23;
+/// A run's deadline: the run and the time. Kind 25 is a step's.
+const RUN_DEADLINE: u8 = 24;
+/// A sleep: the run, the step's position and the due time.
 const SLEEP_SCHEDULED: u8 = 26;
 
 /// Appends `entry` to `out`, led by its kind byte.
@@ -53,6 +57,21 @@ pub fn encode(Stored(entry): &Stored, out: &mut Vec<u8>) {
             for field in [d.max_attempts, d.first_delay_seconds, d.max_delay_seconds] {
                 e.opt_u32(field);
             }
+        }
+        Entry::FunctionTimeouts {
+            function,
+            step,
+            run,
+        } => {
+            e.byte(FUNCTION_TIMEOUTS);
+            e.bytes(function.as_bytes());
+            e.opt_u32(*step);
+            e.opt_u32(*run);
+        }
+        Entry::RunDeadline { run, deadline } => {
+            e.byte(RUN_DEADLINE);
+            e.run(*run);
+            e.time(*deadline);
         }
         Entry::RunForked(crate::RunForked {
             run,
@@ -313,8 +332,26 @@ pub fn decode(bytes: &mut &[u8]) -> Option<Stored> {
                 max_attempts: d.opt_u32()?,
                 first_delay_seconds: d.opt_u32()?,
                 max_delay_seconds: d.opt_u32()?,
+                run_timeout_seconds: None,
             })
         }
+        FUNCTION_TIMEOUTS => {
+            let function = d.text()?;
+            let (step, run) = (d.opt_u32()?, d.opt_u32()?);
+            // A step timeout is not one this version writes, and kind 23 holds a timeout in range.
+            if step.is_some() || run.is_none_or(|r| !crate::RUN_TIMEOUT_SECONDS.contains(&r)) {
+                return None;
+            }
+            Entry::FunctionTimeouts {
+                function,
+                step,
+                run,
+            }
+        }
+        RUN_DEADLINE => Entry::RunDeadline {
+            run: d.run()?,
+            deadline: d.time()?,
+        },
         RUN_FORKED => {
             let run = RunId::from_bytes(d.take()?)?;
             let sequence = u64::from_le_bytes(d.take()?);

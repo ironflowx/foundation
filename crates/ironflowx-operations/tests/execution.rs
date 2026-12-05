@@ -923,6 +923,7 @@ async fn a_listed_function_is_what_get_function_reads() {
         max_attempts: Some(3),
         first_delay_seconds: Some(2),
         max_delay_seconds: Some(40),
+        run_timeout_seconds: Some(120),
     };
     f.engine.put_function(&f.admin, put).await.unwrap();
     let req = ironflowx_proto::GetFunctionRequest {

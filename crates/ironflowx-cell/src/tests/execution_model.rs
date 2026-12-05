@@ -41,9 +41,9 @@ use std::collections::{BTreeMap, HashMap};
 use ironflowx_core::limits::{MAX_FUNCTION_NAME_BYTES, MAX_STEPS};
 use ironflowx_core::{Clock, Lease, RunId, SequencedTime};
 use ironflowx_execution::{
-    Begun, Claim, Command, Definition, ExecutionView, Explanation, Function, JournalKind,
-    ListedError, Origin, Outcome as Answer, RetryTarget, Run, RunEnd, RunError, RunSummary, Status,
-    Step, StepRef,
+    Begun, Claim, Command, Definition, ExecutionView, Explanation, FireLimit, Function,
+    JournalKind, ListedError, Origin, Outcome as Answer, RetryTarget, Run, RunEnd, RunError,
+    RunSummary, Status, Step, StepRef,
 };
 
 use crate::{Committed, Refusal};
@@ -55,6 +55,7 @@ mod scenarios;
 
 const OWNERS: [&str; 3] = ["model-a", "model-b", "model-c"];
 const LEASE_MS: i64 = 10_000;
+const TIMED_OUT: &str = "ironflowx.run_timed_out";
 const UNKNOWN_LEASE: &str = "019a9f3e-7c2b-7d41-8a3e-5f6b7c8d9e0f.1";
 
 fn time(ms: i64) -> Timestamp {
@@ -134,6 +135,8 @@ enum Kind {
     StartKey = 19,
     RunForked = 21,
     RunRelabelled = 22,
+    FunctionTimeouts = 23,
+    RunDeadline = 24,
     SleepScheduled = 26,
 }
 
@@ -313,7 +316,11 @@ impl Model {
         if changed {
             let name = def.name.clone();
             self.functions.insert(def.name, function);
-            self.committed(0, &[Kind::FunctionPut], vec![]);
+            if def.run_timeout_seconds.is_some() {
+                self.committed(0, &[Kind::FunctionPut, Kind::FunctionTimeouts], vec![]);
+            } else {
+                self.committed(0, &[Kind::FunctionPut], vec![]);
+            }
             // A put moves no run, but can change every waiting run's explanation and `next`s.
             let read = self.ledger.get_function(&name).await;
             assert_eq!(read.as_ref(), Ok(&self.functions[&name]));
@@ -323,7 +330,20 @@ impl Model {
         }
     }
 
-    fn created(&mut self, id: RunId, function: &str, origin: Origin, who: usize) {
+    /// A new run of `function`, with the deadline its run timeout gives: its kinds, the
+    /// `RunDeadline` after the creation of `created` when it has one.
+    fn created(
+        &mut self,
+        id: RunId,
+        function: &str,
+        origin: Origin,
+        who: usize,
+        created: Kind,
+    ) -> Vec<Kind> {
+        let deadline = self.functions[function]
+            .definition
+            .run_timeout_seconds
+            .map(|seconds| plus(self.now(), i64::from(seconds) * 1_000));
         assert!(
             self.runs.iter().all(|r| r.id != id),
             "RUN-6 duplicate run ID"
@@ -352,7 +372,11 @@ impl Model {
             error: None,
             ended_at: None,
             relabelled: false,
+            deadline,
         });
+        let mut kinds = vec![created];
+        kinds.extend(deadline.map(|_| Kind::RunDeadline));
+        kinds
     }
 
     async fn start(&mut self, function: &str, input: &[u8], key: Option<&str>) -> RunId {
@@ -377,13 +401,18 @@ impl Model {
         else {
             panic!("new StartRun answered {result:?}");
         };
-        self.created(run, function, Origin::Input(input.to_vec()), 0);
+        let mut kinds = self.created(
+            run,
+            function,
+            Origin::Input(input.to_vec()),
+            0,
+            Kind::RunCreated,
+        );
         if let Some(key) = key {
             self.keys.insert(key.into(), run);
-            self.committed(0, &[Kind::RunCreated, Kind::StartKey], vec![]);
-        } else {
-            self.committed(0, &[Kind::RunCreated], vec![]);
+            kinds.push(Kind::StartKey);
         }
+        self.committed(0, &kinds, vec![]);
         self.check_run(run).await;
         run
     }
@@ -501,9 +530,17 @@ impl Model {
             || self.functions[&parent.function].definition.code.clone(),
             str::to_owned,
         );
-        self.created(run, &parent.function, parent.origin.clone(), who);
+        // A fork's deadline is #359's: this version gives it none.
+        self.created(
+            run,
+            &parent.function,
+            parent.origin.clone(),
+            who,
+            Kind::RunForked,
+        );
         let child = self.run_mut(run);
         child.code = code;
+        child.deadline = None;
         child.forked_from = Some(ironflowx_execution::ForkSource {
             run_id: parent.id,
             step: from_step,
@@ -722,6 +759,7 @@ impl Model {
         // comparison with the model.
         self.ledger.get_run(&id.to_string()).await.unwrap();
         self.sleeps_hold(id);
+        self.timeouts_hold();
         assert_eq!(
             self.ledger.get_run(&id.to_string()).await,
             Ok(self.run(id).clone()),
@@ -780,6 +818,7 @@ impl Model {
         for run in &self.runs {
             let (id, sequence) = (run.id.to_string(), run.sequence);
             self.sleeps_kept(&view, run);
+            times_out_once(&conn, &view, run.id, sequence);
             let found = get_run(&view, &id).ok();
             assert_eq!(found.as_ref(), Some(run), "GetRun of sequence {sequence}");
             let mut journals = self.journals.borrow_mut();
@@ -1012,6 +1051,44 @@ impl Model {
     }
 }
 
+/// TMR-1 and TMR-4 on `id` in the store: a run its run timeout failed failed no earlier than its
+/// deadline, its journal ends it once, and one end event names it.
+fn times_out_once(conn: &rusqlite::Connection, view: &ReadStore<'_>, id: RunId, sequence: u64) {
+    let found = ironflowx_execution::get_run(view, &id.to_string()).unwrap();
+    let code = found.error.as_ref().and_then(|error| error.code.as_deref());
+    if code != Some(TIMED_OUT) {
+        return;
+    }
+    assert!(
+        found.deadline.is_some() && found.ended_at >= found.deadline,
+        "TMR-1 sequence {sequence} timed out at {:?}, before its deadline {:?}",
+        found.ended_at,
+        found.deadline,
+    );
+    let ends = journal(view, id)
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.kind,
+                JournalKind::Completed { .. } | JournalKind::Failed { .. }
+            )
+        })
+        .count();
+    let events: usize = conn
+        .query_row(
+            "SELECT count(*) FROM events WHERE name IN ('ironflowx.run.completed', \
+             'ironflowx.run.failed') AND instr(data, ?1) > 0",
+            [format!(r#""run_id":"{id}""#).into_bytes()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        (ends, events),
+        (1, 1),
+        "TMR-4 the timed-out run of sequence {sequence} ended once, with one end event",
+    );
+}
+
 fn run_error(code: Option<&str>, message: &str, step: Option<StepRef>) -> RunError {
     RunError {
         code: code.map(str::to_owned),
@@ -1024,7 +1101,8 @@ fn run_error(code: Option<&str>, message: &str, step: Option<StepRef>) -> RunErr
 /// no outcome, begun by the run's latest execution, is queued, due at the sleep's due time, with
 /// no lease. A later execution has claimed it once due, and completes the sleep.
 fn holds_no_sleep(view: &ReadStore<'_>, run: &Run, sequence: u64) {
-    if run.steps == 0 {
+    // A run timeout may end a sleeping run (TMR-4).
+    if run.steps == 0 || run.ended_at.is_some() {
         return;
     }
     let step = view.step(run.id, run.steps).unwrap();
@@ -1350,6 +1428,7 @@ fn def(name: &str, code: &str, triggers: &[&str]) -> Definition {
         max_attempts: Some(2),
         first_delay_seconds: Some(1),
         max_delay_seconds: Some(1),
+        run_timeout_seconds: None,
     }
 }
 
@@ -1609,6 +1688,76 @@ impl Model {
         }
     }
 
+    /// TMR-1 and TMR-4 on every run in the store.
+    fn timeouts_hold(&self) {
+        let conn = self.ledger.store.lock().unwrap();
+        let view = ReadStore(&conn);
+        for run in &self.runs {
+            times_out_once(&conn, &view, run.id, run.sequence);
+        }
+    }
+
+    /// `Fire` by `who`, an embedder here: the engine's own attribution is the engine's tests'.
+    /// Each queued or running run due at its deadline, earliest first then by ID as text, up to
+    /// `limit`, fails with `ironflowx.run_timed_out`, in one record with one end event each; the
+    /// answer names the first deadline left. Nothing due commits nothing.
+    async fn fire(&mut self, who: usize, limit: FireLimit) {
+        let now = self.now();
+        let mut live: Vec<_> = self
+            .runs
+            .iter()
+            .filter(|run| run.ended_at.is_none())
+            .filter_map(|run| Some((run.deadline?, run.id.to_string(), run.id)))
+            .collect();
+        live.sort_unstable_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        let fired: Vec<_> = live
+            .iter()
+            .take_while(|&&(deadline, ..)| deadline <= now)
+            .take(usize::from(limit.get()))
+            .map(|&(deadline, _, id)| (deadline, id))
+            .collect();
+        let next_due = live.get(fired.len()).map(|&(deadline, ..)| deadline);
+        let result = self.send(who, Command::Fire { limit }).await;
+        // A read waits for the fold; TMR-1 and TMR-4 are checked first, so a broken rule fails
+        // them, not the comparison with the model.
+        if let Some(run) = self.runs.first() {
+            self.ledger.get_run(&run.id.to_string()).await.unwrap();
+        }
+        self.timeouts_hold();
+        let count = u32::try_from(fired.len()).unwrap();
+        assert_eq!(
+            result,
+            Ok(Answer::Fired {
+                fired: count,
+                next_due
+            }),
+            "Fire at {now:?}"
+        );
+        if fired.is_empty() {
+            self.settle().await;
+            return;
+        }
+        for &(deadline, id) in &fired {
+            let message = format!(
+                "the run passed its deadline, {} ms after the epoch",
+                deadline.as_millis()
+            );
+            let run = self.run_mut(id);
+            (run.due_at, run.retry) = (None, None);
+            self.end(
+                id,
+                Status::Failed,
+                Some(run_error(Some(TIMED_OUT), &message, None)),
+            );
+        }
+        let ids: Vec<_> = fired.iter().map(|&(_, id)| id).collect();
+        self.commit_ends(who, &vec![Kind::RunFailed; ids.len()], &ids)
+            .await;
+        for id in ids {
+            self.check_run(id).await;
+        }
+    }
+
     async fn record_output(&mut self, who: usize, lease: &Lease, position: u32, output: &[u8]) {
         self.answered(
             who,
@@ -1837,7 +1986,7 @@ impl Model {
         let answers = items(submitted.outcome);
         assert_eq!(answers.len(), sent.len(), "RUN-6 batch outcomes");
         let mut new_events = Vec::<Event>::new();
-        let mut run_count = 0;
+        let mut kinds = Vec::new();
         let mut made = Vec::new();
         for (emit, answer) in sent.iter().zip(answers) {
             if emit.name.is_empty() {
@@ -1902,13 +2051,18 @@ impl Model {
             );
             assert_eq!(page.next, None, "RUN-6 all triggered runs");
             for (function, observed) in triggered.iter().zip(page.runs.iter().rev()) {
-                self.created(observed.id, function, Origin::Event(id), 1);
+                kinds.extend(self.created(
+                    observed.id,
+                    function,
+                    Origin::Event(id),
+                    1,
+                    Kind::RunTriggered,
+                ));
                 made.push(observed.id);
             }
-            run_count += triggered.len();
         }
         if !new_events.is_empty() {
-            self.committed(1, &vec![Kind::RunTriggered; run_count], new_events);
+            self.committed(1, &kinds, new_events);
         }
         // Checked once the model holds the whole submission, its record counted.
         for id in &made {

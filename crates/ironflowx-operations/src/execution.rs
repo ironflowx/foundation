@@ -44,6 +44,7 @@ pub(crate) fn put(req: PutFunctionRequest) -> Command {
         max_attempts: req.max_attempts,
         first_delay_seconds: req.first_delay_seconds,
         max_delay_seconds: req.max_delay_seconds,
+        run_timeout_seconds: req.run_timeout_seconds,
     })
 }
 
@@ -309,6 +310,7 @@ pub(crate) fn function(f: execution::Function) -> Function {
         max_delay_seconds: d.max_delay_seconds,
         put_at: f.put_at,
         put_by: f.put_by,
+        run_timeout_seconds: d.run_timeout_seconds,
     }
 }
 
@@ -367,6 +369,7 @@ pub(crate) fn run(r: execution::Run) -> Run {
         error: r.error.map(error),
         ended_at: r.ended_at,
         event_id,
+        deadline: r.deadline,
     }
 }
 
@@ -537,6 +540,7 @@ pub(crate) fn journal_entry(e: execution::JournalEntry) -> JournalEntry {
             function,
             code,
             origin,
+            deadline,
         } => {
             let (event_id, input) = match origin {
                 Origin::Event(id) => (Some(id), None),
@@ -547,6 +551,7 @@ pub(crate) fn journal_entry(e: execution::JournalEntry) -> JournalEntry {
                 code,
                 input,
                 event_id,
+                deadline,
             }
         }
         K::Claimed {

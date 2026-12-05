@@ -282,6 +282,9 @@ message Run {
   // Failures reported outside steps.
   uint32 body_failures = 18 [json_name = "body_failures"];
   ForkSource forked_from = 19 [json_name = "forked_from"];
+  // When the engine fails the run with ironflowx.run_timed_out if it has not ended: its
+  // creation's time plus its function's run timeout. Absent: none.
+  optional google.protobuf.Timestamp deadline = 20;
 }
 
 // A run as a list shows it: without its input or output, and its error without its message.
@@ -400,6 +403,8 @@ message JournalCreated {
   string code = 2;
   optional string input = 3 [(ironflowx.v1.json_text) = true];
   optional string event_id = 4 [json_name = "event_id"];
+  // The run's deadline, as its creation set it. Absent: none.
+  optional google.protobuf.Timestamp deadline = 5;
 }
 
 // A claim took the run, until lease_until as the claim set it.

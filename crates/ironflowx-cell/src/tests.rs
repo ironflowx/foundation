@@ -803,7 +803,7 @@ async fn a_read_store_without_an_execution_table_is_rebuilt() {
         "DROP TABLE steps",
         "DROP TABLE carried_steps",
         "DROP TABLE journal_related",
-        "DROP TABLE start_keys",
+        "DROP TABLE run_start_keys",
         // A store made before the relabel: its runs lack the mark, its journal a relabel's fields.
         "ALTER TABLE runs DROP COLUMN relabelled",
         "ALTER TABLE journal DROP COLUMN from_code",
@@ -812,18 +812,26 @@ async fn a_read_store_without_an_execution_table_is_rebuilt() {
         // table has 0.5's name.
         "ALTER TABLE steps DROP COLUMN sleep_until",
         "ALTER TABLE journal_related RENAME TO journal_links",
+        // A store made before run timeouts: no timeout or deadline column, and its start keys'
+        // table has the sleep's name.
+        "ALTER TABLE functions DROP COLUMN run_timeout_seconds",
+        "DROP INDEX runs_by_deadline; ALTER TABLE runs DROP COLUMN deadline",
+        "ALTER TABLE run_start_keys RENAME TO start_keys",
         // One a writer before the relabel made, with `idempotency`.
         "ALTER TABLE event_idempotency RENAME TO idempotency",
         // A column a lookup reads but does not return.
         "ALTER TABLE steps RENAME COLUMN run_id TO lost",
-        "ALTER TABLE start_keys RENAME COLUMN run_id TO lost",
+        "ALTER TABLE run_start_keys RENAME COLUMN run_id TO lost",
     ] {
         let dir = tempfile::tempdir().unwrap();
         let env = new_env_ref();
         let ledger = open(dir.path(), env).await;
-        execute(&ledger, put("charge", "v1", &["order.placed"]))
-            .await
-            .unwrap();
+        // A run timeout, so a rebuild that lost the deadline or the timeout reads differently.
+        let Command::PutFunction(mut timed) = put("charge", "v1", &["order.placed"]) else {
+            unreachable!()
+        };
+        timed.run_timeout_seconds = Some(60);
+        execute(&ledger, Command::PutFunction(timed)).await.unwrap();
         let run = started(&ledger, "charge").await;
         claim_of(&ledger, &["charge@v1"]).await.unwrap();
         let begin = Command::BeginStep {
@@ -843,6 +851,11 @@ async fn a_read_store_without_an_execution_table_is_rebuilt() {
         };
         let function = ledger.get_function("charge").await.unwrap();
         let read = ledger.get_run(&run.to_string()).await.unwrap();
+        assert_eq!(
+            read.deadline,
+            Some(Timestamp::from_millis(T + 60_000)),
+            "{read:?}"
+        );
         ledger.close().await;
         let conn = rusqlite::Connection::open(dir.path().join("read.db")).unwrap();
         conn.execute_batch(damage).unwrap();
@@ -1400,6 +1413,7 @@ fn execution_entries(run: ironflowx_core::RunId) -> Vec<ironflowx_execution::Sto
             max_attempts: Some(5),
             first_delay_seconds: None,
             max_delay_seconds: Some(u32::MAX),
+            run_timeout_seconds: None,
         }),
         Entry::RunCreated {
             run,
@@ -2980,6 +2994,7 @@ async fn a_runs_end_and_its_event_are_one_record() {
         max_attempts: None,
         first_delay_seconds: None,
         max_delay_seconds: None,
+        run_timeout_seconds: None,
     });
     execute(&ledger, put).await.unwrap();
     let start = start("charge");
@@ -3232,6 +3247,7 @@ async fn a_replayed_step_appends_nothing() {
         max_attempts: None,
         first_delay_seconds: None,
         max_delay_seconds: None,
+        run_timeout_seconds: None,
     });
     execute(&ledger, put).await.unwrap();
     let start = start("charge");
@@ -3288,6 +3304,7 @@ fn put(name: &str, code: &str, triggers: &[&str]) -> ironflowx_execution::Comman
         max_attempts: None,
         first_delay_seconds: None,
         max_delay_seconds: None,
+        run_timeout_seconds: None,
     })
 }
 
@@ -3742,7 +3759,7 @@ async fn the_read_store_counts_the_functions_of_an_environment() {
     let conn = rusqlite::Connection::open(dir.path().join("read.db")).unwrap();
     conn.execute_batch(
         "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 998)
-         INSERT INTO functions SELECT 'f' || i, 'v1', NULL, NULL, NULL, 0, put_by
+         INSERT INTO functions SELECT 'f' || i, 'v1', NULL, NULL, NULL, 0, put_by, NULL
              FROM n, (SELECT put_by FROM functions WHERE name = 'seed');",
     )
     .unwrap();
@@ -3986,8 +4003,9 @@ async fn an_engine_event_creates_no_run() {
 }
 
 /// RUN-12, D100: 20 functions with the longest names and labels on one event name of the longest,
-/// a 21st refused, then a batch of 100 such events at the 4 MiB batch limit, the longest keys
-/// included: one record of 2,000 runs, under the 8 MiB append cap.
+/// each with a run timeout, a 21st refused, then a batch of 100 such events at the 4 MiB batch
+/// limit, the longest keys included: one record of 2,000 runs and their deadlines, under the 8 MiB
+/// append cap.
 #[tokio::test]
 async fn a_full_batch_triggering_twenty_functions_each_is_one_record_under_the_cap() {
     use ironflowx_core::limits::{
@@ -4004,8 +4022,13 @@ async fn a_full_batch_triggering_twenty_functions_each_is_one_record_under_the_c
         )
     };
     for i in 0..21 {
-        let put = put(&longest(i, 'f'), &longest(i, 'v'), &[&event]);
-        let put = execute(&ledger, put).await;
+        let ironflowx_execution::Command::PutFunction(mut timed) =
+            put(&longest(i, 'f'), &longest(i, 'v'), &[&event])
+        else {
+            unreachable!()
+        };
+        timed.run_timeout_seconds = Some(31_622_400);
+        let put = execute(&ledger, ironflowx_execution::Command::PutFunction(timed)).await;
         if i < 20 {
             put.unwrap();
         } else {
@@ -4063,11 +4086,12 @@ async fn a_full_batch_triggering_twenty_functions_each_is_one_record_under_the_c
     };
     assert_eq!(
         (entries.record.events.len(), entries.execution.len()),
-        (100, 2_000)
+        (100, 4_000),
+        "each run and its deadline"
     );
     // Every field here has a fixed length, so the record's is exact: architecture.md quotes it. The
     // append took it, so it is under the cap.
-    assert_eq!(last.payload.len(), 4_958_720);
+    assert_eq!(last.payload.len(), 5_056_720);
 }
 
 /// The event a run names, lost from the read store, fails a claim of the run and the ledger, as any
@@ -5130,6 +5154,8 @@ entry_kinds! {
     Entry::RunForked(_) => 21 at step 42,
     Entry::RunRelabelled { .. } => 22 at step 43,
     Entry::SleepScheduled { .. } => 26 at step 45,
+    Entry::FunctionTimeouts { .. } => 23 at step 46,
+    Entry::RunDeadline { .. } => 24 at step 47,
 }
 
 /// The kinds of the entries of the log's last record, events as 0, in order.
@@ -5175,7 +5201,7 @@ async fn snapshot(ledger: &Ledger) -> Snapshot {
     let keys = {
         let conn = ledger.store.lock().unwrap();
         let mut keys = conn
-            .prepare("SELECT key, run_id FROM start_keys ORDER BY key")
+            .prepare("SELECT key, run_id FROM run_start_keys ORDER BY key")
             .unwrap();
         keys.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
             .unwrap()
@@ -5222,8 +5248,9 @@ async fn a_restart_after_a_record_of_each_entry_kind_keeps_or_rebuilds_its_read_
     // A third run, from step 22, leaves a once step open, so its next execution's begin fails
     // the step (step 27) and a begin under another name fails the run, naming the step (28).
     // Step 41 starts a run with a key, step 42 forks the first run, and step 43 relabels the fork.
-    // Step 44 claims the keyed run, and its step 1 sleeps at step 45.
-    for i in 0..46 {
+    // Step 44 claims the keyed run, and its step 1 sleeps at step 45. Step 46 puts "charge" with
+    // a run timeout, step 47 starts a run of it, and step 48 fires once that run is due.
+    for i in 0..49 {
         let step = match i {
             0 => Step::Emit("a"),
             1 => Step::Execute(put("charge", "v1", &["order.placed"])),
@@ -5315,6 +5342,24 @@ async fn a_restart_after_a_record_of_each_entry_kind_keeps_or_rebuilds_its_read_
                 sleep_seconds: Some(60),
                 sleep_until: None,
             }),
+            46 => {
+                let ironflowx_execution::Command::PutFunction(d) = put("charge", "v1", &[]) else {
+                    unreachable!()
+                };
+                Step::Execute(ironflowx_execution::Command::PutFunction(
+                    ironflowx_execution::Definition {
+                        run_timeout_seconds: Some(60),
+                        ..d
+                    },
+                ))
+            }
+            47 => Step::Execute(start("charge")),
+            48 => {
+                clock.step(60_000);
+                Step::Execute(Command::Fire {
+                    limit: ironflowx_execution::FireLimit::MAX,
+                })
+            }
             _ => {
                 if i > 11 {
                     clock.step(10_000);
@@ -6371,4 +6416,88 @@ async fn a_sleep_holds_no_lease_and_completes_once_at_the_committed_head() {
         completed,
         "a second begin of the completed sleep appends nothing"
     );
+}
+
+/// TMR-3 at the committed head: a timeout is a lower bound. A `Complete` the ledger accepts after
+/// the run's deadline and before any fire counts, and the fire then finds nothing due and appends
+/// nothing. The deadline is the run's creation time plus the run timeout, written beside the
+/// creation in one record, and `next_deadline` names it until the run ends.
+#[tokio::test]
+async fn a_completion_before_the_fire_counts_at_the_committed_head() {
+    use ironflowx_execution::{Command, FireLimit, Outcome as Answer, RunEnd, Status};
+    let dir = tempfile::tempdir().unwrap();
+    let env = new_env_ref();
+    let clock = clock();
+    let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    let Command::PutFunction(def) = put("charge", "v1", &[]) else {
+        unreachable!()
+    };
+    let timed = ironflowx_execution::Definition {
+        run_timeout_seconds: Some(30),
+        ..def
+    };
+    execute(&ledger, Command::PutFunction(timed)).await.unwrap();
+    let run = started(&ledger, "charge").await;
+    let deadline = Timestamp::from_millis(T + 30_000);
+    let read = ledger.get_run(&run.to_string()).await.unwrap();
+    assert_eq!(read.deadline, Some(deadline));
+    assert_eq!(ledger.next_deadline().await, Ok(Some(deadline)));
+    assert_eq!(claim_of(&ledger, &["charge@v1"]).await, Some(run));
+    clock.step(30_001);
+    let complete = Command::Complete {
+        lease: format!("{run}.1"),
+        steps: 0,
+        output: None,
+    };
+    assert_eq!(
+        execute(&ledger, complete).await.unwrap(),
+        Answer::RunEnded(RunEnd {
+            run,
+            status: Status::Completed,
+            error: None,
+        })
+    );
+    assert_eq!(
+        ledger.next_deadline().await,
+        Ok(None),
+        "an ended run's is none"
+    );
+    ledger.close().await;
+    let (records, head) = log_records(dir.path());
+    let kinds = records.iter().find_map(|r| {
+        let record::Decoded::Entries { entries, .. } = r else {
+            return None;
+        };
+        let kinds: Vec<u8> = entries
+            .execution
+            .iter()
+            .map(|e| {
+                let mut bytes = Vec::new();
+                ironflowx_execution::encode(e, &mut bytes);
+                bytes[0]
+            })
+            .collect();
+        kinds.contains(&24).then_some(kinds)
+    });
+    let kinds = kinds.expect("a record with the run's deadline");
+    assert_eq!(kinds, [2, 24], "the creation and its deadline, one record");
+    let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    let fired = execute(
+        &ledger,
+        Command::Fire {
+            limit: FireLimit::MAX,
+        },
+    )
+    .await;
+    assert_eq!(
+        fired.unwrap(),
+        Answer::Fired {
+            fired: 0,
+            next_due: None
+        }
+    );
+    let read = ledger.get_run(&run.to_string()).await.unwrap();
+    assert_eq!((read.status, read.error), (Status::Completed, None));
+    ledger.close().await;
+    assert_eq!(log_records(dir.path()).1, head, "the fire appends nothing");
 }

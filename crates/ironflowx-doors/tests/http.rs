@@ -194,7 +194,7 @@ async fn an_operation_is_served_at_its_rpc() {
         "CreateKeyRequest { scopes: {}, expires_at: None, label: None, if_label_absent: false }".to_owned(),
         "ListKeysRequest { limit: None, cursor: None, label: None }".to_owned(),
         r#"RevokeKeyRequest { key_id: "" }"#.to_owned(),
-        r#"PutFunctionRequest { name: "", code: "", triggers: [], max_attempts: None, first_delay_seconds: None, max_delay_seconds: None }"#.to_owned(),
+        r#"PutFunctionRequest { name: "", code: "", triggers: [], max_attempts: None, first_delay_seconds: None, max_delay_seconds: None, run_timeout_seconds: None }"#.to_owned(),
         r#"GetFunctionRequest { name: "" }"#.to_owned(),
         "ListFunctionsRequest { limit: None, cursor: None }".to_owned(),
         r#"ForkRunRequest { run_id: "", from_step: 0, code: None, idempotency_key: None }"#.to_owned(),
@@ -553,6 +553,7 @@ async fn record_run_operations(protocol: &str, addr: SocketAddr, recording: &Rec
                     max_attempts: Some(6),
                     first_delay_seconds: Some(2),
                     max_delay_seconds: Some(90),
+                    run_timeout_seconds: Some(60),
                 },
                 wire::PutFunctionRequest {
                     name: "charge".into(),
@@ -561,6 +562,7 @@ async fn record_run_operations(protocol: &str, addr: SocketAddr, recording: &Rec
                     max_attempts: Some(6),
                     first_delay_seconds: Some(2),
                     max_delay_seconds: Some(90),
+                    run_timeout_seconds: Some(60),
                     ..Default::default()
                 },
                 replies::put(),

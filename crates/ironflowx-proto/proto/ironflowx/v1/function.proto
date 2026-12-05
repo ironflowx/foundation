@@ -46,6 +46,10 @@ message PutFunctionRequest {
   optional uint32 max_attempts = 4 [json_name = "max_attempts"];
   optional uint32 first_delay_seconds = 5 [json_name = "first_delay_seconds"];
   optional uint32 max_delay_seconds = 6 [json_name = "max_delay_seconds"];
+  // How long a run of this function may take, from its creation, before the engine fails it with
+  // ironflowx.run_timed_out, in seconds, in the range of architecture.md's Functions table. 0 or
+  // absent: no run timeout.
+  optional uint32 run_timeout_seconds = 7 [json_name = "run_timeout_seconds"];
 }
 
 message PutFunctionResponse {
@@ -85,4 +89,6 @@ message Function {
   google.protobuf.Timestamp put_at = 7 [json_name = "put_at"];
   // "key:<key ID>", or "embedder:<name>".
   string put_by = 8 [json_name = "put_by"];
+  // Absent: no run timeout.
+  optional uint32 run_timeout_seconds = 9 [json_name = "run_timeout_seconds"];
 }

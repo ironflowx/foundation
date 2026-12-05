@@ -619,6 +619,7 @@ impl TryFrom<PutFunctionRequest> for crate::PutFunctionRequest {
             max_attempts: r.max_attempts,
             first_delay_seconds: r.first_delay_seconds,
             max_delay_seconds: r.max_delay_seconds,
+            run_timeout_seconds: r.run_timeout_seconds,
         })
     }
 }
@@ -634,6 +635,7 @@ impl TryFrom<crate::PutFunctionRequest> for PutFunctionRequest {
             max_attempts: r.max_attempts,
             first_delay_seconds: r.first_delay_seconds,
             max_delay_seconds: r.max_delay_seconds,
+            run_timeout_seconds: r.run_timeout_seconds,
             ..Self::default()
         })
     }
@@ -735,6 +737,7 @@ impl From<crate::Function> for Function {
             max_delay_seconds: f.max_delay_seconds,
             put_at: Some(sent_time(f.put_at)).into(),
             put_by: f.put_by.to_string(),
+            run_timeout_seconds: f.run_timeout_seconds,
             ..Self::default()
         }
     }
@@ -753,6 +756,7 @@ impl TryFrom<Function> for crate::Function {
             max_delay_seconds: f.max_delay_seconds,
             put_at: read_time(f.put_at.into_option().ok_or(Undecodable)?)?,
             put_by: f.put_by.parse().map_err(|_| Undecodable)?,
+            run_timeout_seconds: f.run_timeout_seconds,
         })
     }
 }
@@ -1268,11 +1272,13 @@ impl From<crate::JournalEntry> for JournalEntry {
                 code,
                 input,
                 event_id,
+                deadline,
             } => Kind::from(JournalCreated {
                 function,
                 code,
                 input: input.map(stored_text),
                 event_id: event_id.map(|id| id.to_string()),
+                deadline: deadline.map(sent_time).into(),
                 ..JournalCreated::default()
             }),
             K::Claimed {
@@ -1446,6 +1452,7 @@ impl TryFrom<JournalEntry> for crate::JournalEntry {
                         .event_id
                         .map(|id| id.parse().map_err(|_| Undecodable))
                         .transpose()?,
+                    deadline: c.deadline.into_option().map(read_time).transpose()?,
                 }
             }
             Kind::Claimed(c) => {
@@ -1651,6 +1658,7 @@ impl From<crate::Run> for Run {
             lost_leases: r.lost_leases,
             body_failures: r.body_failures,
             error: r.error.map(run_error).into(),
+            deadline: r.deadline.map(sent_time).into(),
             ..Self::default()
         }
     }
@@ -1699,6 +1707,7 @@ impl TryFrom<Run> for crate::Run {
                 .event_id
                 .map(|id| id.parse().map_err(|_| Undecodable))
                 .transpose()?,
+            deadline: time(r.deadline.into_option())?,
         })
     }
 }
