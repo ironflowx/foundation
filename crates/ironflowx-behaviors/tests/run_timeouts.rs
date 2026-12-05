@@ -136,8 +136,9 @@ async fn end_events(o: &Opened) -> Vec<ironflowx_proto::Event> {
     page.events
 }
 
-/// TMR-4 and RUN-2 on `run`: failed by its run timeout at its deadline, its journal ending it
-/// once, by the engine, and one `ironflowx.run.failed` event naming it, emitted by the engine.
+/// TMR-4 and RUN-2 on `run`: failed by its run timeout, ended at `ended_at`, the fire's time, its
+/// journal ending it once, by the engine, and one `ironflowx.run.failed` event naming it, emitted
+/// by the engine.
 async fn timed_out_once(o: &Opened, run: RunId, execution: u32, ended_at: i64) {
     let read = GetRunRequest {
         run_id: run.to_string(),

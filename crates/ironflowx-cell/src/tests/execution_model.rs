@@ -563,10 +563,8 @@ impl Model {
         if let Some(key) = key {
             self.keys.insert(key.into(), run);
             kinds.push(Kind::StartKey);
-            self.committed(who, &kinds, vec![]);
-        } else {
-            self.committed(who, &kinds, vec![]);
         }
+        self.committed(who, &kinds, vec![]);
         run
     }
 

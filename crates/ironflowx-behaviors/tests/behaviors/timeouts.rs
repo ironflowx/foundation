@@ -208,6 +208,11 @@ async fn held(w: &mut Runs) {
 #[when(regex = r"^the clock moves (\d+) seconds and the engine fires its timers$")]
 async fn moves_and_fires(w: &mut Runs, seconds: i64) {
     w.clock.step(seconds * 1_000);
+    // TMR-032: the run is still asleep when the fire comes, so its deadline, not its wake, ends it.
+    if w.sleep.began.is_some() {
+        let due = w.run().await.due_at.expect("a sleeping run has a due time");
+        assert!(due > w.clock.now(), "the run still sleeps at the fire");
+    }
     w.fire_timers().await;
 }
 
