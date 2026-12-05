@@ -266,7 +266,9 @@ pub(crate) fn open(
 
 /// The indexes added or changed after a store's tables were set: an existing store gains them at
 /// open, with no rebuild. A list's filters by an event's name, and by a run's code label (D139);
-/// `steps_by_deadline` with `once` steps, which a store #361 wrote left out (D178).
+/// `steps_by_deadline` with `once` steps, which a store #361 wrote left out (D178). Replacing that
+/// one also clears each open step deadline whose execution ended, which #361 kept, so the store
+/// matches a rebuild's; before the index, so an open that fails between them clears again.
 fn with_later_indexes(conn: Connection) -> rusqlite::Result<Connection> {
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS events_by_name ON events (name, sequence);
@@ -283,7 +285,10 @@ fn with_later_indexes(conn: Connection) -> rusqlite::Result<Connection> {
     let want = steps_by_deadline!().trim_end_matches(';');
     if made.as_deref() != Some(want) {
         conn.execute_batch(concat!(
-            "DROP INDEX IF EXISTS steps_by_deadline;",
+            "UPDATE steps SET deadline = NULL WHERE output IS NULL AND error_message IS NULL
+             AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.id = steps.run_id
+                 AND r.status = 'running' AND r.execution = steps.execution);
+             DROP INDEX IF EXISTS steps_by_deadline;",
             steps_by_deadline!()
         ))?;
     }
@@ -413,12 +418,7 @@ impl Tables<'_> {
     /// it leaves `steps_by_deadline` and no read passes over it (D178). By key: the run's last
     /// step, while it is open; the next execution's begin and its companion set a new one.
     fn end_execution(&self, run: RunId) -> rusqlite::Result<()> {
-        self.0.execute(
-            "UPDATE steps SET deadline = NULL WHERE run_id = ?1
-             AND position = (SELECT steps FROM runs WHERE id = ?1)
-             AND output IS NULL AND error_message IS NULL",
-            [run.to_string()],
-        )?;
+        self.0.execute(END_EXECUTION, [run.to_string()])?;
         Ok(())
     }
 }
@@ -1132,6 +1132,9 @@ impl ExecutionTables for Tables<'_> {
     }
 }
 
+const END_EXECUTION: &str = "UPDATE steps SET deadline = NULL WHERE run_id = ?1
+    AND position = (SELECT steps FROM runs WHERE id = ?1)
+    AND output IS NULL AND error_message IS NULL";
 const RETRY_STEP: &str = "UPDATE steps SET failures = failures + 1 WHERE run_id = ?1
     AND position = ?2 AND output IS NULL AND error_message IS NULL";
 const RETRY_RUN: &str = "UPDATE runs SET status = 'queued', due_at = ?2, lease_until = NULL,
@@ -2095,7 +2098,10 @@ mod retry_plan {
 
     /// A store #361 wrote holds `steps_by_deadline` without `once` steps: its open replaces the
     /// index with this version's, so a final timeout's query reads it rather than scan the steps
-    /// (review round 1 of #362), and a store that has it keeps it.
+    /// (review round 1 of #362), and a store that has it keeps it. That build also kept an open
+    /// step's deadline after its execution ended, short of the run's failure: the replacement
+    /// clears those, a queued run's and one an earlier execution began, and keeps a running
+    /// execution's own and a step's that has its outcome, as a rebuild does (review round 3).
     #[test]
     fn an_open_replaces_a_step_deadline_index_that_leaves_out_once_steps() {
         let conn = Connection::open_in_memory().unwrap();
@@ -2107,6 +2113,56 @@ mod retry_plan {
                  AND once = 0;",
         )
         .unwrap();
+        let ids = [1, 2, 3].map(|n| format!("0190b5f0-0000-7000-8000-00000000000{n}"));
+        for (sequence, (id, status, execution, steps)) in [
+            (&ids[0], "queued", 1, 3),
+            (&ids[1], "running", 2, 1),
+            (&ids[2], "running", 1, 1),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            conn.execute(
+                "INSERT INTO runs (id, sequence, function, code, status, created_at, created_by,
+                 execution, lease_seconds, lost_leases, steps)
+                 VALUES (?1, ?2, 'charge', 'v1', ?3, 0, 'embedder:worker', ?4, 30, 0, ?5)",
+                params![id, sequence, status, execution, steps],
+            )
+            .unwrap();
+        }
+        for (id, position, output, error) in [
+            (&ids[0], 1, Some(b"1".as_slice()), None),
+            (&ids[0], 2, None, Some("declined")),
+            (&ids[0], 3, None, None),
+            (&ids[1], 1, None, None),
+            (&ids[2], 1, None, None),
+        ] {
+            conn.execute(
+                "INSERT INTO steps (run_id, position, name, once, execution, output,
+                 error_message, deadline) VALUES (?1, ?2, 'pay', 0, 1, ?3, ?4, ?2 * 10000)",
+                params![id, position, output, error],
+            )
+            .unwrap();
+        }
+        let deadlines = |conn: &Connection| -> Vec<Option<i64>> {
+            let mut read = conn
+                .prepare("SELECT deadline FROM steps ORDER BY run_id, position")
+                .unwrap();
+            read.query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        assert_eq!(
+            deadlines(&conn),
+            [
+                Some(10_000),
+                Some(20_000),
+                Some(30_000),
+                Some(10_000),
+                Some(10_000)
+            ]
+        );
         let index = |conn: &Connection| -> String {
             conn.query_row(
                 "SELECT sql FROM sqlite_master WHERE name = 'steps_by_deadline'",
@@ -2119,6 +2175,19 @@ mod retry_plan {
         assert_ne!(index(&conn), want);
         let conn = with_later_indexes(conn).unwrap();
         assert_eq!(index(&conn), want);
+        assert_eq!(
+            deadlines(&conn),
+            [Some(10_000), Some(20_000), None, None, Some(10_000)]
+        );
+        let entries: u32 = conn
+            .query_row(
+                "SELECT count(*) FROM steps INDEXED BY steps_by_deadline
+                 WHERE deadline IS NOT NULL AND output IS NULL AND error_message IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(entries, 1, "only the running execution's own step");
         // Kept: a second open changes no schema.
         let version = |conn: &Connection| -> i64 {
             conn.query_row("PRAGMA schema_version", [], |r| r.get(0))
@@ -2133,18 +2202,17 @@ mod retry_plan {
     fn retry_updates_find_only_the_run_and_its_step_by_primary_key() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(SCHEMA).unwrap();
+        const STEP_BY_KEY: &str =
+            "SEARCH steps USING INDEX sqlite_autoindex_steps_1 (run_id=? AND position=?)";
+        const RUN_BY_KEY: &str = "SEARCH runs USING INDEX sqlite_autoindex_runs_1 (id=?)";
         for (sql, expected) in [
+            (RETRY_STEP, &[STEP_BY_KEY][..]),
+            (RETRY_RUN, &[RUN_BY_KEY]),
+            (RECORD_TERMINAL_REPORT, &[RUN_BY_KEY]),
+            // The clear finds the open step by key, the run's last position (review round 3).
             (
-                RETRY_STEP,
-                "SEARCH steps USING INDEX sqlite_autoindex_steps_1 (run_id=? AND position=?)",
-            ),
-            (
-                RETRY_RUN,
-                "SEARCH runs USING INDEX sqlite_autoindex_runs_1 (id=?)",
-            ),
-            (
-                RECORD_TERMINAL_REPORT,
-                "SEARCH runs USING INDEX sqlite_autoindex_runs_1 (id=?)",
+                END_EXECUTION,
+                &[STEP_BY_KEY, "SCALAR SUBQUERY 1", RUN_BY_KEY],
             ),
         ] {
             let mut plan = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
@@ -2154,7 +2222,7 @@ mod retry_plan {
                 .unwrap()
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .unwrap();
-            assert_eq!(steps, [expected], "{sql}");
+            assert_eq!(steps, expected, "{sql}");
         }
     }
 
@@ -2252,35 +2320,40 @@ mod retry_plan {
         );
     }
 
-    /// A row that fails while SQLite steps the query, here a lease whose computation overflows
-    /// through a view over `runs`, is the store's error, not an empty list (review round 2).
+    /// A row that fails while SQLite steps the query, here the second run's lease, whose
+    /// computation overflows through a view over `runs`, is the store's error, not the list read
+    /// so far, nor an empty one (review rounds 2 and 3).
     #[test]
     fn a_step_deadline_read_that_fails_midway_is_the_stores_error() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(SCHEMA).unwrap();
-        let id = "0190b5f0-0000-7000-8000-000000000001";
-        conn.execute(
-            "INSERT INTO runs (id, sequence, function, code, status, created_at, created_by,
-             execution, lease_seconds, lost_leases, steps)
-             VALUES (?1, 1, 'charge', 'v1', 'running', 0, 'embedder:worker', 1, 30, 0, 1)",
-            [id],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO steps (run_id, position, name, once, execution, deadline)
-             VALUES (?1, 1, 'pay', 0, 1, 40000)",
-            [id],
-        )
-        .unwrap();
-        conn.execute_batch(
+        let ids = [1, 2].map(|n| format!("0190b5f0-0000-7000-8000-00000000000{n}"));
+        for (n, (id, deadline)) in ids.iter().zip([40_000, 40_001]).enumerate() {
+            conn.execute(
+                "INSERT INTO runs (id, sequence, function, code, status, created_at, created_by,
+                 execution, lease_seconds, lost_leases, steps)
+                 VALUES (?1, ?2, 'charge', 'v1', 'running', 0, 'embedder:worker', 1, 30, 0, 1)",
+                params![id, n],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO steps (run_id, position, name, once, execution, deadline)
+                 VALUES (?1, 1, 'pay', 0, 1, ?2)",
+                params![id, deadline],
+            )
+            .unwrap();
+        }
+        conn.execute_batch(&format!(
             "CREATE TEMP VIEW runs AS SELECT id, steps, status, deadline, execution,
-             abs(-9223372036854775808) AS lease_seconds FROM main.runs",
-        )
+             CASE id WHEN '{}' THEN abs(-9223372036854775808) ELSE lease_seconds END
+             AS lease_seconds FROM main.runs",
+            ids[1]
+        ))
         .unwrap();
         let read = ReadStore(&conn).step_deadlines(
             Timestamp::from_millis(0),
             Timestamp::from_millis(0),
-            1,
+            2,
         );
         assert!(format!("{read:?}").contains("integer overflow"), "{read:?}");
     }

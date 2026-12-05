@@ -8321,6 +8321,33 @@ fn a_step_timeout_counts_one_attempt_at_its_deadline() {
         })
         .collect();
     assert_eq!(attempts, [1, 2]);
+    // The third is the policy's last: it fails for good, queuing the run due now (review round 3).
+    s.time = the_run(&s).due_at.expect("the second retry").as_millis();
+    let last = claim_10(&mut s, &key(3)).expect("due").to_string();
+    s.outcome(begin(&last, 1, "pay"), &key(3)).unwrap();
+    s.time += 30_000;
+    let id = the_run(&s).id;
+    let entries = fire(&mut s, 500).into_parts().1;
+    assert!(
+        matches!(
+            entries.as_slice(),
+            [Entry::StepFailed { run, position: 1, .. }, Entry::Released { run: released }]
+                if *run == id && *released == id
+        ),
+        "{entries:?}"
+    );
+    assert_eq!(
+        (the_run(&s).status, the_run(&s).due_at),
+        (Status::Queued, at(s.time))
+    );
+    let attempts: Vec<u32> = journal(&s)
+        .into_iter()
+        .filter_map(|e| match e.kind {
+            JournalKind::StepFailed { attempt, .. } => Some(attempt),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(attempts, [1, 2, 3]);
 }
 
 /// T9: from the start the effective deadline is the later of the deadline and the open time plus

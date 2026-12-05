@@ -269,7 +269,7 @@ A step's output, or its final failure, which never changes; asking about the ste
 A step no second execution of its run begins. One an earlier execution began and left open fails with `ironflowx.unknown_outcome` instead of running again.
 
 **Attempt**:
-A try at a step or the body that ends in a reported outcome, or for a step in a retried step timeout. Failed attempts count against the current retry policy separately for each step and for the body. Losing or releasing a lease spends no attempt.
+A try at a step or the body that ends in a reported outcome, or for a step in a step timeout, retried or final. Failed attempts count against the current retry policy separately for each step and for the body. Losing or releasing a lease spends no attempt.
 
 **Body**:
 The function's code outside any step. Its failures have their own count.
