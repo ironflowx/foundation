@@ -10,6 +10,8 @@
 # 0.6's among them, is pinned: --write only adds, and refuses when a listed field is gone or
 # changed, so only a hand edit of the file changes one. A field of v0.5.0 changed or removed fails
 # even then.
+# Run one --write at a time: two at once on one checkout can drop a line one of them adds, still
+# uncommitted; the check then refuses the file while the proto has that field.
 # With no root it checks every .proto file under crates/ironflowx-proto/proto; with roots, every
 # .proto file under them, each root searched in order (a fixture). Fetches the tag when the clone
 # lacks it, as CI's does.
