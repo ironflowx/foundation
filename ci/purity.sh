@@ -141,6 +141,9 @@ done
     'disallowed method `std::thread::ScopedJoinHandle::thread`' \
     'disallowed method `std::thread::available_parallelism`' -- \
     cargo clippy --locked --manifest-path ci/fixtures/forbidden-call-execution/Cargo.toml -- -D warnings
+  # TMR-10: `due` takes the writer's times; one that reads the host clock is refused.
+  ci/must-reject.sh 'disallowed method `std::time::SystemTime::now`' -- \
+    cargo clippy --locked --manifest-path ci/fixtures/due-reads-clock/Cargo.toml -- -D warnings
   ci/must-reject.sh \
     "engine-dep/direct/Cargo.toml: engine crate: 'ironflowx-operations'" \
     "engine-dep/renamed/Cargo.toml: engine crate: 'ironflowx-cell'" \

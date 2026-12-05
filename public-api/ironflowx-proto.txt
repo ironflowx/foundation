@@ -100,6 +100,7 @@ pub ironflowx_proto::JournalKind::Completed::execution: u32
 pub ironflowx_proto::JournalKind::Completed::output: alloc::vec::Vec<u8>
 pub ironflowx_proto::JournalKind::Created
 pub ironflowx_proto::JournalKind::Created::code: alloc::string::String
+pub ironflowx_proto::JournalKind::Created::deadline: core::option::Option<ironflowx_core::time::Timestamp>
 pub ironflowx_proto::JournalKind::Created::event_id: core::option::Option<ironflowx_core::id::EventId>
 pub ironflowx_proto::JournalKind::Created::function: alloc::string::String
 pub ironflowx_proto::JournalKind::Created::input: core::option::Option<alloc::vec::Vec<u8>>
@@ -590,6 +591,7 @@ pub ironflowx_proto::Function::max_delay_seconds: core::option::Option<u32>
 pub ironflowx_proto::Function::name: alloc::string::String
 pub ironflowx_proto::Function::put_at: ironflowx_core::time::Timestamp
 pub ironflowx_proto::Function::put_by: ironflowx_core::who::Emitter
+pub ironflowx_proto::Function::run_timeout_seconds: core::option::Option<u32>
 pub ironflowx_proto::Function::triggers: alloc::vec::Vec<alloc::string::String>
 impl core::clone::Clone for ironflowx_proto::Function
 pub fn ironflowx_proto::Function::clone(&self) -> Self
@@ -856,6 +858,7 @@ pub ironflowx_proto::PutFunctionRequest::first_delay_seconds: core::option::Opti
 pub ironflowx_proto::PutFunctionRequest::max_attempts: core::option::Option<u32>
 pub ironflowx_proto::PutFunctionRequest::max_delay_seconds: core::option::Option<u32>
 pub ironflowx_proto::PutFunctionRequest::name: alloc::string::String
+pub ironflowx_proto::PutFunctionRequest::run_timeout_seconds: core::option::Option<u32>
 pub ironflowx_proto::PutFunctionRequest::triggers: alloc::vec::Vec<alloc::string::String>
 impl core::clone::Clone for ironflowx_proto::PutFunctionRequest
 pub fn ironflowx_proto::PutFunctionRequest::clone(&self) -> Self
@@ -938,6 +941,7 @@ pub ironflowx_proto::Run::body_failures: u32
 pub ironflowx_proto::Run::code: alloc::string::String
 pub ironflowx_proto::Run::created_at: ironflowx_core::time::Timestamp
 pub ironflowx_proto::Run::created_by: ironflowx_core::who::Emitter
+pub ironflowx_proto::Run::deadline: core::option::Option<ironflowx_core::time::Timestamp>
 pub ironflowx_proto::Run::due_at: core::option::Option<ironflowx_core::time::Timestamp>
 pub ironflowx_proto::Run::ended_at: core::option::Option<ironflowx_core::time::Timestamp>
 pub ironflowx_proto::Run::error: core::option::Option<ironflowx_proto::RunError>
