@@ -131,29 +131,36 @@ fn raw_paths(text: &str, optional: &[Range<usize>], mut found: impl FnMut(usize)
 }
 
 /// Where an `engine` that ends the path of the `::` at `origin` starts, reading on from `from`.
-/// Each cfg_attr fragment after `origin` is read both ways, there and absent.
+/// Fail closed: reaching a cfg_attr fragment after `origin`, or a comment spanning one's start,
+/// counts as a match, since rustdoc may or may not see it.
 fn path_end(text: &str, from: usize, origin: usize, optional: &[Range<usize>]) -> Option<usize> {
     let ident = |c: char| c.is_alphanumeric() || c == '_';
-    let mut rest = &text[from..];
-    // Whitespace, a hidden line's `#`, a block quote's `>` and comments may stand between `::`
-    // and the name.
-    loop {
-        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '#' || c == '>');
-        let at = text.len() - rest.len();
-        let absent = optional
+    let starts_in = |a: usize, b: usize| {
+        optional
             .iter()
-            .filter(|r| r.start > origin && r.contains(&at))
-            .find_map(|r| path_end(text, r.end, origin, optional));
-        if absent.is_some() {
-            return absent;
+            .any(|r| r.start > origin && r.start < b && r.end > a)
+    };
+    let mut rest = &text[from..];
+    // Whitespace, a hidden line's `#`, a block quote's `>`, a block doc's line-leading `*` and
+    // comments may stand between `::` and the name.
+    loop {
+        rest = rest
+            .trim_start_matches(|c: char| c.is_whitespace() || c == '#' || c == '>' || c == '*');
+        let at = text.len() - rest.len();
+        if starts_in(at, at + 1) {
+            return Some(at);
         }
-        if let Some(line) = rest.strip_prefix("//") {
-            rest = line.find('\n').map_or("", |n| &line[n..]);
+        let next = if let Some(line) = rest.strip_prefix("//") {
+            line.find('\n').map_or("", |n| &line[n..])
         } else if rest.starts_with("/*") {
-            rest = past_block_comment(rest);
+            past_block_comment(rest)
         } else {
             break;
+        };
+        if starts_in(at, text.len() - next.len()) {
+            return Some(at);
         }
+        rest = next;
     }
     let rest = rest.strip_prefix("r#").unwrap_or(rest);
     let at = text.len() - rest.len();
@@ -240,31 +247,58 @@ struct Docs {
     // attribute being read.
     optional: Vec<Range<usize>>,
     in_cfg: usize,
+    // For the maker rule, the same text with a block doc's line-leading `*` kept, and its ranges.
+    kept: String,
+    kept_optional: Vec<Range<usize>>,
 }
 
 impl Docs {
     fn append(&mut self, text: &str, line: usize, source_height: usize) {
-        let start = self.markdown.len();
+        self.append_as(text, text, line, source_height);
+    }
+
+    // `kept` has as many lines as `text`.
+    fn append_as(&mut self, text: &str, kept: &str, line: usize, source_height: usize) {
+        let (start, kept_start) = (self.markdown.len(), self.kept.len());
         for (i, chunk) in text.split('\n').enumerate() {
             self.markdown.push_str(chunk);
             self.markdown.push('\n');
             self.source_lines.push(line + i.min(source_height));
         }
+        for chunk in kept.split('\n') {
+            self.kept.push_str(chunk);
+            self.kept.push('\n');
+        }
         if self.in_cfg > 0 {
             self.optional.push(start..self.markdown.len());
+            self.kept_optional.push(kept_start..self.kept.len());
         }
     }
 
     fn finish(&mut self, rule: Rule, found: &mut Vec<usize>) {
-        let push = |n: usize| found.push(self.source_lines[n]);
         if rule == Rule::Maker {
-            raw_paths(&self.markdown, &self.optional, push);
+            // Both readings of a block doc's `*`, the more of the two counts per line.
+            let mut counts = std::collections::BTreeMap::<usize, (usize, usize)>::new();
+            raw_paths(&self.markdown, &self.optional, |n| {
+                counts.entry(n).or_default().0 += 1;
+            });
+            raw_paths(&self.kept, &self.kept_optional, |n| {
+                counts.entry(n).or_default().1 += 1;
+            });
+            for (n, (stripped, kept)) in counts {
+                found.extend(std::iter::repeat_n(
+                    self.source_lines[n],
+                    stripped.max(kept),
+                ));
+            }
         } else {
-            markdown(rule, &self.markdown, push);
+            markdown(rule, &self.markdown, |n| found.push(self.source_lines[n]));
         }
         self.markdown.clear();
         self.source_lines.clear();
         self.optional.clear();
+        self.kept.clear();
+        self.kept_optional.clear();
     }
 }
 
@@ -355,9 +389,9 @@ fn doc_examples(rule: Rule, source: &str, found: &mut Vec<usize>) -> Result<Vec<
                 doc_style: Some(_),
                 terminated: true,
             } => {
-                for (i, s) in text[3..text.len() - 2].split('\n').enumerate() {
-                    let s = s.trim_start().strip_prefix('*').unwrap_or(s);
-                    docs.append(s.strip_prefix(' ').unwrap_or(s), first + i, 0);
+                for (i, line) in text[3..text.len() - 2].split('\n').enumerate() {
+                    let s = line.trim_start().strip_prefix('*').unwrap_or(line);
+                    docs.append_as(s.strip_prefix(' ').unwrap_or(s), line, first + i, 0);
                 }
             }
             TokenKind::Pound => {
@@ -380,11 +414,13 @@ fn doc_examples(rule: Rule, source: &str, found: &mut Vec<usize>) -> Result<Vec<
                         attr.push(token);
                     }
                     attribute(&mut docs, &attr)?;
-                } else {
+                } else if rule != Rule::Maker {
                     docs.finish(rule, found);
                 }
             }
-            _ if !docs.markdown.is_empty() => docs.finish(rule, found),
+            // The maker rule reads a file's docs as one text, since rustdoc joins an item's outer
+            // and inner docs.
+            _ if rule != Rule::Maker && !docs.markdown.is_empty() => docs.finish(rule, found),
             _ => {}
         }
     }
