@@ -30,6 +30,10 @@
 //!   duration, a `sleep_until`, or no sleep field. After every command, TMR-5 on every run: no
 //!   execution holds a sleeping run, no claim takes it before its due time, and a sleep completes
 //!   once; TMR-6: a due time once set did not move; and a fork carries a completed sleep as null.
+//! - Run timeouts (0.6): the walk's puts set, change and drop the function's run timeout, so its
+//!   puts, relabels and forks meet runs with a deadline. After every command, TMR-6 from the
+//!   store's reads: no run's deadline moved, and a run new since the last check, a fork among
+//!   them, has its creation's time plus its function's run timeout then.
 //!   A refused sleep and a repeated begin of a sleep append nothing.
 //!
 //! After each command the model checks every run, not only the one the command touched: `GetRun`,
@@ -167,6 +171,9 @@ struct Model {
     /// whole of it from page one when the run has ended or the journal reaches a new page, so the
     /// step limit's 1,000 steps are not each read whole. A reopen forgets them.
     journals: std::cell::RefCell<HashMap<RunId, Journal>>,
+    /// Each run's deadline as the store held it when a check first read the run (TMR-6). A
+    /// reopen keeps them.
+    deadlines: std::cell::RefCell<HashMap<RunId, Option<Timestamp>>>,
     /// The fork requests `send_nexts` has sent.
     sent: std::collections::HashSet<String>,
     /// The store's applied records, model time and open time of the last sweep: a sweep with all
@@ -198,6 +205,7 @@ impl Model {
             records: Vec::new(),
             sent: std::collections::HashSet::new(),
             journals: std::cell::RefCell::new(HashMap::new()),
+            deadlines: std::cell::RefCell::new(HashMap::new()),
             swept: std::cell::Cell::new(None),
         }
     }
@@ -530,8 +538,8 @@ impl Model {
             || self.functions[&parent.function].definition.code.clone(),
             str::to_owned,
         );
-        // A fork's deadline is #359's: this version gives it none.
-        self.created(
+        // A fork is a new run: a fresh deadline from the function's run timeout now (T6).
+        let mut kinds = self.created(
             run,
             &parent.function,
             parent.origin.clone(),
@@ -540,7 +548,6 @@ impl Model {
         );
         let child = self.run_mut(run);
         child.code = code;
-        child.deadline = None;
         child.forked_from = Some(ironflowx_execution::ForkSource {
             run_id: parent.id,
             step: from_step,
@@ -555,9 +562,10 @@ impl Model {
         }
         if let Some(key) = key {
             self.keys.insert(key.into(), run);
-            self.committed(who, &[Kind::RunForked, Kind::StartKey], vec![]);
+            kinds.push(Kind::StartKey);
+            self.committed(who, &kinds, vec![]);
         } else {
-            self.committed(who, &[Kind::RunForked], vec![]);
+            self.committed(who, &kinds, vec![]);
         }
         run
     }
@@ -760,6 +768,7 @@ impl Model {
         self.ledger.get_run(&id.to_string()).await.unwrap();
         self.sleeps_hold(id);
         self.timeouts_hold();
+        self.deadlines_hold();
         assert_eq!(
             self.ledger.get_run(&id.to_string()).await,
             Ok(self.run(id).clone()),
@@ -818,6 +827,7 @@ impl Model {
         for run in &self.runs {
             let (id, sequence) = (run.id.to_string(), run.sequence);
             self.sleeps_kept(&view, run);
+            self.deadline_kept(&view, run.id, sequence);
             times_out_once(&conn, &view, run.id, sequence);
             let found = get_run(&view, &id).ok();
             assert_eq!(found.as_ref(), Some(run), "GetRun of sequence {sequence}");
@@ -863,6 +873,11 @@ impl Model {
                 explanation.reason.as_str(),
                 expected,
                 "OPR-4 sequence {sequence} is explained as a claim would find it",
+            );
+            // A passed deadline that has not fired is a fact, not a reason (T11).
+            assert_eq!(
+                explanation.deadline, run.deadline,
+                "T11 the explanation of sequence {sequence}, {expected}, shows its deadline",
             );
             let nexts = self.nexts(run, now);
             assert!(
@@ -1685,6 +1700,48 @@ impl Model {
         });
         if slept {
             completes_once(&journal(&view, id), run.sequence);
+        }
+    }
+
+    /// TMR-6 on `id` in the store, from the store's reads alone, not the model's prediction: a
+    /// deadline once read does not move, through puts, relabels, fires, forks of the run and
+    /// reopens. A run read for the first time, just after the command that made it, has the
+    /// deadline its creation set: its creation's time plus its function's run timeout as the store
+    /// holds it then, or none. So a fork gets a fresh one from the function's current timeout,
+    /// never its source's, and no other run gets one. Checked before the comparison with the
+    /// model, so a broken rule fails it.
+    fn deadline_kept(&self, view: &ReadStore<'_>, id: RunId, sequence: u64) {
+        let found = view.run(id).unwrap().expect("a run the model holds is stored");
+        let mut seen = self.deadlines.borrow_mut();
+        if let Some(&kept) = seen.get(&id) {
+            assert_eq!(
+                found.deadline, kept,
+                "TMR-6 the deadline of sequence {sequence} did not move"
+            );
+            return;
+        }
+        let timeout = view.function(&found.function).unwrap();
+        let timeout = timeout.expect("a run's function is stored");
+        let fresh = timeout
+            .definition
+            .run_timeout_seconds
+            .map(|seconds| plus(found.created_at, i64::from(seconds) * 1_000));
+        assert_eq!(
+            found.deadline,
+            fresh,
+            "TMR-6 sequence {sequence} (a fork: {}) has the deadline its creation set, from its \
+             function's run timeout then",
+            found.forked_from.is_some(),
+        );
+        seen.insert(id, found.deadline);
+    }
+
+    /// TMR-6 on every run in the store.
+    fn deadlines_hold(&self) {
+        let conn = self.ledger.store.lock().unwrap();
+        let view = ReadStore(&conn);
+        for run in &self.runs {
+            self.deadline_kept(&view, run.id, run.sequence);
         }
     }
 

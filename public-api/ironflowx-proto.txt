@@ -111,6 +111,7 @@ pub ironflowx_proto::JournalKind::Failed::execution: u32
 pub ironflowx_proto::JournalKind::Failed::lost_leases: core::option::Option<u32>
 pub ironflowx_proto::JournalKind::ForkFrom
 pub ironflowx_proto::JournalKind::ForkFrom::code: alloc::string::String
+pub ironflowx_proto::JournalKind::ForkFrom::deadline: core::option::Option<ironflowx_core::time::Timestamp>
 pub ironflowx_proto::JournalKind::ForkFrom::event_id: core::option::Option<ironflowx_core::id::EventId>
 pub ironflowx_proto::JournalKind::ForkFrom::function: alloc::string::String
 pub ironflowx_proto::JournalKind::ForkFrom::input: core::option::Option<alloc::vec::Vec<u8>>
@@ -490,6 +491,7 @@ pub struct ironflowx_proto::Explanation
 pub ironflowx_proto::Explanation::attempt: core::option::Option<u32>
 pub ironflowx_proto::Explanation::claimable_at: core::option::Option<ironflowx_core::time::Timestamp>
 pub ironflowx_proto::Explanation::code: alloc::string::String
+pub ironflowx_proto::Explanation::deadline: core::option::Option<ironflowx_core::time::Timestamp>
 pub ironflowx_proto::Explanation::due_at: core::option::Option<ironflowx_core::time::Timestamp>
 pub ironflowx_proto::Explanation::ended_at: core::option::Option<ironflowx_core::time::Timestamp>
 pub ironflowx_proto::Explanation::error: core::option::Option<ironflowx_proto::RunError>

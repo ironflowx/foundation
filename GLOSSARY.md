@@ -172,7 +172,7 @@ A function's `max_attempts`, `first_delay_seconds` and `max_delay_seconds`, each
 A function's `run_timeout_seconds`: how long a run of it may take from its creation before the engine fails it with `ironflowx.run_timed_out`.
 
 **Deadline** (of a run):
-Its creation record's event time plus its function's run timeout, fixed when the run is made. The engine fails a run that has not ended once its deadline has passed, whether or not anyone asks: a deadline is fired, a due time is checked.
+Its creation record's event time plus its function's run timeout, fixed when the run is made: a put, a relabel or a reopen does not move it. A fork, a new run, gets a fresh one from its function's run timeout then. The engine fails a run that has not ended once its deadline has passed, whether or not anyone asks: a deadline is fired, a due time is checked.
 _Avoid_: due time, which only makes a queued run claimable
 
 **Fire**:
