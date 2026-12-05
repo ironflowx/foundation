@@ -17,14 +17,16 @@ pub struct Fired {
     pub next_due: Option<Timestamp>,
 }
 
-/// Why [`Engine::fire_due`] committed nothing.
+/// Why [`Engine::fire_due`] has no outcome to report: `Draining` and `Unavailable` committed
+/// nothing, and `Unknown` may have committed its batch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FireError {
     /// The engine drains: [`Engine::begin_drain`] has run.
     Draining,
     /// The ledger failed and refuses every call until it is reopened.
     Unavailable,
-    /// The append's outcome is unknown; the ledger is now unavailable until reopened.
+    /// The append's outcome is unknown: the batch may have committed, and the ledger is now
+    /// unavailable until reopened, when a fire finds whatever is still due.
     Unknown,
 }
 

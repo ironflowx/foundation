@@ -149,8 +149,8 @@ fn functions(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: 
     assert_eq!(
         t.triggered("order.placed").unwrap(),
         [
-            ("charge".into(), "v1".into()),
-            ("refund".into(), "v1".into())
+            ("charge".into(), "v1".into(), Some(86_400)),
+            ("refund".into(), "v1".into(), Some(86_400))
         ],
         "triggered functions read in name order"
     );
@@ -185,12 +185,12 @@ fn functions(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: 
     );
     assert_eq!(
         t.triggered("order.placed").unwrap(),
-        [("refund".into(), "v1".into())],
+        [("refund".into(), "v1".into(), Some(86_400))],
         "old triggers removed only for the replaced function"
     );
     assert_eq!(
         t.triggered("order.refunded").unwrap(),
-        [("charge".into(), "v2".into())],
+        [("charge".into(), "v2".into(), Some(86_400))],
         "replacement trigger installed"
     );
 }
@@ -1891,6 +1891,15 @@ fn deadlines(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: 
     let before = read_run(t, held.id);
     assert!(t.set_deadline(held.id, at(9_000)).is_err(), "a running run");
     assert_eq!(read_run(t, held.id), before);
+    // One with no deadline: refused for running alone.
+    t.claim(ids[3], 1, at(10_100), 10, &by(2)).unwrap();
+    let before = read_run(t, ids[3]);
+    assert_eq!(before.deadline, None);
+    assert!(
+        t.set_deadline(ids[3], at(9_000)).is_err(),
+        "a running run with no deadline"
+    );
+    assert_eq!(read_run(t, ids[3]), before);
     let missing = queued(9, 100).id;
     assert!(t.set_deadline(missing, at(9_000)).is_err(), "a missing run");
     assert!(t.run(missing).unwrap().is_none());

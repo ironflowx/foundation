@@ -965,8 +965,8 @@ pub trait ExecutionView {
     ) -> Result<Vec<RunSummary>, Self::Error>;
     /// A step the run counts among those begun: a store that lacks it has failed.
     fn step(&self, run: RunId, position: u32) -> Result<Step, Self::Error>;
-    /// The `(name, code)` of each function with `event` among its triggers, in name order.
-    fn triggered(&self, event: &str) -> Result<Vec<(String, String)>, Self::Error>;
+    /// Each function with `event` among its triggers, in name order.
+    fn triggered(&self, event: &str) -> Result<Vec<Triggered>, Self::Error>;
     /// The event a run names: a store that lacks it has failed.
     fn run_event(&self, id: EventId) -> Result<Event, Self::Error>;
     /// The highest run sequence; 0 when there is no run.
@@ -1337,6 +1337,10 @@ pub fn due<V: ExecutionView>(
 
 /// A fire's runs, and the earliest deadline it leaves pending.
 type Batch = (Vec<Due>, Option<Timestamp>);
+
+/// A function an event triggers, as [`ExecutionView::triggered`] reads it: its name, code label
+/// and run timeout, what a run made of it needs.
+pub type Triggered = (String, String, Option<u32>);
 
 /// [`due`]'s batch, and the earliest deadline it leaves pending.
 fn batch<V: ExecutionView>(
@@ -2566,16 +2570,10 @@ pub fn trigger<V: ExecutionView>(
     let mut sequence = view.last_run_sequence().map_err(Error::Store)?;
     let mut entries = Vec::new();
     for event in events {
-        for (function, code) in view.triggered(&event.name).map_err(Error::Store)? {
+        for (function, code, timeout) in view.triggered(&event.name).map_err(Error::Store)? {
             sequence = sequence
                 .checked_add(1)
                 .ok_or_else(|| invalid("run sequences are used up"))?;
-            let timeout = view
-                .function(&function)
-                .map_err(Error::Store)?
-                .expect("a triggered function is in the view")
-                .definition
-                .run_timeout_seconds;
             let run = draws.run_ids.next().expect("draws yield a run ID per run");
             entries.push(Entry::RunCreated {
                 run,

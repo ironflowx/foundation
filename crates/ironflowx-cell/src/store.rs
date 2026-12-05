@@ -150,8 +150,10 @@ CREATE INDEX runs_by_event ON runs (event_id, sequence);
 CREATE INDEX runs_by_function ON runs (function, sequence);
 CREATE INDEX runs_by_function_status ON runs (function, status, sequence);
 CREATE INDEX runs_by_status ON runs (status, sequence);
--- A start's idempotency key and the run it created, for as long as the run lasts.
-CREATE TABLE start_keys (key TEXT PRIMARY KEY, run_id TEXT NOT NULL);
+-- A start's idempotency key and the run it created, for as long as the run lasts. Named
+-- `start_keys` before run timeouts: every writer from before probes that name at open, so it
+-- rebuilds a store this version wrote rather than create runs without their deadlines (D170).
+CREATE TABLE run_start_keys (key TEXT PRIMARY KEY, run_id TEXT NOT NULL);
 CREATE TABLE carried_steps (
     run_id TEXT NOT NULL,
     position INTEGER NOT NULL,
@@ -305,7 +307,7 @@ fn existing(path: &Path, env: EnvRef, watermark: u64) -> Option<Connection> {
         // `run_id` too, which the step lookup reads beside the columns it returns.
         conn.prepare(&format!("SELECT run_id, {STEP_COLUMNS} LIMIT 0"))?;
         conn.prepare("SELECT run_id, position, origin FROM carried_steps LIMIT 0")?;
-        conn.prepare("SELECT key, run_id FROM start_keys LIMIT 0")?;
+        conn.prepare("SELECT key, run_id FROM run_start_keys LIMIT 0")?;
         // A store from before 0.5 lacks the journal: rebuilt, it gains every run's (O19). So is
         // one a writer before the journal has folded into since (D143).
         conn.prepare(&format!("SELECT run_id, {JOURNAL_COLUMNS} LIMIT 0"))?;
@@ -819,7 +821,7 @@ impl ExecutionTables for Tables<'_> {
 
     fn start_key(&mut self, key: &str, run: RunId) -> rusqlite::Result<()> {
         self.0.execute(
-            "INSERT INTO start_keys VALUES (?1, ?2)",
+            "INSERT INTO run_start_keys VALUES (?1, ?2)",
             params![key, run.to_string()],
         )?;
         Ok(())
@@ -1569,7 +1571,7 @@ impl ExecutionView for ReadStore<'_> {
 
     fn started(&self, key: &str) -> Result<Option<(RunId, String)>, StoreError> {
         // A key whose run is missing reads a NULL ID, which does not read as a run's.
-        let sql = "SELECT r.id, r.function FROM start_keys k LEFT JOIN runs r ON r.id = k.run_id \
+        let sql = "SELECT r.id, r.function FROM run_start_keys k LEFT JOIN runs r ON r.id = k.run_id \
                    WHERE k.key = ?1";
         let started = self.0.query_row(sql, [key], |r| {
             Ok((r.get::<_, Text<RunId>>(0)?.0, r.get(1)?))
@@ -1794,13 +1796,13 @@ impl ExecutionView for ReadStore<'_> {
         })())
     }
 
-    fn triggered(&self, event: &str) -> Result<Vec<(String, String)>, StoreError> {
+    fn triggered(&self, event: &str) -> Result<Vec<ironflowx_execution::Triggered>, StoreError> {
         store_err((|| {
             let mut rows = self.0.prepare(
-                "SELECT f.name, f.code FROM triggers t JOIN functions f ON f.name = t.function
-                 WHERE t.event_name = ?1 ORDER BY f.name",
+                "SELECT f.name, f.code, f.run_timeout_seconds FROM triggers t
+                 JOIN functions f ON f.name = t.function WHERE t.event_name = ?1 ORDER BY f.name",
             )?;
-            rows.query_map([event], |r| Ok((r.get(0)?, r.get(1)?)))?
+            rows.query_map([event], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
                 .collect()
         })())
     }

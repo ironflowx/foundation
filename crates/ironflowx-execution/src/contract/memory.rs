@@ -138,13 +138,16 @@ impl ExecutionView for MemoryTables {
         step.ok_or_else(|| format!("step {position} of {run} is lost"))
     }
 
-    fn triggered(&self, event: &str) -> Result<Vec<(String, String)>, String> {
+    fn triggered(&self, event: &str) -> Result<Vec<crate::Triggered>, String> {
         let triggered = self
             .functions
             .values()
             .filter(|f| f.definition.triggers.iter().any(|t| t == event));
-        let pair = |f: &Function| (f.definition.name.clone(), f.definition.code.clone());
-        Ok(triggered.map(pair).collect())
+        let row = |f: &Function| {
+            let d = &f.definition;
+            (d.name.clone(), d.code.clone(), d.run_timeout_seconds)
+        };
+        Ok(triggered.map(row).collect())
     }
 
     fn run_event(&self, id: EventId) -> Result<Event, String> {

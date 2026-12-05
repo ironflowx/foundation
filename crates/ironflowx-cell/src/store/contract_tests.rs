@@ -78,7 +78,7 @@ impl ExecutionView for SqlTables {
         fn started(key: &str) -> Option<(RunId, String)>;
         fn runs_before(function: Option<&str>, code: Option<&str>, status: Option<Status>, event: Option<EventId>, before: Option<u64>, limit: u32) -> Vec<RunSummary>;
         fn step(run: RunId, position: u32) -> Step;
-        fn triggered(event: &str) -> Vec<(String, String)>;
+        fn triggered(event: &str) -> Vec<ironflowx_execution::Triggered>;
         fn run_event(id: EventId) -> Event;
         fn last_run_sequence() -> u64;
         fn claimable(pairs: &[(String, String)], now: Timestamp, opened: Timestamp, skip: u32) -> Option<Run>;

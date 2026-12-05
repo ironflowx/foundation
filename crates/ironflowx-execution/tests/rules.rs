@@ -2076,7 +2076,7 @@ impl ExecutionView for Failing<'_> {
         self.fail("step", self.store.step(run, position))
     }
 
-    fn triggered(&self, event: &str) -> Result<Vec<(String, String)>, String> {
+    fn triggered(&self, event: &str) -> Result<Vec<ironflowx_execution::Triggered>, String> {
         self.fail("triggered", self.store.triggered(event))
     }
 

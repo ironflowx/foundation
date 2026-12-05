@@ -914,7 +914,7 @@ pub fn ironflowx_execution::ExecutionView::run_event(&self, ironflowx_core::id::
 pub fn ironflowx_execution::ExecutionView::runs_before(&self, core::option::Option<&str>, core::option::Option<&str>, core::option::Option<ironflowx_execution::Status>, core::option::Option<ironflowx_core::id::EventId>, core::option::Option<u64>, u32) -> core::result::Result<alloc::vec::Vec<ironflowx_execution::RunSummary>, Self::Error>
 pub fn ironflowx_execution::ExecutionView::started(&self, &str) -> core::result::Result<core::option::Option<(ironflowx_core::id::RunId, alloc::string::String)>, Self::Error>
 pub fn ironflowx_execution::ExecutionView::step(&self, ironflowx_core::id::RunId, u32) -> core::result::Result<ironflowx_execution::Step, Self::Error>
-pub fn ironflowx_execution::ExecutionView::triggered(&self, &str) -> core::result::Result<alloc::vec::Vec<(alloc::string::String, alloc::string::String)>, Self::Error>
+pub fn ironflowx_execution::ExecutionView::triggered(&self, &str) -> core::result::Result<alloc::vec::Vec<ironflowx_execution::Triggered>, Self::Error>
 pub fn ironflowx_execution::ExecutionView::triggered_by(&self, &str, &str) -> core::result::Result<u64, Self::Error>
 pub fn ironflowx_execution::claim_pairs(&ironflowx_execution::Command) -> core::result::Result<alloc::vec::Vec<(alloc::string::String, alloc::string::String)>, ironflowx_events::Refusal>
 pub fn ironflowx_execution::companions_paired(&[ironflowx_execution::Stored]) -> bool
@@ -932,3 +932,4 @@ pub fn ironflowx_execution::list_functions<V: ironflowx_execution::ExecutionView
 pub fn ironflowx_execution::list_runs<V: ironflowx_execution::ExecutionView>(&V, ironflowx_core::id::IncarnationToken, &ironflowx_execution::RunFilter, core::option::Option<core::num::nonzero::NonZeroU32>, core::option::Option<&str>) -> core::result::Result<ironflowx_execution::RunPage, ironflowx_events::Error<<V as ironflowx_execution::ExecutionView>::Error>>
 pub fn ironflowx_execution::replay(ironflowx_core::id::RunId, impl core::iter::traits::collect::IntoIterator<Item = ironflowx_execution::JournalEntry>) -> core::option::Option<ironflowx_execution::Run>
 pub fn ironflowx_execution::trigger<V: ironflowx_execution::ExecutionView>(&V, &[ironflowx_events::NewEvent], ironflowx_core::time::SequencedTime, ironflowx_execution::Draws<'_>) -> core::result::Result<alloc::vec::Vec<ironflowx_execution::Entry>, ironflowx_events::Error<<V as ironflowx_execution::ExecutionView>::Error>>
+pub type ironflowx_execution::Triggered = (alloc::string::String, alloc::string::String, core::option::Option<u32>)

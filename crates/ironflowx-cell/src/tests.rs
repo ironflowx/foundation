@@ -800,7 +800,7 @@ async fn a_read_store_without_an_execution_table_is_rebuilt() {
         "DROP TABLE steps",
         "DROP TABLE carried_steps",
         "DROP TABLE journal_related",
-        "DROP TABLE start_keys",
+        "DROP TABLE run_start_keys",
         // A store made before the relabel: its runs lack the mark, its journal a relabel's fields.
         "ALTER TABLE runs DROP COLUMN relabelled",
         "ALTER TABLE journal DROP COLUMN from_code",
@@ -809,18 +809,26 @@ async fn a_read_store_without_an_execution_table_is_rebuilt() {
         // table has 0.5's name.
         "ALTER TABLE steps DROP COLUMN sleep_until",
         "ALTER TABLE journal_related RENAME TO journal_links",
+        // A store made before run timeouts: no timeout or deadline column, and its start keys'
+        // table has the sleep's name.
+        "ALTER TABLE functions DROP COLUMN run_timeout_seconds",
+        "DROP INDEX runs_by_deadline; ALTER TABLE runs DROP COLUMN deadline",
+        "ALTER TABLE run_start_keys RENAME TO start_keys",
         // One a writer before the relabel made, with `idempotency`.
         "ALTER TABLE event_idempotency RENAME TO idempotency",
         // A column a lookup reads but does not return.
         "ALTER TABLE steps RENAME COLUMN run_id TO lost",
-        "ALTER TABLE start_keys RENAME COLUMN run_id TO lost",
+        "ALTER TABLE run_start_keys RENAME COLUMN run_id TO lost",
     ] {
         let dir = tempfile::tempdir().unwrap();
         let env = new_env_ref();
         let ledger = open(dir.path(), env).await;
-        execute(&ledger, put("charge", "v1", &["order.placed"]))
-            .await
-            .unwrap();
+        // A run timeout, so a rebuild that lost the deadline or the timeout reads differently.
+        let Command::PutFunction(mut timed) = put("charge", "v1", &["order.placed"]) else {
+            unreachable!()
+        };
+        timed.run_timeout_seconds = Some(60);
+        execute(&ledger, Command::PutFunction(timed)).await.unwrap();
         let run = started(&ledger, "charge").await;
         claim_of(&ledger, &["charge@v1"]).await.unwrap();
         let begin = Command::BeginStep {
@@ -839,6 +847,7 @@ async fn a_read_store_without_an_execution_table_is_rebuilt() {
         };
         let function = ledger.get_function("charge").await.unwrap();
         let read = ledger.get_run(&run.to_string()).await.unwrap();
+        assert!(read.deadline.is_some(), "{read:?}");
         ledger.close().await;
         let conn = rusqlite::Connection::open(dir.path().join("read.db")).unwrap();
         conn.execute_batch(damage).unwrap();
@@ -3982,8 +3991,9 @@ async fn an_engine_event_creates_no_run() {
 }
 
 /// RUN-12, D100: 20 functions with the longest names and labels on one event name of the longest,
-/// a 21st refused, then a batch of 100 such events at the 4 MiB batch limit, the longest keys
-/// included: one record of 2,000 runs, under the 8 MiB append cap.
+/// each with a run timeout, a 21st refused, then a batch of 100 such events at the 4 MiB batch
+/// limit, the longest keys included: one record of 2,000 runs and their deadlines, under the 8 MiB
+/// append cap.
 #[tokio::test]
 async fn a_full_batch_triggering_twenty_functions_each_is_one_record_under_the_cap() {
     use ironflowx_core::limits::{
@@ -4000,8 +4010,13 @@ async fn a_full_batch_triggering_twenty_functions_each_is_one_record_under_the_c
         )
     };
     for i in 0..21 {
-        let put = put(&longest(i, 'f'), &longest(i, 'v'), &[&event]);
-        let put = execute(&ledger, put).await;
+        let ironflowx_execution::Command::PutFunction(mut timed) =
+            put(&longest(i, 'f'), &longest(i, 'v'), &[&event])
+        else {
+            unreachable!()
+        };
+        timed.run_timeout_seconds = Some(31_622_400);
+        let put = execute(&ledger, ironflowx_execution::Command::PutFunction(timed)).await;
         if i < 20 {
             put.unwrap();
         } else {
@@ -4059,11 +4074,12 @@ async fn a_full_batch_triggering_twenty_functions_each_is_one_record_under_the_c
     };
     assert_eq!(
         (entries.record.events.len(), entries.execution.len()),
-        (100, 2_000)
+        (100, 4_000),
+        "each run and its deadline"
     );
     // Every field here has a fixed length, so the record's is exact: architecture.md quotes it. The
     // append took it, so it is under the cap.
-    assert_eq!(last.payload.len(), 4_958_720);
+    assert_eq!(last.payload.len(), 5_056_720);
 }
 
 /// The event a run names, lost from the read store, fails a claim of the run and the ledger, as any
@@ -5172,7 +5188,7 @@ async fn snapshot(ledger: &Ledger) -> Snapshot {
     let keys = {
         let conn = ledger.store.lock().unwrap();
         let mut keys = conn
-            .prepare("SELECT key, run_id FROM start_keys ORDER BY key")
+            .prepare("SELECT key, run_id FROM run_start_keys ORDER BY key")
             .unwrap();
         keys.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
             .unwrap()
