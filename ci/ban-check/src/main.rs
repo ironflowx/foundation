@@ -15,6 +15,7 @@ enum Rule {
     Key,
     Digest,
     Engine,
+    Maker,
 }
 
 impl Rule {
@@ -29,6 +30,7 @@ impl Rule {
                 path.starts_with(crates.join("ironflowx-authz"))
                     || path == crates.join("ironflowx-core/src/who.rs")
             }
+            Self::Maker => path.starts_with(crates.join("ironflowx-operations")),
             Self::Digest => {
                 path.starts_with(crates.join("ironflowx-store"))
                     || path == crates.join("ironflowx-authz/src/digest.rs")
@@ -47,6 +49,8 @@ impl Rule {
 
     fn scans(self, path: &Path) -> bool {
         let ext = path.extension().and_then(|s| s.to_str());
+        // A Markdown file is an example only where a doc attribute includes it, which the maker
+        // rule refuses as a value it cannot read, so it reads only Rust.
         ext == Some("rs") || (self == Self::Engine && ext == Some("md"))
     }
 }
@@ -71,7 +75,9 @@ fn scan(rule: Rule, roots: &[PathBuf], output: &mut impl Write) -> Result<bool> 
                 !(rule.exempt(path)
                     || e.file_name() == ".git"
                     || e.file_name() == "target"
-                    || (rule == Rule::Engine && e.depth() > 0 && path == Path::new("ci/fixtures")))
+                    || (matches!(rule, Rule::Engine | Rule::Maker)
+                        && e.depth() > 0
+                        && path == Path::new("ci/fixtures")))
             });
         for entry in entries {
             let entry = entry?;
@@ -80,9 +86,35 @@ fn scan(rule: Rule, roots: &[PathBuf], output: &mut impl Write) -> Result<bool> 
                 continue;
             }
             let source = read(path)?;
-            let lines = rust::matches(rule, path, &source)?;
+            let (mut lines, unreadable) = rust::matches(rule, path, &source)?;
+            // Fail closed: a doc value the check cannot read may hold an example of the maker.
+            if rule == Rule::Maker {
+                for line in unreadable {
+                    let text = source.lines().nth(line - 1).unwrap_or_default();
+                    writeln!(
+                        output,
+                        "{}:{line}: a doc value this check cannot read, so it refuses it: {text}",
+                        path.display()
+                    )?;
+                    failed = true;
+                }
+            }
             let relative = path.strip_prefix(&cwd).unwrap_or(path);
             let relative = relative.strip_prefix(".").unwrap_or(relative);
+            // Core's who.rs may name the engine's maker once in its docs, and use it in no code.
+            if rule == Rule::Maker && relative == Path::new("crates/ironflowx-core/src/who.rs") {
+                let code = rust::code(rule, &source);
+                if code.is_empty() && lines.len() > 1 {
+                    writeln!(
+                        output,
+                        "{}: {} uses in its docs, beyond its one",
+                        path.display(),
+                        lines.len()
+                    )?;
+                    failed = true;
+                }
+                lines = code;
+            }
             let capped = rule == Rule::Clock
                 && [
                     "crates/ironflowx-events/tests/rules.rs",
@@ -136,6 +168,7 @@ fn run() -> Result<bool> {
             Some("key-attribution") => Rule::Key,
             Some("digest-codec") => Rule::Digest,
             Some("engine-event") => Rule::Engine,
+            Some("engine-attribution") => Rule::Maker,
             _ => return Err("unknown check".into()),
         };
         scan(rule, &roots, &mut output)?

@@ -179,8 +179,9 @@ impl Engine {
     ///
     /// # Errors
     ///
-    /// If `name` is empty, over [`limits::MAX_EMBEDDER_NAME_BYTES`] bytes or holds a control,
-    /// format or line or paragraph separator character.
+    /// If [`SubmitAs::embedder`] refuses `name`: empty, over [`limits::MAX_EMBEDDER_NAME_BYTES`]
+    /// bytes, holding a control, format or line or paragraph separator character, or the name
+    /// reserved for the engine's own maker, [`SubmitAs::engine`] (D165).
     ///
     /// [`limits::MAX_EMBEDDER_NAME_BYTES`]: ironflowx_core::limits::MAX_EMBEDDER_NAME_BYTES
     pub fn embedder_call(&self, name: &str) -> Result<Call, ParseError> {

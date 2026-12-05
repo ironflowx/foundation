@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Usage: ci/purity.sh
-# LED-15, D17 and D36: the pure crates' dependency allowlists, the SequencedTime constructor
-# outside the ledger, SubmitAs::key outside the credentials crate, Grant::submit_as outside the
-# engine, engine_event outside event and execution rules (RUN-14), the key digest codec outside
-# the control plane (TEN-4), every crate-wide ban in every clippy.toml; the doors' engine crates
+# LED-15, D17, D36 and D165: the pure crates' dependency allowlists, the SequencedTime constructor
+# outside the ledger, SubmitAs::key outside the credentials crate, Grant::submit_as and
+# SubmitAs::engine outside the engine, engine_event outside event and execution rules (RUN-14),
+# the key digest codec outside the control plane (TEN-4), every crate-wide ban in every
+# clippy.toml; the doors' engine crates
 # (SRV-1); what the generator refuses (SRV-2, SRV-12); the crash test's fault points in no
 # published build; the licence text in every published crate's package; ci/red.sh, which records
 # test checks landing red; ci/stable.sh, which runs a test many times under load; ci/app-ref.sh,
@@ -21,6 +22,11 @@ ci/check-deps.sh crates/ironflowx-execution/Cargo.toml ci/purity/ironflowx-execu
 cargo test --locked --manifest-path ci/ban-check/Cargo.toml
 ci/no-event-clock-outside-ledger.sh crates
 ci/no-key-attribution.sh crates
+ci/no-engine-attribution.sh .
+# A path that goes on after `::engine`, a field, a comment, a literal and doc values it reads in
+# full pass, and so does the doors' doc, a raw string inside cfg_attr.
+ci/no-engine-attribution.sh ci/fixtures/engine-attribution-allowed
+ci/no-engine-attribution.sh crates/ironflowx-doors
 ci/clippy-bans.sh .
 ci/no-digest-codec.sh crates
 ci/no-engine-event.sh .
@@ -191,19 +197,76 @@ done
     "crates/ironflowx-doors/clippy.toml: missing the ironflowx_events::engine_event ban" \
     "crates/ironflowx-proto/clippy.toml: missing the ironflowx_events::engine_event ban" \
     "crates/ironflowx-cell/clippy.toml: missing the ironflowx_core::SubmitAs::key ban" \
+    "crates/ironflowx-cell/clippy.toml: missing the ironflowx_core::SubmitAs::engine ban" \
     "crates/ironflowx-events/clippy.toml: missing the ironflowx_core::SequencedTime::from_event_clock ban" \
     "crates/ironflowx-authz/clippy.toml: its bans differ" \
-    "crates/ironflowx-execution/clippy.toml: its bans differ" -- \
+    "crates/ironflowx-execution/clippy.toml: its bans differ" \
+    "examples/embed/clippy.toml: missing the ironflowx_core::SubmitAs::engine ban" \
+    "examples/clippy.toml: missing the ironflowx_core::SubmitAs::engine ban" \
+    "crates/ironflowx-operations/clippy.toml: carries the ironflowx_core::SubmitAs::engine ban it is exempt from" \
+    "ci/tool/clippy.toml: missing the ironflowx_core::SubmitAs::engine ban" -- \
     ci/clippy-bans.sh ci/fixtures/missing-ban
+  ci/must-reject.sh \
+    "crates/ironflowx-operations: no Clippy config, so it inherits the ironflowx_core::SubmitAs::engine ban" \
+    "crates/ironflowx-operations: no Clippy config, so it inherits the ironflowx_authz::Grant::submit_as ban" -- \
+    ci/clippy-bans.sh ci/fixtures/exempt-without-config
   ci/must-reject.sh 'disallowed method `ironflowx_core::SubmitAs::key`' -- \
     cargo clippy --locked --manifest-path ci/fixtures/key-attribution-outside-authz/Cargo.toml -- -D warnings
   ci/must-reject.sh 'disallowed method `ironflowx_authz::Grant::submit_as`' -- \
     cargo clippy --locked --manifest-path ci/fixtures/grant-attribution-outside-engine/Cargo.toml -- -D warnings
+  ci/must-reject.sh 'disallowed method `ironflowx_core::SubmitAs::engine`' -- \
+    cargo clippy --locked --manifest-path ci/fixtures/engine-attribution-outside-engine/Cargo.toml -- -D warnings
   ci/must-reject.sh \
     "ci/fixtures/key-attribution-outside-authz/src/lib.rs" \
     "ci/fixtures/key-attribution-outside-authz/escaped/aliased.rs" \
     "ci/fixtures/key-attribution-outside-authz/escaped/self_key.rs" -- \
     ci/no-key-attribution.sh ci/fixtures/key-attribution-outside-authz
+  ci/must-reject.sh \
+    "engine-attribution-outside-engine/escaped/in_core.rs:5:" \
+    "engine-attribution-outside-engine/escaped/in_core.rs:14:" \
+    "engine-attribution-outside-engine/escaped/doc_example.rs:3:" \
+    "engine-attribution-outside-engine/escaped/hidden_split.rs:4:" \
+    "engine-attribution-outside-engine/escaped/hidden_blank.rs:5:" \
+    "engine-attribution-outside-engine/escaped/raw_name.rs:2:" \
+    "engine-attribution-outside-engine/escaped/indented_raw.rs:6:" \
+    "engine-attribution-outside-engine/escaped/exclusive_cfg.rs:5:" \
+    "engine-attribution-outside-engine/escaped/fence_tags.rs:4:" \
+    "engine-attribution-outside-engine/escaped/fence_tags.rs:8:" \
+    "engine-attribution-outside-engine/escaped/conditional_raw.rs:5:" \
+    "engine-attribution-outside-engine/escaped/indented_split.rs:7:" \
+    "engine-attribution-outside-engine/escaped/doc_owners.rs:4:" \
+    "engine-attribution-outside-engine/escaped/turbofish.rs:3:" \
+    "engine-attribution-outside-engine/escaped/turbofish.rs:6:" \
+    "engine-attribution-outside-engine/escaped/comment_split.rs:3:" \
+    "engine-attribution-outside-engine/escaped/comment_split.rs:5:" \
+    "engine-attribution-outside-engine/escaped/quoted.rs:4:" \
+    "engine-attribution-outside-engine/escaped/cfg_path_end.rs:4: #[cfg_attr(" \
+    "engine-attribution-outside-engine/escaped/cfg_comment.rs:4: #[doc = \"let by" \
+    "engine-attribution-outside-engine/escaped/module_docs.rs:5:     //! engine();" \
+    "engine-attribution-outside-engine/escaped/block_doc.rs:5: */ engine();" \
+    "engine-attribution-outside-engine/src/lib.rs:7:" -- \
+    ci/no-engine-attribution.sh ci/fixtures/engine-attribution-outside-engine
+  ci/must-reject.sh \
+    "engine-attribution-unreadable/lib.rs:3: a doc value this check cannot read" \
+    "engine-attribution-unreadable/lib.rs:5: a doc value this check cannot read" \
+    "engine-attribution-unreadable/lib.rs:7: a doc value this check cannot read" \
+    "engine-attribution-unreadable/lib.rs:9: a doc value this check cannot read" \
+    "engine-attribution-unreadable/lib.rs:11: a doc value this check cannot read" \
+    "engine-attribution-unreadable/lib.rs:13: a doc value this check cannot read" \
+    "engine-attribution-unreadable/lib.rs:15: a doc value this check cannot read" \
+    "engine-attribution-unreadable/lib.rs:17: a doc value this check cannot read" \
+    "engine-attribution-unreadable/lib.rs:21: a doc value this check cannot read" \
+    "engine-attribution-unreadable/lib.rs:25: a doc value this check cannot read" \
+    "engine-attribution-unreadable/lib.rs:27: a doc value this check cannot read" \
+    "engine-attribution-unreadable/lib.rs:29: a doc value this check cannot read" \
+    "engine-attribution-unreadable/lib.rs:31: a doc value this check cannot read" \
+    -- ci/no-engine-attribution.sh ci/fixtures/engine-attribution-unreadable
+  ci/must-reject.sh "src/lib.rs:1: a doc value this check cannot read" -- \
+    sh -c 'cd ci/fixtures/engine-attribution-in-docs && ../../no-engine-attribution.sh .'
+  ci/must-reject.sh "crates/ironflowx-core/src/who.rs: 2 uses in its docs, beyond its one" -- \
+    sh -c 'cd ci/fixtures/engine-attribution-twice && ../../no-engine-attribution.sh crates'
+  ci/must-reject.sh "crates/ironflowx-core/src/who.rs:14:" -- \
+    sh -c 'cd ci/fixtures/engine-attribution-in-who && ../../no-engine-attribution.sh crates'
   ci/must-reject.sh \
     "on-by-default/Cargo.toml: published crate can enable __fault-points on on-by-default" \
     "through-dependency/Cargo.toml: published crate can enable __fault-points on ironflowx-cell" \
@@ -252,7 +315,7 @@ fi
 # ci/clippy-bans.sh counts a ban written path="..." whose reason holds a #: the operations fixture
 # carries every other ban so.
 bans=$(ci/clippy-bans.sh ci/fixtures/missing-ban || true)
-if grep -F "ironflowx-operations/clippy.toml" <<<"$bans" | grep -vqF "ironflowx_events::engine_event"; then
+if grep -F "ironflowx-operations/clippy.toml: missing" <<<"$bans" | grep -vqF "ironflowx_events::engine_event"; then
   echo "$bans"
   echo "purity: ci/clippy-bans.sh misses a ban in ci/fixtures/missing-ban/crates/ironflowx-operations"
   exit 1

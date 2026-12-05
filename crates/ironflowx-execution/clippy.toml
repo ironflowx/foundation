@@ -1,7 +1,8 @@
 # Purity bans for the pure crates (LED-15), plus the SequencedTime constructor ban every crate
 # but ironflowx-cell carries, the SubmitAs::key ban every crate but the credentials crate
-# carries, the key digest codec ban every crate but the control plane carries, and the
-# engine_event ban every crate but execution rules carries (D17, D36, TEN-4, RUN-14).
+# carries, the SubmitAs::engine ban every crate but the engine carries, the key digest codec ban
+# every crate but the control plane carries, and the engine_event ban every crate but execution
+# rules carries (D17, D36, D165, TEN-4, RUN-14).
 # This is ironflowx-execution's copy of ironflowx-core's file, less the engine_event ban: execution
 # rules make the engine's events (RUN-14). ci/clippy-bans.sh checks the copy.
 # Clippy cannot ban a whole module, so each function and type is listed.
@@ -19,6 +20,9 @@ disallowed-methods = [
   # A grant's attribution: core does not depend on authz, hence allow-invalid; a forged grant
   # (verify's inputs are public) must not reach a ledger submission.
   { path = "ironflowx_authz::Grant::submit_as", reason = "only the engine attributes a submission to a verified key (D36)", allow-invalid = true },
+  # The engine's own attribution. Inside core the path does not resolve, hence allow-invalid;
+  # ci/no-engine-attribution.sh covers core, but for one example in SubmitAs::engine's docs.
+  { path = "ironflowx_core::SubmitAs::engine", reason = "only the engine attributes a submission to itself (D165)", allow-invalid = true },
   # The key digest's storage codec: core does not depend on authz, hence allow-invalid. In authz's
   # copy the path resolves, so its own code cannot call the codec either; ci/no-digest-codec.sh
   # backs this up by name.

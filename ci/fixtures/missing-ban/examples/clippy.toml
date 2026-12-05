@@ -1,0 +1,2 @@
+# Inherited by every example without a config of its own, and keeps no ban.
+msrv = "1.96"
