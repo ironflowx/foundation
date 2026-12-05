@@ -349,7 +349,8 @@ async fn release_answers_due(w: &mut Runs) {
 
 #[then("the claim waits")]
 fn claim_waits(w: &mut Runs) {
-    // Shown when the clock moves: the claim must not answer before.
+    // Nothing to see yet: the claim is sent with the clock's move, the next step, which fails if
+    // it answers before the due time.
     assert!(w.waiting, "a waiting claim");
 }
 

@@ -273,6 +273,7 @@ message ReleaseRunRequest {
 }
 
 message ReleaseRunResponse {
-  // The run is due from then: now, or when an earlier release made it due.
+  // The run is due from then: now, or when an earlier release, or the sleep that ended this
+  // execution, made it due.
   google.protobuf.Timestamp due_at = 1 [json_name = "due_at"];
 }

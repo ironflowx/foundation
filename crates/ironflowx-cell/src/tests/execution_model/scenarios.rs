@@ -927,7 +927,7 @@ async fn every_state(m: &mut Model, rng: &mut Seed) {
     }
 }
 
-/// TMR-1–5 and TMR-001, TMR-003, TMR-007, TMR-010: runs sleep for a random length after a
+/// TMR-5 and TMR-001, TMR-003, TMR-007, TMR-010: runs sleep for a random length after a
 /// random number of steps. The execution is over: a begin is refused, and its release answers the
 /// due time. A sleeping run may be relabelled, and a fork past its sleep is refused. Clock steps
 /// of random length, landing a millisecond before the due time and on it among them, meet claims

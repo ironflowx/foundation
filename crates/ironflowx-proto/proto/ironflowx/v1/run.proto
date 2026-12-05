@@ -412,7 +412,8 @@ message JournalClaimed {
   optional uint32 lost_leases = 4 [json_name = "lost_leases"];
 }
 
-// The executor gave the run back, due at due_at.
+// The executor gave the run back, due at due_at; or a sleep queued it until then (BeginStep's
+// sleeping answer).
 message JournalReleased {
   uint32 execution = 1;
   google.protobuf.Timestamp due_at = 2 [json_name = "due_at"];

@@ -1731,11 +1731,12 @@ fn sleeps(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: Deb
     for run in [id, other] {
         t.begin_step(run, &step(1)).unwrap();
     }
-    // A lost lease in a row, which a sleep keeps.
+    // A body failure and a lost lease in a row, which a sleep keeps.
+    t.terminal_failure_reported(id, true).unwrap();
     t.lose_lease(id, 1).unwrap();
     let other_run = read_run(t, other);
     let mut run = read_run(t, id);
-    assert_eq!(run.lost_leases, 1);
+    assert_eq!((run.body_failures, run.lost_leases), (1, 1));
     t.sleep(id, 1, at(70_000))
         .expect("a sleep touches its own run and step");
     run.status = Status::Queued;
