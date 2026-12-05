@@ -1498,10 +1498,7 @@ fn batch<V: ExecutionView>(
 /// the open's time plus its execution's lease length, the claim's rule ([`lapses_at`], T9), so a
 /// slow restart does not time out work that is still alive.
 pub fn step_due_at(deadline: Timestamp, lease_seconds: u32, opened: Timestamp) -> Timestamp {
-    let length = i64::from(lease_seconds) * 1_000;
-    deadline.max(Timestamp::from_millis(
-        opened.as_millis().saturating_add(length),
-    ))
+    deadline.max(after(opened, lease_seconds))
 }
 
 /// `Command::Fire`: each due run fails with `ironflowx.run_timed_out` alone, as the engine's

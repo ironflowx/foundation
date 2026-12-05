@@ -230,7 +230,11 @@ async fn begins_with(w: &mut Runs, seconds: String) {
 )]
 async fn completes_before_fire(w: &mut Runs) {
     w.clock.step(31_000);
-    w.completes_pay().await.unwrap();
+    let answer = w.completes_pay().await.unwrap();
+    let completed = ironflowx_proto::CompleteStepResponse::Completed {
+        output: b"1".to_vec(),
+    };
+    assert_eq!(answer, completed, "the report taken, not a failure");
 }
 
 #[when("the execution completes step 1")]
@@ -310,6 +314,24 @@ async fn step_completed(w: &mut Runs) {
     assert_eq!(
         (run.status, run.steps, run.step),
         (RunStatus::Running, 1, None)
+    );
+    // Its outcome is the output reported, and no failure of it is in the journal.
+    let journal = w.read_journal().await;
+    let step: Vec<_> = journal
+        .entries
+        .iter()
+        .filter(|e| {
+            matches!(
+                &e.kind,
+                JournalKind::StepCompleted { position: 1, .. }
+                    | JournalKind::StepFailed { position: 1, .. }
+            )
+        })
+        .collect();
+    assert!(
+        matches!(step.as_slice(), [e] if matches!(&e.kind,
+            JournalKind::StepCompleted { output, .. } if output.as_slice() == b"1")),
+        "TMR-022 the step's one outcome is the output reported: {journal:?}"
     );
 }
 

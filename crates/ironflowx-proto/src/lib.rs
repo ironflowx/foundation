@@ -1146,9 +1146,10 @@ pub struct Run {
     /// When the engine fails the run with `ironflowx.run_timed_out` if it has not ended: its
     /// creation's time plus its function's run timeout. `None`: none.
     pub deadline: Option<Timestamp>,
-    /// While running, when the engine fails the open step's attempt with
-    /// `ironflowx.step_timed_out`, if the begin of the execution that holds the run set a
-    /// deadline: that begin's time plus the lower of its function's step timeout and its own.
+    /// While running, the deadline the begin of the execution that holds the run set for the
+    /// open step, if it set one: that begin's time plus the lower of its function's step timeout
+    /// and its own. A fire fails the attempt with `ironflowx.step_timed_out` once it, and the
+    /// engine's open plus the lease's length too, have passed.
     pub step_deadline: Option<Timestamp>,
 }
 

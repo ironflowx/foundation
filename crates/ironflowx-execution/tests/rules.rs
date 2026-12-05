@@ -2229,6 +2229,31 @@ fn a_failed_read_of_the_caps_or_a_page_is_the_stores_error() {
     assert_eq!(page, Err(Error::Store("functions_after failed".into())));
 }
 
+/// A fire whose read of the step deadlines fails is the store's error, never a fire that found
+/// nothing due.
+#[test]
+fn a_failed_read_of_the_step_deadlines_is_the_stores_error() {
+    let (s, _) = timed_step(30, Some(3));
+    let view = Failing {
+        store: &s,
+        read: "step_deadlines",
+    };
+    let draws = Draws {
+        run_ids: &mut std::iter::empty(),
+        retry_jitter: &mut std::iter::empty(),
+    };
+    let limit = ironflowx_execution::FireLimit::new(500).unwrap();
+    let decided = decide(
+        &view,
+        &Command::Fire { limit },
+        &key(9),
+        now(T + 30_000),
+        now(T),
+        draws,
+    );
+    assert_eq!(decided, Err(Error::Store("step_deadlines failed".into())));
+}
+
 /// A store already over a cap, as a log written before the caps replays. Over a name's cap: a put
 /// that leaves the name over it is refused, one of those already there included, while an
 /// identical put, or one that lets the name go, is taken. Over the environment's cap: no new
@@ -8047,9 +8072,10 @@ fn a_begin_takes_the_lower_timeout_and_writes_its_deadline() {
     );
 }
 
-/// RUN-12: a step timeout's entry at its largest, a 256-byte name that escapes to twice its
-/// length in the message and is held again in the step: architecture.md quotes the size, which
-/// bounds a fire of 500 of them.
+/// RUN-12: a step timeout's entry at its largest, a 256-byte name held in the step and quoted in
+/// the message, where a combining accent (U+0301, 2 bytes) escapes to `\u{301}`, 7 bytes, the
+/// widest escape for its length; a quote doubles, and a longer character escapes to at most
+/// 9 bytes from 3 or 4. architecture.md quotes the size, which bounds a fire of 500 of them.
 #[test]
 fn a_step_timeouts_entry_at_its_largest() {
     let mut s = Store {
@@ -8064,7 +8090,7 @@ fn a_step_timeouts_entry_at_its_largest() {
     put_def(&mut s, d).unwrap();
     s.outcome(start(), &key(1)).unwrap();
     let lease = claim_10(&mut s, &key(1)).unwrap().to_string();
-    let name = "\"".repeat(256);
+    let name = "\u{301}".repeat(128);
     s.outcome(begin(&lease, 1, &name), &key(1)).unwrap();
     s.time = T + 30_000;
     let (_, entries, _) = fire(&mut s, 500).into_parts();
@@ -8073,7 +8099,7 @@ fn a_step_timeouts_entry_at_its_largest() {
     };
     let mut bytes = Vec::new();
     encode(&entry.clone().into(), &mut bytes);
-    assert_eq!(bytes.len(), 922, "the entry, before the record's framing");
+    assert_eq!(bytes.len(), 1_306, "the entry, before the record's framing");
 }
 
 /// T9, RUN-9, TMR-020: a step past its effective deadline, and not before, fails that attempt

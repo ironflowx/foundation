@@ -2065,6 +2065,11 @@ fn step_timeouts(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Err
     t.begin_step(resolved, &open(1)).unwrap();
     t.complete_step(resolved, 1, b"1").unwrap();
     refused(t, resolved, 1, "a step with an outcome");
+    let failed = running(t, 6);
+    t.begin_step(failed, &open(1)).unwrap();
+    let error = step_error(&open(1), Some("declined"));
+    t.fail_step(failed, 1, &error, true).unwrap();
+    refused(t, failed, 1, "a step with a recorded failure");
 
     let before = read_run(t, id);
     assert!(t.time_out(id).is_err(), "a running run");
@@ -2103,8 +2108,10 @@ fn timed_step(
     failures: u32,
     deadline: i64,
 ) -> RunId {
+    // Sequence runs against ID, so an order that follows creation is not one by ID.
     let run = Run {
         function: function.into(),
+        sequence: u64::from(100 - n),
         ..queued(n, 100)
     };
     t.create_run(&run).unwrap();

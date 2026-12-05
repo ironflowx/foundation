@@ -288,8 +288,9 @@ message Run {
   // When the engine fails the run with ironflowx.run_timed_out if it has not ended: its
   // creation's time plus its function's run timeout. Absent: none.
   optional google.protobuf.Timestamp deadline = 20;
-  // While running, when the engine fails the open step's attempt with ironflowx.step_timed_out,
-  // if the begin of the execution that holds the run set a deadline. Absent: none.
+  // While running, the deadline the begin of the execution that holds the run set for the open
+  // step, if it set one. A fire fails the attempt with ironflowx.step_timed_out once it, and the
+  // engine's open plus the lease's length too, have passed. Absent: none.
   optional google.protobuf.Timestamp step_deadline = 21 [json_name = "step_deadline"];
 }
 
