@@ -570,16 +570,16 @@ An execution a relabel ended fares as a released one, but its `ReleaseRun` is `C
 |---|---|---|
 | `1 ≤ p ≤ n`, another name is recorded at `p` | `ended { run }`: the run fails with `ironflowx.step_order`, `step <p> is "<recorded>", not "<sent>"`, naming step `p` and its recorded name (RUN-4) | The failure and `ironflowx.run.failed` |
 | `1 ≤ p ≤ n`, an outcome is recorded at `p` | That outcome: `completed { output }` byte for byte, or `failed { error }` (RUN-3) | Nothing |
-| `p = n`, open, begun by this execution | `run { attempt }` | Nothing |
+| `p = n`, open, begun by this execution | `run { attempt }`, with the `timeout_at` its begin set | Nothing |
 | `p = n`, open, begun by an earlier execution, a sleep | `completed { output: null }` ([Sleep](#sleep)) | The completion and a renewal |
-| `p = n`, open, begun by an earlier execution, not `once`, not a sleep | `run { attempt }` | The begin again, for this execution, and a renewal |
+| `p = n`, open, begun by an earlier execution, not `once`, not a sleep | `run { attempt }` | The begin again, for this execution, its `StepDeadline` when a timeout applies, and a renewal |
 | `p = n`, open, begun by an earlier execution, `once`, not a sleep | `failed { error }`: the step fails with `ironflowx.unknown_outcome`, `step <p> "<name>" is once, and an earlier execution began it with no outcome recorded`, its recorded outcome and the run's last error; the execution goes on (RUN-5) | The failure and a renewal |
-| `p = n + 1 ≤ 1,000`, and `n = 0` or step `n` has an outcome | `run { attempt }`; for a sleep, `sleeping { due_at }`, or `completed { output: null }` when its time has passed ([Sleep](#sleep)) | The begin (D92) and a renewal; for a sleep ahead, the begin and its companion, and no renewal; for one passed, the begin, its completion and a renewal |
+| `p = n + 1 ≤ 1,000`, and `n = 0` or step `n` has an outcome | `run { attempt }`; for a sleep, `sleeping { due_at }`, or `completed { output: null }` when its time has passed ([Sleep](#sleep)) | The begin (D92), its `StepDeadline` when a timeout applies, and a renewal; for a sleep ahead, the begin and its companion, and no renewal; for one passed, the begin, its completion and a renewal |
 | `p = n + 1`, step `n` open | `Invalid`: one step at a time | Nothing |
 | `p = n + 1 = 1,001`, step 1,000 has an outcome | `ended { run }`: the run fails with `ironflowx.too_many_steps`, `a run has at most 1000 steps`, naming no step | The failure and `ironflowx.run.failed` |
 | `p = 0`, or `p > n + 1` | `Invalid` | Nothing |
 
-The name is compared before the outcome is read, so no step answers with another's. A step's name, `once` and input are those of its first begin: a later begin's are checked as any request's are, before the fence, and then only its name is compared; its `once` and input are not kept. `run { attempt }` is one plus the number of failures reported for that step. `CompleteRun` with `steps < n` means the code finished without asking for a step an earlier execution began, recorded or open: the run fails with `ironflowx.step_order`, `the code completed after <steps> steps, but step <steps + 1> "<name>" was begun`, naming that step, and answers `ended { run }`. A call that fails the run answers `ended`, not an error (D108), and its record holds `RunFailed` and the run's end event (RUN-2). `ended { run }` carries the run's ID, status and error.
+The name is compared before the outcome is read, so no step answers with another's. A step's name, `once` and input are those of its first begin: a later begin's are checked as any request's are, before the fence, and then only its name is compared; its `once` and input are not kept. `run { attempt }` is one plus the number of failures recorded for that step, reported ones and retried timeouts alike, and carries `timeout_at` when a timeout applies ([Step timeouts](#step-timeouts)). `CompleteRun` with `steps < n` means the code finished without asking for a step an earlier execution began, recorded or open: the run fails with `ironflowx.step_order`, `the code completed after <steps> steps, but step <steps + 1> "<name>" was begun`, naming that step, and answers `ended { run }`. A call that fails the run answers `ended`, not an error (D108), and its record holds `RunFailed` and the run's end event (RUN-2). `ended { run }` carries the run's ID, status and error.
 
 A step's outcome is recorded once: `fold` refuses a `StepCompleted` or a `StepFailed` for a step that has one, and a begin of it again, and the store's error fails the ledger (RUN-3). The same guard protects a completion, an executor's final failure and the engine's `ironflowx.unknown_outcome`.
 
@@ -673,13 +673,15 @@ A function's `step_timeout_seconds` is a default, and a begin may send `timeout_
 
 The deadline belongs to the execution that began the step, and stops counting when that execution ends in any way: a step's outcome, a release, a retry, a lost lease, a relabel or the run's end. Its effective deadline is the later of the deadline and the open's time plus the execution's lease length, the claim's own rule (D96, D158), so a slow restart does not time out an executor that is still working (D175). Fire fails the attempt then, by `embedder:engine`, writing what a retried `FailStep` writes. A timeout is a lower bound: a call the ledger accepts before the fire commits counts, and the fire finds nothing due (T7).
 
-Fire sets the run's `timed_out` mark, and the next claim clears it (D176). Until then the timed-out execution fares as a released one, except where a released one would read its own report as taken:
+Fire sets the run's `timed_out` mark, and the next claim clears it (D176). Until then, while the run stays queued, the timed-out execution fares as a released one, except where a released one would read its own report as taken:
 
 | Call from the timed-out execution | Answer |
 |---|---|
 | `BeginStep`, `CompleteRun`, `Heartbeat` item | `Conflict`, `this execution timed out`, hint `this execution timed out: stop working on this run` |
 | `CompleteStep`, `FailStep` | A step recorded earlier answers its outcome; the step that timed out answers `Conflict`, as above, never `retry` |
 | `FailRun`, `ReleaseRun` | `Conflict`, as above, never `retry` or `due_at` |
+
+A run that ends meanwhile, by its run timeout, answers that execution as any ended run does.
 
 Explain shows a retried timeout as `retry_delay` with its error, code `ironflowx.step_timed_out`.
 

@@ -6562,7 +6562,8 @@ async fn a_sleep_holds_no_lease_and_completes_once_at_the_committed_head() {
 }
 
 /// `next_deadline` leaves out a step whose run's own deadline has passed, as fire does: once the
-/// run's deadline passes, the earliest left is the run's, not its step's earlier one.
+/// run's deadline passes, the earliest left is the run's, not its step's earlier one. It reads at
+/// the ledger's event time, never behind its last record, and a failed read of the steps fails it.
 #[tokio::test]
 async fn next_deadline_leaves_out_a_step_behind_its_runs_deadline() {
     use ironflowx_execution::{Command, Outcome as Answer};
@@ -6612,6 +6613,19 @@ async fn next_deadline_leaves_out_a_step_behind_its_runs_deadline() {
         Ok(Some(Timestamp::from_millis(own))),
         "at the run's deadline, the run's alone"
     );
+    // A clock set back behind the last record reads at the record's time, as fire does.
+    execute(&ledger, put("other", "v1", &[])).await.unwrap();
+    clock.set(Timestamp::from_millis(T + 5_000));
+    assert_eq!(
+        ledger.next_deadline().await,
+        Ok(Some(Timestamp::from_millis(own))),
+        "a clock behind the last record, the run's alone"
+    );
+    // A step read that fails fails the answer, rather than leaving the step out.
+    let db = rusqlite::Connection::open(dir.path().join("read.db")).unwrap();
+    db.execute_batch("DROP TABLE steps").unwrap();
+    drop(db);
+    assert_eq!(ledger.next_deadline().await, Err(ReadError::Unavailable));
 }
 
 /// TMR-3 at the committed head: a timeout is a lower bound. A `Complete` the ledger accepts after

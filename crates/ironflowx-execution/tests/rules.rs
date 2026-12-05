@@ -7475,6 +7475,29 @@ fn a_run_timeout_is_taken_to_its_edge_and_refused_past_it() {
             .run_timeout_seconds,
         Some(1)
     );
+    // A step timeout of 0 with no run timeout is none: the put writes the function alone.
+    let mut s = Store::default();
+    let zero = Definition {
+        step_timeout_seconds: Some(0),
+        ..definition()
+    };
+    let (outcome, entries, _) = s
+        .run_cmd(Command::PutFunction(zero), &key(1))
+        .unwrap()
+        .into_parts();
+    let Outcome::FunctionPut { function, .. } = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(function.definition.step_timeout_seconds, None);
+    assert_eq!(entries, [Entry::FunctionPut(definition())]);
+    assert_eq!(
+        s.function("charge")
+            .unwrap()
+            .unwrap()
+            .definition
+            .step_timeout_seconds,
+        None
+    );
 }
 
 /// T6: a run made by a start or an event gets its creation's time plus its function's run
@@ -8296,6 +8319,45 @@ fn a_timed_out_executions_calls_change_nothing() {
     assert!(seen == now, "a timed-out execution changed the store");
 }
 
+/// TMR-3 with an outcome on record: a timed-out execution's repeat of a step it completed answers
+/// that step's recorded output, as any repeat does, and changes nothing; only a call that would
+/// write is refused as timed out.
+#[test]
+fn a_timed_out_executions_repeat_answers_the_recorded_outcome() {
+    let (mut s, lease) = timed_step(30, Some(3));
+    s.outcome(complete_step(&lease, 1, b"1"), &key(1)).unwrap();
+    s.time += 1_000;
+    s.outcome(begin(&lease, 2, "ship"), &key(1)).unwrap();
+    s.time += 30_000;
+    fire(&mut s, 500);
+    assert!(the_run(&s).timed_out);
+    let seen = |s: &Store| {
+        (
+            s.tables.runs.clone(),
+            s.tables.steps.clone(),
+            s.tables.journals.clone(),
+            s.log.clone(),
+        )
+    };
+    let before = seen(&s);
+    for (name, cmd) in [
+        ("CompleteStep", complete_step(&lease, 1, b"2")),
+        ("FailStep", fail_step(&lease, 1, "declined", false)),
+    ] {
+        let (outcome, entries, _) = s.run_cmd(cmd, &key(1)).unwrap().into_parts();
+        assert_eq!(
+            (outcome, entries),
+            (
+                Outcome::StepCompleted {
+                    output: b"1".to_vec()
+                },
+                Vec::new()
+            ),
+            "{name}"
+        );
+    }
+    assert!(before == seen(&s), "a repeat changed the store");
+}
 /// The next claim clears the timed-out mark: the new execution's calls answer as usual, and the
 /// old one is superseded, not timed out.
 #[test]

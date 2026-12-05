@@ -698,7 +698,7 @@ pub struct PutFunctionRequest {
     /// table; `Some(0)` or `None`: none.
     pub run_timeout_seconds: Option<u32>,
     /// Seconds one begin of a step may take, unless the begin asks for less, in the range of
-    /// architecture.md's Limits table; `Some(0)` or `None`: none.
+    /// architecture.md's Functions table; `Some(0)` or `None`: none.
     pub step_timeout_seconds: Option<u32>,
 }
 
