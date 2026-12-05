@@ -605,7 +605,9 @@ impl Ledger {
             // No run is left out for its own deadline: a step whose run's has passed reads in the
             // past either way.
             let earliest = Timestamp::from_millis(i64::MIN);
-            let step = v.step_deadlines(earliest, opened, 1).map_err(Error::Store)?;
+            let step = v
+                .step_deadlines(earliest, opened, 1)
+                .map_err(Error::Store)?;
             let run = run.first().map(|&(_, deadline)| deadline);
             Ok(run.into_iter().chain(step.first().map(|s| s.2)).min())
         })

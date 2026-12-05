@@ -358,7 +358,13 @@ async fn xpl_008(w: &mut Runs) {
     w.claim_it().await;
     w.completes(1, "reserve", b"1").await;
     let begun = w.begin(&w.executor(), &w.lease(), 2, "pay").await;
-    assert_eq!(begun, BeginStepResponse::Run { attempt: 1, timeout_at: None });
+    assert_eq!(
+        begun,
+        BeginStepResponse::Run {
+            attempt: 1,
+            timeout_at: None
+        }
+    );
     let req = FailStepRequest {
         lease: w.lease(),
         position: 2,
@@ -445,7 +451,13 @@ async fn reserved_began_pay(w: &mut Runs) {
     w.claim_it().await;
     w.completes(1, "reserve", b"1").await;
     let begun = w.begin(&w.executor(), &w.lease(), 2, "pay").await;
-    assert_eq!(begun, BeginStepResponse::Run { attempt: 1, timeout_at: None });
+    assert_eq!(
+        begun,
+        BeginStepResponse::Run {
+            attempt: 1,
+            timeout_at: None
+        }
+    );
 }
 
 /// Ten claims of the run, each once its lease's deadline passed: the tenth fails it.

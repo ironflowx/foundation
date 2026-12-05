@@ -324,7 +324,8 @@ impl ExecutionView for MemoryTables {
                 continue;
             };
             let max_attempts = function.definition.max_attempts;
-            let attempts_left = step.failures + 1 < max_attempts.unwrap_or(crate::DEFAULT_MAX_ATTEMPTS);
+            let attempts_left =
+                step.failures + 1 < max_attempts.unwrap_or(crate::DEFAULT_MAX_ATTEMPTS);
             if step.resolved() || step.execution != r.execution || step.once || !attempts_left {
                 continue;
             }
@@ -333,7 +334,9 @@ impl ExecutionView for MemoryTables {
         }
         counting.sort_unstable_by_key(|&(effective, id, ..)| (effective, id));
         let counting = counting.into_iter().take(limit as usize);
-        Ok(counting.map(|(effective, _, id, position)| (id, position, effective)).collect())
+        Ok(counting
+            .map(|(effective, _, id, position)| (id, position, effective))
+            .collect())
     }
 
     fn journal_before(

@@ -213,7 +213,14 @@ impl ForkWorld {
     /// Begins step `position` and completes it with `output`.
     async fn completes(&mut self, position: u32, name: &str, output: &str) {
         let begun = self.begin(position, name, None).await;
-        assert_eq!(begun, BeginStepResponse::Run { attempt: 1, timeout_at: None }, "{position}");
+        assert_eq!(
+            begun,
+            BeginStepResponse::Run {
+                attempt: 1,
+                timeout_at: None
+            },
+            "{position}"
+        );
         self.complete_step(position, output).await;
     }
 

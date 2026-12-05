@@ -199,11 +199,16 @@ fn sql_a_journal_rows_size_is_its_payload_in_bytes() {
         ..step.clone()
     };
     t.begin_step(run, &second).unwrap();
-    t.journal(run, at, &by, &Recorded::StepBegan {
+    t.journal(
+        run,
+        at,
+        &by,
+        &Recorded::StepBegan {
             position: 2,
             deadline: None,
-        })
-        .unwrap();
+        },
+    )
+    .unwrap();
     t.complete_step(run, 2, b"output").unwrap();
     t.journal(run, at, &by, &Recorded::StepCompleted { position: 2 })
         .unwrap();

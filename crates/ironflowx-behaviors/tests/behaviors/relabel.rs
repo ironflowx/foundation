@@ -286,7 +286,13 @@ async fn completed_and_began(w: &mut Runs, output: String, once: String) {
     w.begin_as(w.lease(), 2, "pay", !once.is_empty()).await;
     let begun = w.step_answer();
     assert!(
-        matches!(begun, Answer::Begun(BeginStepResponse::Run { attempt: 1, timeout_at: None })),
+        matches!(
+            begun,
+            Answer::Begun(BeginStepResponse::Run {
+                attempt: 1,
+                timeout_at: None
+            })
+        ),
         "{begun:?}"
     );
 }
@@ -313,7 +319,13 @@ async fn began_and_relabelled(w: &mut Runs) {
     w.begin_as(w.lease(), 1, "pay", false).await;
     let begun = w.step_answer();
     assert!(
-        matches!(begun, Answer::Begun(BeginStepResponse::Run { attempt: 1, timeout_at: None })),
+        matches!(
+            begun,
+            Answer::Begun(BeginStepResponse::Run {
+                attempt: 1,
+                timeout_at: None
+            })
+        ),
         "{begun:?}"
     );
     w.relabel(w.run_id(), "v2", false).await;
@@ -502,7 +514,13 @@ async fn new_label_runs(w: &mut Runs, name: String) {
     w.begin_as(w.lease(), 1, &name, false).await;
     let begun = w.step_answer();
     assert!(
-        matches!(begun, Answer::Begun(BeginStepResponse::Run { attempt: 1, timeout_at: None })),
+        matches!(
+            begun,
+            Answer::Begun(BeginStepResponse::Run {
+                attempt: 1,
+                timeout_at: None
+            })
+        ),
         "{begun:?}"
     );
 }

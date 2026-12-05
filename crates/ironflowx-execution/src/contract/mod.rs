@@ -1072,7 +1072,10 @@ fn journals(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: D
             lost_leases: Some(3),
         },
         Recorded::Released,
-        Recorded::StepBegan { position: 1, deadline: None },
+        Recorded::StepBegan {
+            position: 1,
+            deadline: None,
+        },
         Recorded::StepCompleted { position: 1 },
         Recorded::StepFailed {
             position: 2,
@@ -1253,7 +1256,10 @@ fn journal_pages(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Err
                 ..step(position)
             };
             t.begin_step(id, &begun).unwrap();
-            let began = Recorded::StepBegan { position, deadline: None };
+            let began = Recorded::StepBegan {
+                position,
+                deadline: None,
+            };
             t.journal(id, at(3), &by(2), &began).unwrap();
             t.complete_step(id, position, &vec![b'1'; bytes]).unwrap();
             let completed = Recorded::StepCompleted { position };
@@ -1397,7 +1403,10 @@ fn journal_pages(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Err
         fork.run,
         at(22),
         &by(2),
-        &Recorded::StepBegan { position: 3, deadline: None },
+        &Recorded::StepBegan {
+            position: 3,
+            deadline: None,
+        },
     )
     .unwrap();
     t.complete_step(fork.run, 3, b"1").unwrap();
@@ -1667,7 +1676,13 @@ fn explain_reads(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Err
             QueuedBecause::Forked,
         ),
         (Recorded::Released, QueuedBecause::Released),
-        (Recorded::StepBegan { position: 1, deadline: None }, QueuedBecause::Released),
+        (
+            Recorded::StepBegan {
+                position: 1,
+                deadline: None,
+            },
+            QueuedBecause::Released,
+        ),
         (Recorded::Slept { due_at: at(940) }, QueuedBecause::Slept),
         (
             Recorded::Claimed {
@@ -1970,7 +1985,10 @@ fn step_timeouts(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Err
     t.set_step_timeout("charge", 86_400).unwrap();
     function.definition.step_timeout_seconds = Some(86_400);
     assert_eq!(t.function("charge").unwrap(), Some(function.clone()));
-    assert!(t.set_step_timeout("refund", 30).is_err(), "a missing function");
+    assert!(
+        t.set_step_timeout("refund", 30).is_err(),
+        "a missing function"
+    );
     assert_eq!(t.function("refund").unwrap(), None);
     // A put replaces the timeout with its own: none, before its companion.
     function.definition.step_timeout_seconds = None;
@@ -2017,7 +2035,10 @@ fn step_timeouts(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Err
         why: &str,
     ) {
         let before = (read_run(t, id), t.step(id, position).unwrap());
-        assert!(t.set_step_deadline(id, position, at(9_000)).is_err(), "{why}");
+        assert!(
+            t.set_step_deadline(id, position, at(9_000)).is_err(),
+            "{why}"
+        );
         let after = (read_run(t, id), t.step(id, position).unwrap());
         assert_eq!(after, before, "{why}: a refusal changes nothing");
     }
@@ -2031,7 +2052,14 @@ fn step_timeouts(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Err
     refused(t, superseded, 1, "a step another execution began");
     let earlier = running(t, 4);
     t.begin_step(earlier, &open(1)).unwrap();
-    t.begin_step(earlier, &Step { once: false, ..step(2) }).unwrap();
+    t.begin_step(
+        earlier,
+        &Step {
+            once: false,
+            ..step(2)
+        },
+    )
+    .unwrap();
     refused(t, earlier, 1, "a step that is not the last");
     let resolved = running(t, 5);
     t.begin_step(resolved, &open(1)).unwrap();
@@ -2041,8 +2069,13 @@ fn step_timeouts(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Err
     let before = read_run(t, id);
     assert!(t.time_out(id).is_err(), "a running run");
     assert_eq!(read_run(t, id), before, "a refusal changes nothing");
-    t.retry(id, &step_error(&open(2), None), at(20_000), RetryTarget::Step(1))
-        .unwrap();
+    t.retry(
+        id,
+        &step_error(&open(2), None),
+        at(20_000),
+        RetryTarget::Step(1),
+    )
+    .unwrap();
     let before = read_run(t, id);
     t.time_out(id).unwrap();
     assert_eq!(
@@ -2142,7 +2175,14 @@ fn counting_step_deadlines(
     let superseded = timed_step(t, 26, "charge", None, 10, 0, 1_000);
     t.claim(superseded, 2, at(10_100), 10, &by(3)).unwrap();
     let earlier = timed_step(t, 27, "charge", None, 10, 0, 1_000);
-    t.begin_step(earlier, &Step { once: false, ..step(2) }).unwrap();
+    t.begin_step(
+        earlier,
+        &Step {
+            once: false,
+            ..step(2)
+        },
+    )
+    .unwrap();
     let once = running(t, 28);
     t.begin_step(once, &step(1)).unwrap();
     t.set_step_deadline(once, 1, at(1_000)).unwrap();

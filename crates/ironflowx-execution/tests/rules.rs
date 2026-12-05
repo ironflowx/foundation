@@ -193,7 +193,13 @@ fn a_run_is_put_started_claimed_stepped_and_completed() {
     assert_eq!(run.claimed_by, Some(key(1)));
     let lease = lease.to_string();
     let begun = s.outcome(begin(&lease, 1, "reserve"), &key(1)).unwrap();
-    assert_eq!(begun, Outcome::StepBegun(Begun::Run { attempt: 1, timeout_at: None }));
+    assert_eq!(
+        begun,
+        Outcome::StepBegun(Begun::Run {
+            attempt: 1,
+            timeout_at: None
+        })
+    );
     let output = br#"{"id":  9007199254740993}"#;
     let done = s
         .outcome(complete_step(&lease, 1, output), &key(1))
@@ -372,7 +378,13 @@ fn a_step_answers_by_its_position() {
         .run_cmd(begin(&lease, 1, "a"), &key(1))
         .unwrap()
         .into_parts();
-    assert_eq!(again.0, Outcome::StepBegun(Begun::Run { attempt: 1, timeout_at: None }));
+    assert_eq!(
+        again.0,
+        Outcome::StepBegun(Begun::Run {
+            attempt: 1,
+            timeout_at: None
+        })
+    );
     assert!(again.1.is_empty());
     invalid(&mut s, begin(&lease, 2, "b"));
     invalid(&mut s, complete(&lease, 1));
@@ -403,7 +415,13 @@ fn a_step_answers_by_its_position() {
     }
     invalid(&mut s, begin(&lease, 3, "c"));
     let next = s.outcome(begin(&lease, 2, "b"), &key(1)).unwrap();
-    assert_eq!(next, Outcome::StepBegun(Begun::Run { attempt: 1, timeout_at: None }));
+    assert_eq!(
+        next,
+        Outcome::StepBegun(Begun::Run {
+            attempt: 1,
+            timeout_at: None
+        })
+    );
 }
 
 /// LED-4 and LED-5: both inputs and both outputs use the event data JSON rules.
@@ -465,7 +483,13 @@ fn every_execution_json_field_uses_the_event_data_rules() {
     let begun = s
         .outcome(begin_with(&lease, 1, "pay", false, Some(valid)), &key(1))
         .unwrap();
-    assert_eq!(begun, Outcome::StepBegun(Begun::Run { attempt: 1, timeout_at: None }));
+    assert_eq!(
+        begun,
+        Outcome::StepBegun(Begun::Run {
+            attempt: 1,
+            timeout_at: None
+        })
+    );
     let completed = s.outcome(complete_step(&lease, 1, valid), &key(1)).unwrap();
     assert_eq!(
         completed,
@@ -1454,7 +1478,13 @@ fn a_step_left_open_by_an_earlier_execution_runs_again_as_first_begun() {
         )
         .unwrap()
         .into_parts();
-    assert_eq!(outcome, Outcome::StepBegun(Begun::Run { attempt: 1, timeout_at: None }));
+    assert_eq!(
+        outcome,
+        Outcome::StepBegun(Begun::Run {
+            attempt: 1,
+            timeout_at: None
+        })
+    );
     let run = the_run(&s);
     let renewed = Timestamp::from_millis(s.time + 60_000);
     assert_eq!(
@@ -1487,7 +1517,13 @@ fn a_step_left_open_by_an_earlier_execution_runs_again_as_first_begun() {
         .into_parts();
     assert_eq!(
         (outcome, entries),
-        (Outcome::StepBegun(Begun::Run { attempt: 1, timeout_at: None }), Vec::new())
+        (
+            Outcome::StepBegun(Begun::Run {
+                attempt: 1,
+                timeout_at: None
+            }),
+            Vec::new()
+        )
     );
     let completed = s.outcome(complete_step(&lease, 1, b"9"), &key(1)).unwrap();
     assert_eq!(
@@ -1513,7 +1549,10 @@ fn a_once_step_left_open_fails_with_an_unknown_outcome() {
         .run_cmd(begin_with(&first, 1, "email", true, None), &key(1))
         .unwrap()
         .into_parts();
-    let runs = Outcome::StepBegun(Begun::Run { attempt: 1, timeout_at: None });
+    let runs = Outcome::StepBegun(Begun::Run {
+        attempt: 1,
+        timeout_at: None,
+    });
     assert_eq!(
         (again_by_it, entries, events),
         (runs, Vec::new(), Vec::new())
@@ -1561,7 +1600,13 @@ fn a_once_step_left_open_fails_with_an_unknown_outcome() {
     );
     assert_eq!(s.step(run.id, 1).unwrap().error.as_ref(), Some(&error));
     let next = s.outcome(begin(&lease, 2, "check"), &key(1)).unwrap();
-    assert_eq!(next, Outcome::StepBegun(Begun::Run { attempt: 1, timeout_at: None }));
+    assert_eq!(
+        next,
+        Outcome::StepBegun(Begun::Run {
+            attempt: 1,
+            timeout_at: None
+        })
+    );
     let lease = again(&mut s, &lease);
     for (cmd, answer) in [
         (begin_with(&lease, 1, "email", true, None), failed),
@@ -1637,7 +1682,13 @@ fn the_edges_of_a_put_a_claim_and_a_step_input() {
         "before the fence, which would answer another key"
     );
     let begun = s.outcome(input(MAX_STEP_INPUT_BYTES), &key(1)).unwrap();
-    assert_eq!(begun, Outcome::StepBegun(Begun::Run { attempt: 1, timeout_at: None }));
+    assert_eq!(
+        begun,
+        Outcome::StepBegun(Begun::Run {
+            attempt: 1,
+            timeout_at: None
+        })
+    );
     assert_eq!(
         s.steps
             .values()
@@ -2582,7 +2633,13 @@ fn a_lapsed_lease_is_claimed_again_counting_one_lost_lease() {
     );
     let second = claim.lease.to_string();
     let begun = s.outcome(begin(&second, 1, "a"), &key(2)).unwrap();
-    assert_eq!(begun, Outcome::StepBegun(Begun::Run { attempt: 1, timeout_at: None }));
+    assert_eq!(
+        begun,
+        Outcome::StepBegun(Begun::Run {
+            attempt: 1,
+            timeout_at: None
+        })
+    );
 }
 
 /// RUN-18: after an open, a running run is claimed only once its deadline, and the open's time plus
@@ -5268,7 +5325,13 @@ fn a_relabel_keeps_a_retry_and_every_attempt_count() {
     };
     let lease = c.lease.to_string();
     let begun = s.outcome(begin(&lease, 1, "pay"), &key(2)).unwrap();
-    assert_eq!(begun, Outcome::StepBegun(Begun::Run { attempt: 2, timeout_at: None }));
+    assert_eq!(
+        begun,
+        Outcome::StepBegun(Begun::Run {
+            attempt: 2,
+            timeout_at: None
+        })
+    );
 }
 
 /// A relabel is checked in its order, the first failure answering: the label's rules, the run
@@ -6856,7 +6919,10 @@ fn a_sleep_queues_the_run_until_its_due_time_and_completes_once() {
     );
     assert_eq!(
         s.outcome(begin(&lease, 3, "send"), &key(1)),
-        Ok(Outcome::StepBegun(Begun::Run { attempt: 1, timeout_at: None }))
+        Ok(Outcome::StepBegun(Begun::Run {
+            attempt: 1,
+            timeout_at: None
+        }))
     );
     assert_replays(&s);
 }
@@ -7127,7 +7193,10 @@ fn a_sleep_until_ahead_is_the_due_time_even_1_ms_ahead_and_one_passed_completes_
         assert_eq!(s.step(r.id, 1).unwrap().sleep_until, None, "{passed}");
         assert_eq!(
             s.outcome(begin(&lease, 2, "send"), &key(1)),
-            Ok(Outcome::StepBegun(Begun::Run { attempt: 1, timeout_at: None })),
+            Ok(Outcome::StepBegun(Begun::Run {
+                attempt: 1,
+                timeout_at: None
+            })),
             "{passed}"
         );
         assert_replays(&s);
@@ -7833,7 +7902,9 @@ fn at(millis: i64) -> Option<Timestamp> {
 
 /// The open step's deadline as `GetRun` reads it: the tables keep it with the step.
 fn step_deadline(s: &Store) -> Option<Timestamp> {
-    get_run(&s.tables, &the_run(s).id.to_string()).unwrap().step_deadline
+    get_run(&s.tables, &the_run(s).id.to_string())
+        .unwrap()
+        .step_deadline
 }
 
 /// TMR-026 in the rules (T9): the lower of the function's and the begin's timeout applies, from
@@ -7918,14 +7989,20 @@ fn a_begin_takes_the_lower_timeout_and_writes_its_deadline() {
     let e = put_def(&mut s, too_long).unwrap_err();
     assert_eq!(
         (e.kind(), e.message()),
-        (ErrorKind::Invalid, "step_timeout_seconds is 1 to 86400, or 0 for none")
+        (
+            ErrorKind::Invalid,
+            "step_timeout_seconds is 1 to 86400, or 0 for none"
+        )
     );
     let (mut s, lease) = timed_step(30, None);
     let e = s.outcome(begin_timed(&lease, Some(86_401)), &key(1));
     let e = e.unwrap_err();
     assert_eq!(
         (e.kind(), e.message()),
-        (ErrorKind::Invalid, "timeout_seconds is 1 to 86400, or 0 for none")
+        (
+            ErrorKind::Invalid,
+            "timeout_seconds is 1 to 86400, or 0 for none"
+        )
     );
 }
 
@@ -7968,14 +8045,26 @@ fn a_step_timeout_counts_one_attempt_at_its_deadline() {
             name: "pay".into(),
         }),
     };
-    let [Entry::RetryScheduled { run, error: e, due_at }] = entries.as_slice() else {
+    let [
+        Entry::RetryScheduled {
+            run,
+            error: e,
+            due_at,
+        },
+    ] = entries.as_slice()
+    else {
         panic!("{entries:?}");
     };
     assert_eq!((*run, e), (before.id, &error));
     assert!(events.is_empty(), "a retry ends nothing");
     let after = the_run(&s);
     assert_eq!(
-        (after.status, after.due_at, after.timed_out, step_deadline(&s)),
+        (
+            after.status,
+            after.due_at,
+            after.timed_out,
+            step_deadline(&s)
+        ),
         (Status::Queued, Some(*due_at), true, None)
     );
     assert_replays(&s);
@@ -7985,7 +8074,9 @@ fn a_step_timeout_counts_one_attempt_at_its_deadline() {
     });
     assert_eq!(failed, Some(1), "the journal counts it");
     s.time = due_at.as_millis();
-    let next = claim_10(&mut s, &key(2)).expect("the retry is due").to_string();
+    let next = claim_10(&mut s, &key(2))
+        .expect("the retry is due")
+        .to_string();
     let begun = s.outcome(begin(&next, 1, "pay"), &key(2)).unwrap();
     assert_eq!(
         begun,
@@ -7995,7 +8086,10 @@ fn a_step_timeout_counts_one_attempt_at_its_deadline() {
         })
     );
     s.time += 30_000;
-    assert!(fire(&mut s, 500).into_parts().1.len() == 1, "the second begin times out too");
+    assert!(
+        fire(&mut s, 500).into_parts().1.len() == 1,
+        "the second begin times out too"
+    );
     let attempts: Vec<u32> = journal(&s)
         .into_iter()
         .filter_map(|e| match e.kind {
@@ -8022,7 +8116,7 @@ fn a_step_timeout_waits_one_lease_length_after_the_open() {
     assert_eq!((outcome, entries), (waiting, Vec::new()));
     s.time = T + 150_000;
     assert_eq!(fire(&mut s, 500).into_parts().1.len(), 1);
-    assert_eq!(the_run(&s).timed_out, true);
+    assert!(the_run(&s).timed_out);
 }
 
 /// TMR-022, TMR-027 in the rules: a step reported before the fire counts, and a deadline stops
@@ -8036,7 +8130,12 @@ fn a_step_reported_or_released_before_the_fire_counts() {
     let (mut s, lease) = timed_step(30, None);
     s.time = T + 31_000;
     let completed = s.outcome(complete_step(&lease, 1, b"1"), &key(1)).unwrap();
-    assert_eq!(completed, Outcome::StepCompleted { output: b"1".to_vec() });
+    assert_eq!(
+        completed,
+        Outcome::StepCompleted {
+            output: b"1".to_vec()
+        }
+    );
     assert_eq!(step_deadline(&s), None);
     let (outcome, entries, _) = fire(&mut s, 500).into_parts();
     assert_eq!((outcome, entries), (nothing.clone(), Vec::new()));
@@ -8112,9 +8211,17 @@ fn the_next_claim_clears_the_timed_out_mark() {
     let lease = claim_10(&mut s, &key(2)).expect("due").to_string();
     assert!(!the_run(&s).timed_out);
     let begun = s.outcome(begin(&lease, 1, "pay"), &key(2)).unwrap();
-    assert!(matches!(begun, Outcome::StepBegun(Begun::Run { attempt: 2, .. })), "{begun:?}");
+    assert!(
+        matches!(begun, Outcome::StepBegun(Begun::Run { attempt: 2, .. })),
+        "{begun:?}"
+    );
     let completed = s.outcome(complete_step(&lease, 1, b"1"), &key(2)).unwrap();
-    assert_eq!(completed, Outcome::StepCompleted { output: b"1".to_vec() });
+    assert_eq!(
+        completed,
+        Outcome::StepCompleted {
+            output: b"1".to_vec()
+        }
+    );
     let e = s.outcome(release(&old), &key(1)).unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Conflict);
     assert_ne!(e.message(), "this execution timed out", "superseded");
@@ -8124,7 +8231,13 @@ fn the_next_claim_clears_the_timed_out_mark() {
         output: None,
     };
     let ended = s.outcome(end, &key(2)).unwrap();
-    assert!(matches!(ended, Outcome::RunEnded(RunEnd { status: Status::Completed, .. })));
+    assert!(matches!(
+        ended,
+        Outcome::RunEnded(RunEnd {
+            status: Status::Completed,
+            ..
+        })
+    ));
     assert_replays(&s);
 }
 
@@ -8135,7 +8248,10 @@ fn the_next_claim_clears_the_timed_out_mark() {
 fn a_final_step_timeout_or_one_behind_a_run_deadline_is_not_due() {
     let (mut s, _) = timed_step(30, Some(1));
     s.time = T + 60_000;
-    assert!(fire(&mut s, 500).into_parts().1.is_empty(), "the last attempt");
+    assert!(
+        fire(&mut s, 500).into_parts().1.is_empty(),
+        "the last attempt"
+    );
     let mut s = Store {
         time: T,
         ..Store::default()
@@ -8169,5 +8285,8 @@ fn a_final_step_timeout_or_one_behind_a_run_deadline_is_not_due() {
     let [Entry::RunFailed(failed)] = entries.as_slice() else {
         panic!("the run timeout alone: {entries:?}");
     };
-    assert_eq!(failed.error().code.as_deref(), Some("ironflowx.run_timed_out"));
+    assert_eq!(
+        failed.error().code.as_deref(),
+        Some("ironflowx.run_timed_out")
+    );
 }

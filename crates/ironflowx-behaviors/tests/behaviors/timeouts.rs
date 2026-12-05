@@ -58,7 +58,11 @@ impl Runs {
         };
         let at = self.clock.now();
         let begun = self.ops().begin_step(&self.executor(), req).await.unwrap();
-        let BeginStepResponse::Run { attempt: 1, timeout_at } = begun else {
+        let BeginStepResponse::Run {
+            attempt: 1,
+            timeout_at,
+        } = begun
+        else {
             panic!("run: {begun:?}");
         };
         self.timeouts.began(at, timeout_at);
@@ -81,7 +85,10 @@ impl Runs {
         self.fire_timers().await;
         let run = self.run().await;
         let code = run.error.as_ref().and_then(|e| e.code.as_deref());
-        assert_eq!((run.status, code), (RunStatus::Queued, Some(STEP_TIMED_OUT)));
+        assert_eq!(
+            (run.status, code),
+            (RunStatus::Queued, Some(STEP_TIMED_OUT))
+        );
     }
 
     fn timed_out_conflict(e: &OpError) {
@@ -158,7 +165,9 @@ async fn began_answered(w: &mut Runs) {
     assert_eq!(w.timeouts.timeout_at, Some(later));
 }
 
-#[given(regex = r#"^an execution began step 1 "pay",? and its step timed out(?:, to be retried)?$"#)]
+#[given(
+    regex = r#"^an execution began step 1 "pay",? and its step timed out(?:, to be retried)?$"#
+)]
 async fn began_timed_out(w: &mut Runs) {
     w.began_pay(LEASE).await;
     w.times_out().await;
@@ -226,7 +235,9 @@ async fn fires(w: &mut Runs) {
     w.fire_timers().await;
 }
 
-#[then(regex = r#"^the run reads queued in a retry delay, with error code "ironflowx.step_timed_out" on step 1, attempt 1 of 3$"#)]
+#[then(
+    regex = r#"^the run reads queued in a retry delay, with error code "ironflowx.step_timed_out" on step 1, attempt 1 of 3$"#
+)]
 async fn reads_retried(w: &mut Runs) {
     w.reads_retried(3).await;
 }
@@ -236,7 +247,9 @@ async fn attempt_failed(w: &mut Runs) {
     w.reads_retried(10).await;
 }
 
-#[then(regex = r#"^its last entry is step_failed, by embedder:engine, with "ironflowx.step_timed_out", attempt 1 and a due time$"#)]
+#[then(
+    regex = r#"^its last entry is step_failed, by embedder:engine, with "ironflowx.step_timed_out", attempt 1 and a due time$"#
+)]
 fn last_step_failed(w: &mut Runs) {
     let last = w.entries().last().expect("an entry");
     assert!(
@@ -262,7 +275,10 @@ async fn heartbeat_conflicts(w: &mut Runs) {
 #[then("the step is completed")]
 async fn step_completed(w: &mut Runs) {
     let run = w.run().await;
-    assert_eq!((run.status, run.steps, run.step), (RunStatus::Running, 1, None));
+    assert_eq!(
+        (run.status, run.steps, run.step),
+        (RunStatus::Running, 1, None)
+    );
 }
 
 #[then("the engine fires its timers and appends nothing")]
@@ -300,7 +316,9 @@ async fn journal_ends_with_fire(w: &mut Runs) {
     last_step_failed(w);
 }
 
-#[then(regex = r"^the engine answers run with timeout_at (\d+ seconds|no deadline) after the begin$")]
+#[then(
+    regex = r"^the engine answers run with timeout_at (\d+ seconds|no deadline) after the begin$"
+)]
 fn answered_timeout(w: &mut Runs, applied: String) {
     let began = w.timeouts.began.expect("a begin").as_millis();
     let seconds: Option<i64> = applied.strip_suffix(" seconds").map(|s| s.parse().unwrap());
@@ -337,11 +355,20 @@ async fn explained_retry(w: &mut Runs) {
         name: "pay".into(),
     });
     assert_eq!(
-        (e.reason.as_str(), &e.step, e.attempt, e.max_attempts, e.due_at),
+        (
+            e.reason.as_str(),
+            &e.step,
+            e.attempt,
+            e.max_attempts,
+            e.due_at
+        ),
         ("retry_delay", &pay, Some(1), Some(3), due)
     );
     let error = e.error.as_ref().expect("the error retried");
-    assert_eq!((error.code.as_deref(), &error.step), (Some(STEP_TIMED_OUT), &pay));
+    assert_eq!(
+        (error.code.as_deref(), &error.step),
+        (Some(STEP_TIMED_OUT), &pay)
+    );
 }
 
 #[given(regex = r#"^a run of "charge" was started and nobody claimed it$"#)]
@@ -455,10 +482,18 @@ impl Runs {
         });
         let error = run.error.as_ref().expect("an error");
         assert_eq!(
-            (run.status, error.code.as_deref(), &error.step, run.lease_until),
+            (
+                run.status,
+                error.code.as_deref(),
+                &error.step,
+                run.lease_until
+            ),
             (RunStatus::Queued, Some(STEP_TIMED_OUT), &pay, None)
         );
-        assert!(run.due_at.is_some_and(|due| due > self.clock.now()), "{run:?}");
+        assert!(
+            run.due_at.is_some_and(|due| due > self.clock.now()),
+            "{run:?}"
+        );
         let operator = self.builder().await;
         let req = ironflowx_proto::ExplainRunRequest {
             run_id: run.run_id.to_string(),

@@ -875,7 +875,10 @@ async fn a_read_store_without_an_execution_table_is_rebuilt() {
             read,
             "{damage}"
         );
-        let open_step = Answer::StepBegun(Begun::Run { attempt: 1, timeout_at: None });
+        let open_step = Answer::StepBegun(Begun::Run {
+            attempt: 1,
+            timeout_at: None,
+        });
         assert_eq!(
             execute(&ledger, begin).await.unwrap(),
             open_step,
@@ -3595,7 +3598,10 @@ async fn a_lost_step_fails_the_ledger() {
     std::fs::remove_file(dir.path().join("read.db")).unwrap();
     let ledger = open(dir.path(), env).await;
     let again = execute(&ledger, begin).await.unwrap();
-    let run_again = ironflowx_execution::Begun::Run { attempt: 1, timeout_at: None };
+    let run_again = ironflowx_execution::Begun::Run {
+        attempt: 1,
+        timeout_at: None,
+    };
     assert_eq!(again, ironflowx_execution::Outcome::StepBegun(run_again));
     ledger.close().await;
 }
@@ -5966,7 +5972,10 @@ async fn the_log_keeps_each_report_with_its_error_time_and_execution() {
                 let attempt = if execution == 4 { 3 } else { execution };
                 assert_eq!(
                     execute(&ledger, begin).await.unwrap(),
-                    Answer::StepBegun(ironflowx_execution::Begun::Run { attempt, timeout_at: None })
+                    Answer::StepBegun(ironflowx_execution::Begun::Run {
+                        attempt,
+                        timeout_at: None
+                    })
                 );
                 Command::FailStep {
                     lease: lease.to_string(),

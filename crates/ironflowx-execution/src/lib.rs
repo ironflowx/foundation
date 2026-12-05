@@ -419,7 +419,7 @@ pub enum Due {
 
 impl Due {
     /// Its effective deadline, and its run's ID as text: [`due`]'s order.
-    fn key(&self) -> (Timestamp, String) {
+    fn order(&self) -> (Timestamp, String) {
         match *self {
             Self::Run { run, deadline } => (deadline, run.to_string()),
             Self::Step { run, effective, .. } => (effective, run.to_string()),
@@ -1468,10 +1468,10 @@ fn batch<V: ExecutionView>(
                 }),
         )
         .collect();
-    deadlines.sort_by_key(Due::key);
+    deadlines.sort_by_key(Due::order);
     let mut batch = Vec::new();
     for due in deadlines {
-        let (at, _) = due.key();
+        let (at, _) = due.order();
         if at > now || batch.len() == limit {
             return Ok((batch, Some(at)));
         }
@@ -1485,7 +1485,9 @@ fn batch<V: ExecutionView>(
 /// slow restart does not time out work that is still alive.
 pub fn step_due_at(deadline: Timestamp, lease_seconds: u32, opened: Timestamp) -> Timestamp {
     let length = i64::from(lease_seconds) * 1_000;
-    deadline.max(Timestamp::from_millis(opened.as_millis().saturating_add(length)))
+    deadline.max(Timestamp::from_millis(
+        opened.as_millis().saturating_add(length),
+    ))
 }
 
 /// `Command::Fire`: each due run fails with `ironflowx.run_timed_out` alone, as the engine's
@@ -2003,7 +2005,8 @@ fn put_function<V: ExecutionView>(
             RUN_TIMEOUT_SECONDS.end()
         )));
     }
-    let step_timeout_seconds = step_timeout("step_timeout_seconds", definition.step_timeout_seconds)?;
+    let step_timeout_seconds =
+        step_timeout("step_timeout_seconds", definition.step_timeout_seconds)?;
     let definition = Definition {
         triggers: triggers.into_iter().collect(),
         run_timeout_seconds: definition.run_timeout_seconds.filter(|&s| s != 0),
@@ -2057,7 +2060,10 @@ fn put_function<V: ExecutionView>(
         step_timeout_seconds: None,
         ..definition.clone()
     })];
-    let (step, run) = (definition.step_timeout_seconds, definition.run_timeout_seconds);
+    let (step, run) = (
+        definition.step_timeout_seconds,
+        definition.run_timeout_seconds,
+    );
     if step.is_some() || run.is_some() {
         entries.push(Entry::FunctionTimeouts {
             function: definition.name,
@@ -2413,10 +2419,12 @@ fn begin_step<V: ExecutionView>(
         Status::Running => {}
     }
     let n = run.steps;
-    let begun = |attempt, timeout_at| Outcome::StepBegun(Begun::Run {
-        attempt,
-        timeout_at,
-    });
+    let begun = |attempt, timeout_at| {
+        Outcome::StepBegun(Begun::Run {
+            attempt,
+            timeout_at,
+        })
+    };
     let ended = |end| Outcome::StepBegun(Begun::Ended(end));
     if position <= n {
         let step = step_at(view, run, position)?;
@@ -3617,7 +3625,11 @@ pub fn replay(run: RunId, entries: impl IntoIterator<Item = JournalEntry>) -> Op
         // run or resolves its step.
         if !matches!(
             kind,
-            JournalKind::ForkTo { .. } | JournalKind::Relabelled { execution: None, .. }
+            JournalKind::ForkTo { .. }
+                | JournalKind::Relabelled {
+                    execution: None,
+                    ..
+                }
         ) {
             r.step_deadline = None;
         }

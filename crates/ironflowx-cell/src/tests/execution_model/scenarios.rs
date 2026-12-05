@@ -238,7 +238,10 @@ async fn step_order(m: &mut Model, rng: &mut Seed) {
         m.answered(
             0,
             begin(&text, 1, true, &rng.bytes()),
-            Answer::StepBegun(Begun::Run { attempt: 1, timeout_at: None }),
+            Answer::StepBegun(Begun::Run {
+                attempt: 1,
+                timeout_at: None,
+            }),
         )
         .await;
         m.invalid(0, begin(&text, 2, false, b"null")).await;
@@ -863,7 +866,7 @@ async fn step_timeouts(m: &mut Model, rng: &mut Seed) {
                     current
                 };
                 let index = usize::try_from(rng.pick(u64::try_from(pool.len()).unwrap())).unwrap();
-                let (owner, lease) = pool[index].clone();
+                let (owner, lease) = *pool[index];
                 let run = m.run(lease.run);
                 let text = lease.to_string();
                 let position = run.steps;
@@ -881,7 +884,8 @@ async fn step_timeouts(m: &mut Model, rng: &mut Seed) {
                         _ => {
                             let refused = lease_refusal(ErrorKind::Conflict, TIMED_OUT_HINT);
                             let beat = Answer::Renewed(vec![Err(refused)]);
-                            m.appends_nothing(owner, heartbeat(&[&text]), Ok(beat)).await;
+                            m.appends_nothing(owner, heartbeat(&[&text]), Ok(beat))
+                                .await;
                             continue;
                         }
                     };
@@ -889,7 +893,8 @@ async fn step_timeouts(m: &mut Model, rng: &mut Seed) {
                 } else if run.status == Status::Running {
                     let open = run.step.is_some();
                     if open && m.steps[&(lease.run, position)].execution != lease.execution {
-                        m.open_step(owner, &lease, position, false, &rng.bytes()).await;
+                        m.open_step(owner, &lease, position, false, &rng.bytes())
+                            .await;
                         continue;
                     }
                     match (open, rng.pick(8)) {
