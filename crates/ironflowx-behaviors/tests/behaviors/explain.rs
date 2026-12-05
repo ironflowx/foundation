@@ -161,6 +161,7 @@ impl Runs {
             input: None,
             sleep_seconds: None,
             sleep_until: None,
+            timeout_seconds: None,
         };
         self.ops().begin_step(&self.executor(), req).await.unwrap();
     }
@@ -357,7 +358,13 @@ async fn xpl_008(w: &mut Runs) {
     w.claim_it().await;
     w.completes(1, "reserve", b"1").await;
     let begun = w.begin(&w.executor(), &w.lease(), 2, "pay").await;
-    assert_eq!(begun, BeginStepResponse::Run { attempt: 1 });
+    assert_eq!(
+        begun,
+        BeginStepResponse::Run {
+            attempt: 1,
+            timeout_at: None
+        }
+    );
     let req = FailStepRequest {
         lease: w.lease(),
         position: 2,
@@ -404,6 +411,7 @@ async fn told_unknown(w: &mut Runs) {
         input: None,
         sleep_seconds: None,
         sleep_until: None,
+        timeout_seconds: None,
     };
     let begun = w.ops().begin_step(&another, req).await.unwrap();
     let BeginStepResponse::Failed { error } = begun else {
@@ -443,7 +451,13 @@ async fn reserved_began_pay(w: &mut Runs) {
     w.claim_it().await;
     w.completes(1, "reserve", b"1").await;
     let begun = w.begin(&w.executor(), &w.lease(), 2, "pay").await;
-    assert_eq!(begun, BeginStepResponse::Run { attempt: 1 });
+    assert_eq!(
+        begun,
+        BeginStepResponse::Run {
+            attempt: 1,
+            timeout_at: None
+        }
+    );
 }
 
 /// Ten claims of the run, each once its lease's deadline passed: the tenth fails it.

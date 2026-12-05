@@ -106,6 +106,7 @@ impl Runs {
             input: input.map(<[u8]>::to_vec),
             sleep_seconds: None,
             sleep_until: None,
+            timeout_seconds: None,
         };
         let begun = self.ops().begin_step(&self.executor(), req).await.unwrap();
         assert!(matches!(begun, BeginStepResponse::Run { .. }), "{begun:?}");
@@ -263,6 +264,7 @@ fn rules_entry(e: &JournalEntry) -> execution::JournalEntry {
             once,
             input,
             sleep_until,
+            deadline,
         } => K::StepBegan {
             execution: *execution,
             position: *position,
@@ -270,6 +272,7 @@ fn rules_entry(e: &JournalEntry) -> execution::JournalEntry {
             once: *once,
             input: input.clone(),
             sleep_until: *sleep_until,
+            deadline: *deadline,
         },
         JournalKind::StepCompleted {
             execution,
@@ -361,6 +364,7 @@ pub(crate) fn replayed(run_id: RunId, entries: &[JournalEntry]) -> Run {
         lost_leases: r.lost_leases,
         body_failures: r.body_failures,
         deadline: r.deadline,
+        step_deadline: r.step_deadline,
         output: r.output,
         error: r.error.map(|e| RunError {
             code: e.code,
@@ -966,6 +970,7 @@ async fn pay_only(w: &mut Runs) {
                 once: false,
                 input: None,
                 sleep_until: None,
+                deadline: None,
             },
             JournalKind::StepCompleted {
                 execution: 1,

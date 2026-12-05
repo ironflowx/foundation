@@ -162,6 +162,7 @@ async fn ask_one(client: &Client, cx: &Call, op: Operation) -> Result<String, Op
                 first_delay_seconds: Some(u32::MAX),
                 max_delay_seconds: None,
                 run_timeout_seconds: Some(0),
+                step_timeout_seconds: Some(86_400),
             };
             let answer = client.put_function(cx, request).await;
             answer.map(|a| format!("{a:?}"))
@@ -261,6 +262,7 @@ async fn ask_one(client: &Client, cx: &Call, op: Operation) -> Result<String, Op
                 input: Some(DATA.into()),
                 sleep_seconds: Some(60),
                 sleep_until: None,
+                timeout_seconds: Some(1),
             };
             let answer = client.begin_step(cx, request).await;
             answer.map(|a| format!("{a:?}"))
@@ -382,7 +384,7 @@ async fn each_operation_crosses_to_the_engine_and_back() {
         r#"CreateKeyRequest { scopes: {Write}, expires_at: Some(Timestamp { millis: 1800000000001 }), label: Some("clé"), if_label_absent: true }"#.to_owned(),
         r#"ListKeysRequest { limit: Some(7), cursor: Some("c"), label: Some("clé") }"#.to_owned(),
         r#"RevokeKeyRequest { key_id: "no ID" }"#.to_owned(),
-        r#"PutFunctionRequest { name: "charge", code: "v1", triggers: ["a", "b"], max_attempts: Some(0), first_delay_seconds: Some(4294967295), max_delay_seconds: None, run_timeout_seconds: Some(0) }"#.to_owned(),
+        r#"PutFunctionRequest { name: "charge", code: "v1", triggers: ["a", "b"], max_attempts: Some(0), first_delay_seconds: Some(4294967295), max_delay_seconds: None, run_timeout_seconds: Some(0), step_timeout_seconds: Some(86400) }"#.to_owned(),
         r#"GetFunctionRequest { name: "f" }"#.to_owned(),
         r#"ListFunctionsRequest { limit: Some(2), cursor: Some("c") }"#.to_owned(),
         r#"ForkRunRequest { run_id: "source", from_step: 2, code: Some("v2"), idempotency_key: Some("clé") }"#.to_owned(),
@@ -393,7 +395,7 @@ async fn each_operation_crosses_to_the_engine_and_back() {
         r#"ExplainRunRequest { run_id: "0190b5f0-0000-7000-8000-000000000006" }"#.to_owned(),
         r#"RelabelRunRequest { run_id: "no ID", code: "v2", if_unheld: true }"#.to_owned(),
         r#"ClaimRunRequest { functions: ["f@v1"], lease_seconds: Some(10), wait_seconds: Some(0) }"#.to_owned(),
-        format!(r#"BeginStepRequest {{ lease: "l", position: 2, name: "s", once: true, input: Some({:?}), sleep_seconds: Some(60), sleep_until: None }}"#, DATA.as_bytes()),
+        format!(r#"BeginStepRequest {{ lease: "l", position: 2, name: "s", once: true, input: Some({:?}), sleep_seconds: Some(60), sleep_until: None, timeout_seconds: Some(1) }}"#, DATA.as_bytes()),
         format!(r#"CompleteStepRequest {{ lease: "l", position: 2, output: Some({:?}) }}"#, METADATA.as_bytes()),
         r#"FailStepRequest { lease: "l", position: 2, code: None, message: "failed", final_failure: false, retry_after_seconds: None }"#.to_owned(),
         r#"CompleteRunRequest { lease: "l", steps: 3, output: None }"#.to_owned(),

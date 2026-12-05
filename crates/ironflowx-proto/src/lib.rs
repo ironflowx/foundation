@@ -697,6 +697,9 @@ pub struct PutFunctionRequest {
     /// Seconds from a run's creation to its deadline, in the range of architecture.md's Functions
     /// table; `Some(0)` or `None`: none.
     pub run_timeout_seconds: Option<u32>,
+    /// Seconds one begin of a step may take, unless the begin asks for less, in the range of
+    /// architecture.md's Functions table; `Some(0)` or `None`: none.
+    pub step_timeout_seconds: Option<u32>,
 }
 
 /// The answer to a put.
@@ -745,6 +748,8 @@ pub struct Function {
     pub put_by: Emitter,
     /// `None`: no run timeout.
     pub run_timeout_seconds: Option<u32>,
+    /// `None`: no step timeout of its own.
+    pub step_timeout_seconds: Option<u32>,
 }
 
 /// A run to start.
@@ -863,6 +868,9 @@ pub struct Explanation {
     pub held_by: Option<Emitter>,
     /// `leased`, `lease_lapsed`: the lease's deadline.
     pub lease_until: Option<Timestamp>,
+    /// `leased`: the open step's deadline, when the begin of the execution that holds the run set
+    /// one.
+    pub step_deadline: Option<Timestamp>,
     /// `lease_lapsed`: when a claim may take the run.
     pub claimable_at: Option<Timestamp>,
     /// `lease_lapsed`: leases lost in a row, and how many fail the run.
@@ -994,6 +1002,8 @@ pub enum JournalKind {
         input: Option<Vec<u8>>,
         /// A sleep: when it is due.
         sleep_until: Option<Timestamp>,
+        /// The deadline this begin set, if any.
+        deadline: Option<Timestamp>,
     },
     /// A step's output was recorded, JSON text.
     StepCompleted {
@@ -1136,6 +1146,11 @@ pub struct Run {
     /// When the engine fails the run with `ironflowx.run_timed_out` if it has not ended: its
     /// creation's time plus its function's run timeout. `None`: none.
     pub deadline: Option<Timestamp>,
+    /// While running, the deadline the begin of the execution that holds the run set for the
+    /// open step, if it set one: that begin's time plus the lower of its function's step timeout
+    /// and its own. A fire fails the attempt with `ironflowx.step_timed_out` once it, and the
+    /// engine's open plus the lease's length too, have passed.
+    pub step_deadline: Option<Timestamp>,
 }
 
 /// A run's error. A code that begins with `ironflowx.` is the engine's own.
@@ -1205,13 +1220,21 @@ pub struct BeginStepRequest {
     /// A sleep until then, in place of `sleep_seconds`. A time that has passed completes the step
     /// at once.
     pub sleep_until: Option<Timestamp>,
+    /// Seconds this begin may take, with the function's step timeout: the lower one applies.
+    /// `Some(0)` or `None`: none of its own. A sleep takes none.
+    pub timeout_seconds: Option<u32>,
 }
 
 /// What a step call answers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BeginStepResponse {
-    /// Do the work.
-    Run { attempt: u32 },
+    /// Do the work; by `timeout_at`, when this begin set a deadline. Once it has passed, and the
+    /// engine's open plus the lease's length too, a fire may fail the attempt; a report the engine
+    /// takes before that fire counts, and after it is `Conflict`.
+    Run {
+        attempt: u32,
+        timeout_at: Option<Timestamp>,
+    },
     /// The step's recorded output, byte for byte: do not do the work.
     Completed { output: Vec<u8> },
     /// The step's recorded failure: do not do the work; the code sees the error.

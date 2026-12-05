@@ -37,6 +37,8 @@ where
     explain_reads(&mut make());
     sleeps(&mut make());
     deadlines(&mut make());
+    step_timeouts(&mut make());
+    counting_step_deadlines(&mut make());
 }
 
 fn at(millis: i64) -> Timestamp {
@@ -75,6 +77,8 @@ fn queued(n: u32, due: i64) -> Run {
         ended_at: None,
         relabelled: false,
         deadline: None,
+        timed_out: false,
+        step_deadline: None,
     }
 }
 
@@ -100,6 +104,7 @@ fn step(position: u32) -> Step {
         output: None,
         error: None,
         sleep_until: None,
+        deadline: None,
     }
 }
 
@@ -132,6 +137,7 @@ fn functions(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: 
             first_delay_seconds: Some(4),
             max_delay_seconds: Some(60),
             run_timeout_seconds: Some(86_400),
+            step_timeout_seconds: None,
         },
         put_at: at(100),
         put_by: by(1),
@@ -322,6 +328,7 @@ fn step_outcomes(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Err
         error: Some(step_error(&first, None)),
         // Only a sleep's companion sets it.
         sleep_until: Some(at(5)),
+        deadline: None,
         ..first.clone()
     };
     t.begin_step(id, &proposed).unwrap();
@@ -1065,7 +1072,10 @@ fn journals(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: D
             lost_leases: Some(3),
         },
         Recorded::Released,
-        Recorded::StepBegan { position: 1 },
+        Recorded::StepBegan {
+            position: 1,
+            deadline: None,
+        },
         Recorded::StepCompleted { position: 1 },
         Recorded::StepFailed {
             position: 2,
@@ -1246,7 +1256,10 @@ fn journal_pages(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Err
                 ..step(position)
             };
             t.begin_step(id, &begun).unwrap();
-            let began = Recorded::StepBegan { position };
+            let began = Recorded::StepBegan {
+                position,
+                deadline: None,
+            };
             t.journal(id, at(3), &by(2), &began).unwrap();
             t.complete_step(id, position, &vec![b'1'; bytes]).unwrap();
             let completed = Recorded::StepCompleted { position };
@@ -1390,7 +1403,10 @@ fn journal_pages(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Err
         fork.run,
         at(22),
         &by(2),
-        &Recorded::StepBegan { position: 3 },
+        &Recorded::StepBegan {
+            position: 3,
+            deadline: None,
+        },
     )
     .unwrap();
     t.complete_step(fork.run, 3, b"1").unwrap();
@@ -1660,7 +1676,13 @@ fn explain_reads(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Err
             QueuedBecause::Forked,
         ),
         (Recorded::Released, QueuedBecause::Released),
-        (Recorded::StepBegan { position: 1 }, QueuedBecause::Released),
+        (
+            Recorded::StepBegan {
+                position: 1,
+                deadline: None,
+            },
+            QueuedBecause::Released,
+        ),
         (Recorded::Slept { due_at: at(940) }, QueuedBecause::Slept),
         (
             Recorded::Claimed {
@@ -1748,6 +1770,7 @@ fn sleeps(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: Deb
     assert_eq!(read_run(t, id), run, "queued until the due time, no lease");
     let sleeping = Step {
         sleep_until: Some(at(70_000)),
+        deadline: None,
         ..step(1)
     };
     assert_eq!(
@@ -1842,6 +1865,7 @@ fn deadlines(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: 
             first_delay_seconds: None,
             max_delay_seconds: None,
             run_timeout_seconds: None,
+            step_timeout_seconds: None,
         },
         put_at: at(1),
         put_by: by(1),
@@ -1937,5 +1961,351 @@ fn deadlines(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: 
         t.deadlines(10).unwrap(),
         [(ids[2], at(3_000)), (ids[0], at(5_000))],
         "an ended run is not listed"
+    );
+}
+
+/// The step timeout setter; a begin's deadline, which a begin again clears; and the timed-out
+/// mark, which a claim clears (T5, T15).
+fn step_timeouts(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: Debug>)) {
+    let mut function = Function {
+        definition: Definition {
+            name: "charge".into(),
+            code: "v1".into(),
+            triggers: Vec::new(),
+            max_attempts: None,
+            first_delay_seconds: None,
+            max_delay_seconds: None,
+            run_timeout_seconds: Some(60),
+            step_timeout_seconds: None,
+        },
+        put_at: at(1),
+        put_by: by(1),
+    };
+    t.put_function(&function).unwrap();
+    t.set_step_timeout("charge", 86_400).unwrap();
+    function.definition.step_timeout_seconds = Some(86_400);
+    assert_eq!(t.function("charge").unwrap(), Some(function.clone()));
+    assert!(
+        t.set_step_timeout("refund", 30).is_err(),
+        "a missing function"
+    );
+    assert_eq!(t.function("refund").unwrap(), None);
+    // A put replaces the timeout with its own: none, before its companion.
+    function.definition.step_timeout_seconds = None;
+    t.put_function(&function).unwrap();
+    assert_eq!(t.function("charge").unwrap(), Some(function));
+
+    let open = |execution| Step {
+        once: false,
+        execution,
+        ..step(1)
+    };
+    let id = running(t, 1);
+    t.begin_step(id, &open(1)).unwrap();
+    t.set_step_deadline(id, 1, at(5_000)).unwrap();
+    let timed = Step {
+        deadline: Some(at(5_000)),
+        ..open(1)
+    };
+    assert_eq!(t.step(id, 1).unwrap(), timed, "a begin's deadline");
+    let before = read_run(t, id);
+    assert!(
+        t.set_step_deadline(id, 1, at(6_000)).is_err(),
+        "a step that has one"
+    );
+    assert!(
+        t.set_step_deadline(id, 2, at(6_000)).is_err(),
+        "a step not begun"
+    );
+    assert_eq!(t.step(id, 1).unwrap(), timed, "a refusal changes nothing");
+    assert_eq!(read_run(t, id), before);
+    // Begun again by a later execution: no deadline until its companion sets one.
+    t.release(id, at(200)).unwrap();
+    t.claim(id, 2, at(10_200), 10, &by(2)).unwrap();
+    t.begin_step(id, &open(2)).unwrap();
+    assert_eq!(t.step(id, 1).unwrap(), open(2), "begun again, it has none");
+    t.set_step_deadline(id, 1, at(7_000)).unwrap();
+    assert_eq!(t.step(id, 1).unwrap().deadline, Some(at(7_000)));
+
+    // Each refusal of a step without a deadline, for one reason.
+    fn refused(
+        t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: Debug>),
+        id: RunId,
+        position: u32,
+        why: &str,
+    ) {
+        let before = (read_run(t, id), t.step(id, position).unwrap());
+        assert!(
+            t.set_step_deadline(id, position, at(9_000)).is_err(),
+            "{why}"
+        );
+        let after = (read_run(t, id), t.step(id, position).unwrap());
+        assert_eq!(after, before, "{why}: a refusal changes nothing");
+    }
+    let queued_run = running(t, 2);
+    t.begin_step(queued_run, &open(1)).unwrap();
+    t.release(queued_run, at(200)).unwrap();
+    refused(t, queued_run, 1, "a queued run");
+    let superseded = running(t, 3);
+    t.begin_step(superseded, &open(1)).unwrap();
+    t.claim(superseded, 2, at(10_200), 10, &by(3)).unwrap();
+    refused(t, superseded, 1, "a step another execution began");
+    let earlier = running(t, 4);
+    t.begin_step(earlier, &open(1)).unwrap();
+    t.begin_step(
+        earlier,
+        &Step {
+            once: false,
+            ..step(2)
+        },
+    )
+    .unwrap();
+    refused(t, earlier, 1, "a step that is not the last");
+    let resolved = running(t, 5);
+    t.begin_step(resolved, &open(1)).unwrap();
+    t.complete_step(resolved, 1, b"1").unwrap();
+    refused(t, resolved, 1, "a step with an outcome");
+    let failed = running(t, 6);
+    t.begin_step(failed, &open(1)).unwrap();
+    let error = step_error(&open(1), Some("declined"));
+    t.fail_step(failed, 1, &error, true).unwrap();
+    refused(t, failed, 1, "a step with a recorded failure");
+
+    // A run's end takes its open step's deadline, which counts no more: fire's index holds no
+    // ended run. A step recorded before keeps its own.
+    let ended = running(t, 7);
+    t.begin_step(ended, &open(1)).unwrap();
+    t.set_step_deadline(ended, 1, at(4_000)).unwrap();
+    t.complete_step(ended, 1, b"1").unwrap();
+    let second = Step {
+        once: false,
+        ..step(2)
+    };
+    t.begin_step(ended, &second).unwrap();
+    t.set_step_deadline(ended, 2, at(8_000)).unwrap();
+    t.fail_run(ended, &step_error(&second, None), at(9_000))
+        .unwrap();
+    assert_eq!(
+        t.step(ended, 2).unwrap().deadline,
+        None,
+        "an ended run's open step"
+    );
+    assert_eq!(
+        t.step(ended, 1).unwrap().deadline,
+        Some(at(4_000)),
+        "a step recorded before"
+    );
+    // A last step recorded, completed or failed for good, keeps its deadline too.
+    for (n, failed) in [(8, false), (9, true)] {
+        let ended = running(t, n);
+        t.begin_step(ended, &open(1)).unwrap();
+        t.set_step_deadline(ended, 1, at(4_000)).unwrap();
+        let error = step_error(&open(1), None);
+        if failed {
+            t.fail_step(ended, 1, &error, true).unwrap();
+        } else {
+            t.complete_step(ended, 1, b"1").unwrap();
+        }
+        t.fail_run(ended, &error, at(9_000)).unwrap();
+        let kept = t.step(ended, 1).unwrap().deadline;
+        assert_eq!(
+            kept,
+            Some(at(4_000)),
+            "a recorded last step, failed: {failed}"
+        );
+    }
+    let other = t.step(id, 1).unwrap().deadline;
+    assert_eq!(
+        other,
+        Some(at(7_000)),
+        "another run's open step keeps its own"
+    );
+
+    let before = read_run(t, id);
+    assert!(t.time_out(id).is_err(), "a running run");
+    assert_eq!(read_run(t, id), before, "a refusal changes nothing");
+    t.retry(
+        id,
+        &step_error(&open(2), None),
+        at(20_000),
+        RetryTarget::Step(1),
+    )
+    .unwrap();
+    let before = read_run(t, id);
+    t.time_out(id).unwrap();
+    assert_eq!(
+        read_run(t, id),
+        Run {
+            timed_out: true,
+            ..before
+        },
+        "a queued run timed out"
+    );
+    t.claim(id, 3, at(30_000), 10, &by(2)).unwrap();
+    assert!(!read_run(t, id).timed_out, "a claim clears the mark");
+}
+
+/// Run `n` of `function`, with the run deadline `run_deadline` if any, held with a lease of
+/// `lease` seconds by the execution that began its step 1 last, after `failures` retries of it,
+/// that begin's deadline `deadline`.
+#[allow(clippy::too_many_arguments)]
+fn timed_step(
+    t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: Debug>),
+    n: u32,
+    function: &str,
+    run_deadline: Option<i64>,
+    lease: u32,
+    failures: u32,
+    deadline: i64,
+) -> RunId {
+    // Sequence runs against ID, so an order that follows creation is not one by ID.
+    let run = Run {
+        function: function.into(),
+        sequence: u64::from(100 - n),
+        ..queued(n, 100)
+    };
+    t.create_run(&run).unwrap();
+    if let Some(at_) = run_deadline {
+        t.set_deadline(run.id, at(at_)).unwrap();
+    }
+    let begin = |execution| Step {
+        once: false,
+        execution,
+        ..step(1)
+    };
+    let lease_until = at(100 + i64::from(lease) * 1_000);
+    t.claim(run.id, 1, lease_until, lease, &by(2)).unwrap();
+    t.begin_step(run.id, &begin(1)).unwrap();
+    for e in 1..=failures {
+        let error = step_error(&begin(e), Some("declined"));
+        t.retry(run.id, &error, at(200), RetryTarget::Step(1))
+            .unwrap();
+        t.claim(run.id, e + 1, lease_until, lease, &by(2)).unwrap();
+        t.begin_step(run.id, &begin(e + 1)).unwrap();
+    }
+    t.set_step_deadline(run.id, 1, at(deadline)).unwrap();
+    run.id
+}
+
+/// Which step deadlines count, each with its effective deadline, the earliest first, then by run
+/// ID (T9; `ExecutionView::step_deadlines`).
+fn counting_step_deadlines(
+    t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: Debug>),
+) {
+    for (name, max_attempts) in [("charge", Some(3)), ("refund", None)] {
+        let function = Function {
+            definition: Definition {
+                name: name.into(),
+                code: "v1".into(),
+                triggers: Vec::new(),
+                max_attempts,
+                first_delay_seconds: None,
+                max_delay_seconds: None,
+                run_timeout_seconds: None,
+                step_timeout_seconds: None,
+            },
+            put_at: at(1),
+            put_by: by(1),
+        };
+        t.put_function(&function).unwrap();
+    }
+    let (now, opened) = (at(50_000), at(0));
+    // Counted: a 10-second lease protects each until 10,000; a 60-second one until 60,000.
+    let late = timed_step(t, 11, "charge", None, 10, 0, 20_000);
+    let retried = timed_step(t, 12, "charge", None, 10, 1, 12_000);
+    let protected = timed_step(t, 13, "charge", None, 10, 0, 3_000);
+    let long_lease = timed_step(t, 14, "charge", None, 60, 0, 15_000);
+    let default_policy = timed_step(t, 15, "refund", None, 10, 8, 30_000);
+    let tie = timed_step(t, 16, "charge", None, 10, 0, 3_000);
+    let run_ahead = timed_step(t, 17, "charge", Some(50_001), 10, 0, 40_000);
+    // Not counted, each for one reason.
+    timed_step(t, 21, "charge", None, 10, 2, 1_000);
+    timed_step(t, 22, "refund", None, 10, 9, 1_000);
+    timed_step(t, 23, "charge", Some(50_000), 10, 0, 1_000);
+    let released = timed_step(t, 24, "charge", None, 10, 0, 1_000);
+    t.release(released, at(300)).unwrap();
+    let resolved = timed_step(t, 25, "charge", None, 10, 0, 1_000);
+    t.complete_step(resolved, 1, b"1").unwrap();
+    let failed = timed_step(t, 29, "charge", None, 10, 0, 1_000);
+    let error = step_error(&step(1), Some("declined"));
+    t.fail_step(failed, 1, &error, true).unwrap();
+    let superseded = timed_step(t, 26, "charge", None, 10, 0, 1_000);
+    t.claim(superseded, 2, at(10_100), 10, &by(3)).unwrap();
+    let earlier = timed_step(t, 27, "charge", None, 10, 0, 1_000);
+    t.begin_step(
+        earlier,
+        &Step {
+            once: false,
+            ..step(2)
+        },
+    )
+    .unwrap();
+    let once = running(t, 28);
+    t.begin_step(once, &step(1)).unwrap();
+    t.set_step_deadline(once, 1, at(1_000)).unwrap();
+    // Made last, with the lowest ID: a tie is ordered by ID, not by when it was written.
+    let first_by_id = timed_step(t, 10, "charge", None, 10, 0, 3_000);
+
+    let expected = vec![
+        (first_by_id, 1, at(10_000)),
+        (protected, 1, at(10_000)),
+        (tie, 1, at(10_000)),
+        (retried, 1, at(12_000)),
+        (late, 1, at(20_000)),
+        (default_policy, 1, at(30_000)),
+        (run_ahead, 1, at(40_000)),
+        (long_lease, 1, at(60_000)),
+    ];
+    assert_eq!(
+        t.step_deadlines(now, opened, 20).unwrap(),
+        expected,
+        "by effective deadline, then ID"
+    );
+    assert_eq!(
+        t.step_deadlines(now, opened, 2).unwrap(),
+        expected[..2],
+        "at most the limit"
+    );
+    assert_eq!(
+        t.step_deadlines(now, opened, 1).unwrap(),
+        expected[..1],
+        "a tie's lowest ID first"
+    );
+    // An open at the end of time: the open plus the lease saturates, so each is due then, by ID.
+    let mut ends = expected.clone();
+    ends.sort_by_key(|&(id, ..)| id.to_string());
+    for due in &mut ends {
+        due.2 = at(i64::MAX);
+    }
+    assert_eq!(
+        t.step_deadlines(now, at(i64::MAX - 1), 20).unwrap(),
+        ends,
+        "the open plus the lease saturates"
+    );
+    // Opened long before, no lease protects them: each at its stored deadline.
+    let stored = vec![
+        (first_by_id, 1, at(3_000)),
+        (protected, 1, at(3_000)),
+        (tie, 1, at(3_000)),
+        (retried, 1, at(12_000)),
+        (long_lease, 1, at(15_000)),
+        (late, 1, at(20_000)),
+        (default_policy, 1, at(30_000)),
+        (run_ahead, 1, at(40_000)),
+    ];
+    assert_eq!(
+        t.step_deadlines(now, at(-100_000), 20).unwrap(),
+        stored,
+        "the open's protection is from its time"
+    );
+    // At the run's own deadline, its run timeout fails it alone.
+    assert_eq!(
+        t.step_deadlines(at(50_001), opened, 20).unwrap(),
+        expected
+            .iter()
+            .copied()
+            .filter(|&(id, ..)| id != run_ahead)
+            .collect::<Vec<_>>(),
+        "a run whose deadline has passed"
     );
 }

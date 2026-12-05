@@ -430,6 +430,7 @@ async fn a_journal_survives_every_rebuild_and_its_read_appends_nothing() {
         input: Some(b"[ 1 ]".to_vec()),
         sleep_seconds: None,
         sleep_until: None,
+        timeout_seconds: None,
     };
     let fail = |run, final_failure| Command::FailStep {
         lease: lease(run),
@@ -614,6 +615,7 @@ async fn journaled(ledger: &Ledger, input: &[u8], outputs: &[usize]) -> ironflow
         input: None,
         sleep_seconds: None,
         sleep_until: None,
+        timeout_seconds: None,
     };
     let mut position = 0;
     for &bytes in outputs.iter().chain([&3]) {
@@ -752,6 +754,7 @@ async fn a_damaged_entry_fails_only_its_page() {
         input: None,
         sleep_seconds: None,
         sleep_until: None,
+        timeout_seconds: None,
     };
     execute(&ledger, begin).await.unwrap();
     let run = run.to_string();
@@ -801,7 +804,7 @@ async fn a_read_store_without_an_execution_table_is_rebuilt() {
         "DROP TABLE triggers",
         "DROP TABLE runs",
         "DROP TABLE steps",
-        "DROP TABLE carried_steps",
+        "DROP TABLE carried_step_origins",
         "DROP TABLE journal_related",
         "DROP TABLE run_start_keys",
         // A store made before the relabel: its runs lack the mark, its journal a relabel's fields.
@@ -842,6 +845,7 @@ async fn a_read_store_without_an_execution_table_is_rebuilt() {
             input: None,
             sleep_seconds: None,
             sleep_until: None,
+            timeout_seconds: None,
         };
         execute(&ledger, begin.clone()).await.unwrap();
         let keyed = start_with("charge", None, Some("k-1"));
@@ -871,7 +875,10 @@ async fn a_read_store_without_an_execution_table_is_rebuilt() {
             read,
             "{damage}"
         );
-        let open_step = Answer::StepBegun(Begun::Run { attempt: 1 });
+        let open_step = Answer::StepBegun(Begun::Run {
+            attempt: 1,
+            timeout_at: None,
+        });
         assert_eq!(
             execute(&ledger, begin).await.unwrap(),
             open_step,
@@ -900,6 +907,7 @@ async fn every_state(ledger: &Ledger) -> Vec<ironflowx_core::RunId> {
         input: None,
         sleep_seconds: None,
         sleep_until: None,
+        timeout_seconds: None,
     };
     let fail_body = |run, final_failure| Command::FailRun {
         lease: format!("{run}.1"),
@@ -1059,6 +1067,7 @@ async fn a_reopen_holds_a_lapsed_lease_again_for_its_length() {
                 position: 1,
                 name: "pay".into()
             }),
+            step_deadline: None,
         },
         "held again by the reopen"
     );
@@ -1414,6 +1423,7 @@ fn execution_entries(run: ironflowx_core::RunId) -> Vec<ironflowx_execution::Sto
             first_delay_seconds: None,
             max_delay_seconds: Some(u32::MAX),
             run_timeout_seconds: None,
+            step_timeout_seconds: None,
         }),
         Entry::RunCreated {
             run,
@@ -2995,6 +3005,7 @@ async fn a_runs_end_and_its_event_are_one_record() {
         first_delay_seconds: None,
         max_delay_seconds: None,
         run_timeout_seconds: None,
+        step_timeout_seconds: None,
     });
     execute(&ledger, put).await.unwrap();
     let start = start("charge");
@@ -3167,6 +3178,7 @@ async fn a_steps_output_sets_the_lost_leases_back_to_0() {
         input: None,
         sleep_seconds: None,
         sleep_until: None,
+        timeout_seconds: None,
     };
     execute(&ledger, begin).await.unwrap();
     let begun = ledger.get_run(&id).await.unwrap();
@@ -3248,6 +3260,7 @@ async fn a_replayed_step_appends_nothing() {
         first_delay_seconds: None,
         max_delay_seconds: None,
         run_timeout_seconds: None,
+        step_timeout_seconds: None,
     });
     execute(&ledger, put).await.unwrap();
     let start = start("charge");
@@ -3269,6 +3282,7 @@ async fn a_replayed_step_appends_nothing() {
         input: None,
         sleep_seconds: None,
         sleep_until: None,
+        timeout_seconds: None,
     };
     let output = br#"{"id":  9007199254740993}"#.to_vec();
     let complete = Command::CompleteStep {
@@ -3305,6 +3319,7 @@ fn put(name: &str, code: &str, triggers: &[&str]) -> ironflowx_execution::Comman
         first_delay_seconds: None,
         max_delay_seconds: None,
         run_timeout_seconds: None,
+        step_timeout_seconds: None,
     })
 }
 
@@ -3561,6 +3576,7 @@ async fn a_lost_step_fails_the_ledger() {
         input: None,
         sleep_seconds: None,
         sleep_until: None,
+        timeout_seconds: None,
     };
     execute(&ledger, begin.clone()).await.unwrap();
     // A read waits for the fold of every acknowledged record, so the step is there to delete.
@@ -3582,7 +3598,10 @@ async fn a_lost_step_fails_the_ledger() {
     std::fs::remove_file(dir.path().join("read.db")).unwrap();
     let ledger = open(dir.path(), env).await;
     let again = execute(&ledger, begin).await.unwrap();
-    let run_again = ironflowx_execution::Begun::Run { attempt: 1 };
+    let run_again = ironflowx_execution::Begun::Run {
+        attempt: 1,
+        timeout_at: None,
+    };
     assert_eq!(again, ironflowx_execution::Outcome::StepBegun(run_again));
     ledger.close().await;
 }
@@ -3759,7 +3778,7 @@ async fn the_read_store_counts_the_functions_of_an_environment() {
     let conn = rusqlite::Connection::open(dir.path().join("read.db")).unwrap();
     conn.execute_batch(
         "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 998)
-         INSERT INTO functions SELECT 'f' || i, 'v1', NULL, NULL, NULL, 0, put_by, NULL
+         INSERT INTO functions SELECT 'f' || i, 'v1', NULL, NULL, NULL, 0, put_by, NULL, NULL
              FROM n, (SELECT put_by FROM functions WHERE name = 'seed');",
     )
     .unwrap();
@@ -4219,6 +4238,7 @@ async fn a_fork_with_contradictory_source_outcomes_appends_nothing() {
             input: None,
             sleep_seconds: None,
             sleep_until: None,
+            timeout_seconds: None,
         },
     )
     .await
@@ -5234,6 +5254,7 @@ entry_kinds! {
     Entry::SleepScheduled { .. } => 26 at step 45,
     Entry::FunctionTimeouts { .. } => 23 at step 46,
     Entry::RunDeadline { .. } => 24 at step 47,
+    Entry::StepDeadline { .. } => 25 at step 52,
 }
 
 /// The kinds of the entries of the log's last record, events as 0, in order.
@@ -5286,15 +5307,29 @@ async fn snapshot(ledger: &Ledger) -> Snapshot {
             .collect::<rusqlite::Result<_>>()
             .unwrap()
     };
-    (events, runs, listed.runs, keys)
+    (events, runs, listed.runs, keys, step_rows(ledger))
 }
 
-/// Events, runs, listed runs and start keys, as `snapshot` reads them.
+/// Each step's run, position and stored deadline, raw: a rebuild must fold them as the live store
+/// did, a deadline an ended run cleared included.
+fn step_rows(ledger: &Ledger) -> Vec<(String, u32, Option<i64>)> {
+    let conn = ledger.store.lock().unwrap();
+    let mut rows = conn
+        .prepare("SELECT run_id, position, deadline FROM steps ORDER BY run_id, position")
+        .unwrap();
+    rows.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+/// Events, runs, listed runs, start keys and step rows, as `snapshot` reads them.
 type Snapshot = (
     Vec<Event>,
     Vec<ironflowx_execution::Run>,
     Vec<crate::RunSummary>,
     Vec<(String, String)>,
+    Vec<(String, u32, Option<i64>)>,
 );
 
 /// LED-8, LED-12 extended (D117): after a record that holds each entry kind, a restart keeps the
@@ -5327,8 +5362,11 @@ async fn a_restart_after_a_record_of_each_entry_kind_keeps_or_rebuilds_its_read_
     // the step (step 27) and a begin under another name fails the run, naming the step (28).
     // Step 41 starts a run with a key, step 42 forks the first run, and step 43 relabels the fork.
     // Step 44 claims the keyed run, and its step 1 sleeps at step 45. Step 46 puts "charge" with
-    // a run timeout, step 47 starts a run of it, and step 48 fires once that run is due.
-    for i in 0..49 {
+    // a run timeout, step 47 starts a run of it, and step 48 fires once that run is due, which
+    // also makes the sleep due. Step 49 puts "charge" with a step timeout, step 50 claims the
+    // slept run, whose sleep completes at step 51; step 52 begins step 2 with a 5 s timeout, and
+    // step 53 fires once the begin's 10 s lease has passed, retrying it as timed out.
+    for i in 0..54 {
         let step = match i {
             0 => Step::Emit("a"),
             1 => Step::Execute(put("charge", "v1", &["order.placed"])),
@@ -5344,6 +5382,7 @@ async fn a_restart_after_a_record_of_each_entry_kind_keeps_or_rebuilds_its_read_
                 input: None,
                 sleep_seconds: None,
                 sleep_until: None,
+                timeout_seconds: None,
             }),
             7 => Step::Execute(Command::CompleteStep {
                 lease: lease.clone(),
@@ -5389,6 +5428,7 @@ async fn a_restart_after_a_record_of_each_entry_kind_keeps_or_rebuilds_its_read_
                 input: None,
                 sleep_seconds: None,
                 sleep_until: None,
+                timeout_seconds: None,
             }),
             40 => Step::Execute(Command::FailRun {
                 lease: lease.clone(),
@@ -5419,6 +5459,7 @@ async fn a_restart_after_a_record_of_each_entry_kind_keeps_or_rebuilds_its_read_
                 input: None,
                 sleep_seconds: Some(60),
                 sleep_until: None,
+                timeout_seconds: None,
             }),
             46 => {
                 let ironflowx_execution::Command::PutFunction(d) = put("charge", "v1", &[]) else {
@@ -5432,6 +5473,34 @@ async fn a_restart_after_a_record_of_each_entry_kind_keeps_or_rebuilds_its_read_
                 ))
             }
             47 => Step::Execute(start("charge")),
+            49 => {
+                let ironflowx_execution::Command::PutFunction(d) = put("charge", "v1", &[]) else {
+                    unreachable!()
+                };
+                Step::Execute(ironflowx_execution::Command::PutFunction(
+                    ironflowx_execution::Definition {
+                        step_timeout_seconds: Some(30),
+                        ..d
+                    },
+                ))
+            }
+            50 => Step::Execute(claim_for(10)),
+            51 | 52 => Step::Execute(Command::BeginStep {
+                lease: lease.clone(),
+                position: u32::try_from(i - 50).unwrap(),
+                name: if i == 51 { "nap" } else { "pay" }.into(),
+                once: false,
+                input: None,
+                sleep_seconds: (i == 51).then_some(60),
+                sleep_until: None,
+                timeout_seconds: (i == 52).then_some(5),
+            }),
+            53 => {
+                clock.step(10_000);
+                Step::Execute(Command::Fire {
+                    limit: ironflowx_execution::FireLimit::MAX,
+                })
+            }
             48 => {
                 clock.step(60_000);
                 Step::Execute(Command::Fire {
@@ -5870,6 +5939,7 @@ async fn a_failure_at_a_step_is_listed_with_its_step_across_a_rebuild() {
         input: None,
         sleep_seconds: None,
         sleep_until: None,
+        timeout_seconds: None,
     };
     execute(&ledger, begin("pay")).await.unwrap();
     let complete = Command::CompleteStep {
@@ -5989,11 +6059,15 @@ async fn the_log_keeps_each_report_with_its_error_time_and_execution() {
                     input: None,
                     sleep_seconds: None,
                     sleep_until: None,
+                    timeout_seconds: None,
                 };
                 let attempt = if execution == 4 { 3 } else { execution };
                 assert_eq!(
                     execute(&ledger, begin).await.unwrap(),
-                    Answer::StepBegun(ironflowx_execution::Begun::Run { attempt })
+                    Answer::StepBegun(ironflowx_execution::Begun::Run {
+                        attempt,
+                        timeout_at: None
+                    })
                 );
                 Command::FailStep {
                     lease: lease.to_string(),
@@ -6169,6 +6243,7 @@ async fn malformed_error_fails_reads(set: &str) {
             input: None,
             sleep_seconds: None,
             sleep_until: None,
+            timeout_seconds: None,
         },
     )
     .await
@@ -6207,6 +6282,7 @@ async fn a_step_failure_survives_a_store_without_its_step_reference() {
         input: None,
         sleep_seconds: None,
         sleep_until: None,
+        timeout_seconds: None,
     };
     execute(&ledger, begin).await.unwrap();
     let fail = Command::FailStep {
@@ -6274,6 +6350,7 @@ async fn a_reported_retry_resets_lost_leases() {
                     input: None,
                     sleep_seconds: None,
                     sleep_until: None,
+                    timeout_seconds: None,
                 },
             )
             .await
@@ -6349,6 +6426,7 @@ async fn a_codeless_failure_is_listed_as_an_error_across_a_rebuild() {
         input: None,
         sleep_seconds: None,
         sleep_until: None,
+        timeout_seconds: None,
     };
     execute(&ledger, begin).await.unwrap();
     let fail_step = Command::FailStep {
@@ -6432,6 +6510,7 @@ async fn a_sleep_holds_no_lease_and_completes_once_at_the_committed_head() {
         input: None,
         sleep_seconds,
         sleep_until: None,
+        timeout_seconds: None,
     };
     let due = Timestamp::from_millis(T + 60_000);
     assert_eq!(
@@ -6494,6 +6573,149 @@ async fn a_sleep_holds_no_lease_and_completes_once_at_the_committed_head() {
         completed,
         "a second begin of the completed sleep appends nothing"
     );
+}
+
+/// `next_deadline` leaves out a step whose run's own deadline has passed, as fire does: once the
+/// run's deadline passes, the earliest left is the run's, not its step's earlier one. It reads at
+/// the ledger's event time, never behind its last record, and a failed read of the steps fails it.
+#[tokio::test]
+async fn next_deadline_leaves_out_a_step_behind_its_runs_deadline() {
+    use ironflowx_execution::{Command, Outcome as Answer};
+    let dir = tempfile::tempdir().unwrap();
+    let clock = clock();
+    let ledger = Ledger::open(dir.path(), new_env_ref(), clock.clone())
+        .await
+        .unwrap();
+    let Command::PutFunction(def) = put("charge", "v1", &[]) else {
+        unreachable!()
+    };
+    let timed = ironflowx_execution::Definition {
+        run_timeout_seconds: Some(30),
+        step_timeout_seconds: Some(10),
+        ..def
+    };
+    execute(&ledger, Command::PutFunction(timed)).await.unwrap();
+    let run = started(&ledger, "charge").await;
+    let claim = Command::Claim {
+        functions: vec!["charge@v1".into()],
+        lease_seconds: Some(10),
+        wait_seconds: None,
+    };
+    let Answer::Claimed(Some(_)) = execute(&ledger, claim).await.unwrap() else {
+        panic!("a claim");
+    };
+    let begin = Command::BeginStep {
+        lease: format!("{run}.1"),
+        position: 1,
+        name: "pay".into(),
+        once: false,
+        input: None,
+        sleep_seconds: None,
+        sleep_until: None,
+        timeout_seconds: None,
+    };
+    execute(&ledger, begin).await.unwrap();
+    let (step, own) = (T + 10_000, T + 30_000);
+    assert_eq!(
+        ledger.next_deadline().await,
+        Ok(Some(Timestamp::from_millis(step))),
+        "the step's, first"
+    );
+    clock.step(30_000);
+    assert_eq!(
+        ledger.next_deadline().await,
+        Ok(Some(Timestamp::from_millis(own))),
+        "at the run's deadline, the run's alone"
+    );
+    // A clock set back behind the last record reads at the record's time, as fire does.
+    execute(&ledger, put("other", "v1", &[])).await.unwrap();
+    clock.set(Timestamp::from_millis(T + 5_000));
+    assert_eq!(
+        ledger.next_deadline().await,
+        Ok(Some(Timestamp::from_millis(own))),
+        "a clock behind the last record, the run's alone"
+    );
+    // A step read that fails fails the answer, rather than leaving the step out.
+    let db = rusqlite::Connection::open(dir.path().join("read.db")).unwrap();
+    db.execute_batch("DROP TABLE steps").unwrap();
+    drop(db);
+    assert_eq!(ledger.next_deadline().await, Err(ReadError::Unavailable));
+}
+
+/// A run timeout that ends a run with a timed step open clears the step's stored deadline in the
+/// live store, which `steps_by_deadline` then leaves out (its membership is
+/// `the_step_deadline_index_holds_only_open_timed_steps`'s), and `next_deadline` names none; a
+/// rebuild of `read.db` from the log folds the same rows.
+#[tokio::test]
+async fn an_ended_runs_open_step_leaves_no_deadline_live_or_rebuilt() {
+    use ironflowx_execution::{Command, FireLimit, Outcome as Answer};
+    let dir = tempfile::tempdir().unwrap();
+    let env = new_env_ref();
+    let clock = clock();
+    let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    let Command::PutFunction(def) = put("charge", "v1", &[]) else {
+        unreachable!()
+    };
+    let timed = ironflowx_execution::Definition {
+        run_timeout_seconds: Some(30),
+        step_timeout_seconds: Some(60),
+        ..def
+    };
+    execute(&ledger, Command::PutFunction(timed)).await.unwrap();
+    let run = started(&ledger, "charge").await;
+    let claim = Command::Claim {
+        functions: vec!["charge@v1".into()],
+        lease_seconds: Some(10),
+        wait_seconds: None,
+    };
+    let Answer::Claimed(Some(_)) = execute(&ledger, claim).await.unwrap() else {
+        panic!("a claim");
+    };
+    let begin = Command::BeginStep {
+        lease: format!("{run}.1"),
+        position: 1,
+        name: "pay".into(),
+        once: false,
+        input: None,
+        sleep_seconds: None,
+        sleep_until: None,
+        timeout_seconds: None,
+    };
+    execute(&ledger, begin).await.unwrap();
+    // A read waits for the record's fold, which the raw rows below do not (the writer answers
+    // first).
+    ledger.get_run(&run.to_string()).await.unwrap();
+    let open = (run.to_string(), 1, Some(T + 60_000));
+    assert_eq!(step_rows(&ledger), [open], "timed");
+    clock.step(30_000);
+    let fire = Command::Fire {
+        limit: FireLimit::MAX,
+    };
+    execute(&ledger, fire).await.unwrap();
+    ledger.get_run(&run.to_string()).await.unwrap();
+    let cleared = (run.to_string(), 1, None);
+    assert_eq!(
+        step_rows(&ledger),
+        std::slice::from_ref(&cleared),
+        "the run's end took it"
+    );
+    assert_eq!(ledger.next_deadline().await, Ok(None));
+    ledger.close().await;
+    let db = rusqlite::Connection::open(dir.path().join("read.db")).unwrap();
+    let other = uuid::Uuid::now_v7().to_string();
+    db.execute("UPDATE meta SET record_id = ?1", [other])
+        .unwrap();
+    db.execute_batch("CREATE TABLE sentinel (x)").unwrap();
+    drop(db);
+    let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    let kept: u64 = {
+        let conn = ledger.store.lock().unwrap();
+        let sentinel = "SELECT count(*) FROM sqlite_master WHERE name = 'sentinel'";
+        conn.query_row(sentinel, [], |r| r.get(0)).unwrap()
+    };
+    assert_eq!(kept, 0, "a rebuild");
+    assert_eq!(step_rows(&ledger), [cleared], "rebuilt from the log");
+    ledger.close().await;
 }
 
 /// TMR-3 at the committed head: a timeout is a lower bound. A `Complete` the ledger accepts after

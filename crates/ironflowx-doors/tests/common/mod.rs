@@ -170,6 +170,7 @@ pub fn function() -> Function {
         put_at: Timestamp::from_millis(1_700_000_000_002),
         put_by: "embedder:a b".parse().unwrap(),
         run_timeout_seconds: Some(31_622_400),
+        step_timeout_seconds: Some(86_400),
     }
 }
 
@@ -182,6 +183,7 @@ pub fn function_page() -> FunctionPage {
         first_delay_seconds: None,
         max_delay_seconds: None,
         run_timeout_seconds: None,
+        step_timeout_seconds: None,
         ..function()
     };
     FunctionPage {
@@ -306,6 +308,7 @@ pub fn journal() -> RunJournal {
             once: true,
             input: Some(METADATA.into()),
             sleep_until: None,
+            deadline: Some(Timestamp::from_millis(1_700_000_000_090)),
         },
         JournalKind::StepBegan {
             execution: 5,
@@ -314,6 +317,7 @@ pub fn journal() -> RunJournal {
             once: false,
             input: None,
             sleep_until: None,
+            deadline: None,
         },
         JournalKind::StepCompleted {
             execution: 6,
@@ -411,6 +415,7 @@ pub fn explained() -> Explanation {
         execution: Some(u32::MAX),
         held_by: Some("embedder:app".parse().unwrap()),
         lease_until: Some(Timestamp::from_millis(1_700_000_000_013)),
+        step_deadline: Some(Timestamp::from_millis(1_700_000_000_016)),
         claimable_at: Some(Timestamp::from_millis(1_700_000_000_014)),
         lost_leases: Some(9),
         max_lost_leases: Some(10),
@@ -467,6 +472,7 @@ pub fn run() -> Run {
         ended_at: Some(Timestamp::from_millis(1_700_000_000_006)),
         event_id: None,
         deadline: Some(Timestamp::from_millis(1_700_000_000_007)),
+        step_deadline: Some(Timestamp::from_millis(1_700_000_000_017)),
     }
 }
 

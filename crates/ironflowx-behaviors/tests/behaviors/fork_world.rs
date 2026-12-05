@@ -191,6 +191,7 @@ impl ForkWorld {
             input: input.map(|i| i.as_bytes().to_vec()),
             sleep_seconds: None,
             sleep_until: None,
+            timeout_seconds: None,
         };
         self.names.insert(position, name.into());
         self.ops().begin_step(&self.executor(), req).await.unwrap()
@@ -212,7 +213,14 @@ impl ForkWorld {
     /// Begins step `position` and completes it with `output`.
     async fn completes(&mut self, position: u32, name: &str, output: &str) {
         let begun = self.begin(position, name, None).await;
-        assert_eq!(begun, BeginStepResponse::Run { attempt: 1 }, "{position}");
+        assert_eq!(
+            begun,
+            BeginStepResponse::Run {
+                attempt: 1,
+                timeout_at: None
+            },
+            "{position}"
+        );
         self.complete_step(position, output).await;
     }
 

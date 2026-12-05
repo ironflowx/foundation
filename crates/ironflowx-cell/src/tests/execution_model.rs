@@ -56,6 +56,7 @@ mod scenarios;
 const OWNERS: [&str; 3] = ["model-a", "model-b", "model-c"];
 const LEASE_MS: i64 = 10_000;
 const TIMED_OUT: &str = "ironflowx.run_timed_out";
+const STEP_TIMED_OUT: &str = "ironflowx.step_timed_out";
 const UNKNOWN_LEASE: &str = "019a9f3e-7c2b-7d41-8a3e-5f6b7c8d9e0f.1";
 
 fn time(ms: i64) -> Timestamp {
@@ -137,6 +138,7 @@ enum Kind {
     RunRelabelled = 22,
     FunctionTimeouts = 23,
     RunDeadline = 24,
+    StepDeadline = 25,
     SleepScheduled = 26,
 }
 
@@ -154,6 +156,11 @@ struct Model {
     clock: ManualClock,
     last: Timestamp,
     opened: Timestamp,
+    /// Every open's time, the first included, for TMR-1's effective step deadlines, each with the
+    /// last journal rowid before it: two in one millisecond are told apart by what they follow.
+    opens: Vec<(Timestamp, i64)>,
+    /// The runs a begin gave a step deadline, which TMR-1 and TMR-3 check in the store.
+    timed: std::collections::HashSet<RunId>,
     functions: BTreeMap<String, Function>,
     runs: Vec<Run>,
     steps: HashMap<(RunId, u32), Step>,
@@ -189,6 +196,8 @@ impl Model {
             clock,
             last: time(T),
             opened: time(T),
+            opens: vec![(time(T), 0)],
+            timed: std::collections::HashSet::new(),
             functions: BTreeMap::new(),
             runs: Vec::new(),
             steps: HashMap::new(),
@@ -243,7 +252,8 @@ impl Model {
     async fn settle(&self) {
         let first = self.runs.first().map(|run| run.id.to_string());
         if let Some(id) = first {
-            assert_eq!(self.ledger.get_run(&id).await.as_ref(), Ok(&self.runs[0]));
+            let expected = self.expected(&self.runs[0]);
+            assert_eq!(self.ledger.get_run(&id).await.as_ref(), Ok(&expected));
             self.sweep();
         }
     }
@@ -316,7 +326,7 @@ impl Model {
         if changed {
             let name = def.name.clone();
             self.functions.insert(def.name, function);
-            if def.run_timeout_seconds.is_some() {
+            if def.run_timeout_seconds.is_some() || def.step_timeout_seconds.is_some() {
                 self.committed(0, &[Kind::FunctionPut, Kind::FunctionTimeouts], vec![]);
             } else {
                 self.committed(0, &[Kind::FunctionPut], vec![]);
@@ -372,7 +382,9 @@ impl Model {
             error: None,
             ended_at: None,
             relabelled: false,
+            timed_out: false,
             deadline,
+            step_deadline: None,
         });
         let mut kinds = vec![created];
         kinds.extend(deadline.map(|_| Kind::RunDeadline));
@@ -613,7 +625,7 @@ impl Model {
         }
         if before.code == code {
             let unchanged = Answer::Relabelled {
-                run: before,
+                run: self.expected(&before),
                 changed: false,
             };
             assert_eq!(result, Ok(unchanged), "relabel to the same label");
@@ -630,6 +642,7 @@ impl Model {
             run.relabelled = true;
         }
         let after = run.clone();
+        let after = self.expected(&after);
         let changed = Answer::Relabelled {
             run: after,
             changed: true,
@@ -762,7 +775,7 @@ impl Model {
         self.timeouts_hold();
         assert_eq!(
             self.ledger.get_run(&id.to_string()).await,
-            Ok(self.run(id).clone()),
+            Ok(self.expected(self.run(id))),
             "RUN-7/8/9/10/11 GetRun of sequence {}",
             self.run(id).sequence,
         );
@@ -809,6 +822,8 @@ impl Model {
             return;
         }
         let view = ReadStore(&conn);
+        // After every command, before what compares with the model (TMR-1, TMR-3).
+        self.steps_time_out_in_time(&view);
         let now = self.now();
         let (at, open) = (
             SequencedTime::from_event_clock(now),
@@ -816,6 +831,7 @@ impl Model {
         );
         let fresh: RunId = UNKNOWN_LEASE[..36].parse().unwrap();
         for run in &self.runs {
+            let run = &self.expected(run);
             let (id, sequence) = (run.id.to_string(), run.sequence);
             self.sleeps_kept(&view, run);
             times_out_once(&conn, &view, run.id, sequence);
@@ -906,6 +922,37 @@ impl Model {
         self.runs.iter_mut().find(|run| run.id == id).unwrap()
     }
 
+    /// `run` as `GetRun` reads it: with the open step's deadline while the execution that began
+    /// it holds the run.
+    fn expected(&self, run: &Run) -> Run {
+        let open = (run.status == Status::Running && run.step.is_some())
+            .then(|| &self.steps[&(run.id, run.steps)])
+            .filter(|step| step.execution == run.execution);
+        Run {
+            step_deadline: open.and_then(|step| step.deadline),
+            ..run.clone()
+        }
+    }
+
+    /// The open step of `run` a fire may time out, and its effective deadline: begun with a
+    /// deadline by the execution that holds the run, neither once nor on its last attempt, of a
+    /// run whose run deadline has not passed by `now`.
+    fn step_due(&self, run: &Run, now: Timestamp) -> Option<(u32, Timestamp)> {
+        let passed = run.deadline.is_some_and(|deadline| deadline <= now);
+        if run.status != Status::Running || run.step.is_none() || passed {
+            return None;
+        }
+        let step = &self.steps[&(run.id, run.steps)];
+        let max = self.functions[&run.function]
+            .definition
+            .max_attempts
+            .unwrap_or(10);
+        let deadline = step.deadline?;
+        let lease = plus(self.opened, i64::from(run.lease_seconds) * 1_000);
+        (step.execution == run.execution && !step.once && step.failures + 1 < max)
+            .then_some((run.steps, deadline.max(lease)))
+    }
+
     fn renew(&mut self, lease: &Lease) {
         let period = i64::from(self.run(lease.run).lease_seconds) * 1_000;
         let deadline = plus(self.now(), period);
@@ -977,6 +1024,7 @@ impl Model {
             run.lease_seconds = seconds;
             run.claimed_by = Some(attributed(who));
             run.relabelled = false;
+            run.timed_out = false;
             kinds.push(Kind::Claimed);
             let run = self.run(id);
             let origin = match &run.origin {
@@ -1043,6 +1091,11 @@ impl Model {
         run.error = error.clone();
         run.lease_until = None;
         run.ended_at = Some(now);
+        // An open step's deadline leaves with its run (T5).
+        let last = (id, run.steps);
+        if let Some(open) = self.steps.get_mut(&last).filter(|step| !step.resolved()) {
+            open.deadline = None;
+        }
         RunEnd {
             run: id,
             status,
@@ -1124,6 +1177,7 @@ fn completes_once(entries: &[JournalEntry], sequence: u64) {
         JournalKind::StepBegan {
             position,
             sleep_until: Some(_),
+            deadline: None,
             ..
         } => Some(*position),
         _ => None,
@@ -1166,6 +1220,7 @@ fn begin(lease: &str, position: u32, once: bool, input: &[u8]) -> Command {
         input: Some(input.to_vec()),
         sleep_seconds: None,
         sleep_until: None,
+        timeout_seconds: None,
     }
 }
 
@@ -1178,6 +1233,7 @@ fn sleep(lease: &str, position: u32, seconds: u32) -> Command {
         input: None,
         sleep_seconds: Some(seconds),
         sleep_until: None,
+        timeout_seconds: None,
     }
 }
 
@@ -1190,6 +1246,7 @@ fn sleep_until(lease: &str, position: u32, until: Timestamp) -> Command {
         input: None,
         sleep_seconds: None,
         sleep_until: Some(until),
+        timeout_seconds: None,
     }
 }
 
@@ -1239,7 +1296,7 @@ fn refused_sleep(
     };
     let out = "sleep_out_of_range";
     let fields = "sleep_with_step_fields";
-    match rng.pick(6) {
+    match rng.pick(7) {
         0 => (sleep(lease, position, 0), out),
         1 => {
             let over = MAX_SLEEP_SECONDS + 1 + u32::try_from(rng.pick(1_000)).unwrap();
@@ -1257,6 +1314,18 @@ fn refused_sleep(
             let mut cmd = a_sleep(rng);
             if let Command::BeginStep { once, .. } = &mut cmd {
                 *once = true;
+            }
+            (cmd, fields)
+        }
+        // A timeout sent at all: none (0), one in range, or one past it.
+        5 => {
+            let mut cmd = a_sleep(rng);
+            let seconds = [0, 1 + u32::try_from(rng.pick(86_400)).unwrap(), 86_401];
+            if let Command::BeginStep {
+                timeout_seconds, ..
+            } = &mut cmd
+            {
+                *timeout_seconds = Some(seconds[usize::try_from(rng.pick(3)).unwrap()]);
             }
             (cmd, fields)
         }
@@ -1429,10 +1498,12 @@ fn def(name: &str, code: &str, triggers: &[&str]) -> Definition {
         first_delay_seconds: Some(1),
         max_delay_seconds: Some(1),
         run_timeout_seconds: None,
+        step_timeout_seconds: None,
     }
 }
 
 const OVER: Option<&str> = Some("this execution is over");
+const TIMED_OUT_HINT: Option<&str> = Some("this execution timed out: stop working on this run");
 const STALE: Option<&str> = Some("this execution was superseded: stop working on this run");
 const FOREIGN: Option<&str> = Some("another key holds this lease");
 
@@ -1445,7 +1516,36 @@ impl Model {
         once: bool,
         input: &[u8],
     ) {
-        let cmd = begin(&lease.to_string(), position, once, input);
+        self.open_step_timed(who, lease, position, once, input, None)
+            .await;
+    }
+
+    /// As [`Self::open_step`], the begin sending `timeout`.
+    async fn open_step_timed(
+        &mut self,
+        who: usize,
+        lease: &Lease,
+        position: u32,
+        once: bool,
+        input: &[u8],
+        timeout: Option<u32>,
+    ) {
+        let mut cmd = begin(&lease.to_string(), position, once, input);
+        if let Command::BeginStep {
+            timeout_seconds, ..
+        } = &mut cmd
+        {
+            *timeout_seconds = timeout;
+        }
+        // A begin's deadline is its time plus the lower of its function's step timeout and its
+        // own, 0 being none (T5, T9).
+        let function = &self.run(lease.run).function;
+        let default = self.functions[function].definition.step_timeout_seconds;
+        let deadline = [default, timeout.filter(|&s| s != 0)]
+            .into_iter()
+            .flatten()
+            .min()
+            .map(|seconds| plus(self.now(), i64::from(seconds) * 1_000));
         let step = self
             .steps
             .entry((lease.run, position))
@@ -1459,17 +1559,28 @@ impl Model {
                 output: None,
                 error: None,
                 sleep_until: None,
+                deadline: None,
             });
         step.execution = lease.execution;
+        step.deadline = deadline;
         let attempt = step.failures + 1;
         let name = step.name.clone();
-        self.answered(who, cmd, Answer::StepBegun(Begun::Run { attempt }))
-            .await;
+        let begun = Begun::Run {
+            attempt,
+            timeout_at: deadline,
+        };
+        self.answered(who, cmd, Answer::StepBegun(begun)).await;
         let run = self.run_mut(lease.run);
         run.steps = position;
         run.step = Some(name);
         self.renew(lease);
-        self.committed(who, &[Kind::StepBegan, Kind::LeaseRenewed], vec![]);
+        if deadline.is_some() {
+            self.timed.insert(lease.run);
+            let kinds = [Kind::StepBegan, Kind::StepDeadline, Kind::LeaseRenewed];
+            self.committed(who, &kinds, vec![]);
+        } else {
+            self.committed(who, &[Kind::StepBegan, Kind::LeaseRenewed], vec![]);
+        }
         self.check_run(lease.run).await;
     }
 
@@ -1505,6 +1616,7 @@ impl Model {
                 output: Some(b"null".to_vec()),
                 error: None,
                 sleep_until: None,
+                deadline: None,
             },
         );
         self.passed.insert((lease.run, position));
@@ -1564,6 +1676,25 @@ impl Model {
         self.settle().await;
     }
 
+    /// TMR-3: a call of a timed-out execution answers `Conflict`, "this execution timed out",
+    /// never a retry, a due time or an outcome, and appends nothing.
+    async fn timed_out_refused(&self, who: usize, cmd: Command) {
+        let before = self.applied().await;
+        let result = self.send(who, cmd.clone()).await;
+        assert_eq!(
+            self.applied().await,
+            before,
+            "TMR-3 {cmd:?} appends nothing: {result:?}"
+        );
+        let observed = result.as_ref().err().map(|r| (r.kind(), r.hint()));
+        assert_eq!(
+            observed,
+            Some((ErrorKind::Conflict, TIMED_OUT_HINT)),
+            "TMR-3 {cmd:?}: {result:?}"
+        );
+        self.settle().await;
+    }
+
     /// The store's applied records, once it has folded every acknowledged write.
     async fn applied(&self) -> u64 {
         if let Some(run) = self.runs.first() {
@@ -1597,6 +1728,7 @@ impl Model {
                 output: None,
                 error: None,
                 sleep_until: Some(due_at),
+                deadline: None,
             },
         );
         let run = self.run_mut(lease.run);
@@ -1695,14 +1827,85 @@ impl Model {
         for run in &self.runs {
             times_out_once(&conn, &view, run.id, run.sequence);
         }
+        self.steps_time_out_in_time(&view);
+    }
+
+    /// TMR-1 and TMR-3 for step deadlines, in the store, on each run a begin gave one: a step's
+    /// attempt timed out no earlier than its effective deadline, the later of its begin's deadline
+    /// and the open before it plus the execution's lease length; and from then until the next
+    /// claim, no call of the execution that held the run is in its journal.
+    fn steps_time_out_in_time(&self, view: &ReadStore<'_>) {
+        for &id in &self.timed {
+            let sequence = self.run(id).sequence;
+            let (mut lease_ms, mut claimant, mut timed_out) = (0, None, false);
+            let mut began: HashMap<u32, Option<Timestamp>> = HashMap::new();
+            for e in journal(view, id) {
+                let call = match &e.kind {
+                    JournalKind::Claimed { lease_until, .. } => {
+                        lease_ms = lease_until.as_millis() - e.at.as_millis();
+                        (claimant, timed_out) = (Some(e.by.clone()), false);
+                        false
+                    }
+                    JournalKind::StepFailed {
+                        position, error, ..
+                    } if error.code.as_deref() == Some(STEP_TIMED_OUT) => {
+                        let deadline = began.get(position).copied().flatten();
+                        // The open in force: the last whose journal ends before this row.
+                        let row: i64 = view
+                            .0
+                            .query_row(
+                                "SELECT rowid FROM journal WHERE run_id = ?1 AND number = ?2",
+                                rusqlite::params![id.to_string(), e.number],
+                                |r| r.get(0),
+                            )
+                            .unwrap();
+                        let open = self.opens.iter().rfind(|&&(_, last)| last < row).unwrap().0;
+                        let effective = deadline.map(|d| d.max(plus(open, lease_ms)));
+                        assert!(
+                            effective.is_some_and(|effective| e.at >= effective),
+                            "TMR-1 sequence {sequence}: step {position} timed out at {:?}, before \
+                             its effective deadline {effective:?}",
+                            e.at,
+                        );
+                        timed_out = true;
+                        false
+                    }
+                    JournalKind::StepBegan {
+                        position, deadline, ..
+                    } => {
+                        began.insert(*position, *deadline);
+                        true
+                    }
+                    JournalKind::StepCompleted { .. }
+                    | JournalKind::StepFailed { .. }
+                    | JournalKind::BodyFailed { .. }
+                    | JournalKind::Released { .. }
+                    | JournalKind::Completed { .. }
+                    | JournalKind::Failed { .. } => true,
+                    _ => false,
+                };
+                assert!(
+                    !(call && timed_out && claimant.as_ref() == Some(&e.by)),
+                    "TMR-3 sequence {sequence}: the timed-out execution changed the run: {:?}",
+                    e.kind,
+                );
+            }
+        }
     }
 
     /// TMR-2 on a fire of `limit` at `now`, read from the store: `live` holds the runs the model
-    /// had live with a deadline before the fire, by deadline, then ID as text. The fire failed at
-    /// most `limit` of them, wrote their failures and their end events earliest first, then by ID,
+    /// had live with a deadline before the fire, by deadline, then ID as text, and `steps` the
+    /// step timeouts the model has it take, which share the batch. The fire failed at most
+    /// `limit` less those, wrote their failures and their end events earliest first, then by ID,
     /// and left none due that sorts before one it failed; after a batch that is not full, it left
-    /// none due.
-    fn batch_holds(&self, limit: FireLimit, now: Timestamp, live: &[(Timestamp, String, RunId)]) {
+    /// none due. TMR-2 for a step deadline left due is not checked here.
+    fn batch_holds(
+        &self,
+        limit: FireLimit,
+        now: Timestamp,
+        live: &[(Timestamp, String, RunId)],
+        steps: usize,
+    ) {
         let conn = self.ledger.store.lock().unwrap();
         let view = ReadStore(&conn);
         let mut batch = Vec::new();
@@ -1746,7 +1949,7 @@ impl Model {
             entries, written,
             "TMR-2 a fire's failures and end events are in one order"
         );
-        let limit = usize::from(limit.get());
+        let limit = usize::from(limit.get()) - steps;
         assert!(
             written.len() <= limit,
             "TMR-2 a fire of limit {limit} failed {} runs",
@@ -1767,23 +1970,30 @@ impl Model {
     }
 
     /// `Fire` by `who`, an embedder here: the engine's own attribution is the engine's tests'.
-    /// Each queued or running run due at its deadline, earliest first then by ID as text, up to
-    /// `limit`, fails with `ironflowx.run_timed_out`, in one record with one end event each; the
-    /// answer names the first deadline left. Nothing due commits nothing.
+    /// Each queued or running run due at its deadline, and each open step due at its effective
+    /// deadline (`step_due`), earliest first then by run ID as text, up to `limit`, in one record:
+    /// a run fails with `ironflowx.run_timed_out`, with an end event; a step's attempt fails with
+    /// `ironflowx.step_timed_out`, retried, and its execution is over, timed out. The answer names
+    /// the first deadline left. Nothing due commits nothing.
     async fn fire(&mut self, who: usize, limit: FireLimit) {
         let now = self.now();
         let mut live: Vec<_> = self
             .runs
             .iter()
             .filter(|run| run.ended_at.is_none())
-            .filter_map(|run| Some((run.deadline?, run.id.to_string(), run.id)))
+            .filter_map(|run| Some((run.deadline?, run.id.to_string(), run.id, None)))
             .collect();
+        for run in &self.runs {
+            if let Some((position, effective)) = self.step_due(run, now) {
+                live.push((effective, run.id.to_string(), run.id, Some(position)));
+            }
+        }
         live.sort_unstable_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
         let fired: Vec<_> = live
             .iter()
             .take_while(|&&(deadline, ..)| deadline <= now)
             .take(usize::from(limit.get()))
-            .map(|&(deadline, _, id)| (deadline, id))
+            .map(|&(deadline, _, id, step)| (deadline, id, step))
             .collect();
         let next_due = live.get(fired.len()).map(|&(deadline, ..)| deadline);
         let result = self.send(who, Command::Fire { limit }).await;
@@ -1793,7 +2003,13 @@ impl Model {
             self.ledger.get_run(&run.id.to_string()).await.unwrap();
         }
         self.timeouts_hold();
-        self.batch_holds(limit, now, &live);
+        let runs: Vec<_> = live
+            .iter()
+            .filter(|(.., step)| step.is_none())
+            .map(|(deadline, text, id, _)| (*deadline, text.clone(), *id))
+            .collect();
+        let steps = fired.iter().filter(|(.., step)| step.is_some()).count();
+        self.batch_holds(limit, now, &runs, steps);
         let count = u32::try_from(fired.len()).unwrap();
         assert_eq!(
             result,
@@ -1807,7 +2023,13 @@ impl Model {
             self.settle().await;
             return;
         }
-        for &(deadline, id) in &fired {
+        let (mut kinds, mut ends) = (Vec::new(), Vec::new());
+        for &(deadline, id, step) in &fired {
+            if let Some(position) = step {
+                self.step_timed_out(id, position).await;
+                kinds.push(Kind::RetryScheduled);
+                continue;
+            }
             let message = format!(
                 "the run passed its deadline, {} ms after the epoch",
                 deadline.as_millis()
@@ -1819,13 +2041,51 @@ impl Model {
                 Status::Failed,
                 Some(run_error(Some(TIMED_OUT), &message, None)),
             );
+            kinds.push(Kind::RunFailed);
+            ends.push(id);
         }
-        let ids: Vec<_> = fired.iter().map(|&(_, id)| id).collect();
-        self.commit_ends(who, &vec![Kind::RunFailed; ids.len()], &ids)
-            .await;
-        for id in ids {
+        self.commit_ends(who, &kinds, &ends).await;
+        for &(_, id, _) in &fired {
             self.check_run(id).await;
         }
+    }
+
+    /// A fire timed out step `position` of `id`: the attempt fails, retried after the policy's
+    /// delay, whose jitter the ledger draws, so its due time is read and checked against its
+    /// bounds; and the execution is over, timed out.
+    async fn step_timed_out(&mut self, id: RunId, position: u32) {
+        let now = self.now();
+        let step = &self.steps[&(id, position)];
+        let message = format!(
+            "step {position} {:?} passed its deadline, {} ms after the epoch",
+            step.name,
+            step.deadline.unwrap().as_millis()
+        );
+        let failures = step.failures + 1;
+        let policy = &self.functions[&self.run(id).function].definition;
+        let first = policy.first_delay_seconds.unwrap_or(1);
+        let longest = policy.max_delay_seconds.unwrap_or(300_u32.max(first));
+        let base = i64::from(first.saturating_mul(2_u32.pow(failures - 1)).min(longest)) * 1_000;
+        let due_at = self.ledger.get_run(&id.to_string()).await.unwrap().due_at;
+        let due_at = due_at.expect("a retried run is due");
+        let delay = due_at.as_millis() - now.as_millis();
+        assert!(
+            (base - base / 10..=base + base / 10).contains(&delay),
+            "a step timeout's retry is due {delay} ms on, of {base}"
+        );
+        self.steps.get_mut(&(id, position)).unwrap().failures = failures;
+        let run = self.run_mut(id);
+        run.status = Status::Queued;
+        run.due_at = Some(due_at);
+        run.lease_until = None;
+        run.lost_leases = 0;
+        run.retry = Some(RetryTarget::Step(position));
+        run.error = Some(run_error(
+            Some(STEP_TIMED_OUT),
+            &message,
+            Some(step_ref(position)),
+        ));
+        run.timed_out = true;
     }
 
     async fn record_output(&mut self, who: usize, lease: &Lease, position: u32, output: &[u8]) {

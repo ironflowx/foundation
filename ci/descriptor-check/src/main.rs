@@ -18,7 +18,10 @@
 //!   messages, imports and file options) must be the reference's, byte for byte, but for `ADDED`
 //!   and `NEW`: the fields and messages added after `v0.5.0` that the 0.6 PRD's "Amends" table
 //!   lists, each exactly as it is encoded today, a field last in its message, any of them absent
-//!   but a field in a oneof another addition brings, which comes only with that one;
+//!   but a field in a oneof another addition brings, which comes only with that one, and a field
+//!   whose encoding names a oneof's index after one another addition brings (`timeout_seconds`'s
+//!   synthetic oneof follows `sleep`), which also comes only with that one: without it the index
+//!   shifts, and the message differs;
 //! - so must every message and enum of another file that its messages reach, transitively
 //!   (`Claim.event` reaches `Event`, which reaches `Timestamp`), but for `ADDED`; and each such
 //!   type must stay in its file, whose name, package, options, syntax and edition must stand:
@@ -55,9 +58,18 @@ struct Added {
     oneof: Option<&'static str>,
 }
 
-const ADDED: [Added; 3] = [
+const ADDED: [Added; 5] = [
+    // T5: `optional uint32 timeout_seconds = 8 [json_name = "timeout_seconds"]`, last, with its
+    // synthetic oneof after `sleep` and `_input`; it comes off before the sleep fields.
+    Added {
+        message: ".ironflowx.v1.BeginStepRequest",
+        number: 8,
+        name: "timeout_seconds",
+        encoded: "0a0f74696d656f75745f7365636f6e647318082001280d4802520f74696d656f75745f7365636f6e6473880101",
+        oneof: Some("0a105f74696d656f75745f7365636f6e6473"),
+    },
     // T4: `google.protobuf.Timestamp sleep_until = 7 [json_name = "sleep_until"]`, in the oneof
-    // `sleep` that `sleep_seconds` brings, so it comes off first.
+    // `sleep` that `sleep_seconds` brings, so it comes off before that one.
     Added {
         message: ".ironflowx.v1.BeginStepRequest",
         number: 7,
@@ -80,6 +92,14 @@ const ADDED: [Added; 3] = [
         name: "sleeping",
         encoded: "0a08736c656570696e6718052001280b32162e69726f6e666c6f77782e76312e536c656570696e6748005208736c656570696e67",
         oneof: None,
+    },
+    // T9: `optional google.protobuf.Timestamp timeout_at = 2 [json_name = "timeout_at"]`.
+    Added {
+        message: ".ironflowx.v1.StepRun",
+        number: 2,
+        name: "timeout_at",
+        encoded: "0a0a74696d656f75745f617418022001280b321a2e676f6f676c652e70726f746f6275662e54696d657374616d704800520a74696d656f75745f6174880101",
+        oneof: Some("0a0b5f74696d656f75745f6174"),
     },
 ];
 

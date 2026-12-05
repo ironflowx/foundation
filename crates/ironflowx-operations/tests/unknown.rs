@@ -132,6 +132,7 @@ async fn an_unknown_fire_is_settled_by_firing_again_after_reopening_the_engine()
             name: "charge".into(),
             code: "v1".into(),
             run_timeout_seconds: Some(60),
+            step_timeout_seconds: None,
             ..PutFunctionRequest::default()
         };
         engine.put_function(&cx, put).await.unwrap();

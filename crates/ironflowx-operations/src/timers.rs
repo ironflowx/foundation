@@ -11,9 +11,9 @@ use crate::{Engine, execution};
 /// What one [`Engine::fire_due`] committed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Fired {
-    /// The runs it failed by their run timeout: at most the limit.
+    /// The runs it failed by their run timeout, or retried by a step timeout: at most the limit.
     pub fired: u32,
-    /// The earliest deadline still pending after the batch, or none.
+    /// The earliest effective deadline still pending after the batch, or none.
     pub next_due: Option<Timestamp>,
 }
 
@@ -45,12 +45,14 @@ impl fmt::Display for FireError {
 impl std::error::Error for FireError {}
 
 impl Engine {
-    /// Fails each run whose deadline has passed, earliest deadline first, then by run ID as text,
-    /// at most `limit` of them, in one record attributed to the engine (`embedder:engine`). Each
-    /// fails with `ironflowx.run_timed_out` alone, with its `ironflowx.run.failed` event, whether
-    /// it is queued or an execution holds it. The rules pick the runs under the writer, by its
-    /// time and the open time, so a call the ledger accepted first counts (T7). With nothing due,
-    /// nothing is appended and `fired` is 0.
+    /// Fails each run whose deadline has passed, and each step attempt whose effective deadline
+    /// has, earliest first, then by run ID as text, at most `limit` runs, in one record attributed
+    /// to the engine (`embedder:engine`). A run fails with `ironflowx.run_timed_out` alone, with
+    /// its `ironflowx.run.failed` event, whether it is queued or an execution holds it; a step's
+    /// attempt fails with `ironflowx.step_timed_out`, retried as a `FailStep` would be, and its
+    /// execution is over, timed out. The rules pick them under the writer, by its time and the
+    /// open time, so a call the ledger accepted first counts (T7). With nothing due, nothing is
+    /// appended and `fired` is 0.
     ///
     /// Not an operation: no door, scope or CLI command reaches it, and it reads the engine's clock
     /// (T3).

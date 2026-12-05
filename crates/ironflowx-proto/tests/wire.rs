@@ -1019,6 +1019,7 @@ fn function(name: &str) -> ironflowx_proto::Function {
         put_at: Timestamp::from_millis(1_800_000_000_000),
         put_by: format!("key:{ID}").parse().unwrap(),
         run_timeout_seconds: Some(86_400),
+        step_timeout_seconds: Some(30),
     }
 }
 
@@ -1243,6 +1244,7 @@ fn a_run_with_a_failed_step_can_have_no_open_step() {
         output: None,
         ended_at: None,
         deadline: None,
+        step_deadline: Some(Timestamp::from_millis(30_000)),
         lost_leases: 0,
         body_failures: 0,
         error: Some(RunError {
@@ -1289,6 +1291,7 @@ fn a_runs_event_that_does_not_decode_spoils_the_answer() {
         error: None,
         event_id: Some(event_id),
         deadline: Some(Timestamp::from_millis(3_600_000)),
+        step_deadline: None,
     };
     assert_eq!(Run::try_from(wire::Run::from(run.clone())), Ok(run.clone()));
     let good_run = wire::Run::from(run);
@@ -1835,6 +1838,7 @@ fn a_fork_crosses_only_as_the_engine_offers_it() {
         max_attempts: None,
         held_by: None,
         lease_until: None,
+        step_deadline: None,
         claimable_at: None,
         lost_leases: None,
         max_lost_leases: None,
@@ -1954,6 +1958,7 @@ fn an_explanation_crosses_whole_or_does_not_decode() {
         execution: Some(5),
         held_by: Some("embedder:app".parse().unwrap()),
         lease_until: at(6),
+        step_deadline: at(11),
         claimable_at: at(7),
         lost_leases: Some(8),
         max_lost_leases: Some(10),
@@ -2257,6 +2262,7 @@ fn a_sleep_crosses_whole() {
         name: "nap".into(),
         sleep_seconds: Some(3600),
         sleep_until: None,
+        timeout_seconds: None,
         ..BeginStepRequest::default()
     };
     let sent = wire::BeginStepRequest::try_from(begin.clone()).unwrap();
@@ -2270,6 +2276,7 @@ fn a_sleep_crosses_whole() {
     let begin = BeginStepRequest {
         sleep_seconds: None,
         sleep_until: Some(until),
+        timeout_seconds: None,
         ..begin
     };
     let sent = wire::BeginStepRequest::try_from(begin.clone()).unwrap();
@@ -2310,6 +2317,7 @@ fn a_sleep_crosses_whole() {
     );
     let past = BeginStepRequest {
         sleep_until: Some(Timestamp::from_millis(i64::MAX)),
+        timeout_seconds: None,
         ..begin
     };
     assert_eq!(wire::BeginStepRequest::try_from(past), Err(no_time));
@@ -2333,6 +2341,7 @@ fn a_sleep_crosses_whole() {
             once: false,
             input: None,
             sleep_until: Some(Timestamp::from_millis(1_800_003_600_000)),
+            deadline: None,
         },
     };
     let mut crossed = wire::JournalEntry::from(began.clone());
@@ -2342,4 +2351,78 @@ fn a_sleep_crosses_whole() {
         b.sleep_until.as_option_mut().unwrap().nanos = 1;
     }
     assert_eq!(JournalEntry::try_from(crossed), Err(Undecodable));
+}
+
+/// A step's deadline finer than a millisecond is no time, in each message that carries one: the
+/// message does not decode, rather than drop the deadline (STD-17, review round 4).
+#[test]
+fn a_step_deadline_finer_than_a_millisecond_does_not_decode() {
+    use ironflowx_proto::{BeginStepResponse, Explanation, JournalEntry, JournalKind, Run};
+    let mut begun = wire::BeginStepResponse::from(BeginStepResponse::Run {
+        attempt: 1,
+        timeout_at: None,
+    });
+    let Some(wire::begin_step_response::Answer::Run(r)) = begun.answer.as_mut() else {
+        panic!("a run");
+    };
+    r.timeout_at.get_or_insert_default().nanos = 1;
+    assert_eq!(
+        BeginStepResponse::try_from(begun),
+        Err(Undecodable),
+        "begin"
+    );
+
+    let mut entry = wire::JournalEntry::from(JournalEntry {
+        number: 1,
+        at: Timestamp::from_millis(0),
+        by: "embedder:app".parse().unwrap(),
+        kind: JournalKind::StepBegan {
+            execution: 1,
+            position: 1,
+            name: "pay".into(),
+            once: false,
+            input: None,
+            sleep_until: None,
+            deadline: None,
+        },
+    });
+    let Some(wire::journal_entry::Kind::StepBegan(b)) = entry.kind.as_mut() else {
+        panic!("a begin");
+    };
+    b.deadline.get_or_insert_default().nanos = 1;
+    assert_eq!(JournalEntry::try_from(entry), Err(Undecodable), "journal");
+
+    let mut run = wire::Run {
+        run_id: ID.into(),
+        status: "running".into(),
+        input: Some("null".into()),
+        created_by: "embedder:app".into(),
+        step: Some("pay".into()),
+        ..Default::default()
+    };
+    run.created_at.get_or_insert_default();
+    assert!(Run::try_from(run.clone()).is_ok(), "the run without it");
+    run.step_deadline.get_or_insert_default().nanos = 1;
+    assert_eq!(Run::try_from(run), Err(Undecodable), "run");
+
+    let mut explained = wire::Explanation {
+        run_id: ID.into(),
+        status: "running".into(),
+        code: "v1".into(),
+        reason: "leased".into(),
+        execution: Some(1),
+        held_by: Some("embedder:app".into()),
+        ..Default::default()
+    };
+    explained.lease_until.get_or_insert_default();
+    assert!(
+        Explanation::try_from(explained.clone()).is_ok(),
+        "the explanation without it"
+    );
+    explained.step_deadline.get_or_insert_default().nanos = 1;
+    assert_eq!(
+        Explanation::try_from(explained),
+        Err(Undecodable),
+        "explanation"
+    );
 }

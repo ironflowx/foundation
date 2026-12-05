@@ -9,6 +9,7 @@ pub ironflowx_proto::BeginStepResponse::Failed
 pub ironflowx_proto::BeginStepResponse::Failed::error: ironflowx_proto::RunError
 pub ironflowx_proto::BeginStepResponse::Run
 pub ironflowx_proto::BeginStepResponse::Run::attempt: u32
+pub ironflowx_proto::BeginStepResponse::Run::timeout_at: core::option::Option<ironflowx_core::time::Timestamp>
 pub ironflowx_proto::BeginStepResponse::Sleeping
 pub ironflowx_proto::BeginStepResponse::Sleeping::due_at: ironflowx_core::time::Timestamp
 impl core::clone::Clone for ironflowx_proto::BeginStepResponse
@@ -126,6 +127,7 @@ pub ironflowx_proto::JournalKind::Released
 pub ironflowx_proto::JournalKind::Released::due_at: ironflowx_core::time::Timestamp
 pub ironflowx_proto::JournalKind::Released::execution: u32
 pub ironflowx_proto::JournalKind::StepBegan
+pub ironflowx_proto::JournalKind::StepBegan::deadline: core::option::Option<ironflowx_core::time::Timestamp>
 pub ironflowx_proto::JournalKind::StepBegan::execution: u32
 pub ironflowx_proto::JournalKind::StepBegan::input: core::option::Option<alloc::vec::Vec<u8>>
 pub ironflowx_proto::JournalKind::StepBegan::name: alloc::string::String
@@ -236,6 +238,7 @@ pub ironflowx_proto::BeginStepRequest::once: bool
 pub ironflowx_proto::BeginStepRequest::position: u32
 pub ironflowx_proto::BeginStepRequest::sleep_seconds: core::option::Option<u32>
 pub ironflowx_proto::BeginStepRequest::sleep_until: core::option::Option<ironflowx_core::time::Timestamp>
+pub ironflowx_proto::BeginStepRequest::timeout_seconds: core::option::Option<u32>
 impl core::clone::Clone for ironflowx_proto::BeginStepRequest
 pub fn ironflowx_proto::BeginStepRequest::clone(&self) -> Self
 impl core::cmp::Eq for ironflowx_proto::BeginStepRequest
@@ -509,6 +512,7 @@ pub ironflowx_proto::Explanation::run_id: ironflowx_core::id::RunId
 pub ironflowx_proto::Explanation::since: core::option::Option<ironflowx_core::time::Timestamp>
 pub ironflowx_proto::Explanation::status: ironflowx_proto::RunStatus
 pub ironflowx_proto::Explanation::step: core::option::Option<ironflowx_proto::StepRef>
+pub ironflowx_proto::Explanation::step_deadline: core::option::Option<ironflowx_core::time::Timestamp>
 impl core::clone::Clone for ironflowx_proto::Explanation
 pub fn ironflowx_proto::Explanation::clone(&self) -> Self
 impl core::cmp::Eq for ironflowx_proto::Explanation
@@ -593,6 +597,7 @@ pub ironflowx_proto::Function::name: alloc::string::String
 pub ironflowx_proto::Function::put_at: ironflowx_core::time::Timestamp
 pub ironflowx_proto::Function::put_by: ironflowx_core::who::Emitter
 pub ironflowx_proto::Function::run_timeout_seconds: core::option::Option<u32>
+pub ironflowx_proto::Function::step_timeout_seconds: core::option::Option<u32>
 pub ironflowx_proto::Function::triggers: alloc::vec::Vec<alloc::string::String>
 impl core::clone::Clone for ironflowx_proto::Function
 pub fn ironflowx_proto::Function::clone(&self) -> Self
@@ -860,6 +865,7 @@ pub ironflowx_proto::PutFunctionRequest::max_attempts: core::option::Option<u32>
 pub ironflowx_proto::PutFunctionRequest::max_delay_seconds: core::option::Option<u32>
 pub ironflowx_proto::PutFunctionRequest::name: alloc::string::String
 pub ironflowx_proto::PutFunctionRequest::run_timeout_seconds: core::option::Option<u32>
+pub ironflowx_proto::PutFunctionRequest::step_timeout_seconds: core::option::Option<u32>
 pub ironflowx_proto::PutFunctionRequest::triggers: alloc::vec::Vec<alloc::string::String>
 impl core::clone::Clone for ironflowx_proto::PutFunctionRequest
 pub fn ironflowx_proto::PutFunctionRequest::clone(&self) -> Self
@@ -957,6 +963,7 @@ pub ironflowx_proto::Run::output: core::option::Option<alloc::vec::Vec<u8>>
 pub ironflowx_proto::Run::run_id: ironflowx_core::id::RunId
 pub ironflowx_proto::Run::status: ironflowx_proto::RunStatus
 pub ironflowx_proto::Run::step: core::option::Option<alloc::string::String>
+pub ironflowx_proto::Run::step_deadline: core::option::Option<ironflowx_core::time::Timestamp>
 pub ironflowx_proto::Run::steps: u32
 impl core::clone::Clone for ironflowx_proto::Run
 pub fn ironflowx_proto::Run::clone(&self) -> Self

@@ -24,6 +24,9 @@ fn lease_refusal(kind: ErrorKind, hint: Option<&str>) -> Refusal {
         (ErrorKind::Conflict, OVER) => {
             Refusal::conflict("the execution is over").with_hint(OVER.unwrap())
         }
+        (ErrorKind::Conflict, TIMED_OUT_HINT) => {
+            Refusal::conflict("this execution timed out").with_hint(TIMED_OUT_HINT.unwrap())
+        }
         _ => panic!("unexpected lease refusal {kind:?}, {hint:?}"),
     }
 }
@@ -235,7 +238,10 @@ async fn step_order(m: &mut Model, rng: &mut Seed) {
         m.answered(
             0,
             begin(&text, 1, true, &rng.bytes()),
-            Answer::StepBegun(Begun::Run { attempt: 1 }),
+            Answer::StepBegun(Begun::Run {
+                attempt: 1,
+                timeout_at: None,
+            }),
         )
         .await;
         m.invalid(0, begin(&text, 2, false, b"null")).await;
@@ -259,6 +265,7 @@ async fn step_order(m: &mut Model, rng: &mut Seed) {
                 input: None,
                 sleep_seconds: None,
                 sleep_until: None,
+                timeout_seconds: None,
             };
             m.failed(
                 0,
@@ -651,6 +658,7 @@ async fn walk(m: &mut Model, rng: &mut Seed) {
     let walk = def("walk", "v1", &[]);
     m.put(Definition {
         run_timeout_seconds: Some(8),
+        step_timeout_seconds: None,
         ..walk
     })
     .await;
@@ -703,6 +711,7 @@ async fn walk(m: &mut Model, rng: &mut Seed) {
                 let walk = def("walk", label, &[]);
                 m.put(Definition {
                     run_timeout_seconds,
+                    step_timeout_seconds: None,
                     ..walk
                 })
                 .await;
@@ -795,6 +804,136 @@ async fn walk(m: &mut Model, rng: &mut Seed) {
         }
     }
     m.send_nexts().await;
+}
+
+/// TMR-1 and TMR-3 for step timeouts (#361): runs of a function with a step timeout of 1 to 20
+/// seconds, which a put may change between begins, and three attempts. Executions holding 10
+/// second leases begin, complete and release steps, and the clock moves; fires come at random,
+/// moved onto the next effective step deadline, a millisecond before it, or by up to 15 seconds.
+/// A fire times out an open step on its first or second attempt, which is retried, and its
+/// execution is over: every call it makes answers `Conflict`, "this execution timed out", and
+/// appends nothing, until the next claim takes the run. Owner 2 only fires, so the store check
+/// can tell its entries from an execution's. #362 times out a step on its last attempt.
+async fn step_timeouts(mut m: Model, rng: &mut Seed) -> Model {
+    // A default of 1 to 20 seconds, or none; a begin's own of 1 to 40, 0 (none) or absent, so
+    // either may be the lower, or the only one.
+    let tick = |rng: &mut Seed| Definition {
+        step_timeout_seconds: (rng.pick(4) != 0).then(|| 1 + u32::try_from(rng.pick(20)).unwrap()),
+        max_attempts: Some(3),
+        ..def("tick", "v1", &[])
+    };
+    let own = |rng: &mut Seed| match rng.pick(4) {
+        0 => None,
+        1 => Some(0),
+        _ => Some(1 + u32::try_from(rng.pick(40)).unwrap()),
+    };
+    let first = Definition {
+        step_timeout_seconds: Some(1 + u32::try_from(rng.pick(20)).unwrap()),
+        ..tick(rng)
+    };
+    m.put(first).await;
+    let mut leases: Vec<(usize, Lease)> = Vec::new();
+    for _ in 0..60 {
+        m.clock.step(i64::try_from(rng.pick(4_001)).unwrap());
+        let who = usize::try_from(rng.pick(2)).unwrap();
+        match rng.pick(10) {
+            0 => {
+                m.start("tick", &rng.bytes(), None).await;
+            }
+            1 | 2 => {
+                if let Some(lease) = m.claim(who, &["tick@v1"]).await {
+                    leases.push((who, lease));
+                }
+            }
+            3 => m.put(tick(rng)).await,
+            4 | 5 => {
+                let now = m.now();
+                let next = m
+                    .runs
+                    .iter()
+                    .filter_map(|run| m.step_due(run, time(i64::MIN)))
+                    .map(|(_, effective)| effective)
+                    .filter(|&effective| effective > now)
+                    .min();
+                let to = match (next, rng.pick(3)) {
+                    (Some(effective), 0) => effective,
+                    (Some(effective), 1) => plus(effective, -1),
+                    _ => plus(now, i64::try_from(rng.pick(15_001)).unwrap()),
+                };
+                m.clock.step(to.as_millis() - m.clock.now().as_millis());
+                let limit = 1 + u16::try_from(rng.pick(3)).unwrap();
+                m.fire(2, FireLimit::new(limit).unwrap()).await;
+                // A reopen in the fire's millisecond, which must not move what it fired.
+                if rng.pick(4) == 0 {
+                    m = m.reopen(false).await;
+                }
+            }
+            _ if leases.is_empty() => {}
+            _ => {
+                // Mostly a lease of the execution that holds its run, timed out or not.
+                let current: Vec<_> = leases
+                    .iter()
+                    .filter(|(_, lease)| m.run(lease.run).execution == lease.execution)
+                    .collect();
+                let pool = if current.is_empty() || rng.pick(4) == 0 {
+                    leases.iter().collect()
+                } else {
+                    current
+                };
+                let index = usize::try_from(rng.pick(u64::try_from(pool.len()).unwrap())).unwrap();
+                let (owner, lease) = *pool[index];
+                let run = m.run(lease.run);
+                let text = lease.to_string();
+                let position = run.steps;
+                if run.execution != lease.execution {
+                    m.refused(owner, release(&text), ErrorKind::Conflict, STALE)
+                        .await;
+                } else if run.timed_out {
+                    let cmd = match rng.pick(7) {
+                        0 => begin(&text, position, false, b"null"),
+                        1 => complete_step(&text, position, b"null"),
+                        2 => fail_step(&text, position, false),
+                        3 => complete(&text, position, b"null"),
+                        4 => fail_body(&text, false),
+                        5 => release(&text),
+                        _ => {
+                            let refused = lease_refusal(ErrorKind::Conflict, TIMED_OUT_HINT);
+                            let beat = Answer::Renewed(vec![Err(refused)]);
+                            m.appends_nothing(owner, heartbeat(&[&text]), Ok(beat))
+                                .await;
+                            continue;
+                        }
+                    };
+                    m.timed_out_refused(owner, cmd).await;
+                } else if run.status == Status::Running {
+                    let open = run.step.is_some();
+                    if open && m.steps[&(lease.run, position)].execution != lease.execution {
+                        let timeout = own(rng);
+                        m.open_step_timed(owner, &lease, position, false, &rng.bytes(), timeout)
+                            .await;
+                        continue;
+                    }
+                    match (open, rng.pick(8)) {
+                        (_, 0) => m.released(owner, &lease).await,
+                        (true, 1 | 2) => {
+                            m.record_output(owner, &lease, position, &rng.bytes()).await;
+                        }
+                        // The open step is left to run on, for a fire to find.
+                        (true, _) => {}
+                        (false, 1) => {
+                            m.finished(owner, &lease, &rng.bytes()).await;
+                        }
+                        (false, _) => {
+                            let (next, timeout) = (position + 1, own(rng));
+                            m.open_step_timed(owner, &lease, next, false, &rng.bytes(), timeout)
+                                .await;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    m
 }
 
 /// OPR-13 and OPR-8: an explanation suggests a relabel of a run on an old label, waiting or with
@@ -1216,6 +1355,7 @@ async fn seeded_execution_model() {
                 _ => unreachable!(),
             }
         }
+        m = step_timeouts(m, &mut rng).await;
         jitter_and_attempts(&mut m, &mut rng).await;
         let mut m = clock_and_losses(m, &mut rng).await;
         every_state(&mut m, &mut rng).await;
@@ -1228,6 +1368,25 @@ async fn seeded_execution_model() {
 async fn execution_model_step_limit() {
     let mut m = Model::new().await;
     step_limit(&mut m).await;
+    m.verify().await;
+}
+
+/// T5: a run timeout that ends a run with a timed step open takes the step's deadline with it,
+/// in the model as in the store.
+#[tokio::test]
+async fn execution_model_run_end_clears_step_deadline() {
+    let mut m = Model::new().await;
+    m.put(Definition {
+        run_timeout_seconds: Some(10),
+        step_timeout_seconds: Some(30),
+        ..def("ends", "v1", &[])
+    })
+    .await;
+    m.start("ends", b"null", None).await;
+    let lease = m.claim(0, &["ends@v1"]).await.unwrap();
+    m.open_step(0, &lease, 1, false, b"null").await;
+    m.clock.step(10_000);
+    m.fire(0, FireLimit::new(1).unwrap()).await;
     m.verify().await;
 }
 

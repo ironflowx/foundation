@@ -58,12 +58,13 @@ pub const RELABEL_PENDING: (usize, usize) = (0, 0);
 pub const EXPLAIN_RUNS: (usize, usize) = (34, 27);
 pub const EXPLAIN_PENDING: (usize, usize) = (0, 0);
 /// `sleep.feature`.
-pub const SLEEP_RUNS: (usize, usize) = (16, 15);
-pub const SLEEP_PENDING: (usize, usize) = (1, 1);
-/// `timeouts.feature`: TMR-030, TMR-031, TMR-033 and TMR-039's run row are built; TMR-028, TMR-033
-/// and TMR-037 are `@local`.
-pub const TIMEOUT_RUNS: (usize, usize) = (4, 3);
-pub const TIMEOUT_PENDING: (usize, usize) = (23, 21);
+pub const SLEEP_RUNS: (usize, usize) = (17, 16);
+pub const SLEEP_PENDING: (usize, usize) = (0, 0);
+/// `timeouts.feature`: the step timeouts with attempts left (TMR-020 to 023, 026 to 029, 034 and
+/// XPL-023), TMR-030, TMR-031, TMR-033 and both rows of TMR-039 are built; TMR-028, TMR-033 and
+/// TMR-037 are `@local`, and TMR-038 runs only through the door.
+pub const TIMEOUT_RUNS: (usize, usize) = (18, 16);
+pub const TIMEOUT_PENDING: (usize, usize) = (9, 8);
 
 const T: i64 = 1_800_000_000_000;
 
@@ -152,6 +153,9 @@ pub struct Runs {
     explain: explain::State,
     sleep: sleep::State,
     timeouts: timeouts::State,
+    /// The lease a claim asks for, unless its step names one: `timeouts.feature`'s 30 seconds
+    /// once its function is put, else the engine's default.
+    lease_seconds: Option<u32>,
 }
 
 impl Served for Runs {
@@ -270,6 +274,7 @@ impl Runs {
             explain: explain::State::default(),
             sleep: sleep::State::default(),
             timeouts: timeouts::State::default(),
+            lease_seconds: None,
         }
     }
 
@@ -319,7 +324,7 @@ impl Runs {
     }
 
     async fn claim(&self, cx: &Call, functions: &[&str]) -> Result<Option<Claim>, OpError> {
-        self.claim_for(cx, functions, None).await
+        self.claim_for(cx, functions, self.lease_seconds).await
     }
 
     /// A zero-wait claim that asks for a lease of `lease_seconds`.
@@ -415,7 +420,14 @@ impl Runs {
     async fn completes(&self, position: u32, name: &str, output: &[u8]) {
         let (cx, lease) = (self.executor(), self.lease.clone().unwrap());
         let begun = self.begin(&cx, &lease, position, name).await;
-        assert_eq!(begun, BeginStepResponse::Run { attempt: 1 }, "{position}");
+        assert_eq!(
+            begun,
+            BeginStepResponse::Run {
+                attempt: 1,
+                timeout_at: None
+            },
+            "{position}"
+        );
         let req = CompleteStepRequest {
             lease,
             position,
@@ -1302,7 +1314,13 @@ async fn completed_and_released(w: &mut Runs, output: String) {
     w.claim_it().await;
     let (cx, lease) = (w.executor(), w.lease.clone().unwrap());
     let begun = w.begin(&cx, &lease, 1, "reserve").await;
-    assert_eq!(begun, BeginStepResponse::Run { attempt: 1 });
+    assert_eq!(
+        begun,
+        BeginStepResponse::Run {
+            attempt: 1,
+            timeout_at: None
+        }
+    );
     let req = CompleteStepRequest {
         lease: lease.clone(),
         position: 1,
@@ -1330,7 +1348,13 @@ fn answers_recorded(w: &mut Runs, output: String) {
 async fn next_step_runs(w: &mut Runs, position: u32, name: String) {
     let (cx, lease) = (w.another().await, w.lease.clone().unwrap());
     let begun = w.begin(&cx, &lease, position, &name).await;
-    assert_eq!(begun, BeginStepResponse::Run { attempt: 1 });
+    assert_eq!(
+        begun,
+        BeginStepResponse::Run {
+            attempt: 1,
+            timeout_at: None
+        }
+    );
 }
 
 #[given(regex = r#"^an execution began step 1 "([^"]+)"( as once)?( and released its run)?$"#)]
@@ -1346,9 +1370,18 @@ async fn began(w: &mut Runs, name: String, once: String, released: String) {
         input: None,
         sleep_seconds: None,
         sleep_until: None,
+        timeout_seconds: None,
     };
+    let at = w.clock.now();
     let begun = w.ops().begin_step(&cx, req).await.unwrap();
-    assert_eq!(begun, BeginStepResponse::Run { attempt: 1 });
+    let BeginStepResponse::Run {
+        attempt: 1,
+        timeout_at,
+    } = begun
+    else {
+        panic!("run: {begun:?}");
+    };
+    w.timeouts.began(at, timeout_at);
     if !released.is_empty() {
         w.release(&cx, &lease).await.unwrap();
     }
@@ -1382,7 +1415,13 @@ async fn completed_one_began_two(w: &mut Runs) {
     w.completes(1, "reserve", b"1").await;
     let lease = w.lease.clone().unwrap();
     let begun = w.begin(&w.executor(), &lease, 2, "pay").await;
-    assert_eq!(begun, BeginStepResponse::Run { attempt: 1 });
+    assert_eq!(
+        begun,
+        BeginStepResponse::Run {
+            attempt: 1,
+            timeout_at: None
+        }
+    );
     w.release(&w.executor(), &lease).await.unwrap();
 }
 
@@ -1500,7 +1539,13 @@ async fn replays_one_and_completes(w: &mut Runs) {
 
 #[then("the engine answers run")]
 fn answers_run(w: &mut Runs) {
-    assert_eq!(w.begun, Some(BeginStepResponse::Run { attempt: 1 }));
+    assert_eq!(
+        w.begun,
+        Some(BeginStepResponse::Run {
+            attempt: 1,
+            timeout_at: None
+        })
+    );
 }
 
 /// `ended` carries the run's ID, its status and its error, as the run reads.
@@ -1570,6 +1615,7 @@ async fn third_execution(w: &mut Runs) {
         input: None,
         sleep_seconds: None,
         sleep_until: None,
+        timeout_seconds: None,
     };
     let begun = w.ops().begin_step(&another, req).await.unwrap();
     assert_eq!(Some(begun), w.begun);
@@ -1731,7 +1777,13 @@ async fn ten_second_lease_began(w: &mut Runs) {
     let claim = w.claim_for(&w.executor(), &["charge@v1"], Some(10)).await;
     let lease = claim.unwrap().expect("a due run").lease.to_string();
     let begun = w.begin(&w.executor(), &lease, 1, "pay").await;
-    assert_eq!(begun, BeginStepResponse::Run { attempt: 1 });
+    assert_eq!(
+        begun,
+        BeginStepResponse::Run {
+            attempt: 1,
+            timeout_at: None
+        }
+    );
     w.lease = Some(lease);
 }
 
@@ -1969,7 +2021,13 @@ async fn gets_it_and_runs(w: &mut Runs) {
     let lease = claim.lease.to_string();
     let another = w.another().await;
     let begun = w.begin(&another, &lease, 1, "pay").await;
-    assert_eq!(begun, BeginStepResponse::Run { attempt: 1 });
+    assert_eq!(
+        begun,
+        BeginStepResponse::Run {
+            attempt: 1,
+            timeout_at: None
+        }
+    );
 }
 
 #[then("the run reads as having lost 1 lease")]
@@ -2440,9 +2498,16 @@ async fn claimed_and_began_once(w: &mut Runs) {
         input: None,
         sleep_seconds: None,
         sleep_until: None,
+        timeout_seconds: None,
     };
     let begun = w.ops().begin_step(&w.executor(), req).await.unwrap();
-    assert_eq!(begun, BeginStepResponse::Run { attempt: 1 });
+    assert_eq!(
+        begun,
+        BeginStepResponse::Run {
+            attempt: 1,
+            timeout_at: None
+        }
+    );
     w.lease = Some(lease);
 }
 
@@ -2639,7 +2704,10 @@ async fn failed_second(w: &mut Runs) {
     completed_one(w).await;
     assert_eq!(
         w.begin(&w.executor(), &w.lease(), 2, "pay").await,
-        BeginStepResponse::Run { attempt: 1 }
+        BeginStepResponse::Run {
+            attempt: 1,
+            timeout_at: None
+        }
     );
     w.report_step(step_fail(w.lease(), 2, false)).await;
 }
@@ -2688,7 +2756,10 @@ fn replay_then_attempt_two(w: &mut Runs) {
             BeginStepResponse::Completed {
                 output: b"1".to_vec()
             },
-            BeginStepResponse::Run { attempt: 2 }
+            BeginStepResponse::Run {
+                attempt: 2,
+                timeout_at: None
+            }
         ]
     );
 }
@@ -2753,7 +2824,10 @@ async fn fails_four_times(w: &mut Runs) {
             w.retry_claimed().await;
             assert_eq!(
                 w.begin(&w.executor(), &w.lease(), 1, "pay").await,
-                BeginStepResponse::Run { attempt }
+                BeginStepResponse::Run {
+                    attempt,
+                    timeout_at: None
+                }
             );
         }
         w.report_step(step_fail(w.lease(), 1, false)).await;
@@ -2792,7 +2866,10 @@ async fn failed_once(w: &mut Runs) {
 async fn fails_again(w: &mut Runs) {
     assert_eq!(
         w.begin(&w.executor(), &w.lease(), 1, "pay").await,
-        BeginStepResponse::Run { attempt: 2 }
+        BeginStepResponse::Run {
+            attempt: 2,
+            timeout_at: None
+        }
     );
     w.expected_error = Some(report_error(Some((1, "pay"))));
     it_fails_step(w, 1).await;
@@ -2888,7 +2965,10 @@ async fn replaced_policy(w: &mut Runs, attempts: u32) {
 async fn open_and_fail_step(w: &mut Runs) {
     assert_eq!(
         w.begin(&w.executor(), &w.lease(), 1, "pay").await,
-        BeginStepResponse::Run { attempt: 1 }
+        BeginStepResponse::Run {
+            attempt: 1,
+            timeout_at: None
+        }
     );
     it_fails_step(w, 1).await;
 }
@@ -2900,7 +2980,10 @@ async fn each_step_fails_once(w: &mut Runs) {
     w.retry_claimed().await;
     assert_eq!(
         w.begin(&w.executor(), &w.lease(), 1, "a").await,
-        BeginStepResponse::Run { attempt: 2 }
+        BeginStepResponse::Run {
+            attempt: 2,
+            timeout_at: None
+        }
     );
     let req = CompleteStepRequest {
         lease: w.lease(),
@@ -2915,7 +2998,10 @@ async fn each_step_fails_once(w: &mut Runs) {
     );
     assert_eq!(
         w.begin(&w.executor(), &w.lease(), 2, "b").await,
-        BeginStepResponse::Run { attempt: 1 }
+        BeginStepResponse::Run {
+            attempt: 1,
+            timeout_at: None
+        }
     );
     it_fails_step(w, 2).await;
 }
@@ -2976,6 +3062,7 @@ async fn execution_that(w: &mut Runs, did: String) {
         input: None,
         sleep_seconds: None,
         sleep_until: None,
+        timeout_seconds: None,
     };
     if did.contains("step 1") && !did.starts_with("began") {
         assert_eq!(
@@ -2983,7 +3070,10 @@ async fn execution_that(w: &mut Runs, did: String) {
                 .begin_step(&w.executor(), begin.clone())
                 .await
                 .unwrap(),
-            BeginStepResponse::Run { attempt: 1 }
+            BeginStepResponse::Run {
+                attempt: 1,
+                timeout_at: None
+            }
         );
     }
     let req = match did.as_str() {
@@ -3009,8 +3099,13 @@ async fn execution_that(w: &mut Runs, did: String) {
     };
     let first = req.send(w).await;
     match (&first, did.as_str()) {
-        (LeaseAnswer::Begun(BeginStepResponse::Run { attempt: 1 }), did)
-            if did.starts_with("began") => {}
+        (
+            LeaseAnswer::Begun(BeginStepResponse::Run {
+                attempt: 1,
+                timeout_at: None,
+            }),
+            did,
+        ) if did.starts_with("began") => {}
         (
             LeaseAnswer::Completed(CompleteStepResponse::Completed { output }),
             r#"completed step 1 "pay""#,
@@ -3204,7 +3299,10 @@ async fn completes_bad_output(w: &mut Runs, what: String, output: String) {
     w.outcome = Some(if what == "a step" {
         assert_eq!(
             w.begin(&cx, &lease, 1, "pay").await,
-            BeginStepResponse::Run { attempt: 1 }
+            BeginStepResponse::Run {
+                attempt: 1,
+                timeout_at: None
+            }
         );
         let req = CompleteStepRequest {
             lease,

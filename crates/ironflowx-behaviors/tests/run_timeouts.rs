@@ -72,6 +72,7 @@ async fn two_runs(o: &Opened) -> (RunId, String, RunId) {
         name: "charge".into(),
         code: "v1".into(),
         run_timeout_seconds: Some(60),
+        step_timeout_seconds: None,
         ..Default::default()
     };
     o.engine.put_function(&o.admin, put).await.unwrap();

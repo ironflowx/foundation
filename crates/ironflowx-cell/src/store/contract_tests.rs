@@ -54,6 +54,9 @@ impl ExecutionTables for SqlTables {
         fn relabel(run: RunId, code: &str, ended: Option<Timestamp>);
         fn set_run_timeout(function: &str, seconds: u32);
         fn set_deadline(run: RunId, deadline: Timestamp);
+        fn set_step_timeout(function: &str, seconds: u32);
+        fn set_step_deadline(run: RunId, position: u32, deadline: Timestamp);
+        fn time_out(run: RunId);
         fn journal(run: RunId, at: Timestamp, by: &Emitter, entry: &Recorded);
     }
 }
@@ -88,6 +91,7 @@ impl ExecutionView for SqlTables {
         fn held(function: &str, code: &str, now: Timestamp, opened: Timestamp) -> u64;
         fn queued_because(run: RunId) -> QueuedBecause;
         fn deadlines(limit: u32) -> Vec<(RunId, Timestamp)>;
+        fn step_deadlines(now: Timestamp, opened: Timestamp, limit: u32) -> Vec<(RunId, u32, Timestamp)>;
     }
 }
 
@@ -195,8 +199,16 @@ fn sql_a_journal_rows_size_is_its_payload_in_bytes() {
         ..step.clone()
     };
     t.begin_step(run, &second).unwrap();
-    t.journal(run, at, &by, &Recorded::StepBegan { position: 2 })
-        .unwrap();
+    t.journal(
+        run,
+        at,
+        &by,
+        &Recorded::StepBegan {
+            position: 2,
+            deadline: None,
+        },
+    )
+    .unwrap();
     t.complete_step(run, 2, b"output").unwrap();
     t.journal(run, at, &by, &Recorded::StepCompleted { position: 2 })
         .unwrap();
@@ -245,6 +257,7 @@ fn begin_first_step(t: &mut SqlTables) -> (RunId, Step) {
         output: None,
         error: None,
         sleep_until: None,
+        deadline: None,
     };
     t.begin_step(run, &step).unwrap();
     (run, step)
@@ -488,7 +501,7 @@ fn a_fork_fold_is_atomic_at_each_setter() {
         ("runs", "1"),
         ("journal", "NEW.kind='fork_to'"),
         ("journal", "NEW.kind='fork_from'"),
-        ("carried_steps", "1"),
+        ("carried_step_origins", "1"),
         ("journal_related", "1"),
         ("journal", "NEW.kind='carried'"),
     ] {
@@ -592,7 +605,7 @@ fn fork_reads_refuse_damaged_links_and_outcomes() {
     tables
         .0
         .execute(
-            "UPDATE carried_steps SET origin=?1",
+            "UPDATE carried_step_origins SET origin=?1",
             [unrelated.to_string()],
         )
         .unwrap();
@@ -709,7 +722,7 @@ fn fork_reads_refuse_damaged_links_and_outcomes() {
     }
     tables
         .0
-        .execute_batch("UPDATE carried_steps SET origin='bad'")
+        .execute_batch("UPDATE carried_step_origins SET origin='bad'")
         .unwrap();
     assert!(tables.recorded_origin(fork, 1).is_err());
 }
@@ -758,4 +771,31 @@ fn a_sleep_answers_sqlite_errors_and_refuses_damaged_times() {
     t.0.execute_batch("ROLLBACK TO damage; UPDATE steps SET sleep_until = 'x'")
         .unwrap();
     assert!(t.step(run, 1).is_err(), "the step");
+}
+
+/// A run's end that cannot clear its open step's deadline answers SQLite's error and changes
+/// nothing, rather than leave the step in fire's index behind an ended run.
+#[test]
+fn a_run_end_that_cannot_clear_its_steps_deadline_answers_the_error() {
+    let mut t = SqlTables::empty();
+    let (run, step) = begin_first_step(&mut t);
+    t.set_step_deadline(run, 1, Timestamp::from_millis(30_000))
+        .unwrap();
+    let before = (t.run(run).unwrap(), t.step(run, 1).unwrap());
+    t.0.execute_batch(
+        "CREATE TRIGGER refuse BEFORE UPDATE OF deadline ON steps
+         BEGIN SELECT RAISE(ABORT, 'refused deadline write'); END",
+    )
+    .unwrap();
+    let error = RunError {
+        code: None,
+        message: "bug".into(),
+        step: None,
+    };
+    let refused = t
+        .fail_run(run, &error, Timestamp::from_millis(20_000))
+        .unwrap_err();
+    assert_eq!(refused.to_string(), "refused deadline write");
+    let after = (t.run(run).unwrap(), t.step(run, 1).unwrap());
+    assert_eq!(after, before, "the run and {step:?} as they were");
 }

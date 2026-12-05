@@ -207,7 +207,7 @@ impl ExecutionView for MemoryTables {
                 Some(Origin::Input(input)) => input.len(),
                 Some(Origin::Event(_)) | None => 0,
             },
-            Recorded::StepBegan { position } => step(*position)
+            Recorded::StepBegan { position, .. } => step(*position)
                 .and_then(|s| s.input.as_ref())
                 .map_or(0, Vec::len),
             Recorded::StepCompleted { position } => step(*position)
@@ -301,6 +301,42 @@ impl ExecutionView for MemoryTables {
         live.sort_unstable_by_key(|&(deadline, id, _)| (deadline, id));
         let live = live.into_iter().take(limit as usize);
         Ok(live.map(|(deadline, _, id)| (id, deadline)).collect())
+    }
+
+    fn step_deadlines(
+        &self,
+        now: Timestamp,
+        opened: Timestamp,
+        limit: u32,
+    ) -> Result<Vec<(RunId, u32, Timestamp)>, String> {
+        let mut counting = Vec::new();
+        for (id, r) in &self.runs {
+            if r.status != Status::Running || r.deadline.is_some_and(|d| d <= now) {
+                continue;
+            }
+            let Some(step) = self.steps.get(&(id.clone(), r.steps)) else {
+                continue;
+            };
+            let Some(deadline) = step.deadline else {
+                continue;
+            };
+            let Some(function) = self.functions.get(&r.function) else {
+                continue;
+            };
+            let max_attempts = function.definition.max_attempts;
+            let attempts_left =
+                step.failures + 1 < max_attempts.unwrap_or(crate::DEFAULT_MAX_ATTEMPTS);
+            if step.resolved() || step.execution != r.execution || step.once || !attempts_left {
+                continue;
+            }
+            let effective = crate::step_due_at(deadline, r.lease_seconds, opened);
+            counting.push((effective, id, r.id, step.position));
+        }
+        counting.sort_unstable_by_key(|&(effective, id, ..)| (effective, id));
+        let counting = counting.into_iter().take(limit as usize);
+        Ok(counting
+            .map(|(effective, _, id, position)| (id, position, effective))
+            .collect())
     }
 
     fn journal_before(
@@ -431,6 +467,8 @@ impl ExecutionTables for MemoryTables {
             ended_at: None,
             relabelled: false,
             deadline: None,
+            timed_out: false,
+            step_deadline: None,
         })
     }
 
@@ -463,6 +501,7 @@ impl ExecutionTables for MemoryTables {
         r.due_at = None;
         r.retry = None;
         r.relabelled = false;
+        r.timed_out = false;
         Ok(())
     }
 
@@ -510,6 +549,14 @@ impl ExecutionTables for MemoryTables {
         r.lease_until = None;
         r.due_at = None;
         r.retry = None;
+        let last = r.steps;
+        if let Some(open) = self
+            .steps
+            .get_mut(&(run.to_string(), last))
+            .filter(|s| s.output.is_none() && s.error.is_none())
+        {
+            open.deadline = None;
+        }
         Ok(())
     }
 
@@ -519,6 +566,42 @@ impl ExecutionTables for MemoryTables {
             .get_mut(function)
             .ok_or_else(|| format!("no function {function:?}"))?;
         f.definition.run_timeout_seconds = Some(seconds);
+        Ok(())
+    }
+
+    fn set_step_timeout(&mut self, function: &str, seconds: u32) -> Result<(), String> {
+        let f = self
+            .functions
+            .get_mut(function)
+            .ok_or_else(|| format!("no function {function:?}"))?;
+        f.definition.step_timeout_seconds = Some(seconds);
+        Ok(())
+    }
+
+    fn set_step_deadline(
+        &mut self,
+        run: RunId,
+        position: u32,
+        deadline: Timestamp,
+    ) -> Result<(), String> {
+        let r = running_run(&mut self.runs, run)?;
+        let (steps, execution) = (r.steps, r.execution);
+        let step = open_step(&mut self.steps, run, position)?;
+        if position != steps || step.execution != execution || step.deadline.is_some() {
+            return Err(format!(
+                "step {position} of {run} is not the last, begun by this execution, without a deadline"
+            ));
+        }
+        step.deadline = Some(deadline);
+        Ok(())
+    }
+
+    fn time_out(&mut self, run: RunId) -> Result<(), String> {
+        let r = stored_run(&mut self.runs, run)?;
+        if r.status != Status::Queued {
+            return Err(format!("run {run} is not queued"));
+        }
+        r.timed_out = true;
         Ok(())
     }
 
@@ -543,6 +626,7 @@ impl ExecutionTables for MemoryTables {
                 ));
             }
             begun.execution = step.execution;
+            begun.deadline = None;
         } else if step.position <= r.steps {
             return Err(format!("step {} is counted but missing", step.position));
         } else {
@@ -553,6 +637,7 @@ impl ExecutionTables for MemoryTables {
                     output: None,
                     error: None,
                     sleep_until: None,
+                    deadline: None,
                     ..step.clone()
                 },
             );
