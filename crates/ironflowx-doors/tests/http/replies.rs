@@ -207,7 +207,7 @@ pub fn explained() -> wire::Explanation {
             },
         ],
         ..Default::default()
-    }; since = 11, due_at = 12, lease_until = 13, claimable_at = 14, ended_at = 15)
+    }; since = 11, due_at = 12, lease_until = 13, claimable_at = 14, ended_at = 15, deadline = 16)
 }
 
 pub fn relabelled() -> wire::RelabelRunResponse {

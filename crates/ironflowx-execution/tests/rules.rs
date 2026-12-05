@@ -5634,6 +5634,7 @@ fn a_run_nobody_claimed_waits_for_a_claim() {
             code: "v1".into(),
             reason: waiting(1, None),
             forked_from: None,
+            deadline: None,
             next: Vec::new(),
         },
         "the first run's lease is live on the label"
@@ -6439,6 +6440,7 @@ fn a_journal_entry_counts_its_inputs_outputs_and_errors_in_bytes() {
                     run_id: event.to_string().parse().unwrap(),
                     step: 2,
                 },
+                deadline: None,
             },
             3,
         ),

@@ -1665,6 +1665,7 @@ fn fork_journal_entries_validate_ancestry_and_recorded_outcomes() {
             code: "v2".into(),
             input: None,
             event_id: Some(ID.parse().unwrap()),
+            deadline: Some(Timestamp::from_millis(61_000)),
         },
         JournalKind::ForkTo {
             run: ID.parse().unwrap(),
@@ -1765,6 +1766,16 @@ fn fork_journal_entries_validate_ancestry_and_recorded_outcomes() {
             f.code = None;
         }
     });
+    edit("a source journal entry carrying a deadline", 1, |k| {
+        if let Kind::Forked(f) = k {
+            f.deadline.get_or_insert_default().seconds = 61;
+        }
+    });
+    edit("a fork whose deadline does not read", 0, |k| {
+        if let Kind::Forked(f) = k {
+            f.deadline.get_or_insert_default().nanos = 1;
+        }
+    });
     edit("a source journal entry carrying a creation input", 1, |k| {
         if let Kind::Forked(f) = k {
             f.input = Some("null".into());
@@ -1839,6 +1850,7 @@ fn a_fork_crosses_only_as_the_engine_offers_it() {
         lost_leases: None,
         max_lost_leases: None,
         forked_from: None,
+        deadline: None,
         next: vec![fork(2)],
     };
     // Which steps each error lets a fork start from, of 0, 1, 2, 3, 1,001 and 1,002.
@@ -1962,6 +1974,7 @@ fn an_explanation_crosses_whole_or_does_not_decode() {
             run_id: ID.parse().unwrap(),
             step: 2,
         }),
+        deadline: at(10),
         next: vec![
             ironflowx_proto::Next {
                 operation: "RelabelRun".into(),
@@ -1987,7 +2000,7 @@ fn an_explanation_crosses_whole_or_does_not_decode() {
     fn relabel(e: &mut wire::Explanation, request: String) {
         e.next[0].request = Some(request);
     }
-    let changes: [(&str, Spoil); 34] = [
+    let changes: [(&str, Spoil); 35] = [
         ("run ID", |e| e.run_id = "x".into()),
         ("status", |e| e.status = "done".into()),
         ("since", |e| e.since.get_or_insert_default().nanos = 1),
@@ -1997,6 +2010,7 @@ fn an_explanation_crosses_whole_or_does_not_decode() {
             e.claimable_at.get_or_insert_default().nanos = 1
         }),
         ("end", |e| e.ended_at.get_or_insert_default().nanos = 1),
+        ("deadline", |e| e.deadline.get_or_insert_default().nanos = 1),
         ("maker", |e| e.held_by = Some(ID.into())),
         ("no request", |e| e.next[0].request = None),
         ("scope", |e| e.next[0].scope = "everything".into()),

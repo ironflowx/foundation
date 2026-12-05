@@ -129,6 +129,9 @@ message Explanation {
   // Every reason: the run a fork was made from and the first step it may perform again; absent
   // for a run that is not a fork.
   ForkSource forked_from = 22 [json_name = "forked_from"];
+  // Every reason: the run's deadline, absent when it has none. One that has passed and not fired
+  // is a fact, not a reason: the run stays where a claim would find it.
+  optional google.protobuf.Timestamp deadline = 23;
 }
 
 // An operation that would move a run, ready to send as it stands.
@@ -193,6 +196,9 @@ message JournalForked {
   optional string code = 5;
   optional string input = 6 [(ironflowx.v1.json_text) = true];
   optional string event_id = 7 [json_name = "event_id"];
+  // The fork's side: the fork's deadline, the fork's creation time plus its function's run
+  // timeout then. Absent: none, and always on the source's side.
+  optional google.protobuf.Timestamp deadline = 8;
 }
 
 message JournalCarried {

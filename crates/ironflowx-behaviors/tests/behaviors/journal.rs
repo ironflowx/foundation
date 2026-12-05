@@ -189,9 +189,11 @@ fn rules_entry(e: &JournalEntry) -> execution::JournalEntry {
             input,
             event_id,
             source,
+            deadline,
         } => K::ForkFrom {
             function: function.clone(),
             code: code.clone(),
+            deadline: *deadline,
             source: execution::ForkSource {
                 run_id: source.run_id,
                 step: source.step,

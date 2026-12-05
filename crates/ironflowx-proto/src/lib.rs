@@ -873,6 +873,9 @@ pub struct Explanation {
     /// Every reason: the run a fork was made from and the first step it may perform again;
     /// `None` for a run that is not a fork.
     pub forked_from: Option<ForkSource>,
+    /// Every reason: the run's deadline; `None` for a run with none. One that has passed and not
+    /// fired is a fact, not a reason.
+    pub deadline: Option<Timestamp>,
     /// What would move the run.
     pub next: Vec<Next>,
 }
@@ -946,6 +949,8 @@ pub enum JournalKind {
         input: Option<Vec<u8>>,
         event_id: Option<EventId>,
         source: ForkSource,
+        /// The fork's deadline, as the fork set it.
+        deadline: Option<Timestamp>,
     },
     Carried {
         position: u32,

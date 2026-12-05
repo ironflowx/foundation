@@ -405,6 +405,7 @@ pub(crate) fn explanation(e: execution::Explanation) -> Explanation {
             run_id: s.run_id,
             step: s.step,
         }),
+        deadline: e.deadline,
         next: e
             .next
             .into_iter()
@@ -502,7 +503,7 @@ pub(crate) fn journal_entry(e: execution::JournalEntry) -> JournalEntry {
             code,
             origin,
             source,
-            ..
+            deadline,
         } => {
             let (event_id, input) = match origin {
                 Origin::Event(id) => (Some(id), None),
@@ -517,6 +518,7 @@ pub(crate) fn journal_entry(e: execution::JournalEntry) -> JournalEntry {
                     run_id: source.run_id,
                     step: source.step,
                 },
+                deadline,
             }
         }
         K::Carried {
