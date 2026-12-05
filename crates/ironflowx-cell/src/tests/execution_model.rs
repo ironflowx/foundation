@@ -646,8 +646,9 @@ impl Model {
             run.due_at = Some(now);
             run.lease_until = None;
             run.relabelled = true;
+            self.end_execution(id);
         }
-        let after = run.clone();
+        let after = self.run(id).clone();
         let after = self.expected(&after);
         let changed = Answer::Relabelled {
             run: after,
@@ -948,7 +949,7 @@ impl Model {
     }
 
     /// The open step of `run` a fire may time out, and its effective deadline: begun with a
-    /// deadline by the execution that holds the run, neither once nor on its last attempt, of a
+    /// deadline by the execution that holds the run, once or on its last attempt included, of a
     /// run whose run deadline has not passed by `now`.
     fn step_due(&self, run: &Run, now: Timestamp) -> Option<(u32, Timestamp)> {
         let passed = run.deadline.is_some_and(|deadline| deadline <= now);
@@ -956,14 +957,9 @@ impl Model {
             return None;
         }
         let step = &self.steps[&(run.id, run.steps)];
-        let max = self.functions[&run.function]
-            .definition
-            .max_attempts
-            .unwrap_or(10);
         let deadline = step.deadline?;
         let lease = plus(self.opened, i64::from(run.lease_seconds) * 1_000);
-        (step.execution == run.execution && !step.once && step.failures + 1 < max)
-            .then_some((run.steps, deadline.max(lease)))
+        (step.execution == run.execution).then_some((run.steps, deadline.max(lease)))
     }
 
     fn renew(&mut self, lease: &Lease) {
@@ -1028,6 +1024,7 @@ impl Model {
                 }
             }
             let now = self.now();
+            self.end_execution(id);
             let run = self.run_mut(id);
             run.execution += 1;
             run.status = Status::Running;
@@ -1097,6 +1094,14 @@ impl Model {
         }
     }
 
+    /// The run's execution ends, in any way: its open step's deadline stops counting (D175, D178).
+    fn end_execution(&mut self, id: RunId) {
+        let last = (id, self.run(id).steps);
+        if let Some(open) = self.steps.get_mut(&last).filter(|step| !step.resolved()) {
+            open.deadline = None;
+        }
+    }
+
     fn end(&mut self, id: RunId, status: Status, error: Option<RunError>) -> RunEnd {
         let now = self.now();
         let run = self.run_mut(id);
@@ -1104,11 +1109,7 @@ impl Model {
         run.error = error.clone();
         run.lease_until = None;
         run.ended_at = Some(now);
-        // An open step's deadline leaves with its run (T5).
-        let last = (id, run.steps);
-        if let Some(open) = self.steps.get_mut(&last).filter(|step| !step.resolved()) {
-            open.deadline = None;
-        }
+        self.end_execution(id);
         RunEnd {
             run: id,
             status,
@@ -2084,8 +2085,7 @@ impl Model {
         let (mut kinds, mut ends) = (Vec::new(), Vec::new());
         for &(deadline, id, step) in &fired {
             if let Some(position) = step {
-                self.step_timed_out(id, position).await;
-                kinds.push(Kind::RetryScheduled);
+                kinds.extend(self.step_timed_out(id, position).await);
                 continue;
             }
             let message = format!(
@@ -2110,8 +2110,9 @@ impl Model {
 
     /// A fire timed out step `position` of `id`: the attempt fails, retried after the policy's
     /// delay, whose jitter the ledger draws, so its due time is read and checked against its
-    /// bounds; and the execution is over, timed out.
-    async fn step_timed_out(&mut self, id: RunId, position: u32) {
+    /// bounds; or, on the last attempt or for a once step, recorded as the step's outcome, the run
+    /// queued due now. Either way the execution is over, timed out. Answers the entries' kinds.
+    async fn step_timed_out(&mut self, id: RunId, position: u32) -> Vec<Kind> {
         let now = self.now();
         let step = &self.steps[&(id, position)];
         let message = format!(
@@ -2121,6 +2122,20 @@ impl Model {
         );
         let failures = step.failures + 1;
         let policy = &self.functions[&self.run(id).function].definition;
+        let error = run_error(Some(STEP_TIMED_OUT), &message, Some(step_ref(position)));
+        if step.once || failures >= policy.max_attempts.unwrap_or(10) {
+            let step = self.steps.get_mut(&(id, position)).unwrap();
+            (step.error, step.failures) = (Some(error.clone()), failures);
+            let run = self.run_mut(id);
+            run.status = Status::Queued;
+            run.due_at = Some(now);
+            run.lease_until = None;
+            run.lost_leases = 0;
+            run.step = None;
+            run.error = Some(error);
+            run.timed_out = true;
+            return vec![Kind::StepFailed, Kind::Released];
+        }
         let first = policy.first_delay_seconds.unwrap_or(1);
         let longest = policy.max_delay_seconds.unwrap_or(300_u32.max(first));
         let base = i64::from(first.saturating_mul(2_u32.pow(failures - 1)).min(longest)) * 1_000;
@@ -2132,18 +2147,16 @@ impl Model {
             "a step timeout's retry is due {delay} ms on, of {base}"
         );
         self.steps.get_mut(&(id, position)).unwrap().failures = failures;
+        self.end_execution(id);
         let run = self.run_mut(id);
         run.status = Status::Queued;
         run.due_at = Some(due_at);
         run.lease_until = None;
         run.lost_leases = 0;
         run.retry = Some(RetryTarget::Step(position));
-        run.error = Some(run_error(
-            Some(STEP_TIMED_OUT),
-            &message,
-            Some(step_ref(position)),
-        ));
+        run.error = Some(error);
         run.timed_out = true;
+        vec![Kind::RetryScheduled]
     }
 
     async fn record_output(&mut self, who: usize, lease: &Lease, position: u32, output: &[u8]) {
@@ -2213,6 +2226,7 @@ impl Model {
             Answer::Released { due_at },
         )
         .await;
+        self.end_execution(lease.run);
         let run = self.run_mut(lease.run);
         run.status = Status::Queued;
         run.due_at = Some(due_at);
@@ -2235,6 +2249,7 @@ impl Model {
         if let RetryTarget::Step(position) = target {
             self.steps.get_mut(&(lease.run, position)).unwrap().failures += 1;
         }
+        self.end_execution(lease.run);
         let run = self.run_mut(lease.run);
         run.status = Status::Queued;
         run.due_at = Some(due_at);

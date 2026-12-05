@@ -37,6 +37,8 @@ pub struct State {
     started_at: Vec<Timestamp>,
     /// What the last fire answered.
     fired: Option<Fired>,
+    /// What a later execution's begin answered.
+    begun: Option<BeginStepResponse>,
     /// A run's deadline as a step read it, for a later step to compare.
     kept: Option<Timestamp>,
     /// The fork the operator made, and when.
@@ -63,13 +65,14 @@ impl Runs {
         self.lease = Some(claim.lease.to_string());
     }
 
-    /// The executor begins step 1 "pay" with `timeout_seconds`: what the engine answered, its
-    /// time and deadline kept.
-    async fn begin_timed(&mut self, timeout_seconds: Option<u32>) -> BeginStepResponse {
+    /// The executor begins step 1 "pay", `once` or not, with `timeout_seconds`: what the engine
+    /// answered, its time and deadline kept.
+    async fn begin_timed(&mut self, once: bool, timeout_seconds: Option<u32>) -> BeginStepResponse {
         let req = BeginStepRequest {
             lease: self.lease(),
             position: 1,
             name: "pay".into(),
+            once,
             timeout_seconds,
             ..BeginStepRequest::default()
         };
@@ -90,7 +93,7 @@ impl Runs {
     async fn began_pay(&mut self, lease: u32) {
         self.start().await;
         self.claim_leased(lease).await;
-        self.begin_timed(None).await;
+        self.begin_timed(false, None).await;
     }
 
     /// Moves the clock a millisecond past the begin's deadline, the effective one with a lease no
@@ -347,6 +350,14 @@ async fn began_timed_out(w: &mut Runs) {
     w.times_out().await;
 }
 
+#[given(regex = r#"^an execution began step 1 "pay" as once, and its step timed out$"#)]
+async fn began_once_timed_out(w: &mut Runs) {
+    w.start().await;
+    w.claim_leased(LEASE).await;
+    w.begin_timed(true, None).await;
+    w.times_out().await;
+}
+
 #[given(regex = r#"^an execution began step 1 "pay" and released the run$"#)]
 async fn began_released(w: &mut Runs) {
     w.began_pay(LEASE).await;
@@ -384,7 +395,7 @@ async fn began_at_start(w: &mut Runs) {
 async fn begins_with(w: &mut Runs, seconds: String) {
     w.start().await;
     w.claim_leased(LEASE).await;
-    w.begin_timed(seconds.parse().ok()).await;
+    w.begin_timed(false, seconds.parse().ok()).await;
 }
 
 #[when(
@@ -888,5 +899,82 @@ impl Runs {
             output: Some(b"1".to_vec()),
         };
         self.ops().complete_step(&self.executor(), req).await
+    }
+}
+
+#[then(
+    regex = r#"^the run reads queued, due now, and step 1 has failed for good with "ironflowx.step_timed_out"$"#
+)]
+async fn reads_failed_for_good(w: &mut Runs) {
+    let run = w.run().await;
+    let now = Some(w.clock.now());
+    assert_eq!(
+        (run.status, run.due_at, run.lease_until),
+        (RunStatus::Queued, now, None),
+        "{run:?}"
+    );
+    w.failed_for_good(1).await;
+}
+
+#[then(regex = r#"^step 1 has failed for good with "ironflowx.step_timed_out", attempt (\d+)$"#)]
+async fn step_failed_for_good(w: &mut Runs, attempt: u32) {
+    w.failed_for_good(attempt).await;
+}
+
+#[when(regex = r#"^a second execution claims the run and begins step 1 "pay"$"#)]
+async fn second_begins(w: &mut Runs) {
+    w.claim_leased(LEASE).await;
+    let req = BeginStepRequest {
+        lease: w.lease(),
+        position: 1,
+        name: "pay".into(),
+        ..BeginStepRequest::default()
+    };
+    let begun = w.ops().begin_step(&w.executor(), req).await.unwrap();
+    w.timeouts.begun = Some(begun);
+}
+
+#[then(regex = r#"^the engine answers failed with "ironflowx.step_timed_out"$"#)]
+fn answers_step_timed_out(w: &mut Runs) {
+    let begun = w.timeouts.begun.as_ref().expect("a begin");
+    let BeginStepResponse::Failed { error } = begun else {
+        panic!("failed: {begun:?}");
+    };
+    let pay = Some(StepRef {
+        position: 1,
+        name: "pay".into(),
+    });
+    assert_eq!(
+        (error.code.as_deref(), &error.step),
+        (Some(STEP_TIMED_OUT), &pay)
+    );
+}
+
+impl Runs {
+    /// Step 1's one failure in the journal is the engine's step timeout, final: it has no due time,
+    /// at `attempt`.
+    async fn failed_for_good(&mut self, attempt: u32) {
+        let journal = self.read_journal().await;
+        let failures: Vec<_> = journal
+            .entries
+            .iter()
+            .filter_map(|e| match &e.kind {
+                JournalKind::StepFailed {
+                    position: 1,
+                    error,
+                    attempt,
+                    due_at,
+                    ..
+                } => Some((error.code.clone(), *attempt, *due_at, e.by.to_string())),
+                _ => None,
+            })
+            .collect();
+        let engine = (
+            Some(STEP_TIMED_OUT.to_owned()),
+            attempt,
+            None,
+            "embedder:engine".to_owned(),
+        );
+        assert_eq!(failures, [engine], "{journal:?}");
     }
 }

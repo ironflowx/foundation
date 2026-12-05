@@ -320,13 +320,7 @@ impl ExecutionView for MemoryTables {
             let Some(deadline) = step.deadline else {
                 continue;
             };
-            let Some(function) = self.functions.get(&r.function) else {
-                continue;
-            };
-            let max_attempts = function.definition.max_attempts;
-            let attempts_left =
-                step.failures + 1 < max_attempts.unwrap_or(crate::DEFAULT_MAX_ATTEMPTS);
-            if step.resolved() || step.execution != r.execution || step.once || !attempts_left {
+            if step.resolved() || step.execution != r.execution {
                 continue;
             }
             let effective = crate::step_due_at(deadline, r.lease_seconds, opened);
@@ -502,6 +496,8 @@ impl ExecutionTables for MemoryTables {
         r.retry = None;
         r.relabelled = false;
         r.timed_out = false;
+        let last = r.steps;
+        end_execution(&mut self.steps, run, last);
         Ok(())
     }
 
@@ -522,6 +518,8 @@ impl ExecutionTables for MemoryTables {
         r.status = Status::Queued;
         r.due_at = Some(at);
         r.lease_until = None;
+        let last = r.steps;
+        end_execution(&mut self.steps, run, last);
         Ok(())
     }
 
@@ -550,13 +548,7 @@ impl ExecutionTables for MemoryTables {
         r.due_at = None;
         r.retry = None;
         let last = r.steps;
-        if let Some(open) = self
-            .steps
-            .get_mut(&(run.to_string(), last))
-            .filter(|s| s.output.is_none() && s.error.is_none())
-        {
-            open.deadline = None;
-        }
+        end_execution(&mut self.steps, run, last);
         Ok(())
     }
 
@@ -693,6 +685,8 @@ impl ExecutionTables for MemoryTables {
         r.error = Some(error.clone());
         r.lost_leases = 0;
         r.retry = Some(target);
+        let last = r.steps;
+        end_execution(&mut self.steps, run, last);
         Ok(())
     }
 
@@ -725,6 +719,10 @@ impl ExecutionTables for MemoryTables {
         }
         r.code = code.to_owned();
         r.lost_leases = 0;
+        if ended.is_some() {
+            let last = r.steps;
+            end_execution(&mut self.steps, run, last);
+        }
         Ok(())
     }
 
@@ -756,5 +754,15 @@ impl ExecutionTables for MemoryTables {
             recorded: entry.clone(),
         });
         Ok(())
+    }
+}
+
+/// The run's execution ends, in any way: its open step, its last, keeps no deadline (D175, D178).
+fn end_execution(steps: &mut BTreeMap<(String, u32), Step>, run: RunId, last: u32) {
+    if let Some(open) = steps
+        .get_mut(&(run.to_string(), last))
+        .filter(|s| s.output.is_none() && s.error.is_none())
+    {
+        open.deadline = None;
     }
 }

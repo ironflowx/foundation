@@ -13,7 +13,8 @@ use crate::{Engine, RECHECK, changed_or_slept, execution, unless_drained};
 /// What one [`Engine::fire_due`] committed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Fired {
-    /// The runs it failed by their run timeout, or retried by a step timeout: at most the limit.
+    /// The runs it failed by their run timeout, or whose step it failed by a step timeout, retried
+    /// or for good: at most the limit.
     pub fired: u32,
     /// The earliest effective deadline still pending after the batch, or none.
     pub next_due: Option<Timestamp>,
