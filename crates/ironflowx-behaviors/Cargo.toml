@@ -23,6 +23,10 @@ cucumber = "0.23.0"
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "macros", "net"] }
 futures = { version = "0.3.34", default-features = false }
+# For tests/run_timeouts.rs: the 0.5 release's `Client` reads fired entries (TMR-8), with the
+# key type its `Call` takes.
+ironflowx-proto-05 = { package = "ironflowx-proto", version = "=0.5.0", features = ["client"] }
+ironflowx-core-05 = { package = "ironflowx-core", version = "=0.5.0" }
 
 [[test]]
 name = "behaviors"

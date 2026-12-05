@@ -1228,9 +1228,9 @@ name = "ironflowx"
 version = "0.5.0"
 dependencies = [
  "ironflowx-cell",
- "ironflowx-core",
+ "ironflowx-core 0.5.0",
  "ironflowx-operations",
- "ironflowx-proto",
+ "ironflowx-proto 0.5.0",
  "tokio",
 ]
 
@@ -1239,7 +1239,7 @@ name = "ironflowx-authz"
 version = "0.5.0"
 dependencies = [
  "base64 0.23.1",
- "ironflowx-core",
+ "ironflowx-core 0.5.0",
  "sha2",
  "subtle",
 ]
@@ -1253,12 +1253,14 @@ dependencies = [
  "cucumber",
  "futures",
  "ironflowx-cell",
- "ironflowx-core",
+ "ironflowx-core 0.5.0",
+ "ironflowx-core 0.5.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "ironflowx-doors",
  "ironflowx-events",
  "ironflowx-execution",
  "ironflowx-operations",
- "ironflowx-proto",
+ "ironflowx-proto 0.5.0",
+ "ironflowx-proto 0.5.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "serde_json",
  "tempfile",
  "tokio",
@@ -1269,7 +1271,7 @@ name = "ironflowx-cell"
 version = "0.5.0"
 dependencies = [
  "getrandom 0.4.3",
- "ironflowx-core",
+ "ironflowx-core 0.5.0",
  "ironflowx-events",
  "ironflowx-execution",
  "rusqlite",
@@ -1300,14 +1302,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironflowx-core"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc3c7f882f8300d6089d26d1d187cab7cd4e38c231f876d2552cafaf50cdf139"
+dependencies = [
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "ironflowx-crash-test"
 version = "0.5.0"
 dependencies = [
  "ironflowx-authz",
  "ironflowx-cell",
- "ironflowx-core",
+ "ironflowx-core 0.5.0",
  "ironflowx-operations",
- "ironflowx-proto",
+ "ironflowx-proto 0.5.0",
  "ironflowx-store",
  "rusqlite",
  "tempfile",
@@ -1322,9 +1334,9 @@ dependencies = [
  "buffa",
  "connectrpc",
  "http",
- "ironflowx-core",
+ "ironflowx-core 0.5.0",
  "ironflowx-doors",
- "ironflowx-proto",
+ "ironflowx-proto 0.5.0",
  "tokio",
  "tracing",
 ]
@@ -1333,7 +1345,7 @@ dependencies = [
 name = "ironflowx-events"
 version = "0.5.0"
 dependencies = [
- "ironflowx-core",
+ "ironflowx-core 0.5.0",
  "serde_core",
  "serde_json",
 ]
@@ -1342,7 +1354,7 @@ dependencies = [
 name = "ironflowx-execution"
 version = "0.5.0"
 dependencies = [
- "ironflowx-core",
+ "ironflowx-core 0.5.0",
  "ironflowx-events",
  "ironflowx-execution",
 ]
@@ -1354,10 +1366,10 @@ dependencies = [
  "axum",
  "hyper",
  "hyper-util",
- "ironflowx-core",
+ "ironflowx-core 0.5.0",
  "ironflowx-doors",
  "ironflowx-operations",
- "ironflowx-proto",
+ "ironflowx-proto 0.5.0",
  "rusqlite",
  "tempfile",
  "tokio",
@@ -1373,11 +1385,11 @@ dependencies = [
  "getrandom 0.4.3",
  "ironflowx-authz",
  "ironflowx-cell",
- "ironflowx-core",
+ "ironflowx-core 0.5.0",
  "ironflowx-events",
  "ironflowx-execution",
  "ironflowx-operations",
- "ironflowx-proto",
+ "ironflowx-proto 0.5.0",
  "ironflowx-store",
  "rusqlite",
  "tempfile",
@@ -1396,8 +1408,8 @@ dependencies = [
  "connectrpc-build",
  "http",
  "hyper-util",
- "ironflowx-core",
- "ironflowx-proto",
+ "ironflowx-core 0.5.0",
+ "ironflowx-proto 0.5.0",
  "prost-reflect",
  "protox",
  "rustls",
@@ -1407,11 +1419,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironflowx-proto"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9061532835419326c094918b693a07a902bb625d1da59c31bdb9e29d9c7996a1"
+dependencies = [
+ "base64 0.22.1",
+ "buffa",
+ "buffa-types",
+ "connectrpc",
+ "connectrpc-build",
+ "http",
+ "hyper-util",
+ "ironflowx-core 0.5.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "protox",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ironflowx-store"
 version = "0.5.0"
 dependencies = [
  "ironflowx-authz",
- "ironflowx-core",
+ "ironflowx-core 0.5.0",
  "rusqlite",
  "tempfile",
 ]

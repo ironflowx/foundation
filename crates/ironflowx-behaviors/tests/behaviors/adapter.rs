@@ -87,6 +87,15 @@ impl Adapter {
         (Self::Door(Box::new(remote)), key.expose().to_owned())
     }
 
+    /// The engine the test holds, under either adapter: what calls no door reaches, as
+    /// `fire_due`.
+    pub fn engine(&self) -> &Engine {
+        match self {
+            Self::Engine(engine) => engine,
+            Self::Door(remote) => &remote.engine,
+        }
+    }
+
     /// `close`, not a drop, of an engine: dropping joins the writer thread on the runtime.
     pub async fn close(self) {
         match self {

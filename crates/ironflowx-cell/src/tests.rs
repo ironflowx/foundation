@@ -6378,3 +6378,75 @@ async fn a_sleep_holds_no_lease_and_completes_once_at_the_committed_head() {
         "a second begin of the completed sleep appends nothing"
     );
 }
+
+/// TMR-3 at the committed head: a timeout is a lower bound. A `Complete` the ledger accepts after
+/// the run's deadline and before any fire counts, and the fire then finds nothing due and appends
+/// nothing. The deadline is the run's creation time plus the run timeout, written beside the
+/// creation in one record.
+#[tokio::test]
+async fn a_completion_before_the_fire_counts_at_the_committed_head() {
+    use ironflowx_execution::{Command, FireLimit, Outcome as Answer, RunEnd, Status};
+    let dir = tempfile::tempdir().unwrap();
+    let env = new_env_ref();
+    let clock = clock();
+    let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    let Command::PutFunction(def) = put("charge", "v1", &[]) else {
+        unreachable!()
+    };
+    let timed = ironflowx_execution::Definition {
+        run_timeout_seconds: Some(30),
+        ..def
+    };
+    execute(&ledger, Command::PutFunction(timed)).await.unwrap();
+    let run = started(&ledger, "charge").await;
+    let deadline = Timestamp::from_millis(T + 30_000);
+    let read = ledger.get_run(&run.to_string()).await.unwrap();
+    assert_eq!(read.deadline, Some(deadline));
+    assert_eq!(claim_of(&ledger, &["charge@v1"]).await, Some(run));
+    clock.step(30_001);
+    let complete = Command::Complete {
+        lease: format!("{run}.1"),
+        steps: 0,
+        output: None,
+    };
+    assert_eq!(
+        execute(&ledger, complete).await.unwrap(),
+        Answer::RunEnded(RunEnd {
+            run,
+            status: Status::Completed,
+            error: None,
+        })
+    );
+    ledger.close().await;
+    let (records, head) = log_records(dir.path());
+    let kinds = records.iter().find_map(|r| {
+        let record::Decoded::Entries { entries, .. } = r else {
+            return None;
+        };
+        let kinds: Vec<u8> = entries
+            .execution
+            .iter()
+            .map(|e| {
+                let mut bytes = Vec::new();
+                ironflowx_execution::encode(e, &mut bytes);
+                bytes[0]
+            })
+            .collect();
+        kinds.contains(&24).then_some(kinds)
+    });
+    let kinds = kinds.expect("a record with the run's deadline");
+    assert_eq!(kinds, [2, 24], "the creation and its deadline, one record");
+    let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    let fired = execute(&ledger, Command::Fire { limit: FireLimit::MAX }).await;
+    assert_eq!(
+        fired.unwrap(),
+        Answer::Fired {
+            fired: 0,
+            next_due: None
+        }
+    );
+    let read = ledger.get_run(&run.to_string()).await.unwrap();
+    assert_eq!((read.status, read.error), (Status::Completed, None));
+    ledger.close().await;
+    assert_eq!(log_records(dir.path()).1, head, "the fire appends nothing");
+}
