@@ -443,14 +443,9 @@ impl TryFrom<crate::CreateKeyRequest> for CreateKeyRequest {
     type Error = OpError;
 
     fn try_from(r: crate::CreateKeyRequest) -> Result<Self, OpError> {
-        // The bound sent for a stored time is no expiry anyone asked for.
-        let sent = |at| match read_time(sent_time(at)) {
-            Ok(read) if read == at => Ok(sent_time(at)),
-            _ => Err(no_time()),
-        };
         Ok(Self {
             scopes: sent_scopes(&r.scopes),
-            expires_at: r.expires_at.map(sent).transpose()?.into(),
+            expires_at: r.expires_at.map(sent_exactly).transpose()?.into(),
             label: r.label,
             if_label_absent: r.if_label_absent,
             ..Self::default()
@@ -1803,15 +1798,22 @@ impl TryFrom<BeginStepRequest> for crate::BeginStepRequest {
     type Error = OpError;
 
     fn try_from(r: BeginStepRequest) -> Result<Self, OpError> {
+        use begin_step_request::Sleep;
+        let (sleep_seconds, sleep_until) = match r.sleep {
+            None => (None, None),
+            Some(Sleep::SleepSeconds(seconds)) => (Some(seconds), None),
+            Some(Sleep::SleepUntil(until)) => {
+                (None, Some(read_time(*until).map_err(|_| no_time())?))
+            }
+        };
         Ok(Self {
             lease: r.lease,
             position: r.position,
             name: r.name,
             once: r.once,
             input: r.input.map(String::into_bytes),
-            sleep_seconds: r.sleep.map(|sleep| match sleep {
-                begin_step_request::Sleep::SleepSeconds(seconds) => seconds,
-            }),
+            sleep_seconds,
+            sleep_until,
         })
     }
 }
@@ -1820,13 +1822,25 @@ impl TryFrom<crate::BeginStepRequest> for BeginStepRequest {
     type Error = OpError;
 
     fn try_from(r: crate::BeginStepRequest) -> Result<Self, OpError> {
+        use begin_step_request::Sleep;
         Ok(Self {
             lease: r.lease,
             position: r.position,
             name: r.name,
             once: r.once,
             input: json_text(r.input, "a step input is not UTF-8")?,
-            sleep: r.sleep_seconds.map(begin_step_request::Sleep::SleepSeconds),
+            sleep: match (r.sleep_seconds, r.sleep_until) {
+                (None, None) => None,
+                (Some(seconds), None) => Some(Sleep::SleepSeconds(seconds)),
+                (None, Some(until)) => Some(Sleep::SleepUntil(Box::new(sent_exactly(until)?))),
+                // The wire holds one: refused as the engine refuses both.
+                (Some(_), Some(_)) => {
+                    return Err(OpError {
+                        reason: Some("sleep_out_of_range".to_owned()),
+                        ..invalid("a sleep is sleep_seconds or sleep_until, not both")
+                    });
+                }
+            },
             ..Self::default()
         })
     }
@@ -2438,6 +2452,16 @@ fn sent_time(at: Timestamp) -> WireTime {
         // Below 1e9, so it fits.
         nanos: (millis.rem_euclid(1_000) * 1_000_000) as i32,
         ..WireTime::default()
+    }
+}
+
+/// `at` to send in a request: a time the wire cannot hold is refused, not clamped to one it can,
+/// which would be a time nobody asked for.
+fn sent_exactly(at: Timestamp) -> Result<WireTime, OpError> {
+    let sent = sent_time(at);
+    match read_time(sent.clone()) {
+        Ok(read) if read == at => Ok(sent),
+        _ => Err(no_time()),
     }
 }
 

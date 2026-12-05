@@ -52,6 +52,9 @@ const MAX_ATTEMPTS: RangeInclusive<u32> = 1..=100;
 const DEFAULT_MAX_ATTEMPTS: u32 = 10;
 const FIRST_DELAY_SECONDS: RangeInclusive<u32> = 1..=3_600;
 const MAX_DELAY_SECONDS: RangeInclusive<u32> = 1..=86_400;
+/// A `sleep_seconds`: 1 second to 366 days; its end is also how far ahead a `sleep_until` may be,
+/// which has no lower bound (T4).
+const SLEEP_SECONDS: RangeInclusive<u32> = 1..=31_622_400;
 /// A page of functions or runs: 20 when no limit is asked, at most 200.
 const DEFAULT_PAGE: u32 = 20;
 const MAX_PAGE: u32 = 200;
@@ -291,8 +294,9 @@ pub enum Command {
         lease_seconds: Option<u32>,
         wait_seconds: Option<u32>,
     },
-    /// With `sleep_seconds`, the step is a sleep: begun new, it queues the run until the begin's
-    /// time plus that many seconds and ends the execution (architecture.md, "Sleep").
+    /// With `sleep_seconds` or `sleep_until`, the step is a sleep: begun new, it queues the run
+    /// until the begin's time plus that many seconds, or until that time, and ends the execution;
+    /// a time that has passed completes it at once (architecture.md, "Sleep").
     BeginStep {
         lease: String,
         position: u32,
@@ -300,6 +304,7 @@ pub enum Command {
         once: bool,
         input: Option<Vec<u8>>,
         sleep_seconds: Option<u32>,
+        sleep_until: Option<Timestamp>,
     },
     CompleteStep {
         lease: String,
@@ -1203,6 +1208,7 @@ pub fn decide<V: ExecutionView>(
             once,
             input,
             sleep_seconds,
+            sleep_until,
         } => {
             if *position == 0 {
                 return Err(invalid("a step position is from 1"));
@@ -1214,6 +1220,7 @@ pub fn decide<V: ExecutionView>(
                     "a step name is 1 to {MAX_STEP_NAME_BYTES} bytes with no control character"
                 )));
             }
+            let sleep = sleep_due(*sleep_seconds, *sleep_until, *once, input.is_some(), now)?;
             if let Some(input) = input {
                 check_value("step input", input, MAX_STEP_INPUT_BYTES).map_err(refused)?;
             }
@@ -1223,7 +1230,7 @@ pub fn decide<V: ExecutionView>(
                 name,
                 once: *once,
                 input: input.as_deref(),
-                sleep_seconds: *sleep_seconds,
+                sleep,
             };
             begin_step(view, &run, &step, now)
         }
@@ -2111,7 +2118,50 @@ struct Begin<'a> {
     name: &'a str,
     once: bool,
     input: Option<&'a [u8]>,
-    sleep_seconds: Option<u32>,
+    /// A sleep, checked.
+    sleep: Option<Sleep>,
+}
+
+/// A begin's sleep, checked.
+#[derive(Clone, Copy)]
+enum Sleep {
+    /// Scheduled: due then.
+    Due(Timestamp),
+    /// A `sleep_until` at the begin's time or before it: over as it begins.
+    Passed,
+}
+
+/// A begin's sleep fields, checked before the fence: the sleep, or `None` for a step that is not
+/// a sleep (architecture.md, "Sleep").
+fn sleep_due<E>(
+    seconds: Option<u32>,
+    until: Option<Timestamp>,
+    once: bool,
+    input: bool,
+    now: Timestamp,
+) -> Result<Option<Sleep>, Error<E>> {
+    let sleep = match (seconds, until) {
+        (None, None) => return Ok(None),
+        // Only a time the request names can have passed; `after` saturates.
+        (Some(seconds), None) if SLEEP_SECONDS.contains(&seconds) => {
+            Sleep::Due(after(now, seconds))
+        }
+        (None, Some(until)) if until <= now => Sleep::Passed,
+        (None, Some(until)) if until <= after(now, *SLEEP_SECONDS.end()) => Sleep::Due(until),
+        _ => {
+            let (min, max) = (SLEEP_SECONDS.start(), SLEEP_SECONDS.end());
+            let r = Refusal::invalid(format!(
+                "a sleep is sleep_seconds, {min} to {max}, or sleep_until, at most {max} seconds \
+                 ahead, not both"
+            ));
+            return Err(refused(r.with_reason("sleep_out_of_range")));
+        }
+    };
+    if once || input {
+        let r = Refusal::invalid("a sleep has no once and no input");
+        return Err(refused(r.with_reason("sleep_with_step_fields")));
+    }
+    Ok(Some(sleep))
 }
 
 /// `BeginStep` after the fence: the Steps table (architecture.md, "Steps", "Sleep").
@@ -2126,7 +2176,7 @@ fn begin_step<V: ExecutionView>(
         name,
         once,
         input,
-        sleep_seconds,
+        sleep,
     } = begin;
     let run = fenced.run();
     match run.status {
@@ -2231,9 +2281,20 @@ fn begin_step<V: ExecutionView>(
         input: input.map(<[u8]>::to_vec),
         execution: run.execution,
     };
-    if let Some(seconds) = sleep_seconds {
+    // A sleep whose time has passed is over as it begins: it completes, and the execution goes on.
+    if let Some(Sleep::Passed) = sleep {
+        let completed = Entry::StepCompleted {
+            run: run.id,
+            position,
+            output: NULL.to_vec(),
+        };
+        let outcome = Outcome::StepBegun(Begun::Completed {
+            output: NULL.to_vec(),
+        });
+        return answer(outcome, vec![entry, completed, renewal(run, now)]);
+    }
+    if let Some(Sleep::Due(due_at)) = sleep {
         // The execution ends here, as a release ends it, so no lease is renewed (T4).
-        let due_at = after(now, seconds);
         let sleep = Entry::SleepScheduled {
             run: run.id,
             position,

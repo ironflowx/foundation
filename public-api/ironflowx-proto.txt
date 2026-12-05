@@ -235,6 +235,7 @@ pub ironflowx_proto::BeginStepRequest::name: alloc::string::String
 pub ironflowx_proto::BeginStepRequest::once: bool
 pub ironflowx_proto::BeginStepRequest::position: u32
 pub ironflowx_proto::BeginStepRequest::sleep_seconds: core::option::Option<u32>
+pub ironflowx_proto::BeginStepRequest::sleep_until: core::option::Option<ironflowx_core::time::Timestamp>
 impl core::clone::Clone for ironflowx_proto::BeginStepRequest
 pub fn ironflowx_proto::BeginStepRequest::clone(&self) -> Self
 impl core::cmp::Eq for ironflowx_proto::BeginStepRequest

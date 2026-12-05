@@ -58,8 +58,8 @@ pub const RELABEL_PENDING: (usize, usize) = (0, 0);
 pub const EXPLAIN_RUNS: (usize, usize) = (34, 27);
 pub const EXPLAIN_PENDING: (usize, usize) = (0, 0);
 /// `sleep.feature`.
-pub const SLEEP_RUNS: (usize, usize) = (8, 8);
-pub const SLEEP_PENDING: (usize, usize) = (9, 8);
+pub const SLEEP_RUNS: (usize, usize) = (16, 15);
+pub const SLEEP_PENDING: (usize, usize) = (1, 1);
 /// `timeouts.feature`: TMR-030, TMR-031, TMR-033 and TMR-039's run row are built; TMR-028, TMR-033
 /// and TMR-037 are `@local`.
 pub const TIMEOUT_RUNS: (usize, usize) = (4, 3);
@@ -1345,6 +1345,7 @@ async fn began(w: &mut Runs, name: String, once: String, released: String) {
         once: !once.is_empty(),
         input: None,
         sleep_seconds: None,
+        sleep_until: None,
     };
     let begun = w.ops().begin_step(&cx, req).await.unwrap();
     assert_eq!(begun, BeginStepResponse::Run { attempt: 1 });
@@ -1568,6 +1569,7 @@ async fn third_execution(w: &mut Runs) {
         once: true,
         input: None,
         sleep_seconds: None,
+        sleep_until: None,
     };
     let begun = w.ops().begin_step(&another, req).await.unwrap();
     assert_eq!(Some(begun), w.begun);
@@ -2437,6 +2439,7 @@ async fn claimed_and_began_once(w: &mut Runs) {
         once: true,
         input: None,
         sleep_seconds: None,
+        sleep_until: None,
     };
     let begun = w.ops().begin_step(&w.executor(), req).await.unwrap();
     assert_eq!(begun, BeginStepResponse::Run { attempt: 1 });
@@ -2972,6 +2975,7 @@ async fn execution_that(w: &mut Runs, did: String) {
         once: did.ends_with("as once"),
         input: None,
         sleep_seconds: None,
+        sleep_until: None,
     };
     if did.contains("step 1") && !did.starts_with("began") {
         assert_eq!(

@@ -94,6 +94,7 @@ pub(crate) fn begin(req: BeginStepRequest) -> Command {
         once: req.once,
         input: req.input,
         sleep_seconds: req.sleep_seconds,
+        sleep_until: req.sleep_until,
     }
 }
 

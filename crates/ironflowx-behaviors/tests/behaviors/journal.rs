@@ -105,6 +105,7 @@ impl Runs {
             once: false,
             input: input.map(<[u8]>::to_vec),
             sleep_seconds: None,
+            sleep_until: None,
         };
         let begun = self.ops().begin_step(&self.executor(), req).await.unwrap();
         assert!(matches!(begun, BeginStepResponse::Run { .. }), "{begun:?}");
@@ -798,7 +799,7 @@ async fn read_each(w: &mut Runs) {
 }
 
 #[when(regex = r"^the engine is closed, its read store is deleted, and it is opened again$")]
-async fn rebuilt(w: &mut Runs) {
+pub(super) async fn rebuilt(w: &mut Runs) {
     assert!(!w.remote, "a restart is @local");
     w.ops.take().expect("an engine").close().await;
     let stores = read_stores(w.dir.path());

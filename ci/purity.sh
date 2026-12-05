@@ -534,15 +534,20 @@ rejects() {
   edit extension-type options.proto 's/optional string summary = 50002;/optional bytes summary = 50002;/'
   # The additions 0.6 lists pass as they are, where they are, and only so; any other fails.
   edit unlisted-in-oneof execution.proto \
-    's/(    uint32 sleep_seconds = 6 [^\n]*\n)/$1    uint32 nap_until = 7;\n/'
+    's/(    google.protobuf.Timestamp sleep_until = 7 [^\n]*\n)/$1    uint32 nap_until = 8;\n/'
   edit unlisted-after execution.proto \
-    's/(    uint32 sleep_seconds = 6 [^\n]*\n  \}\n)/$1  string note = 7;\n/'
+    's/(    google.protobuf.Timestamp sleep_until = 7 [^\n]*\n  \}\n)/$1  string note = 8;\n/'
   edit unlisted-answer execution.proto 's/(    Sleeping sleeping = 5;\n)/$1    StepRun again = 6;\n/'
   edit unlisted-message execution.proto 's/\z/\nmessage Napping {\n  uint32 seconds = 1;\n}\n/'
-  edit added-renumbered execution.proto 's/sleep_seconds = 6 /sleep_seconds = 7 /'
+  edit added-renumbered execution.proto 's/sleep_seconds = 6 /sleep_seconds = 8 /'
   edit added-retyped execution.proto 's/uint32 sleep_seconds = 6/uint64 sleep_seconds = 6/'
+  edit until-renumbered execution.proto 's/sleep_until = 7 /sleep_until = 8 /'
+  edit until-retyped execution.proto 's/google.protobuf.Timestamp sleep_until = 7/string sleep_until = 7/'
+  # Each addition out of its oneof: both, and `sleep_until` alone after it.
   edit added-out-of-oneof execution.proto \
-    's/  oneof sleep \{\n(    \/\/[^\n]*\n)(    uint32 sleep_seconds = 6 [^\n]*\n)  \}\n/$1$2/'
+    's/  oneof sleep \{\n(.*?\n)  \}\n/$1/s'
+  edit until-out-of-oneof execution.proto \
+    's/((?:    \/\/[^\n]*\n)*    google.protobuf.Timestamp sleep_until = 7 [^\n]*\n)  \}\n/  }\n$1/'
   edit new-message-changed execution.proto \
     's/(message Sleeping \{\n(?:  \/\/[^\n]*\n)*  google.protobuf.Timestamp due_at = 1 [^\n]*\n)/$1  string why = 2;\n/'
   # What it passes: a comment and a blank line; a field no execution message reaches; a new option.
@@ -611,6 +616,9 @@ rejects unlisted-message "execution.proto: message Napping is new"
 rejects added-renumbered "execution.proto: message BeginStepRequest differs"
 rejects added-retyped "execution.proto: message BeginStepRequest differs"
 rejects added-out-of-oneof "execution.proto: message BeginStepRequest differs"
+rejects until-renumbered "execution.proto: message BeginStepRequest differs"
+rejects until-retyped "execution.proto: message BeginStepRequest differs"
+rejects until-out-of-oneof "execution.proto: message BeginStepRequest differs"
 rejects new-message-changed "execution.proto: message Sleeping is new"
 rejects moved-type ".ironflowx.v1.StepRef: moved from ironflowx/v1/run.proto to ironflowx/v1/step_ref.proto"
 rm -rf "$desc"

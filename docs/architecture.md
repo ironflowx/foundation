@@ -509,7 +509,7 @@ A function is a definition in the ledger; a run is one durable invocation of it;
 | `RelabelRun` | `write` | Changes the code label of a run that has not ended, by the rules of [Relabel](#relabel), and answers the run as `GetRun` reads it and `changed`, false when it was on that label already. An ended run is `Conflict` whatever the label; a live run already on it answers `changed: false`. `if_unheld` refuses a change of label while an execution holds the run |
 | `ExplainRun` | `read` | Why the run is where it is: one reason, its facts and the operations that would move it ([Explain](#explain)). An unknown run ID, or one that does not parse, is `NotFound`, `run not found`. A read appends nothing |
 | `ClaimRun` | `execute` | Names 1–100 different `name@code` pairs and takes at most one run of them: `queued` and due, or `running` with a lease whose deadline, and the open's time plus the lease's length, have both been reached (Opening, below); the earliest due first, a lapsed lease due at the later of the two, then the first created (RUN-7). The execution number goes up by one, the status becomes `running`, and the lease runs `lease_seconds` (10–900, 60 when absent), held by the calling key. The claim carries the run's event whole, as `GetEvent` reads it, or a started run's input (D101). Taking a `running` run counts one lost lease; the tenth in a row fails the run instead (below), and the claim goes on to the next run in the same record, failing at most 100 before it stops, empty. It waits up to `wait_seconds` (0–20, 20 when absent) for one to be claimable (below). Nothing claimable by the end: no claim, and nothing appended |
-| `BeginStep` | `execute` | Asks about step `position` of the claimed run (below): `run { attempt }`, `completed { output }`, `failed { error }` or `ended { run }`; with `sleep_seconds`, also `sleeping { due_at }` ([Sleep](#sleep)) |
+| `BeginStep` | `execute` | Asks about step `position` of the claimed run (below): `run { attempt }`, `completed { output }`, `failed { error }` or `ended { run }`; with `sleep_seconds` or `sleep_until`, also `sleeping { due_at }` ([Sleep](#sleep)) |
 | `CompleteStep` | `execute` | Records the open step's output, begun by this execution; a step that has an outcome answers it, `completed { output }` or `failed { error }`, the first one standing (RUN-3) |
 | `FailStep` | `execute` | Reports failure of the open step begun by this execution. Answers `retry { due_at }` or the recorded outcome, `failed { error }` or `completed { output }` |
 | `CompleteRun` | `execute` | Completes the run with its output, `ironflowx.run.completed` in the same record (RUN-2, D103). `steps`, the positions this execution reached, is checked before the open step (D110): above the steps begun is `Invalid`; below them fails the run (below); equal with the last open is `Invalid`, `step <n> is open` |
@@ -573,7 +573,7 @@ An execution a relabel ended fares as a released one, but its `ReleaseRun` is `C
 | `p = n`, open, begun by an earlier execution, a sleep | `completed { output: null }` ([Sleep](#sleep)) | The completion and a renewal |
 | `p = n`, open, begun by an earlier execution, not `once`, not a sleep | `run { attempt }` | The begin again, for this execution, and a renewal |
 | `p = n`, open, begun by an earlier execution, `once`, not a sleep | `failed { error }`: the step fails with `ironflowx.unknown_outcome`, `step <p> "<name>" is once, and an earlier execution began it with no outcome recorded`, its recorded outcome and the run's last error; the execution goes on (RUN-5) | The failure and a renewal |
-| `p = n + 1 ≤ 1,000`, and `n = 0` or step `n` has an outcome | `run { attempt }`; with `sleep_seconds`, `sleeping { due_at }` ([Sleep](#sleep)) | The begin (D92) and a renewal; for a sleep, the begin and its companion, and no renewal |
+| `p = n + 1 ≤ 1,000`, and `n = 0` or step `n` has an outcome | `run { attempt }`; for a sleep, `sleeping { due_at }`, or `completed { output: null }` when its time has passed ([Sleep](#sleep)) | The begin (D92) and a renewal; for a sleep ahead, the begin and its companion, and no renewal; for one passed, the begin, its completion and a renewal |
 | `p = n + 1`, step `n` open | `Invalid`: one step at a time | Nothing |
 | `p = n + 1 = 1,001`, step 1,000 has an outcome | `ended { run }`: the run fails with `ironflowx.too_many_steps`, `a run has at most 1000 steps`, naming no step | The failure and `ironflowx.run.failed` |
 | `p = 0`, or `p > n + 1` | `Invalid` | Nothing |
@@ -601,7 +601,7 @@ A report spends one attempt of its step or body (D98). A report is retried when 
 | `FailRun`, final or out of attempts | `failed`, with the report | `ironflowx.run.failed` |
 | `FailRun` or `FailStep` scheduled for retry | `queued`, due after the delay | |
 | `ReleaseRun` | `queued`, due now | |
-| `BeginStep` of a new sleep | `queued`, due at the sleep's due time ([Sleep](#sleep)) | |
+| `BeginStep` of a new sleep whose due time is ahead | `queued`, due at the sleep's due time ([Sleep](#sleep)); a `sleep_until` that has passed completes the step, and the run stays `running` | |
 | `RelabelRun` of a `running` run | `queued`, due now, on the new label | |
 | A step-order mismatch, too many steps or the tenth lost lease | `failed`, with the engine's error | `ironflowx.run.failed` |
 
@@ -624,17 +624,25 @@ rebuild (D162).
 
 ### Sleep
 
-A sleep is a step (D166). The executor sends `BeginStep` with its position, its name and `sleep_seconds`, and no input. A sleep's due time is a due time like a retry's: a claim checks it, nothing fires for it, and a sleeping run holds no lease (TMR-5).
+A sleep is a step (D166). The executor sends `BeginStep` with its position, its name and `sleep_seconds` or `sleep_until`, and no input. A sleep's due time is a due time like a retry's: a claim checks it, nothing fires for it, and a sleeping run holds no lease (TMR-5).
 
 | The step | Answer | Writes |
 |---|---|---|
-| New | `sleeping { due_at }`: stop, and claim again | `StepBegan`, then its companion `SleepScheduled` (kind 26) in the same record. The run is `queued`, due at `due_at`, with no lease. The execution is over and nothing is counted, as with a release |
-| Begun as a sleep, by an execution that claimed it once due | `completed`, output `null`, whatever the request's sleep field | `StepCompleted`, the first time only |
+| New, and its due time is ahead | `sleeping { due_at }`: stop, and claim again | `StepBegan`, then its companion `SleepScheduled` (kind 26) in the same record. The run is `queued`, due at `due_at`, with no lease. The execution is over and nothing is counted, as with a release |
+| New, and `sleep_until` is the begin's time or before it | `completed`, output `null`; the execution goes on | `StepBegan`, `StepCompleted` and a renewal. No `SleepScheduled`: the step holds no `sleep_until` |
+| Begun as a sleep, by an execution that claimed it once due | `completed`, output `null`, whatever the request's valid sleep field | `StepCompleted`, the first time only |
 | Completed | `completed`, output `null` | Nothing, as for any recorded step |
 
-`due_at` is the begin record's event-clock time plus `sleep_seconds`. A sleep is checked like any step: a name that differs fails the run with `ironflowx.step_order`. Its due time is set at its first begin, so a later begin of a sleep step answers by what was recorded, not by the request. The execution a sleep ended fares as a released one until the next claim: its next `BeginStep` is `Conflict`, `this execution is over`, and its `ReleaseRun` answers the sleep's `due_at` and appends nothing. A relabel keeps the due time, and a fork carries a completed sleep like any step.
+`due_at` is the begin record's event-clock time plus `sleep_seconds`, or `sleep_until` itself. A sleep is checked like any step: a name that differs fails the run with `ironflowx.step_order`. Its due time is set at its first begin, so a later begin of a sleep step answers by what was recorded, not by the request. The execution a sleep ended fares as a released one until the next claim: its next `BeginStep` is `Conflict`, `this execution is over`, and its `ReleaseRun` answers the sleep's `due_at` and appends nothing. A relabel keeps the due time, and a fork carries a completed sleep like any step.
 
-`sleep_until`, the range checks and the refusal of a sleep with step fields come with the next 0.6 slice ([#356](https://github.com/ironflowx/foundation/issues/356)). Until then `sleep_seconds` takes any value a `uint32` holds, 0 queuing the run due at once, and a sleep's `once` and `input` are kept as sent.
+These checks run before the fence, after the step's position and name, and refuse with nothing appended (D172):
+
+| Check | Else |
+|---|---|
+| At most one of `sleep_seconds` and `sleep_until`. `sleep_seconds` is 1–31,622,400 (366 days), and `sleep_until` at most 31,622,400 seconds after the begin's event time | `Invalid`, reason `sleep_out_of_range` |
+| No `once`, no `input` | `Invalid`, reason `sleep_with_step_fields` |
+
+A decoded request holds at most one of the two: a binary message that sends both reads as the last one sent, and a JSON body that sets both to values other than `null` does not decode. So only an embedder can send both; the proto client refuses a request that holds both as the engine does, with `sleep_out_of_range`. A time the wire cannot hold, finer than a millisecond or outside years 0001 to 9999, is `Invalid`, as for a key's expiry. A later begin of a sleep step is checked as any begin is, so a refused sleep field is refused there too, before the recorded sleep answers.
 
 ### Run timeouts
 
@@ -644,7 +652,7 @@ A deadline ends a run whether or not anyone asks. Nothing checks it at a call: `
 
 | Fire | |
 |---|---|
-| Call | `fire_due(limit)`, `limit` a `FireLimit` (1–500): `FireLimit::new` answers `None` for 0 or over 500 and its field is private, so no other limit can be built (D172). Not an operation: no door, scope or CLI command reaches it, and it reads the engine's clock. A test or an embedder that drives time calls it; the driver that calls it on time is [#363](https://github.com/ironflowx/foundation/issues/363) |
+| Call | `fire_due(limit)`, `limit` a `FireLimit` (1–500): `FireLimit::new` answers `None` for 0 or over 500 and its field is private, so no other limit can be built (D173). Not an operation: no door, scope or CLI command reaches it, and it reads the engine's clock. A test or an embedder that drives time calls it; the driver that calls it on time is [#363](https://github.com/ironflowx/foundation/issues/363) |
 | Refused | A drain (`FireError::Draining`) or a ledger fault (`Unavailable`), before it looks for anything due; an append whose outcome is unknown is `Unknown` |
 | Submission | One, `Command::Fire { limit }`, attributed to `SubmitAs::engine()` (`embedder:engine`). `decide` calls `due` with the writer's own time and the open time, so a call the ledger accepted first counts (T7) |
 | Due | A queued or running run whose deadline is at or before the writer's time (`deadline <= now`) |
@@ -928,6 +936,8 @@ below omit the reason. A reason contains no values from the request.
 | `get_run_journal` | `position_out_of_range` | A `position` of 0 |
 | `fork_run` | `from_step_out_of_range` | `from_step` is outside 1 through 1,001 |
 | Same | `steps_not_recorded` | A step before `from_step` has no recorded outcome |
+| `begin_step` | `sleep_out_of_range` | `sleep_seconds` outside 1–31,622,400, `sleep_until` more than that many seconds ahead, or both ([Sleep](#sleep)) |
+| Same | `sleep_with_step_fields` | A sleep with `once` or an input |
 | `start_run`, `fork_run` | `idempotency_key_other_function` | The key started or forked a run of another function: `Conflict`, `this key made a run of another function`, hint `use another key` |
 
 The listed reasons accompany `Invalid`, but where a row names another kind. Validation reports the first refusal under the

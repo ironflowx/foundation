@@ -132,8 +132,11 @@ message BeginStepRequest {
   // A sleep: the step's work is to wait, holding no lease. Begun new, the run is queued until
   // then and the execution is over; begun once that time has passed, it completes with null.
   oneof sleep {
-    // Seconds after the begin.
+    // Seconds after the begin. Out of range: Invalid, reason sleep_out_of_range.
     uint32 sleep_seconds = 6 [json_name = "sleep_seconds"];
+    // Until then; as far ahead as sleep_seconds may be. A time that has passed completes the step
+    // at once, and the execution goes on.
+    google.protobuf.Timestamp sleep_until = 7 [json_name = "sleep_until"];
   }
 }
 
