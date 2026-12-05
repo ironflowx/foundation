@@ -39,6 +39,7 @@ where
     deadlines(&mut make());
     step_timeouts(&mut make());
     counting_step_deadlines(&mut make());
+    execution_ends(&mut make());
 }
 
 fn at(millis: i64) -> Timestamp {
@@ -2218,9 +2219,14 @@ fn counting_step_deadlines(
     let default_policy = timed_step(t, 15, "refund", None, 10, 8, 30_000);
     let tie = timed_step(t, 16, "charge", None, 10, 0, 3_000);
     let run_ahead = timed_step(t, 17, "charge", Some(50_001), 10, 0, 40_000);
+    // A final timeout fires too (T5): the last attempt, of a policy and of the default one, and a
+    // once step.
+    let last = timed_step(t, 21, "charge", None, 10, 2, 1_000);
+    let default_last = timed_step(t, 22, "refund", None, 10, 9, 1_000);
+    let once = running(t, 28);
+    t.begin_step(once, &step(1)).unwrap();
+    t.set_step_deadline(once, 1, at(1_000)).unwrap();
     // Not counted, each for one reason.
-    timed_step(t, 21, "charge", None, 10, 2, 1_000);
-    timed_step(t, 22, "refund", None, 10, 9, 1_000);
     timed_step(t, 23, "charge", Some(50_000), 10, 0, 1_000);
     let released = timed_step(t, 24, "charge", None, 10, 0, 1_000);
     t.release(released, at(300)).unwrap();
@@ -2240,9 +2246,6 @@ fn counting_step_deadlines(
         },
     )
     .unwrap();
-    let once = running(t, 28);
-    t.begin_step(once, &step(1)).unwrap();
-    t.set_step_deadline(once, 1, at(1_000)).unwrap();
     // Made last, with the lowest ID: a tie is ordered by ID, not by when it was written.
     let first_by_id = timed_step(t, 10, "charge", None, 10, 0, 3_000);
 
@@ -2250,6 +2253,9 @@ fn counting_step_deadlines(
         (first_by_id, 1, at(10_000)),
         (protected, 1, at(10_000)),
         (tie, 1, at(10_000)),
+        (last, 1, at(10_000)),
+        (default_last, 1, at(10_000)),
+        (once, 1, at(10_000)),
         (retried, 1, at(12_000)),
         (late, 1, at(20_000)),
         (default_policy, 1, at(30_000)),
@@ -2284,6 +2290,9 @@ fn counting_step_deadlines(
     );
     // Opened long before, no lease protects them: each at its stored deadline.
     let stored = vec![
+        (last, 1, at(1_000)),
+        (default_last, 1, at(1_000)),
+        (once, 1, at(1_000)),
         (first_by_id, 1, at(3_000)),
         (protected, 1, at(3_000)),
         (tie, 1, at(3_000)),
@@ -2298,6 +2307,20 @@ fn counting_step_deadlines(
         stored,
         "the open's protection is from its time"
     );
+    // Opened so long before that every deadline is past the open plus the longest lease: each is
+    // its own effective deadline, which an index read in stored order gives, the same steps left
+    // out for the same reasons.
+    let long_before = at(-10_000_000);
+    assert_eq!(
+        t.step_deadlines(now, long_before, 20).unwrap(),
+        stored,
+        "past the cutoff"
+    );
+    assert_eq!(
+        t.step_deadlines(now, long_before, 2).unwrap(),
+        stored[..2],
+        "past the cutoff, at most the limit"
+    );
     // At the run's own deadline, its run timeout fails it alone.
     assert_eq!(
         t.step_deadlines(at(50_001), opened, 20).unwrap(),
@@ -2308,4 +2331,61 @@ fn counting_step_deadlines(
             .collect::<Vec<_>>(),
         "a run whose deadline has passed"
     );
+}
+
+/// Each way an execution ends clears its open step's deadline, which counted only while that
+/// execution held the run (D175, D178): a release, a retry of the step or of the body, a relabel
+/// that ends it, a claim that takes the run again, and the run's failure. A relabel that ends
+/// none, and a renewal, keep it; so does a step recorded before.
+fn execution_ends(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: Debug>)) {
+    let open = Step {
+        once: false,
+        ..step(2)
+    };
+    for (n, end) in [
+        (1, "release"),
+        (2, "step retry"),
+        (3, "body retry"),
+        (4, "relabel that ends it"),
+        (5, "claim"),
+        (6, "failure"),
+        (7, "relabel that ends none"),
+        (8, "renewal"),
+    ] {
+        let id = running(t, n);
+        t.begin_step(id, &step(1)).unwrap();
+        t.set_step_deadline(id, 1, at(3_000)).unwrap();
+        t.complete_step(id, 1, b"1").unwrap();
+        t.begin_step(id, &open).unwrap();
+        t.set_step_deadline(id, 2, at(5_000)).unwrap();
+        match end {
+            "release" => t.release(id, at(400)).unwrap(),
+            "step retry" => t
+                .retry(id, &step_error(&open, None), at(400), RetryTarget::Step(2))
+                .unwrap(),
+            "body retry" => t
+                .retry(id, &body_error(), at(400), RetryTarget::Body)
+                .unwrap(),
+            "relabel that ends it" => t.relabel(id, "v2", Some(at(400))).unwrap(),
+            "claim" => t.claim(id, 2, at(20_000), 10, &by(3)).unwrap(),
+            "failure" => t.fail_run(id, &body_error(), at(400)).unwrap(),
+            "relabel that ends none" => t.relabel(id, "v2", None).unwrap(),
+            _ => t.renew(id, at(20_000)).unwrap(),
+        }
+        let kept = n >= 7;
+        assert_eq!(
+            (
+                t.step(id, 2).unwrap().deadline,
+                t.step(id, 1).unwrap().deadline
+            ),
+            (kept.then_some(at(5_000)), Some(at(3_000))),
+            "{end}"
+        );
+        let listed = t.step_deadlines(at(0), at(0), 10).unwrap();
+        assert_eq!(
+            listed.iter().any(|&(run, ..)| run == id),
+            kept,
+            "{end}: {listed:?}"
+        );
+    }
 }

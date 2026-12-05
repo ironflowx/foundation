@@ -543,6 +543,123 @@ fn a_fork_fold_is_atomic_at_each_setter() {
     }
 }
 
+/// Each way an execution ends takes its open step out of `steps_by_deadline`, so no read passes
+/// over it (D178): the index's entries, read through it, counted before and after each end. A
+/// relabel that ends none and a renewal leave the entry. With the clear refused, each end that
+/// clears is refused with SQLite's error, and changes nothing.
+#[test]
+fn each_execution_end_leaves_no_step_deadline_entry() {
+    let entries = |t: &SqlTables| -> i64 {
+        t.0.query_row(
+            "SELECT COUNT(*) FROM steps INDEXED BY steps_by_deadline WHERE deadline IS NOT NULL
+             AND output IS NULL AND error_message IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    for (end, left) in [
+        ("release", 0),
+        ("step retry", 0),
+        ("body retry", 0),
+        ("relabel that ends it", 0),
+        ("claim", 0),
+        ("failure", 0),
+        ("relabel that ends none", 1),
+        ("renewal", 1),
+    ] {
+        for refused in [false, true] {
+            let mut t = SqlTables::empty();
+            let (run, step) = begin_first_step(&mut t);
+            t.set_step_deadline(run, 1, Timestamp::from_millis(5_000))
+                .unwrap();
+            assert_eq!(entries(&t), 1, "{end}: before");
+            if refused {
+                t.0.execute_batch("CREATE TRIGGER refuse BEFORE UPDATE OF deadline ON steps BEGIN SELECT RAISE(ABORT,'refused clear'); END").unwrap();
+            }
+            let before = t.run(run).unwrap();
+            let error = RunError {
+                code: None,
+                message: "declined".into(),
+                step: None,
+            };
+            let later = Timestamp::from_millis(20_000);
+            let result = match end {
+                "release" => t.release(run, later),
+                "step retry" => t.retry(run, &error, later, RetryTarget::Step(step.position)),
+                "body retry" => t.retry(run, &error, later, RetryTarget::Body),
+                "relabel that ends it" => t.relabel(run, "v2", Some(later)),
+                "claim" => t.claim(run, 2, later, 10, &emitter()),
+                "failure" => t.fail_run(run, &error, later),
+                "relabel that ends none" => t.relabel(run, "v2", None),
+                _ => t.renew(run, later),
+            };
+            if refused && left == 0 {
+                assert_eq!(result.unwrap_err().to_string(), "refused clear", "{end}");
+                assert_eq!(
+                    (entries(&t), t.run(run).unwrap()),
+                    (1, before),
+                    "{end}: refused"
+                );
+            } else {
+                result.unwrap();
+                assert_eq!(entries(&t), left, "{end}: after");
+            }
+        }
+    }
+}
+
+/// A final step timeout folds as its step failure, the release and the timeout mark, all or none:
+/// refusing the mark, the last write, fails the fold with SQLite's error, and the run reads as it
+/// did, so a late call of the execution is not answered as if it still held the run (review
+/// round 1 of #362). Without the refusal, the same fold marks the run.
+#[test]
+fn a_final_step_timeout_folds_its_mark_or_nothing() {
+    use ironflowx_execution::{Entry, fold};
+    for refused in [true, false] {
+        let mut tables = SqlTables::empty();
+        let (run, _) = begin_first_step(&mut tables);
+        let before = tables.run(run).unwrap();
+        if refused {
+            tables.0.execute_batch("CREATE TRIGGER refuse BEFORE UPDATE OF timed_out ON runs WHEN NEW.timed_out = 1 BEGIN SELECT RAISE(ABORT,'refused timeout mark'); END").unwrap();
+        }
+        let error = RunError {
+            code: Some("ironflowx.step_timed_out".into()),
+            message: "step 1 timed out".into(),
+            step: None,
+        };
+        let entries = [
+            Entry::StepFailed {
+                run,
+                position: 1,
+                error,
+            }
+            .into(),
+            Entry::Released { run }.into(),
+        ];
+        let tx = tables.0.transaction().unwrap();
+        let result = fold(
+            &mut Tables(&tx),
+            &entries,
+            Timestamp::from_millis(42),
+            &emitter(),
+        );
+        if refused {
+            assert_eq!(result.unwrap_err().to_string(), "refused timeout mark");
+            tx.rollback().unwrap();
+            assert_eq!(tables.run(run).unwrap(), before);
+        } else {
+            result.unwrap();
+            tx.commit().unwrap();
+            let read = tables.run(run).unwrap().unwrap();
+            assert_eq!(
+                (read.status, read.timed_out),
+                (ironflowx_execution::Status::Queued, true)
+            );
+        }
+    }
+}
+
 #[test]
 fn a_journal_insert_from_before_the_relabel_never_reaches_this_store() {
     let mut tables = SqlTables::empty();

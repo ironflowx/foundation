@@ -281,7 +281,7 @@ pub struct Step {
     pub sleep_until: Option<Timestamp>,
     /// The deadline its latest begin set: that begin's time plus the step timeout that applied
     /// (T5). It counts only while the execution that began it holds the run, and an open step
-    /// loses it when its run ends; the journal keeps the begin's.
+    /// loses it when that execution ends, in any way (D178); the journal keeps the begin's.
     pub deadline: Option<Timestamp>,
 }
 
@@ -1101,11 +1101,9 @@ pub trait ExecutionView {
     fn deadlines(&self, limit: u32) -> Result<Vec<(RunId, Timestamp)>, Self::Error>;
     /// Up to `limit` step deadlines that count, passed or not, each with its run, its position
     /// and its effective deadline ([`step_due_at`] for a ledger opened at `opened`), the earliest
-    /// effective first, then by run ID as text. One counts when its run is running, its step is
-    /// the run's last, open, and begun by the current execution, and has attempts left: it is not
-    /// `once`, and its failures plus one are below its function's `max_attempts`
-    /// ([`DEFAULT_MAX_ATTEMPTS`] when none). Left out too: a run whose own deadline is at or
-    /// before `now`, which its run timeout fails alone.
+    /// effective first, then by run ID as text. One counts when its run is running, and its step
+    /// is the run's last, open, and begun by the current execution. Left out: a run whose own
+    /// deadline is at or before `now`, which its run timeout fails alone.
     fn step_deadlines(
         &self,
         now: Timestamp,
@@ -1509,12 +1507,10 @@ pub fn step_due_at(deadline: Timestamp, lease_seconds: u32, opened: Timestamp) -
 
 /// `Command::Fire`: each due run fails with `ironflowx.run_timed_out` alone, as the engine's
 /// other failures write it, with its end event (TMR-4); each due step's attempt fails with
-/// `ironflowx.step_timed_out`, retried as a `FailStep` would be (T5); all in one record. The
-/// writer decides it, so a call it accepted before counts, and an ended run or a resolved step is
-/// not due (T7).
-///
-/// shortcut: a step on its last attempt, or `once`, is not due, so its timeout does not fire;
-/// #362 records it as the step's outcome.
+/// `ironflowx.step_timed_out`, retried as a `FailStep` would be while attempts remain, or, on the
+/// last attempt or for a `once` step, recorded as the step's outcome, the run released due now
+/// so the code sees it on its next begin (T5); all in one record. The writer decides it, so a call
+/// it accepted before counts, and an ended run or a resolved step is not due (T7).
 fn fire<V: ExecutionView>(
     view: &V,
     now: Timestamp,
@@ -1568,13 +1564,24 @@ fn fire<V: ExecutionView>(
                     run_ids: &mut *run_ids,
                     retry_jitter: &mut *retry_jitter,
                 };
-                let due_at = retry_due(view, &run, step.failures + 1, &report, now, draws)?
-                    .expect("the view lists only a step with attempts left");
-                decision.entries.push(Entry::RetryScheduled {
+                if !step.once
+                    && let Some(due_at) =
+                        retry_due(view, &run, step.failures + 1, &report, now, draws)?
+                {
+                    decision.entries.push(Entry::RetryScheduled {
+                        run: run.id,
+                        error,
+                        due_at,
+                    });
+                    continue;
+                }
+                // Final: the step's outcome, and the execution is over, as a release ends it.
+                decision.entries.push(Entry::StepFailed {
                     run: run.id,
+                    position,
                     error,
-                    due_at,
                 });
+                decision.entries.push(Entry::Released { run: run.id });
                 continue;
             }
         };
@@ -2959,6 +2966,15 @@ pub fn fold<T: ExecutionTables>(
         if let Some((run, recorded)) = journal_entry(entry, lost_leases, deadline) {
             tables.journal(run, time, by, &recorded)?;
         }
+        // A final step timeout's release follows its `StepFailed`, which only a fire writes with
+        // this code (D111): the execution it ended is timed out (T15).
+        if let (Entry::Released { run }, Some(Entry::StepFailed { run: r, error, .. })) =
+            (entry, i.checked_sub(1).map(|j| &entries[j].0))
+            && r == run
+            && error.code.as_deref() == Some(STEP_TIMED_OUT)
+        {
+            tables.time_out(*run)?;
+        }
     }
     Ok(())
 }
@@ -3694,14 +3710,13 @@ pub fn replay(run: RunId, entries: impl IntoIterator<Item = JournalEntry>) -> Op
                 due_at,
                 ..
             } => {
+                // Only a fire writes this code, retried or final, and either ends the execution
+                // (T15); a final one's `released` follows.
+                r.timed_out |= error.code.as_deref() == Some(STEP_TIMED_OUT);
                 (r.error, r.lost_leases) = (Some(error), 0);
                 match due_at {
-                    // A retried step stays open. The engine retries a timed-out attempt (T15).
+                    // A retried step stays open.
                     Some(due_at) => {
-                        if r.error.as_ref().and_then(|e| e.code.as_deref()) == Some(STEP_TIMED_OUT)
-                        {
-                            r.timed_out = true;
-                        }
                         r.status = Status::Queued;
                         (r.due_at, r.lease_until) = (Some(due_at), None);
                         r.retry = Some(RetryTarget::Step(position));

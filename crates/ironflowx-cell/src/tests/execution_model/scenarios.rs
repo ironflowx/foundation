@@ -810,10 +810,12 @@ async fn walk(m: &mut Model, rng: &mut Seed) {
 /// seconds, which a put may change between begins, and three attempts. Executions holding 10
 /// second leases begin, complete and release steps, and the clock moves; fires come at random,
 /// moved onto the next effective step deadline, a millisecond before it, or by up to 15 seconds.
-/// A fire times out an open step on its first or second attempt, which is retried, and its
-/// execution is over: every call it makes answers `Conflict`, "this execution timed out", and
-/// appends nothing, until the next claim takes the run. Owner 2 only fires, so the store check
-/// can tell its entries from an execution's. #362 times out a step on its last attempt.
+/// A fire times out an open step on its first or second attempt, which is retried, or on its
+/// third, or a once step on any (one begin in four is once), which fails for good, the run queued
+/// due now (#362). Either way its execution is over: every call it makes answers `Conflict`,
+/// "this execution timed out", and appends nothing, until the next claim takes the run, but a
+/// report of the step a final timeout failed, which answers that failure. Owner 2 only fires, so
+/// the store check can tell its entries from an execution's.
 async fn step_timeouts(mut m: Model, rng: &mut Seed) -> Model {
     // A default of 1 to 20 seconds, or none; a begin's own of 1 to 40, 0 (none) or absent, so
     // either may be the lower, or the only one.
@@ -889,7 +891,20 @@ async fn step_timeouts(mut m: Model, rng: &mut Seed) -> Model {
                     m.refused(owner, release(&text), ErrorKind::Conflict, STALE)
                         .await;
                 } else if run.timed_out {
-                    let cmd = match rng.pick(7) {
+                    // A final timeout recorded the step's failure, which its reports answer.
+                    let failed = m.steps[&(lease.run, position)].error.clone();
+                    let pick = rng.pick(7);
+                    if let (Some(error), 1 | 2) = (failed, pick) {
+                        let cmd = if pick == 1 {
+                            complete_step(&text, position, b"null")
+                        } else {
+                            fail_step(&text, position, false)
+                        };
+                        m.appends_nothing(owner, cmd, Ok(Answer::StepFailed { error }))
+                            .await;
+                        continue;
+                    }
+                    let cmd = match pick {
                         0 => begin(&text, position, false, b"null"),
                         1 => complete_step(&text, position, b"null"),
                         2 => fail_step(&text, position, false),
@@ -908,6 +923,13 @@ async fn step_timeouts(mut m: Model, rng: &mut Seed) -> Model {
                 } else if run.status == Status::Running {
                     let open = run.step.is_some();
                     if open && m.steps[&(lease.run, position)].execution != lease.execution {
+                        if m.steps[&(lease.run, position)].once {
+                            let error = unknown_outcome(position);
+                            let cmd = begin(&text, position, false, &rng.bytes());
+                            m.record_step_error(owner, &lease, position, cmd, error)
+                                .await;
+                            continue;
+                        }
                         let timeout = own(rng);
                         m.open_step_timed(owner, &lease, position, false, &rng.bytes(), timeout)
                             .await;
@@ -924,8 +946,8 @@ async fn step_timeouts(mut m: Model, rng: &mut Seed) -> Model {
                             m.finished(owner, &lease, &rng.bytes()).await;
                         }
                         (false, _) => {
-                            let (next, timeout) = (position + 1, own(rng));
-                            m.open_step_timed(owner, &lease, next, false, &rng.bytes(), timeout)
+                            let (next, timeout, once) = (position + 1, own(rng), rng.pick(4) == 0);
+                            m.open_step_timed(owner, &lease, next, once, &rng.bytes(), timeout)
                                 .await;
                         }
                     }

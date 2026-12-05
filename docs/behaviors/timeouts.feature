@@ -56,7 +56,7 @@ Feature: Nothing waits for ever
     And its release is a conflict too
     And the run's journal ends with the engine's step_failed
 
-  @TMR-024 @release-0.6 @pending
+  @TMR-024 @release-0.6
   Scenario: A step that times out on its last attempt fails for good, and the code sees it
     Given function "charge" with code "v1", step_timeout_seconds 30 and max_attempts 1
     And an execution began step 1 "pay" and its step timed out
@@ -64,7 +64,7 @@ Feature: Nothing waits for ever
     When a second execution claims the run and begins step 1 "pay"
     Then the engine answers failed with "ironflowx.step_timed_out"
 
-  @TMR-025 @release-0.6 @pending
+  @TMR-025 @release-0.6
   Scenario: A once step that times out fails for good at once
     Given function "charge" with code "v1", step_timeout_seconds 30 and max_attempts 5
     And an execution began step 1 "pay" as once, and its step timed out
