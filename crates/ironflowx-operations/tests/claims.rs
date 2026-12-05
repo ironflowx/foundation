@@ -218,6 +218,33 @@ async fn a_ledger_fault_ends_fifty_waiting_claims_at_once() {
     f.close().await;
 }
 
+/// Fire once the ledger has failed: `Unavailable`, before it looks for anything due, and the log
+/// is unchanged.
+#[tokio::test]
+async fn a_fire_after_a_ledger_fault_is_unavailable() {
+    let f = fixture(Probe::at(T)).await;
+    f.fail_next_start().await;
+    let faulted = f.engine.faulted();
+    let req = StartRunRequest {
+        function: "charge".into(),
+        ..StartRunRequest::default()
+    };
+    f.engine.start_run(&f.admin, req).await.unwrap();
+    faulted.await;
+    let ledger = f.ledger_dir().await;
+    let before = log(&ledger);
+    let fired = f
+        .engine
+        .fire_due(ironflowx_operations::FireLimit::MAX)
+        .await;
+    assert!(
+        matches!(fired, Err(ironflowx_operations::FireError::Unavailable)),
+        "{fired:?}"
+    );
+    assert_eq!(log(&ledger), before);
+    f.close().await;
+}
+
 /// RUN-16: a run committed after the claim's read and before its wait wakes the wait, which
 /// subscribed before it read: the claim takes the run at once, not at its next 5 s reading.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

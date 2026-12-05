@@ -222,9 +222,11 @@ fn rules_entry(e: &JournalEntry) -> execution::JournalEntry {
             code,
             input,
             event_id,
+            deadline,
         } => K::Created {
             function: function.clone(),
             code: code.clone(),
+            deadline: *deadline,
             origin: match (input, event_id) {
                 (Some(input), None) => execution::Origin::Input(input.clone()),
                 (None, Some(id)) => execution::Origin::Event(*id),
@@ -357,6 +359,7 @@ pub(crate) fn replayed(run_id: RunId, entries: &[JournalEntry]) -> Run {
         step: r.step,
         lost_leases: r.lost_leases,
         body_failures: r.body_failures,
+        deadline: r.deadline,
         output: r.output,
         error: r.error.map(|e| RunError {
             code: e.code,
@@ -588,6 +591,7 @@ async fn one_created(w: &mut Runs) {
         code: "v1".into(),
         input: run.input,
         event_id: None,
+        deadline: run.deadline,
     };
     let kinds: Vec<_> = w.entries().iter().map(|e| &e.kind).collect();
     assert_eq!(kinds, [&created]);

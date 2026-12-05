@@ -104,6 +104,7 @@ pub fn function_definition(policy: RetryPolicy) -> PutFunctionRequest {
         max_attempts: Some(policy.max_attempts),
         first_delay_seconds: Some(policy.first_delay_seconds),
         max_delay_seconds: Some(policy.max_delay_seconds),
+        run_timeout_seconds: None,
     }
 }
 

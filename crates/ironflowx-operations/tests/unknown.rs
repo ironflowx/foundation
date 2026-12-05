@@ -114,6 +114,66 @@ async fn an_unknown_emit_is_settled_by_a_keyed_retry_after_reopening_the_engine(
     }
 }
 
+/// A fire whose append's outcome is lost is `Unknown`, then the engine is `Unavailable`; after a
+/// reopen a fire fails the run only if the lost one did not land, so it fails once either way.
+#[tokio::test]
+async fn an_unknown_fire_is_settled_by_firing_again_after_reopening_the_engine() {
+    use ironflowx_operations::{FireError, FireLimit};
+    use ironflowx_proto::{GetRunRequest, PutFunctionRequest, RunStatus, StartRunRequest};
+    let _alone = ALONE.lock().await;
+    set_fault_hook(lose_the_append);
+    for landed in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = ManualClock::new(Timestamp::from_millis(1_800_000_000_000));
+        let opened = Engine::open(dir.path(), clock.clone(), None).await.unwrap();
+        let (engine, key) = (opened.engine, opened.minted.unwrap());
+        let cx = Call::with_key(key);
+        let put = PutFunctionRequest {
+            name: "charge".into(),
+            code: "v1".into(),
+            run_timeout_seconds: Some(60),
+            ..PutFunctionRequest::default()
+        };
+        engine.put_function(&cx, put).await.unwrap();
+        let start = StartRunRequest {
+            function: "charge".into(),
+            ..StartRunRequest::default()
+        };
+        let run_id = engine.start_run(&cx, start).await.unwrap().run_id;
+        clock.step(60_000);
+
+        LANDED.store(landed, Ordering::SeqCst);
+        ARMED.store(true, Ordering::SeqCst);
+        let fired = engine.fire_due(FireLimit::MAX).await;
+        assert!(
+            matches!(fired, Err(FireError::Unknown)),
+            "{landed}: {fired:?}"
+        );
+        let fired = engine.fire_due(FireLimit::MAX).await;
+        assert!(
+            matches!(fired, Err(FireError::Unavailable)),
+            "{landed}: {fired:?}"
+        );
+        engine.close().await;
+
+        let engine = Engine::open(dir.path(), clock, None).await.unwrap().engine;
+        let fired = engine.fire_due(FireLimit::MAX).await.unwrap();
+        assert_eq!(fired.fired, u32::from(!landed), "{landed}");
+        let get = GetRunRequest {
+            run_id: run_id.to_string(),
+        };
+        let run = engine.get_run(&cx, get).await.unwrap();
+        assert_eq!(run.status, RunStatus::Failed, "{landed}");
+        let page = ListEventsRequest {
+            name: Some("ironflowx.run.failed".into()),
+            ..first_page()
+        };
+        let ends = engine.list_events(&cx, page).await.unwrap().events;
+        assert_eq!(ends.len(), 1, "{landed}: {ends:?}");
+        engine.close().await;
+    }
+}
+
 /// The hint fits the request, and the message says nothing it does not.
 #[tokio::test]
 async fn an_unknown_emits_hint_fits_its_keys() {

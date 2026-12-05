@@ -694,6 +694,9 @@ pub struct PutFunctionRequest {
     pub max_attempts: Option<u32>,
     pub first_delay_seconds: Option<u32>,
     pub max_delay_seconds: Option<u32>,
+    /// Seconds from a run's creation to its deadline, in the range of architecture.md's Functions
+    /// table; `Some(0)` or `None`: none.
+    pub run_timeout_seconds: Option<u32>,
 }
 
 /// The answer to a put.
@@ -740,6 +743,8 @@ pub struct Function {
     pub max_delay_seconds: Option<u32>,
     pub put_at: Timestamp,
     pub put_by: Emitter,
+    /// `None`: no run timeout.
+    pub run_timeout_seconds: Option<u32>,
 }
 
 /// A run to start.
@@ -957,6 +962,8 @@ pub enum JournalKind {
         code: String,
         input: Option<Vec<u8>>,
         event_id: Option<EventId>,
+        /// The run's deadline, as its creation set it.
+        deadline: Option<Timestamp>,
     },
     /// A claim took the run, until `lease_until` as the claim set it; `lost_leases`, counting
     /// this one, when it took a running run.
@@ -1126,6 +1133,9 @@ pub struct Run {
     pub ended_at: Option<Timestamp>,
     /// The event that created the run; `None` for a started run, which has its input.
     pub event_id: Option<EventId>,
+    /// When the engine fails the run with `ironflowx.run_timed_out` if it has not ended: its
+    /// creation's time plus its function's run timeout. `None`: none.
+    pub deadline: Option<Timestamp>,
 }
 
 /// A run's error. A code that begins with `ironflowx.` is the engine's own.

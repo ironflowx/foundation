@@ -91,7 +91,9 @@ CREATE TABLE functions (
     first_delay_seconds INTEGER,
     max_delay_seconds INTEGER,
     put_at INTEGER NOT NULL,
-    put_by TEXT NOT NULL
+    put_by TEXT NOT NULL,
+    -- Its companion's (T13): a store without it does not prepare, and is rebuilt once.
+    run_timeout_seconds INTEGER
 );
 CREATE TABLE triggers (
     function TEXT NOT NULL,
@@ -132,8 +134,13 @@ CREATE TABLE runs (
     fork_source TEXT,
     fork_step INTEGER,
     -- 1 from a relabel that ended the current execution to the next claim (O14).
-    relabelled INTEGER NOT NULL DEFAULT 0
+    relabelled INTEGER NOT NULL DEFAULT 0,
+    -- Its companion's (T6), fixed once set: a store without it does not prepare, and is rebuilt.
+    deadline INTEGER
 );
+-- Fire's query: the runs that have not ended, by deadline, then ID.
+CREATE INDEX runs_by_deadline ON runs (deadline, id)
+    WHERE deadline IS NOT NULL AND status IN ('queued', 'running');
 -- The claim's query: a pair queued by due time, and running by lease deadline, which its two
 -- running branches, before and past the open's protection, share.
 CREATE INDEX runs_due ON runs (function, code, status, due_at, sequence);
@@ -143,8 +150,10 @@ CREATE INDEX runs_by_event ON runs (event_id, sequence);
 CREATE INDEX runs_by_function ON runs (function, sequence);
 CREATE INDEX runs_by_function_status ON runs (function, status, sequence);
 CREATE INDEX runs_by_status ON runs (status, sequence);
--- A start's idempotency key and the run it created, for as long as the run lasts.
-CREATE TABLE start_keys (key TEXT PRIMARY KEY, run_id TEXT NOT NULL);
+-- A start's idempotency key and the run it created, for as long as the run lasts. Named
+-- `start_keys` before run timeouts: every writer from before probes that name at open, so it
+-- rebuilds a store this version wrote rather than create runs without their deadlines (D170).
+CREATE TABLE run_start_keys (key TEXT PRIMARY KEY, run_id TEXT NOT NULL);
 CREATE TABLE carried_steps (
     run_id TEXT NOT NULL,
     position INTEGER NOT NULL,
@@ -298,7 +307,7 @@ fn existing(path: &Path, env: EnvRef, watermark: u64) -> Option<Connection> {
         // `run_id` too, which the step lookup reads beside the columns it returns.
         conn.prepare(&format!("SELECT run_id, {STEP_COLUMNS} LIMIT 0"))?;
         conn.prepare("SELECT run_id, position, origin FROM carried_steps LIMIT 0")?;
-        conn.prepare("SELECT key, run_id FROM start_keys LIMIT 0")?;
+        conn.prepare("SELECT key, run_id FROM run_start_keys LIMIT 0")?;
         // A store from before 0.5 lacks the journal: rebuilt, it gains every run's (O19). So is
         // one a writer before the journal has folded into since (D143).
         conn.prepare(&format!("SELECT run_id, {JOURNAL_COLUMNS} LIMIT 0"))?;
@@ -484,7 +493,7 @@ impl ExecutionTables for Tables<'_> {
     fn put_function(&mut self, f: &Function) -> rusqlite::Result<()> {
         let d = &f.definition;
         self.0.execute(
-            "INSERT OR REPLACE INTO functions VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT OR REPLACE INTO functions VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 d.name,
                 d.code,
@@ -492,7 +501,8 @@ impl ExecutionTables for Tables<'_> {
                 d.first_delay_seconds,
                 d.max_delay_seconds,
                 Millis(f.put_at),
-                f.put_by.to_string()
+                f.put_by.to_string(),
+                d.run_timeout_seconds
             ],
         )?;
         self.0
@@ -537,7 +547,7 @@ impl ExecutionTables for Tables<'_> {
 
     fn create_run(&mut self, r: &Run) -> rusqlite::Result<()> {
         self.0.execute(
-            &format!("INSERT INTO runs ({RUN_FIELDS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)"),
+            &format!("INSERT INTO runs ({RUN_FIELDS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)"),
             params![
                 r.id.to_string(),
                 r.sequence,
@@ -576,6 +586,7 @@ impl ExecutionTables for Tables<'_> {
                 r.forked_from.map(|f| f.run_id.to_string()),
                 r.forked_from.map(|f| f.step),
                 r.relabelled,
+                r.deadline.map(Millis),
             ],
         )?;
         Ok(())
@@ -761,8 +772,8 @@ impl ExecutionTables for Tables<'_> {
     fn fail_run(&mut self, run: RunId, error: &RunError, at: Timestamp) -> rusqlite::Result<()> {
         one(self.0.execute(
             "UPDATE runs SET status = 'failed', error_code = ?2, error_message = ?3, ended_at = ?4,
-             lease_until = NULL, error_step_position = ?5, error_step_name = ?6
-             WHERE id = ?1 AND status = 'running'",
+             lease_until = NULL, error_step_position = ?5, error_step_name = ?6, due_at = NULL,
+             retry_target = NULL WHERE id = ?1 AND status IN ('queued', 'running')",
             params![
                 run.to_string(),
                 error.code,
@@ -794,9 +805,23 @@ impl ExecutionTables for Tables<'_> {
         })
     }
 
+    fn set_run_timeout(&mut self, function: &str, seconds: u32) -> rusqlite::Result<()> {
+        one(self.0.execute(
+            "UPDATE functions SET run_timeout_seconds = ?2 WHERE name = ?1",
+            params![function, seconds],
+        )?)
+    }
+
+    fn set_deadline(&mut self, run: RunId, deadline: Timestamp) -> rusqlite::Result<()> {
+        one(self.0.execute(
+            "UPDATE runs SET deadline = ?2 WHERE id = ?1 AND status = 'queued' AND deadline IS NULL",
+            params![run.to_string(), Millis(deadline)],
+        )?)
+    }
+
     fn start_key(&mut self, key: &str, run: RunId) -> rusqlite::Result<()> {
         self.0.execute(
-            "INSERT INTO start_keys VALUES (?1, ?2)",
+            "INSERT INTO run_start_keys VALUES (?1, ?2)",
             params![key, run.to_string()],
         )?;
         Ok(())
@@ -1107,17 +1132,17 @@ pub(crate) fn earliest_due_sql(pairs: usize) -> String {
 }
 
 const FUNCTION_COLUMNS: &str = "name, code, max_attempts, first_delay_seconds, \
-    max_delay_seconds, put_at, put_by FROM functions";
+    max_delay_seconds, put_at, put_by, run_timeout_seconds FROM functions";
 
 const RUN_FIELDS: &str = "id, sequence, function, code, status, input, event_id, created_at, \
     created_by, due_at, execution, lease_until, lease_seconds, claimed_by, lost_leases, steps, step, \
     output, error_code, error_message, ended_at, error_step_position, error_step_name, body_failures, retry_target, fork_source, fork_step, \
-    relabelled";
+    relabelled, deadline";
 
 const RUN_COLUMNS: &str = "id, sequence, function, code, status, input, event_id, created_at, \
     created_by, due_at, execution, lease_until, lease_seconds, claimed_by, lost_leases, steps, step, \
     output, error_code, error_message, ended_at, error_step_position, error_step_name, body_failures, retry_target, fork_source, fork_step, \
-    relabelled FROM runs";
+    relabelled, deadline FROM runs";
 
 /// A list's query: the runs that match each filter that is set, below `:before` if it is,
 /// newest first, `:limit` of them. It reads through one index, of its most selective filters: an
@@ -1359,6 +1384,7 @@ fn row_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
             position => RetryTarget::Step(position),
         }),
         relabelled: flag(r, 27)?,
+        deadline: r.get::<_, Option<Millis>>(28)?.map(|m| m.0),
     })
 }
 
@@ -1475,6 +1501,7 @@ impl ReadStore<'_> {
                     r.get(4)?,
                     r.get::<_, Millis>(5)?.0,
                     r.get::<_, Text<Emitter>>(6)?.0,
+                    r.get(7)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1482,23 +1509,26 @@ impl ReadStore<'_> {
             .0
             .prepare("SELECT event_name FROM triggers WHERE function = ?1 ORDER BY event_name")?;
         rows.into_iter()
-            .map(|(name, code, attempts, first, max, put_at, put_by)| {
-                let triggers = triggers
-                    .query_map([&name], |r| r.get(0))?
-                    .collect::<rusqlite::Result<_>>()?;
-                Ok(Function {
-                    definition: Definition {
-                        name,
-                        code,
-                        triggers,
-                        max_attempts: attempts,
-                        first_delay_seconds: first,
-                        max_delay_seconds: max,
-                    },
-                    put_at,
-                    put_by,
-                })
-            })
+            .map(
+                |(name, code, attempts, first, max, put_at, put_by, run_timeout)| {
+                    let triggers = triggers
+                        .query_map([&name], |r| r.get(0))?
+                        .collect::<rusqlite::Result<_>>()?;
+                    Ok(Function {
+                        definition: Definition {
+                            name,
+                            code,
+                            triggers,
+                            max_attempts: attempts,
+                            first_delay_seconds: first,
+                            max_delay_seconds: max,
+                            run_timeout_seconds: run_timeout,
+                        },
+                        put_at,
+                        put_by,
+                    })
+                },
+            )
             .collect()
     }
 }
@@ -1541,7 +1571,7 @@ impl ExecutionView for ReadStore<'_> {
 
     fn started(&self, key: &str) -> Result<Option<(RunId, String)>, StoreError> {
         // A key whose run is missing reads a NULL ID, which does not read as a run's.
-        let sql = "SELECT r.id, r.function FROM start_keys k LEFT JOIN runs r ON r.id = k.run_id \
+        let sql = "SELECT r.id, r.function FROM run_start_keys k LEFT JOIN runs r ON r.id = k.run_id \
                    WHERE k.key = ?1";
         let started = self.0.query_row(sql, [key], |r| {
             Ok((r.get::<_, Text<RunId>>(0)?.0, r.get(1)?))
@@ -1705,6 +1735,18 @@ impl ExecutionView for ReadStore<'_> {
         })
     }
 
+    fn deadlines(&self, limit: u32) -> Result<Vec<(RunId, Timestamp)>, StoreError> {
+        let mut stmt = store_err(self.0.prepare(
+            "SELECT id, deadline FROM runs
+             WHERE deadline IS NOT NULL AND status IN ('queued', 'running')
+             ORDER BY deadline, id LIMIT ?1",
+        ))?;
+        let rows = stmt.query_map([limit], |r| {
+            Ok((r.get::<_, Text<RunId>>(0)?.0, r.get::<_, Millis>(1)?.0))
+        });
+        store_err(rows.and_then(|rows| rows.collect()))
+    }
+
     fn journal_before(
         &self,
         run: RunId,
@@ -1754,13 +1796,13 @@ impl ExecutionView for ReadStore<'_> {
         })())
     }
 
-    fn triggered(&self, event: &str) -> Result<Vec<(String, String)>, StoreError> {
+    fn triggered(&self, event: &str) -> Result<Vec<ironflowx_execution::Triggered>, StoreError> {
         store_err((|| {
             let mut rows = self.0.prepare(
-                "SELECT f.name, f.code FROM triggers t JOIN functions f ON f.name = t.function
-                 WHERE t.event_name = ?1 ORDER BY f.name",
+                "SELECT f.name, f.code, f.run_timeout_seconds FROM triggers t
+                 JOIN functions f ON f.name = t.function WHERE t.event_name = ?1 ORDER BY f.name",
             )?;
-            rows.query_map([event], |r| Ok((r.get(0)?, r.get(1)?)))?
+            rows.query_map([event], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
                 .collect()
         })())
     }

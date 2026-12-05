@@ -52,6 +52,8 @@ impl ExecutionTables for SqlTables {
         fn fail_run(run: RunId, error: &RunError, at: Timestamp);
         fn start_key(key: &str, run: RunId);
         fn relabel(run: RunId, code: &str, ended: Option<Timestamp>);
+        fn set_run_timeout(function: &str, seconds: u32);
+        fn set_deadline(run: RunId, deadline: Timestamp);
         fn journal(run: RunId, at: Timestamp, by: &Emitter, entry: &Recorded);
     }
 }
@@ -76,7 +78,7 @@ impl ExecutionView for SqlTables {
         fn started(key: &str) -> Option<(RunId, String)>;
         fn runs_before(function: Option<&str>, code: Option<&str>, status: Option<Status>, event: Option<EventId>, before: Option<u64>, limit: u32) -> Vec<RunSummary>;
         fn step(run: RunId, position: u32) -> Step;
-        fn triggered(event: &str) -> Vec<(String, String)>;
+        fn triggered(event: &str) -> Vec<ironflowx_execution::Triggered>;
         fn run_event(id: EventId) -> Event;
         fn last_run_sequence() -> u64;
         fn claimable(pairs: &[(String, String)], now: Timestamp, opened: Timestamp, skip: u32) -> Option<Run>;
@@ -85,6 +87,7 @@ impl ExecutionView for SqlTables {
         fn journal_before(run: RunId, through: u32, positions: &[u32]) -> JournalBefore;
         fn held(function: &str, code: &str, now: Timestamp, opened: Timestamp) -> u64;
         fn queued_because(run: RunId) -> QueuedBecause;
+        fn deadlines(limit: u32) -> Vec<(RunId, Timestamp)>;
     }
 }
 

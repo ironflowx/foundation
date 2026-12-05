@@ -58,6 +58,8 @@ pub ironflowx_execution::Command::FailStep::lease: alloc::string::String
 pub ironflowx_execution::Command::FailStep::message: alloc::string::String
 pub ironflowx_execution::Command::FailStep::position: u32
 pub ironflowx_execution::Command::FailStep::retry_after_seconds: core::option::Option<u32>
+pub ironflowx_execution::Command::Fire
+pub ironflowx_execution::Command::Fire::limit: ironflowx_execution::FireLimit
 pub ironflowx_execution::Command::Fork
 pub ironflowx_execution::Command::Fork::code: core::option::Option<alloc::string::String>
 pub ironflowx_execution::Command::Fork::from_step: u32
@@ -85,12 +87,31 @@ pub fn ironflowx_execution::Command::eq(&self, &Self) -> bool
 impl core::fmt::Debug for ironflowx_execution::Command
 pub fn ironflowx_execution::Command::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for ironflowx_execution::Command
+pub enum ironflowx_execution::Due
+pub ironflowx_execution::Due::Run
+pub ironflowx_execution::Due::Run::deadline: ironflowx_core::time::Timestamp
+pub ironflowx_execution::Due::Run::run: ironflowx_core::id::RunId
+impl core::clone::Clone for ironflowx_execution::Due
+pub fn ironflowx_execution::Due::clone(&self) -> Self
+impl core::clone::TrivialClone for ironflowx_execution::Due
+impl core::cmp::Eq for ironflowx_execution::Due
+pub fn ironflowx_execution::Due::assert_fields_are_eq(&self)
+impl core::cmp::PartialEq for ironflowx_execution::Due
+pub fn ironflowx_execution::Due::eq(&self, &Self) -> bool
+impl core::fmt::Debug for ironflowx_execution::Due
+pub fn ironflowx_execution::Due::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for ironflowx_execution::Due
+impl core::marker::StructuralPartialEq for ironflowx_execution::Due
 pub enum ironflowx_execution::Entry
 pub ironflowx_execution::Entry::Claimed
 pub ironflowx_execution::Entry::Claimed::execution: u32
 pub ironflowx_execution::Entry::Claimed::lease_until: ironflowx_core::time::Timestamp
 pub ironflowx_execution::Entry::Claimed::run: ironflowx_core::id::RunId
 pub ironflowx_execution::Entry::FunctionPut(ironflowx_execution::Definition)
+pub ironflowx_execution::Entry::FunctionTimeouts
+pub ironflowx_execution::Entry::FunctionTimeouts::function: alloc::string::String
+pub ironflowx_execution::Entry::FunctionTimeouts::run: core::option::Option<u32>
+pub ironflowx_execution::Entry::FunctionTimeouts::step: core::option::Option<u32>
 pub ironflowx_execution::Entry::LeaseLost
 pub ironflowx_execution::Entry::LeaseLost::lost_leases: u32
 pub ironflowx_execution::Entry::LeaseLost::run: ironflowx_core::id::RunId
@@ -110,6 +131,9 @@ pub ironflowx_execution::Entry::RunCreated::function: alloc::string::String
 pub ironflowx_execution::Entry::RunCreated::origin: ironflowx_execution::Origin
 pub ironflowx_execution::Entry::RunCreated::run: ironflowx_core::id::RunId
 pub ironflowx_execution::Entry::RunCreated::sequence: u64
+pub ironflowx_execution::Entry::RunDeadline
+pub ironflowx_execution::Entry::RunDeadline::deadline: ironflowx_core::time::Timestamp
+pub ironflowx_execution::Entry::RunDeadline::run: ironflowx_core::id::RunId
 pub ironflowx_execution::Entry::RunFailed(ironflowx_execution::RunFailed)
 pub ironflowx_execution::Entry::RunForked(ironflowx_execution::RunForked)
 pub ironflowx_execution::Entry::RunRelabelled
@@ -178,6 +202,7 @@ pub ironflowx_execution::JournalKind::Completed::execution: u32
 pub ironflowx_execution::JournalKind::Completed::output: alloc::vec::Vec<u8>
 pub ironflowx_execution::JournalKind::Created
 pub ironflowx_execution::JournalKind::Created::code: alloc::string::String
+pub ironflowx_execution::JournalKind::Created::deadline: core::option::Option<ironflowx_core::time::Timestamp>
 pub ironflowx_execution::JournalKind::Created::function: alloc::string::String
 pub ironflowx_execution::JournalKind::Created::origin: ironflowx_execution::Origin
 pub ironflowx_execution::JournalKind::Failed
@@ -240,6 +265,9 @@ impl<E: core::fmt::Debug> core::fmt::Debug for ironflowx_execution::Origin<E>
 pub fn ironflowx_execution::Origin<E>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub enum ironflowx_execution::Outcome
 pub ironflowx_execution::Outcome::Claimed(core::option::Option<ironflowx_execution::Claim>)
+pub ironflowx_execution::Outcome::Fired
+pub ironflowx_execution::Outcome::Fired::fired: u32
+pub ironflowx_execution::Outcome::Fired::next_due: core::option::Option<ironflowx_core::time::Timestamp>
 pub ironflowx_execution::Outcome::FunctionPut
 pub ironflowx_execution::Outcome::FunctionPut::changed: bool
 pub ironflowx_execution::Outcome::FunctionPut::function: ironflowx_execution::Function
@@ -452,6 +480,7 @@ pub ironflowx_execution::Definition::first_delay_seconds: core::option::Option<u
 pub ironflowx_execution::Definition::max_attempts: core::option::Option<u32>
 pub ironflowx_execution::Definition::max_delay_seconds: core::option::Option<u32>
 pub ironflowx_execution::Definition::name: alloc::string::String
+pub ironflowx_execution::Definition::run_timeout_seconds: core::option::Option<u32>
 pub ironflowx_execution::Definition::triggers: alloc::vec::Vec<alloc::string::String>
 impl core::clone::Clone for ironflowx_execution::Definition
 pub fn ironflowx_execution::Definition::clone(&self) -> Self
@@ -481,6 +510,28 @@ pub fn ironflowx_execution::Explanation::eq(&self, &Self) -> bool
 impl core::fmt::Debug for ironflowx_execution::Explanation
 pub fn ironflowx_execution::Explanation::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for ironflowx_execution::Explanation
+pub struct ironflowx_execution::FireLimit(_)
+impl ironflowx_execution::FireLimit
+pub const ironflowx_execution::FireLimit::MAX: Self
+pub const fn ironflowx_execution::FireLimit::get(self) -> u16
+pub const fn ironflowx_execution::FireLimit::new(u16) -> core::option::Option<Self>
+impl core::clone::Clone for ironflowx_execution::FireLimit
+pub fn ironflowx_execution::FireLimit::clone(&self) -> Self
+impl core::clone::TrivialClone for ironflowx_execution::FireLimit
+impl core::cmp::Eq for ironflowx_execution::FireLimit
+pub fn ironflowx_execution::FireLimit::assert_fields_are_eq(&self)
+impl core::cmp::Ord for ironflowx_execution::FireLimit
+pub fn ironflowx_execution::FireLimit::cmp(&self, &Self) -> core::cmp::Ordering
+impl core::cmp::PartialEq for ironflowx_execution::FireLimit
+pub fn ironflowx_execution::FireLimit::eq(&self, &Self) -> bool
+impl core::cmp::PartialOrd for ironflowx_execution::FireLimit
+pub fn ironflowx_execution::FireLimit::partial_cmp(&self, &Self) -> core::option::Option<core::cmp::Ordering>
+impl core::fmt::Debug for ironflowx_execution::FireLimit
+pub fn ironflowx_execution::FireLimit::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for ironflowx_execution::FireLimit
+pub fn ironflowx_execution::FireLimit::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::Copy for ironflowx_execution::FireLimit
+impl core::marker::StructuralPartialEq for ironflowx_execution::FireLimit
 pub struct ironflowx_execution::ForkSource
 pub ironflowx_execution::ForkSource::run_id: ironflowx_core::id::RunId
 pub ironflowx_execution::ForkSource::step: u32
@@ -623,6 +674,7 @@ pub ironflowx_execution::Run::claimed_by: core::option::Option<ironflowx_core::w
 pub ironflowx_execution::Run::code: alloc::string::String
 pub ironflowx_execution::Run::created_at: ironflowx_core::time::Timestamp
 pub ironflowx_execution::Run::created_by: ironflowx_core::who::Emitter
+pub ironflowx_execution::Run::deadline: core::option::Option<ironflowx_core::time::Timestamp>
 pub ironflowx_execution::Run::due_at: core::option::Option<ironflowx_core::time::Timestamp>
 pub ironflowx_execution::Run::ended_at: core::option::Option<ironflowx_core::time::Timestamp>
 pub ironflowx_execution::Run::error: core::option::Option<ironflowx_execution::RunError>
@@ -839,12 +891,15 @@ pub fn ironflowx_execution::ExecutionTables::relabel(&mut self, ironflowx_core::
 pub fn ironflowx_execution::ExecutionTables::release(&mut self, ironflowx_core::id::RunId, ironflowx_core::time::Timestamp) -> core::result::Result<(), Self::Error>
 pub fn ironflowx_execution::ExecutionTables::renew(&mut self, ironflowx_core::id::RunId, ironflowx_core::time::Timestamp) -> core::result::Result<(), Self::Error>
 pub fn ironflowx_execution::ExecutionTables::retry(&mut self, ironflowx_core::id::RunId, &ironflowx_execution::RunError, ironflowx_core::time::Timestamp, ironflowx_execution::RetryTarget) -> core::result::Result<(), Self::Error>
+pub fn ironflowx_execution::ExecutionTables::set_deadline(&mut self, ironflowx_core::id::RunId, ironflowx_core::time::Timestamp) -> core::result::Result<(), Self::Error>
+pub fn ironflowx_execution::ExecutionTables::set_run_timeout(&mut self, &str, u32) -> core::result::Result<(), Self::Error>
 pub fn ironflowx_execution::ExecutionTables::sleep(&mut self, ironflowx_core::id::RunId, u32, ironflowx_core::time::Timestamp) -> core::result::Result<(), Self::Error>
 pub fn ironflowx_execution::ExecutionTables::start_key(&mut self, &str, ironflowx_core::id::RunId) -> core::result::Result<(), Self::Error>
 pub fn ironflowx_execution::ExecutionTables::terminal_failure_reported(&mut self, ironflowx_core::id::RunId, bool) -> core::result::Result<(), Self::Error>
 pub trait ironflowx_execution::ExecutionView
 pub type ironflowx_execution::ExecutionView::Error
 pub fn ironflowx_execution::ExecutionView::claimable(&self, &[(alloc::string::String, alloc::string::String)], ironflowx_core::time::Timestamp, ironflowx_core::time::Timestamp, u32) -> core::result::Result<core::option::Option<ironflowx_execution::Run>, Self::Error>
+pub fn ironflowx_execution::ExecutionView::deadlines(&self, u32) -> core::result::Result<alloc::vec::Vec<(ironflowx_core::id::RunId, ironflowx_core::time::Timestamp)>, Self::Error>
 pub fn ironflowx_execution::ExecutionView::function(&self, &str) -> core::result::Result<core::option::Option<ironflowx_execution::Function>, Self::Error>
 pub fn ironflowx_execution::ExecutionView::function_count(&self) -> core::result::Result<u64, Self::Error>
 pub fn ironflowx_execution::ExecutionView::functions_after(&self, core::option::Option<&str>, u32) -> core::result::Result<alloc::vec::Vec<ironflowx_execution::Function>, Self::Error>
@@ -859,12 +914,13 @@ pub fn ironflowx_execution::ExecutionView::run_event(&self, ironflowx_core::id::
 pub fn ironflowx_execution::ExecutionView::runs_before(&self, core::option::Option<&str>, core::option::Option<&str>, core::option::Option<ironflowx_execution::Status>, core::option::Option<ironflowx_core::id::EventId>, core::option::Option<u64>, u32) -> core::result::Result<alloc::vec::Vec<ironflowx_execution::RunSummary>, Self::Error>
 pub fn ironflowx_execution::ExecutionView::started(&self, &str) -> core::result::Result<core::option::Option<(ironflowx_core::id::RunId, alloc::string::String)>, Self::Error>
 pub fn ironflowx_execution::ExecutionView::step(&self, ironflowx_core::id::RunId, u32) -> core::result::Result<ironflowx_execution::Step, Self::Error>
-pub fn ironflowx_execution::ExecutionView::triggered(&self, &str) -> core::result::Result<alloc::vec::Vec<(alloc::string::String, alloc::string::String)>, Self::Error>
+pub fn ironflowx_execution::ExecutionView::triggered(&self, &str) -> core::result::Result<alloc::vec::Vec<ironflowx_execution::Triggered>, Self::Error>
 pub fn ironflowx_execution::ExecutionView::triggered_by(&self, &str, &str) -> core::result::Result<u64, Self::Error>
 pub fn ironflowx_execution::claim_pairs(&ironflowx_execution::Command) -> core::result::Result<alloc::vec::Vec<(alloc::string::String, alloc::string::String)>, ironflowx_events::Refusal>
 pub fn ironflowx_execution::companions_paired(&[ironflowx_execution::Stored]) -> bool
 pub fn ironflowx_execution::decide<V: ironflowx_execution::ExecutionView>(&V, &ironflowx_execution::Command, &ironflowx_core::who::Emitter, ironflowx_core::time::SequencedTime, ironflowx_core::time::SequencedTime, ironflowx_execution::Draws<'_>) -> core::result::Result<ironflowx_execution::Decision, ironflowx_events::Error<<V as ironflowx_execution::ExecutionView>::Error>>
 pub fn ironflowx_execution::decode(&mut &[u8]) -> core::option::Option<ironflowx_execution::Stored>
+pub fn ironflowx_execution::due<V: ironflowx_execution::ExecutionView>(&V, ironflowx_core::time::Timestamp, ironflowx_core::time::Timestamp, ironflowx_execution::FireLimit) -> core::result::Result<alloc::vec::Vec<ironflowx_execution::Due>, ironflowx_events::Error<<V as ironflowx_execution::ExecutionView>::Error>>
 pub fn ironflowx_execution::encode(&ironflowx_execution::Stored, &mut alloc::vec::Vec<u8>)
 pub fn ironflowx_execution::explain<V: ironflowx_execution::ExecutionView>(&V, &str, ironflowx_core::time::SequencedTime, ironflowx_core::time::SequencedTime) -> core::result::Result<ironflowx_execution::Explanation, ironflowx_events::Error<<V as ironflowx_execution::ExecutionView>::Error>>
 pub fn ironflowx_execution::fold<T: ironflowx_execution::ExecutionTables>(&mut T, &[ironflowx_execution::Stored], ironflowx_core::time::Timestamp, &ironflowx_core::who::Emitter) -> core::result::Result<(), <T as ironflowx_execution::ExecutionTables>::Error>
@@ -875,4 +931,5 @@ pub fn ironflowx_execution::lapses_at(&ironflowx_execution::Run, ironflowx_core:
 pub fn ironflowx_execution::list_functions<V: ironflowx_execution::ExecutionView>(&V, ironflowx_core::id::IncarnationToken, core::option::Option<core::num::nonzero::NonZeroU32>, core::option::Option<&str>) -> core::result::Result<ironflowx_execution::FunctionPage, ironflowx_events::Error<<V as ironflowx_execution::ExecutionView>::Error>>
 pub fn ironflowx_execution::list_runs<V: ironflowx_execution::ExecutionView>(&V, ironflowx_core::id::IncarnationToken, &ironflowx_execution::RunFilter, core::option::Option<core::num::nonzero::NonZeroU32>, core::option::Option<&str>) -> core::result::Result<ironflowx_execution::RunPage, ironflowx_events::Error<<V as ironflowx_execution::ExecutionView>::Error>>
 pub fn ironflowx_execution::replay(ironflowx_core::id::RunId, impl core::iter::traits::collect::IntoIterator<Item = ironflowx_execution::JournalEntry>) -> core::option::Option<ironflowx_execution::Run>
-pub fn ironflowx_execution::trigger<V: ironflowx_execution::ExecutionView>(&V, &[ironflowx_events::NewEvent], ironflowx_execution::Draws<'_>) -> core::result::Result<alloc::vec::Vec<ironflowx_execution::Entry>, ironflowx_events::Error<<V as ironflowx_execution::ExecutionView>::Error>>
+pub fn ironflowx_execution::trigger<V: ironflowx_execution::ExecutionView>(&V, &[ironflowx_events::NewEvent], ironflowx_core::time::SequencedTime, ironflowx_execution::Draws<'_>) -> core::result::Result<alloc::vec::Vec<ironflowx_execution::Entry>, ironflowx_events::Error<<V as ironflowx_execution::ExecutionView>::Error>>
+pub type ironflowx_execution::Triggered = (alloc::string::String, alloc::string::String, core::option::Option<u32>)

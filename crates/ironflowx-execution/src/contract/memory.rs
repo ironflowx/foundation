@@ -138,13 +138,16 @@ impl ExecutionView for MemoryTables {
         step.ok_or_else(|| format!("step {position} of {run} is lost"))
     }
 
-    fn triggered(&self, event: &str) -> Result<Vec<(String, String)>, String> {
+    fn triggered(&self, event: &str) -> Result<Vec<crate::Triggered>, String> {
         let triggered = self
             .functions
             .values()
             .filter(|f| f.definition.triggers.iter().any(|t| t == event));
-        let pair = |f: &Function| (f.definition.name.clone(), f.definition.code.clone());
-        Ok(triggered.map(pair).collect())
+        let row = |f: &Function| {
+            let d = &f.definition;
+            (d.name.clone(), d.code.clone(), d.run_timeout_seconds)
+        };
+        Ok(triggered.map(row).collect())
     }
 
     fn run_event(&self, id: EventId) -> Result<Event, String> {
@@ -288,6 +291,18 @@ impl ExecutionView for MemoryTables {
             .ok_or_else(|| format!("the journal of {id} is lost"))
     }
 
+    fn deadlines(&self, limit: u32) -> Result<Vec<(RunId, Timestamp)>, String> {
+        let mut live: Vec<_> = self
+            .runs
+            .iter()
+            .filter(|(_, r)| matches!(r.status, Status::Queued | Status::Running))
+            .filter_map(|(id, r)| Some((r.deadline?, id, r.id)))
+            .collect();
+        live.sort_unstable_by_key(|&(deadline, id, _)| (deadline, id));
+        let live = live.into_iter().take(limit as usize);
+        Ok(live.map(|(deadline, _, id)| (id, deadline)).collect())
+    }
+
     fn journal_before(
         &self,
         run: RunId,
@@ -415,6 +430,7 @@ impl ExecutionTables for MemoryTables {
             error: None,
             ended_at: None,
             relabelled: false,
+            deadline: None,
         })
     }
 
@@ -484,11 +500,34 @@ impl ExecutionTables for MemoryTables {
     }
 
     fn fail_run(&mut self, run: RunId, error: &RunError, at: Timestamp) -> Result<(), String> {
-        let r = running_run(&mut self.runs, run)?;
+        let r = stored_run(&mut self.runs, run)?;
+        if !matches!(r.status, Status::Queued | Status::Running) {
+            return Err(format!("run {run} has ended"));
+        }
         r.status = Status::Failed;
         r.error = Some(error.clone());
         r.ended_at = Some(at);
         r.lease_until = None;
+        r.due_at = None;
+        r.retry = None;
+        Ok(())
+    }
+
+    fn set_run_timeout(&mut self, function: &str, seconds: u32) -> Result<(), String> {
+        let f = self
+            .functions
+            .get_mut(function)
+            .ok_or_else(|| format!("no function {function:?}"))?;
+        f.definition.run_timeout_seconds = Some(seconds);
+        Ok(())
+    }
+
+    fn set_deadline(&mut self, run: RunId, deadline: Timestamp) -> Result<(), String> {
+        let r = stored_run(&mut self.runs, run)?;
+        if r.status != Status::Queued || r.deadline.is_some() {
+            return Err(format!("run {run} is not queued without a deadline"));
+        }
+        r.deadline = Some(deadline);
         Ok(())
     }
 

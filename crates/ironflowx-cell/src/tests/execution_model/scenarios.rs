@@ -646,7 +646,13 @@ async fn clock_and_losses(mut m: Model, rng: &mut Seed) -> Model {
 /// state.
 async fn walk(m: &mut Model, rng: &mut Seed) {
     const LABELS: [&str; 2] = ["v1", "v2"];
-    m.put(def("walk", "v1", &[])).await;
+    // Its runs time out from the start: a run timeout a later put may change or drop.
+    let walk = def("walk", "v1", &[]);
+    m.put(Definition {
+        run_timeout_seconds: Some(8),
+        ..walk
+    })
+    .await;
     let mut leases = Vec::new();
     for _ in 0..48 {
         // Every new `next` the last command left is sent at once, from the state it came from:
@@ -656,7 +662,7 @@ async fn walk(m: &mut Model, rng: &mut Seed) {
             .step(i64::try_from(rng.pick(22_001)).unwrap() - 11_000);
         let who = usize::try_from(rng.pick(3)).unwrap();
         let label = LABELS[usize::try_from(rng.pick(2)).unwrap()];
-        match rng.pick(9) {
+        match rng.pick(10) {
             0 => {
                 m.start("walk", &rng.bytes(), None).await;
             }
@@ -688,7 +694,38 @@ async fn walk(m: &mut Model, rng: &mut Seed) {
                 let code = if rng.pick(10) == 0 { "no label" } else { label };
                 m.relabel(who, run, code, rng.pick(2) == 0).await;
             }
-            4 => m.put(def("walk", label, &[])).await,
+            4 => {
+                // A run timeout of 1 to 20 seconds, or none: clock steps of up to 11 seconds
+                // reach it within a few commands.
+                let run_timeout_seconds =
+                    (rng.pick(3) > 0).then(|| 1 + u32::try_from(rng.pick(20)).unwrap());
+                let walk = def("walk", label, &[]);
+                m.put(Definition {
+                    run_timeout_seconds,
+                    ..walk
+                })
+                .await;
+            }
+            5 => {
+                // The walk's clock wanders, so a fire moves it forward: onto the next deadline, a
+                // millisecond before it (TMR-031), or by up to 15 seconds.
+                let now = m.now();
+                let next = m
+                    .runs
+                    .iter()
+                    .filter(|run| run.ended_at.is_none())
+                    .filter_map(|run| run.deadline)
+                    .filter(|&deadline| deadline > now)
+                    .min();
+                let to = match (next, rng.pick(3)) {
+                    (Some(deadline), 0) => deadline,
+                    (Some(deadline), 1) => plus(deadline, -1),
+                    _ => plus(now, i64::try_from(rng.pick(15_001)).unwrap()),
+                };
+                m.clock.step(to.as_millis() - m.clock.now().as_millis());
+                let limit = 1 + u16::try_from(rng.pick(3)).unwrap();
+                m.fire(who, FireLimit::new(limit).unwrap()).await;
+            }
             _ if leases.is_empty() => {}
             _ => {
                 let index =

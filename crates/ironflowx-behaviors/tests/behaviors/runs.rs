@@ -40,6 +40,8 @@ use super::adapter::Served;
 mod relabel;
 #[path = "sleep.rs"]
 mod sleep;
+#[path = "timeouts.rs"]
+mod timeouts;
 
 /// How many cases of each file pass on the engine, and through the door, an outline once per
 /// example; and how many are pending, on the engine and through the door.
@@ -58,6 +60,10 @@ pub const EXPLAIN_PENDING: (usize, usize) = (0, 0);
 /// `sleep.feature`.
 pub const SLEEP_RUNS: (usize, usize) = (8, 8);
 pub const SLEEP_PENDING: (usize, usize) = (9, 8);
+/// `timeouts.feature`: TMR-030, TMR-031 and TMR-039's run row are built; TMR-028, TMR-033 and
+/// TMR-037 are `@local`.
+pub const TIMEOUT_RUNS: (usize, usize) = (3, 3);
+pub const TIMEOUT_PENDING: (usize, usize) = (24, 21);
 
 const T: i64 = 1_800_000_000_000;
 
