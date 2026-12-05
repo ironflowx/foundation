@@ -186,6 +186,10 @@ CREATE TABLE steps (
     deadline INTEGER,
     PRIMARY KEY (run_id, position)
 );
+-- Fire's and `next_deadline`'s query: the open steps with a deadline, by it, so they read no run
+-- without one.
+CREATE INDEX steps_by_deadline ON steps (deadline, run_id)
+    WHERE deadline IS NOT NULL AND output IS NULL AND error_message IS NULL AND once = 0;
 -- Each run's journal entries (O1): its kind, and the fields of that kind the rows above do not
 -- hold. A step's input and output stay in its row, a completed run's output in its run's.
 CREATE TABLE journal (
@@ -1955,7 +1959,7 @@ impl ExecutionView for ReadStore<'_> {
 /// and the open's time plus its run's lease length, that sum saturating as a deadline does.
 const STEP_DEADLINES_SQL: &str = "SELECT r.id, s.position, MAX(s.deadline,
     MIN(?2, 9223372036854775807 - r.lease_seconds * 1000) + r.lease_seconds * 1000) AS due
-    FROM runs r JOIN steps s ON s.run_id = r.id AND s.position = r.steps
+    FROM steps s CROSS JOIN runs r ON r.id = s.run_id AND r.steps = s.position
     JOIN functions f ON f.name = r.function
     WHERE r.status = 'running' AND (r.deadline IS NULL OR r.deadline > ?1)
     AND s.deadline IS NOT NULL AND s.execution = r.execution
@@ -2045,6 +2049,33 @@ mod retry_plan {
                 .unwrap();
             assert_eq!(steps, [expected], "{sql}");
         }
+    }
+
+    /// Fire's and `next_deadline`'s step query reads the open steps with a deadline through their
+    /// index, then each one's run and function by key, and sorts only those: no running run without
+    /// a timed step is read (SPEC-9, review round 4).
+    #[test]
+    fn the_step_deadline_query_reads_only_timed_steps() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        let mut plan = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {STEP_DEADLINES_SQL}"))
+            .unwrap();
+        let values = std::iter::repeat_n(rusqlite::types::Null, plan.parameter_count());
+        let steps = plan
+            .query_map(params_from_iter(values), |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            steps,
+            [
+                "SEARCH s USING INDEX steps_by_deadline (deadline>?)",
+                "SEARCH r USING INDEX sqlite_autoindex_runs_1 (id=?)",
+                "SEARCH f USING INDEX sqlite_autoindex_functions_1 (name=?)",
+                "USE TEMP B-TREE FOR ORDER BY",
+            ]
+        );
     }
 }
 

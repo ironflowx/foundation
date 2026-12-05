@@ -8045,11 +8045,11 @@ fn a_begin_takes_the_lower_timeout_and_writes_its_deadline() {
             position: 1,
             deadline,
         }));
-        // A begin renews the lease too.
-        let entries: Vec<_> = entries
-            .into_iter()
-            .filter(|e| !matches!(e, Entry::LeaseRenewed { .. }))
-            .collect();
+        // A begin renews the lease too, after its companion: 10 s from the begin.
+        expected.push(Entry::LeaseRenewed {
+            run: id,
+            lease_until: Timestamp::from_millis(s.time + 10_000),
+        });
         assert_eq!(entries, expected, "{case}");
         assert_eq!(step_deadline(&s), deadline, "{case}");
         let began = journal(&s).into_iter().find_map(|e| match e.kind {
@@ -8093,6 +8093,26 @@ fn a_begin_takes_the_lower_timeout_and_writes_its_deadline() {
             "timeout_seconds is 1 to 86400, or 0 for none"
         )
     );
+    // The largest of each, alone, is taken: the begin's event time plus a day.
+    for (function, own) in [(Some(86_400), None), (None, Some(86_400))] {
+        let mut s = Store {
+            time: T,
+            ..Store::default()
+        };
+        let d = Definition {
+            step_timeout_seconds: function,
+            ..definition()
+        };
+        put_def(&mut s, d).unwrap();
+        s.outcome(start(), &key(1)).unwrap();
+        let lease = claim_10(&mut s, &key(1)).unwrap().to_string();
+        let begun = s.outcome(begin_timed(&lease, own), &key(1)).unwrap();
+        let run = Outcome::StepBegun(Begun::Run {
+            attempt: 1,
+            timeout_at: at(T + 86_400_000),
+        });
+        assert_eq!(begun, run, "{function:?}, {own:?}");
+    }
 }
 
 /// RUN-12: a step timeout's entry at its largest, a 256-byte name held in the step and quoted in

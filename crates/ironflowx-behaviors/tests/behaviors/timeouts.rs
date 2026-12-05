@@ -209,12 +209,19 @@ async fn began_released(w: &mut Runs) {
 )]
 async fn began_at_start(w: &mut Runs) {
     w.began_pay(LEASE).await;
-    // TMR-034's premise: both deadlines are set, at the same time, so both are due together.
+    // TMR-034's premise: the run's deadline, the step's and the lease all end 30 s after the
+    // begin, so the step's effective deadline is its stored one and both are due together.
     let run = w.run().await;
-    assert!(run.deadline.is_some(), "a run deadline: {run:?}");
+    let at = w
+        .timeouts
+        .began
+        .map(|t| Timestamp::from_millis(t.as_millis() + 30_000));
+    assert!(at.is_some(), "a begin");
+    let three = (run.deadline, w.timeouts.timeout_at, run.lease_until);
     assert_eq!(
-        w.timeouts.timeout_at, run.deadline,
-        "a step deadline with it"
+        three,
+        (at, at, at),
+        "run deadline, step deadline, lease: {run:?}"
     );
 }
 

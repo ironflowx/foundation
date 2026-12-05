@@ -2352,3 +2352,77 @@ fn a_sleep_crosses_whole() {
     }
     assert_eq!(JournalEntry::try_from(crossed), Err(Undecodable));
 }
+
+/// A step's deadline finer than a millisecond is no time, in each message that carries one: the
+/// message does not decode, rather than drop the deadline (STD-17, review round 4).
+#[test]
+fn a_step_deadline_finer_than_a_millisecond_does_not_decode() {
+    use ironflowx_proto::{BeginStepResponse, Explanation, JournalEntry, JournalKind, Run};
+    let mut begun = wire::BeginStepResponse::from(BeginStepResponse::Run {
+        attempt: 1,
+        timeout_at: None,
+    });
+    let Some(wire::begin_step_response::Answer::Run(r)) = begun.answer.as_mut() else {
+        panic!("a run");
+    };
+    r.timeout_at.get_or_insert_default().nanos = 1;
+    assert_eq!(
+        BeginStepResponse::try_from(begun),
+        Err(Undecodable),
+        "begin"
+    );
+
+    let mut entry = wire::JournalEntry::from(JournalEntry {
+        number: 1,
+        at: Timestamp::from_millis(0),
+        by: "embedder:app".parse().unwrap(),
+        kind: JournalKind::StepBegan {
+            execution: 1,
+            position: 1,
+            name: "pay".into(),
+            once: false,
+            input: None,
+            sleep_until: None,
+            deadline: None,
+        },
+    });
+    let Some(wire::journal_entry::Kind::StepBegan(b)) = entry.kind.as_mut() else {
+        panic!("a begin");
+    };
+    b.deadline.get_or_insert_default().nanos = 1;
+    assert_eq!(JournalEntry::try_from(entry), Err(Undecodable), "journal");
+
+    let mut run = wire::Run {
+        run_id: ID.into(),
+        status: "running".into(),
+        input: Some("null".into()),
+        created_by: "embedder:app".into(),
+        step: Some("pay".into()),
+        ..Default::default()
+    };
+    run.created_at.get_or_insert_default();
+    assert!(Run::try_from(run.clone()).is_ok(), "the run without it");
+    run.step_deadline.get_or_insert_default().nanos = 1;
+    assert_eq!(Run::try_from(run), Err(Undecodable), "run");
+
+    let mut explained = wire::Explanation {
+        run_id: ID.into(),
+        status: "running".into(),
+        code: "v1".into(),
+        reason: "leased".into(),
+        execution: Some(1),
+        held_by: Some("embedder:app".into()),
+        ..Default::default()
+    };
+    explained.lease_until.get_or_insert_default();
+    assert!(
+        Explanation::try_from(explained.clone()).is_ok(),
+        "the explanation without it"
+    );
+    explained.step_deadline.get_or_insert_default().nanos = 1;
+    assert_eq!(
+        Explanation::try_from(explained),
+        Err(Undecodable),
+        "explanation"
+    );
+}
