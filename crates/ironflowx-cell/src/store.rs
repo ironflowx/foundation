@@ -788,7 +788,8 @@ impl ExecutionTables for Tables<'_> {
 
     fn fail_run(&mut self, run: RunId, error: &RunError, at: Timestamp) -> rusqlite::Result<()> {
         // The open step's deadline counted only while its execution held the run: it leaves
-        // `steps_by_deadline` with the run, so fire reads no ended run. By key: the run's last step.
+        // `steps_by_deadline` with the run, so fire reads no ended run. By key: the run's last
+        // step.
         self.0.execute(
             "UPDATE steps SET deadline = NULL WHERE run_id = ?1
              AND position = (SELECT steps FROM runs WHERE id = ?1)
