@@ -6682,7 +6682,7 @@ async fn an_ended_runs_open_step_leaves_no_deadline_live_or_rebuilt() {
     };
     execute(&ledger, begin).await.unwrap();
     let open = (run.to_string(), 1, Some(T + 60_000));
-    assert_eq!(step_rows(&ledger), [open.clone()], "timed");
+    assert_eq!(step_rows(&ledger), [open], "timed");
     clock.step(30_000);
     let fire = Command::Fire {
         limit: FireLimit::MAX,
@@ -6691,7 +6691,7 @@ async fn an_ended_runs_open_step_leaves_no_deadline_live_or_rebuilt() {
     let cleared = (run.to_string(), 1, None);
     assert_eq!(
         step_rows(&ledger),
-        [cleared.clone()],
+        std::slice::from_ref(&cleared),
         "the run's end took it"
     );
     let indexed = "SELECT count(*) FROM steps WHERE deadline IS NOT NULL AND output IS NULL
