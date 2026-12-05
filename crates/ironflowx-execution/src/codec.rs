@@ -35,6 +35,8 @@ const RUN_FORKED: u8 = 21;
 /// A relabel: the run, its label before and after, and whether it ended an execution. Kind 21 is
 /// the fork's (O19).
 const RUN_RELABELLED: u8 = 22;
+/// A sleep: the run, the step's position and the due time. Kinds 23 to 25 are the deadlines' (T13).
+const SLEEP_SCHEDULED: u8 = 26;
 
 /// Appends `entry` to `out`, led by its kind byte.
 pub fn encode(Stored(entry): &Stored, out: &mut Vec<u8>) {
@@ -137,6 +139,16 @@ pub fn encode(Stored(entry): &Stored, out: &mut Vec<u8>) {
                 }
             }
             e.u32(*execution);
+        }
+        Entry::SleepScheduled {
+            run,
+            position,
+            due_at,
+        } => {
+            e.byte(SLEEP_SCHEDULED);
+            e.run(*run);
+            e.u32(*position);
+            e.time(*due_at);
         }
         Entry::StepCompleted {
             run,
@@ -376,6 +388,11 @@ pub fn decode(bytes: &mut &[u8]) -> Option<Stored> {
                 _ => return None,
             },
             execution: d.u32()?,
+        },
+        SLEEP_SCHEDULED => Entry::SleepScheduled {
+            run: d.run()?,
+            position: d.u32()?,
+            due_at: d.time()?,
         },
         STEP_COMPLETED => Entry::StepCompleted {
             run: d.run()?,

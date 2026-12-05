@@ -1,0 +1,387 @@
+//! `sleep.feature`, on the scenario's `Runs`, function "remind". "The operator" is the builder's
+//! key. Under either adapter the clock is the scenario's `ManualClock`: "the clock reaches the due
+//! time" steps it there, and nothing else wakes a sleep.
+
+use std::time::Duration;
+
+use cucumber::{given, then, when};
+use ironflowx_core::{Clock, ErrorKind, Timestamp};
+use ironflowx_proto::{
+    BeginStepRequest, BeginStepResponse, ClaimRunRequest, CompleteStepRequest, FailStepRequest,
+    FailStepResponse, JournalKind, Operations, RunStatus, StartRunRequest, StepRef,
+};
+
+use super::Runs;
+
+const PAIR: &str = "remind@v1";
+const OUTPUT: &[u8] = br#"{"loaded":true}"#;
+
+/// What a sleep scenario keeps between its steps.
+#[derive(Default)]
+pub struct State {
+    /// When the sleep began, and when it is due.
+    began: Option<Timestamp>,
+    due: Option<Timestamp>,
+    /// What each begin of the scenario answered, in order.
+    answers: Vec<BeginStepResponse>,
+    /// The ledger's log before a call that must append nothing.
+    log: Vec<(std::ffi::OsString, Vec<u8>)>,
+}
+
+impl Runs {
+    async fn start_remind(&mut self) {
+        let builder = self.builder().await;
+        let req = StartRunRequest {
+            function: "remind".into(),
+            ..StartRunRequest::default()
+        };
+        let started = self.ops().start_run(&builder, req).await.unwrap();
+        self.run_id = Some(started.run_id.to_string());
+    }
+
+    /// The executor claims the run, due now: the claim's execution.
+    async fn claim_remind(&mut self) -> u32 {
+        let claim = self.claim(&self.executor(), &[PAIR]).await.unwrap();
+        let claim = claim.expect("a due run");
+        assert_eq!(Some(claim.lease.run.to_string()), self.run_id);
+        self.lease = Some(claim.lease.to_string());
+        claim.lease.execution
+    }
+
+    async fn begin_sleep(&mut self, position: u32, name: &str, seconds: Option<u32>) {
+        self.tick();
+        let req = BeginStepRequest {
+            lease: self.lease(),
+            position,
+            name: name.into(),
+            sleep_seconds: seconds,
+            ..BeginStepRequest::default()
+        };
+        let answer = self.ops().begin_step(&self.executor(), req).await.unwrap();
+        self.sleep.answers.push(answer);
+    }
+
+    async fn complete_load(&mut self) {
+        self.tick();
+        let req = CompleteStepRequest {
+            lease: self.lease(),
+            position: 1,
+            output: Some(OUTPUT.to_vec()),
+        };
+        self.ops()
+            .complete_step(&self.executor(), req)
+            .await
+            .unwrap();
+    }
+
+    /// The scenario's last begin answered sleeping: its due time is kept.
+    fn slept(&mut self) -> Timestamp {
+        let Some(BeginStepResponse::Sleeping { due_at }) = self.sleep.answers.last() else {
+            panic!("not sleeping: {:?}", self.sleep.answers.last());
+        };
+        self.sleep.began = Some(self.clock.now());
+        self.sleep.due = Some(*due_at);
+        *due_at
+    }
+
+    /// A run of "remind" whose execution 1 completed step 1 "load", if `position` is 2, and sleeps
+    /// in step `position` "nap" for `seconds`.
+    async fn sleeps_in(&mut self, position: u32, seconds: u32) {
+        self.start_remind().await;
+        assert_eq!(self.claim_remind().await, 1);
+        if position == 2 {
+            self.begin_sleep(1, "load", None).await;
+            self.complete_load().await;
+        }
+        self.begin_sleep(position, "nap", Some(seconds)).await;
+        self.slept();
+    }
+
+    /// Steps the clock to the sleep's due time.
+    fn reach_due(&mut self) {
+        let due = self.sleep.due.expect("a sleep");
+        self.clock
+            .step(due.as_millis() - self.clock.now().as_millis());
+    }
+
+    fn answer(&self, nth_last: usize) -> &BeginStepResponse {
+        let answers = &self.sleep.answers;
+        &answers[answers.len() - 1 - nth_last]
+    }
+}
+
+// ---- Givens ----
+
+#[given(regex = r#"^an execution of a run of "remind" completed step 1 "load"$"#)]
+async fn completed_load(w: &mut Runs) {
+    w.start_remind().await;
+    w.claim_remind().await;
+    w.begin_sleep(1, "load", None).await;
+    w.complete_load().await;
+}
+
+#[given(regex = r#"^a run of "remind" sleeps in step (\d+) "nap" for (\d+) seconds$"#)]
+async fn sleeps(w: &mut Runs, position: u32, seconds: u32) {
+    w.sleeps_in(position, seconds).await;
+}
+
+#[given(regex = r#"^a run of "remind" slept in step 2 "nap" and execution 2 claimed it when due$"#)]
+async fn slept_and_claimed(w: &mut Runs) {
+    w.sleeps_in(2, 3600).await;
+    w.reach_due();
+    assert_eq!(w.claim_remind().await, 2);
+}
+
+#[given(
+    regex = r#"^a run of "remind" slept in step 1 "nap" and woke, and execution 2 completed the sleep$"#
+)]
+async fn slept_and_completed(w: &mut Runs) {
+    w.sleeps_in(1, 3600).await;
+    w.reach_due();
+    assert_eq!(w.claim_remind().await, 2);
+    w.begin_sleep(1, "nap", Some(3600)).await;
+    let null = BeginStepResponse::Completed {
+        output: b"null".to_vec(),
+    };
+    assert_eq!(w.answer(0), &null);
+}
+
+#[given(
+    regex = r#"^an execution of a run of "remind" failed step 1 "load" once, to be retried, and a later one completed it$"#
+)]
+async fn retried_load(w: &mut Runs) {
+    w.start_remind().await;
+    assert_eq!(w.claim_remind().await, 1);
+    w.begin_sleep(1, "load", None).await;
+    w.tick();
+    let req = FailStepRequest {
+        lease: w.lease(),
+        position: 1,
+        message: "not yet".into(),
+        ..FailStepRequest::default()
+    };
+    let failed = w.ops().fail_step(&w.executor(), req).await.unwrap();
+    let FailStepResponse::Retry { due_at } = failed else {
+        panic!("not retried: {failed:?}");
+    };
+    w.clock.step(due_at.as_millis() - w.clock.now().as_millis());
+    assert_eq!(w.claim_remind().await, 2);
+    w.begin_sleep(1, "load", None).await;
+    assert_eq!(w.answer(0), &BeginStepResponse::Run { attempt: 2 });
+    w.complete_load().await;
+}
+
+// ---- Whens ----
+
+#[when(regex = r#"^it begins step 2 "nap" with sleep_seconds 3600$"#)]
+async fn begins_sleep(w: &mut Runs) {
+    w.begin_sleep(2, "nap", Some(3600)).await;
+}
+
+#[when(regex = r#"^the executor claims "remind@v1" with nothing else queued$"#)]
+fn claims_waiting(w: &mut Runs) {
+    // The claim is sent when the clock moves, in the next step but one, so that the two run at
+    // once; that step shows it waited.
+    w.waiting = true;
+}
+
+#[when("the clock reaches the due time")]
+async fn clock_reaches_due(w: &mut Runs) {
+    assert!(w.waiting, "a waiting claim");
+    let due = w.sleep.due.expect("a sleep");
+    let req = ClaimRunRequest {
+        functions: vec![PAIR.into()],
+        wait_seconds: Some(20),
+        ..ClaimRunRequest::default()
+    };
+    let (tx, readings) = std::sync::mpsc::channel();
+    *w.told.lock().unwrap() = Some(tx);
+    let claim = {
+        let (ops, executor) = (w.ops(), w.executor());
+        let mut claim = std::pin::pin!(ops.claim_run(&executor, req));
+        // Its admission and two reads, through either adapter: it found the run not due and waits.
+        let mut read = 0;
+        while read < 3 {
+            tokio::select! {
+                biased;
+                early = &mut claim => panic!("the claim answered before the due time: {early:?}"),
+                () = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+            read += readings.try_iter().count();
+        }
+        *w.told.lock().unwrap() = None;
+        w.clock.step(due.as_millis() - w.clock.now().as_millis());
+        tokio::time::timeout(Duration::from_secs(15), claim)
+            .await
+            .expect("the claim took the run once due")
+    };
+    w.claim = Some(claim);
+}
+
+#[when(
+    regex = r#"^execution 2 begins step 1 "load" and then step 2 "nap" with sleep_seconds 3600$"#
+)]
+async fn replays(w: &mut Runs) {
+    w.begin_sleep(1, "load", None).await;
+    w.begin_sleep(2, "nap", Some(3600)).await;
+}
+
+#[when(regex = r#"^execution 2 begins step 2 "nap" again$"#)]
+async fn begins_again(w: &mut Runs) {
+    w.sleep.log = w.folded_log().await;
+    w.begin_sleep(2, "nap", Some(3600)).await;
+}
+
+#[when(
+    regex = r#"^the execution begins step 2 "nap" with sleep_seconds 60 and the run wakes and is claimed$"#
+)]
+async fn sleeps_and_wakes(w: &mut Runs) {
+    w.begin_sleep(2, "nap", Some(60)).await;
+    w.slept();
+    w.reach_due();
+    assert_eq!(w.claim_remind().await, 3);
+}
+
+#[when("the clock reaches the due time and the operator asks again")]
+async fn due_and_asks(w: &mut Runs) {
+    w.reach_due();
+    let run_id = w.run_id();
+    w.ask(run_id).await;
+}
+
+// ---- Thens ----
+
+#[then("the engine answers sleeping, due one hour after the begin")]
+fn answers_sleeping(w: &mut Runs) {
+    let due = w.slept();
+    let began = w.sleep.began.unwrap();
+    assert_eq!(due.as_millis() - began.as_millis(), 3_600_000);
+}
+
+#[then("the run reads queued, due then, with no lease")]
+async fn reads_queued(w: &mut Runs) {
+    let run = w.run().await;
+    assert_eq!(
+        (run.status, run.due_at, run.lease_until, run.execution),
+        (RunStatus::Queued, w.sleep.due, None, 1)
+    );
+}
+
+#[then(regex = r#"^the execution's next begin-step is a conflict, "this execution is over"$"#)]
+async fn next_begin_conflicts(w: &mut Runs) {
+    let req = BeginStepRequest {
+        lease: w.lease(),
+        position: 3,
+        name: "send".into(),
+        ..BeginStepRequest::default()
+    };
+    let e = w.ops().begin_step(&w.executor(), req).await.unwrap_err();
+    assert_eq!(
+        (e.kind, e.hint.as_deref()),
+        (ErrorKind::Conflict, Some("this execution is over")),
+        "{e:?}"
+    );
+}
+
+#[then("its release answers the sleep's due time")]
+async fn release_answers_due(w: &mut Runs) {
+    let released = w.release(&w.executor(), &w.lease()).await.unwrap();
+    assert_eq!(Some(released), w.sleep.due);
+}
+
+#[then("the claim waits")]
+fn claim_waits(w: &mut Runs) {
+    // Shown when the clock moves: the claim must not answer before.
+    assert!(w.waiting, "a waiting claim");
+}
+
+#[then("the claim takes the run with execution 2")]
+fn claim_takes(w: &mut Runs) {
+    let claim = w.claim.as_ref().expect("a claim").as_ref().unwrap();
+    let claim = claim.as_ref().expect("a run");
+    assert_eq!(Some(claim.lease.run.to_string()), w.run_id);
+    assert_eq!(claim.lease.execution, 2);
+}
+
+#[then("step 1 answers its recorded output, and step 2 answers completed with output null")]
+fn replay_answers(w: &mut Runs) {
+    let recorded = BeginStepResponse::Completed {
+        output: OUTPUT.to_vec(),
+    };
+    let null = BeginStepResponse::Completed {
+        output: b"null".to_vec(),
+    };
+    assert_eq!((w.answer(1), w.answer(0)), (&recorded, &null));
+}
+
+#[then("it answers completed with output null and nothing is appended")]
+async fn completes_once(w: &mut Runs) {
+    let null = BeginStepResponse::Completed {
+        output: b"null".to_vec(),
+    };
+    assert_eq!(w.answer(0), &null);
+    assert!(w.sleep.log == w.folded_log().await, "the log changed");
+}
+
+#[then("step 1's attempt count is 2, step 2's is 1, and the run has lost no lease")]
+async fn attempts(w: &mut Runs) {
+    let journal = w.read_journal().await;
+    let began = |at: u32| {
+        let at = |e: &&ironflowx_proto::JournalEntry| matches!(e.kind, JournalKind::StepBegan { position, .. } if position == at);
+        journal.entries.iter().filter(at).count()
+    };
+    assert_eq!((began(1), began(2)), (2, 1));
+    let run = w.run().await;
+    assert_eq!(
+        (run.status, run.execution, run.lost_leases),
+        (RunStatus::Running, 3, 0)
+    );
+}
+
+#[then(
+    "it holds created, claimed, step_began with sleep_until, released with that due time, claimed, step_completed with output null"
+)]
+fn sleep_journal(w: &mut Runs) {
+    let due = w.sleep.due.expect("a sleep");
+    let kinds: Vec<_> = w.entries().iter().map(|e| &e.kind).collect();
+    let [created, claimed, began, released, claimed_again, completed] = kinds.as_slice() else {
+        panic!("six entries: {kinds:?}");
+    };
+    assert!(
+        matches!(created, JournalKind::Created { .. }),
+        "{created:?}"
+    );
+    assert!(
+        matches!(claimed, JournalKind::Claimed { execution: 1, .. }),
+        "{claimed:?}"
+    );
+    assert!(
+        matches!(began, JournalKind::StepBegan { execution: 1, position: 1, sleep_until: Some(at), .. } if *at == due),
+        "{began:?}"
+    );
+    assert!(
+        matches!(released, JournalKind::Released { execution: 1, due_at } if *due_at == due),
+        "{released:?}"
+    );
+    assert!(
+        matches!(claimed_again, JournalKind::Claimed { execution: 2, .. }),
+        "{claimed_again:?}"
+    );
+    assert!(
+        matches!(completed, JournalKind::StepCompleted { execution: 2, position: 1, output } if output == b"null"),
+        "{completed:?}"
+    );
+}
+
+#[then(regex = r#"^the reason is sleeping, with due_at, step 2 "nap"$"#)]
+fn reason_sleeping(w: &mut Runs) {
+    let e = w.explained();
+    let step = StepRef {
+        position: 2,
+        name: "nap".into(),
+    };
+    assert_eq!(
+        (e.reason.as_str(), e.status, e.due_at, e.step.as_ref()),
+        ("sleeping", RunStatus::Queued, w.sleep.due, Some(&step))
+    );
+}

@@ -35,6 +35,7 @@ where
     runs_by_code(&mut make());
     relabels(&mut make());
     explain_reads(&mut make());
+    sleeps(&mut make());
 }
 
 fn at(millis: i64) -> Timestamp {
@@ -96,6 +97,7 @@ fn step(position: u32) -> Step {
         failures: 0,
         output: None,
         error: None,
+        sleep_until: None,
     }
 }
 
@@ -315,6 +317,8 @@ fn step_outcomes(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Err
         failures: 2,
         output: Some(b"0".to_vec()),
         error: Some(step_error(&first, None)),
+        // Only a sleep's companion sets it.
+        sleep_until: Some(at(5)),
         ..first.clone()
     };
     t.begin_step(id, &proposed).unwrap();
@@ -1654,6 +1658,15 @@ fn explain_reads(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Err
         ),
         (Recorded::Released, QueuedBecause::Released),
         (Recorded::StepBegan { position: 1 }, QueuedBecause::Released),
+        (Recorded::Slept { due_at: at(940) }, QueuedBecause::Slept),
+        (
+            Recorded::Claimed {
+                execution: 2,
+                lease_until: at(945),
+                lost_leases: None,
+            },
+            QueuedBecause::Slept,
+        ),
         (
             Recorded::StepFailed {
                 position: 1,
@@ -1706,4 +1719,74 @@ fn explain_reads(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Err
             "after {recorded:?}"
         );
     }
+}
+
+/// A sleep queues its running run until its due time, with no lease, and marks its open step; it
+/// touches no other run, and is refused for a queued run, a step with an outcome, a missing step
+/// and a step that sleeps already, each leaving the store as it was.
+fn sleeps(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: Debug>)) {
+    let id = running(t, 1);
+    let other = running(t, 2);
+    for run in [id, other] {
+        t.begin_step(run, &step(1)).unwrap();
+    }
+    let other_run = read_run(t, other);
+    let mut run = read_run(t, id);
+    t.sleep(id, 1, at(70_000))
+        .expect("a sleep touches its own run and step");
+    run.status = Status::Queued;
+    run.due_at = Some(at(70_000));
+    run.lease_until = None;
+    assert_eq!(read_run(t, id), run, "queued until the due time, no lease");
+    let sleeping = Step {
+        sleep_until: Some(at(70_000)),
+        ..step(1)
+    };
+    assert_eq!(
+        t.step(id, 1).unwrap(),
+        sleeping,
+        "the step sleeps until then"
+    );
+    assert_eq!(read_run(t, other), other_run, "the other run untouched");
+    assert_eq!(
+        t.step(other, 1).unwrap(),
+        step(1),
+        "the other step untouched"
+    );
+
+    // Queued, with a step that does not sleep yet: release the other run.
+    t.release(other, at(10_200)).unwrap();
+    let released = read_run(t, other);
+    assert!(t.sleep(other, 1, at(80_000)).is_err(), "a queued run");
+    assert_eq!(read_run(t, other), released, "a queued run stays as it was");
+    assert_eq!(
+        t.step(other, 1).unwrap(),
+        step(1),
+        "its step does not sleep"
+    );
+
+    t.claim(id, 2, at(80_000), 10, &by(2)).unwrap();
+    let woken = read_run(t, id);
+    assert!(t.sleep(id, 1, at(90_000)).is_err(), "a step sleeps once");
+    assert!(t.sleep(id, 2, at(90_000)).is_err(), "a missing step");
+    assert_eq!(read_run(t, id), woken, "refusals leave the run running");
+    assert_eq!(t.step(id, 1).unwrap(), sleeping, "and its sleep's due time");
+    t.complete_step(id, 1, b"null").unwrap();
+    t.begin_step(id, &step(2)).unwrap();
+    t.complete_step(id, 2, b"2").unwrap();
+    let completed = read_run(t, id);
+    assert!(
+        t.sleep(id, 2, at(90_000)).is_err(),
+        "a step with an outcome"
+    );
+    assert_eq!(
+        read_run(t, id),
+        completed,
+        "an outcome's refusal changes nothing"
+    );
+    let done = Step {
+        output: Some(b"2".to_vec()),
+        ..step(2)
+    };
+    assert_eq!(t.step(id, 2).unwrap(), done, "nor the step");
 }

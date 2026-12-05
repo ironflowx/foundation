@@ -243,6 +243,8 @@ pub struct Step {
     pub output: Option<Vec<u8>>,
     /// Its recorded failure, if it failed. A step with neither is open.
     pub error: Option<RunError>,
+    /// A sleep's due time, set by its first begin; `None` for any other step.
+    pub sleep_until: Option<Timestamp>,
 }
 
 impl Step {
@@ -279,12 +281,15 @@ pub enum Command {
         lease_seconds: Option<u32>,
         wait_seconds: Option<u32>,
     },
+    /// With `sleep_seconds`, the step is a sleep: begun new, it queues the run until the begin's
+    /// time plus that many seconds and ends the execution (architecture.md, "Sleep").
     BeginStep {
         lease: String,
         position: u32,
         name: String,
         once: bool,
         input: Option<Vec<u8>>,
+        sleep_seconds: Option<u32>,
     },
     CompleteStep {
         lease: String,
@@ -379,6 +384,13 @@ pub enum Entry {
         run: RunId,
         position: u32,
         output: Vec<u8>,
+    },
+    /// The companion of the `StepBegan` before it in its record: the step is a sleep, and the run
+    /// is queued, due at `due_at`, with no lease. Its execution is over, and nothing is counted.
+    SleepScheduled {
+        run: RunId,
+        position: u32,
+        due_at: Timestamp,
     },
     /// The step's final failure, its recorded outcome.
     StepFailed {
@@ -528,6 +540,10 @@ pub enum Recorded {
     },
     /// Due at the entry's time.
     Released,
+    /// A sleep's release: due at `due_at`.
+    Slept {
+        due_at: Timestamp,
+    },
     StepBegan {
         position: u32,
     },
@@ -574,6 +590,7 @@ impl Recorded {
             | Self::Created { .. }
             | Self::Claimed { .. }
             | Self::Released
+            | Self::Slept { .. }
             | Self::BodyFailed { .. }
             | Self::Completed
             | Self::Failed { .. } => None,
@@ -694,18 +711,20 @@ pub enum JournalKind {
         lease_until: Timestamp,
         lost_leases: Option<u32>,
     },
-    /// The executor gave the run back.
+    /// The executor gave the run back, or a sleep queued it until `due_at`.
     Released {
         execution: u32,
         due_at: Timestamp,
     },
-    /// A step was begun, for the first time or again by a later execution.
+    /// A step was begun, for the first time or again by a later execution. `sleep_until`: the
+    /// step is a sleep, due then.
     StepBegan {
         execution: u32,
         position: u32,
         name: String,
         once: bool,
         input: Option<Vec<u8>>,
+        sleep_until: Option<Timestamp>,
     },
     StepCompleted {
         execution: u32,
@@ -782,6 +801,8 @@ pub enum Begun {
     Failed { error: RunError },
     /// The run has ended.
     Ended(RunEnd),
+    /// The step is a sleep: the run is queued until `due_at` and this execution is over.
+    Sleeping { due_at: Timestamp },
 }
 
 /// What a command answers.
@@ -966,6 +987,9 @@ pub trait ExecutionTables {
     fn lose_lease(&mut self, run: RunId, lost_leases: u32) -> Result<(), Self::Error>;
     /// The running run is queued, due `at`, with no lease deadline.
     fn release(&mut self, run: RunId, at: Timestamp) -> Result<(), Self::Error>;
+    /// The running run's step at `position`, which must be open and not a sleep yet, sleeps until
+    /// `due_at`, and the run is queued, due then, with no lease deadline.
+    fn sleep(&mut self, run: RunId, position: u32, due_at: Timestamp) -> Result<(), Self::Error>;
     /// Records the step, open, and counts it among the run's steps; or, for a step the run
     /// counts, which must be open, records the execution that began it again and keeps the rest.
     fn begin_step(&mut self, run: RunId, step: &Step) -> Result<(), Self::Error>;
@@ -1092,6 +1116,7 @@ pub fn decide<V: ExecutionView>(
             name,
             once,
             input,
+            sleep_seconds,
         } => {
             if *position == 0 {
                 return Err(invalid("a step position is from 1"));
@@ -1107,7 +1132,14 @@ pub fn decide<V: ExecutionView>(
                 check_value("step input", input, MAX_STEP_INPUT_BYTES).map_err(refused)?;
             }
             let run = fence(view, lease, by)?;
-            begin_step(view, &run, *position, name, *once, input.as_deref(), now)
+            let step = Begin {
+                position: *position,
+                name,
+                once: *once,
+                input: input.as_deref(),
+                sleep_seconds: *sleep_seconds,
+            };
+            begin_step(view, &run, &step, now)
         }
         Command::CompleteStep {
             lease,
@@ -1866,16 +1898,29 @@ fn step_at<V: ExecutionView>(view: &V, run: &Run, position: u32) -> Result<Step,
     view.step(run.id, position).map_err(Error::Store)
 }
 
-/// `BeginStep` after the fence: the Steps table (architecture.md, "Steps").
+/// A `BeginStep`'s step, as the request has it.
+struct Begin<'a> {
+    position: u32,
+    name: &'a str,
+    once: bool,
+    input: Option<&'a [u8]>,
+    sleep_seconds: Option<u32>,
+}
+
+/// `BeginStep` after the fence: the Steps table (architecture.md, "Steps", "Sleep").
 fn begin_step<V: ExecutionView>(
     view: &V,
     fenced: &Fenced,
-    position: u32,
-    name: &str,
-    once: bool,
-    input: Option<&[u8]>,
+    begin: &Begin<'_>,
     now: Timestamp,
 ) -> Result<Decision, Error<V::Error>> {
+    let &Begin {
+        position,
+        name,
+        once,
+        input,
+        sleep_seconds,
+    } = begin;
     let run = fenced.run();
     match run.status {
         Status::Completed | Status::Failed => {
@@ -1903,6 +1948,19 @@ fn begin_step<V: ExecutionView>(
         }
         if let Some(outcome) = recorded(&step) {
             return answer(Outcome::StepBegun(outcome), Vec::new());
+        }
+        // A sleep answers by what its first begin recorded, whatever this one asks. A claim takes
+        // the run only once it is due (RUN-1), so the sleep is over: it completes, once (TMR-5).
+        if step.sleep_until.is_some() {
+            let entry = Entry::StepCompleted {
+                run: run.id,
+                position,
+                output: NULL.to_vec(),
+            };
+            let outcome = Outcome::StepBegun(Begun::Completed {
+                output: NULL.to_vec(),
+            });
+            return answer(outcome, vec![entry, renewal(run, now)]);
         }
         // Only step `n` can be open: one step at a time.
         let attempt = step.failures + 1;
@@ -1966,6 +2024,19 @@ fn begin_step<V: ExecutionView>(
         input: input.map(<[u8]>::to_vec),
         execution: run.execution,
     };
+    if let Some(seconds) = sleep_seconds {
+        // The execution ends here, as a release ends it, so no lease is renewed (T4).
+        let due_at = after(now, seconds);
+        let sleep = Entry::SleepScheduled {
+            run: run.id,
+            position,
+            due_at,
+        };
+        return answer(
+            Outcome::StepBegun(Begun::Sleeping { due_at }),
+            vec![entry, sleep],
+        );
+    }
     answer(begun(1), vec![entry, renewal(run, now)])
 }
 
@@ -2017,7 +2088,9 @@ fn step_outcome(step: &Step) -> Option<Outcome> {
     match recorded(step)? {
         Begun::Completed { output } => Some(Outcome::StepCompleted { output }),
         Begun::Failed { error } => Some(Outcome::StepFailed { error }),
-        Begun::Run { .. } | Begun::Ended(_) => unreachable!("only recorded outcomes"),
+        Begun::Run { .. } | Begun::Ended(_) | Begun::Sleeping { .. } => {
+            unreachable!("only recorded outcomes")
+        }
     }
 }
 
@@ -2356,6 +2429,7 @@ const fn entry_run(entry: &Entry) -> Option<RunId> {
         | Entry::LeaseRenewed { run, .. }
         | Entry::LeaseLost { run, .. }
         | Entry::Released { run }
+        | Entry::SleepScheduled { run, .. }
         | Entry::StepBegan { run, .. }
         | Entry::StepCompleted { run, .. }
         | Entry::StepFailed { run, .. }
@@ -2391,6 +2465,7 @@ fn journal_entry(entry: &Entry, lost_leases: Option<u32>) -> Option<(RunId, Reco
             lost_leases,
         },
         Entry::Released { .. } => Recorded::Released,
+        Entry::SleepScheduled { due_at, .. } => Recorded::Slept { due_at: *due_at },
         Entry::StepBegan { position, .. } => Recorded::StepBegan {
             position: *position,
         },
@@ -2561,8 +2636,14 @@ fn apply<T: ExecutionTables>(
                 failures: 0,
                 output: None,
                 error: None,
+                sleep_until: None,
             },
         ),
+        Entry::SleepScheduled {
+            run,
+            position,
+            due_at,
+        } => tables.sleep(*run, *position, *due_at),
         Entry::StepCompleted {
             run,
             position,
@@ -2779,6 +2860,7 @@ pub fn get_run_journal<V: ExecutionView>(
                 execution,
                 due_at: row.at,
             },
+            Recorded::Slept { due_at } => JournalKind::Released { execution, due_at },
             Recorded::StepBegan { position } => {
                 let step = view.step(run.id, position).map_err(Error::Store)?;
                 JournalKind::StepBegan {
@@ -2787,6 +2869,7 @@ pub fn get_run_journal<V: ExecutionView>(
                     name: step.name,
                     once: step.once,
                     input: step.input,
+                    sleep_until: step.sleep_until,
                 }
             }
             Recorded::StepCompleted { position } => {

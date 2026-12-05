@@ -928,20 +928,22 @@ fn feature_file(path: &'static str) -> Feature {
 
 /// How many cases carry `tag` and not `@pending`, an outline once per example, on the engine and
 /// through the door (not `@local`). Read from the files, not from what ran, so a filter that
-/// takes more or fewer cases, or leaves out an adapter, does not match it.
+/// takes more or fewer cases, or leaves out an adapter, does not match it. A case's tags are its
+/// scenario's and its `Examples` block's, as the run filters them.
 fn tagged_cases(tag: &str) -> (usize, usize) {
     let mut cases = (0, 0);
     for (file, _) in SCENARIOS {
-        for scenario in feature_file(path(file)).scenarios {
-            let has = |name: &str| scenario.tags.iter().any(|t| t == name);
+        let feature = feature_file(path(file))
+            .expand_examples()
+            .expect("examples expand");
+        for case in feature.scenarios {
+            let has = |name: &str| case.tags.iter().any(|t| t == name);
             if !has(tag) || has("pending") {
                 continue;
             }
-            let rows = scenario.examples.iter().filter_map(|e| e.table.as_ref());
-            let n = rows.map(|t| t.rows.len() - 1).sum::<usize>().max(1);
-            cases.0 += n;
+            cases.0 += 1;
             if !has("local") {
-                cases.1 += n;
+                cases.1 += 1;
             }
         }
     }
@@ -985,6 +987,7 @@ const SCENARIOS: &[(&str, usize)] = &[
     ("fork.feature", 21),
     ("relabel.feature", 14),
     ("explain.feature", 25),
+    ("sleep.feature", 12),
 ];
 
 const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/behaviors");
@@ -1069,6 +1072,7 @@ async fn main() {
             ("fork.feature", (23, 23), (0, 0)),
             ("relabel.feature", runs::RELABEL_RUNS, runs::RELABEL_PENDING),
             ("explain.feature", runs::EXPLAIN_RUNS, runs::EXPLAIN_PENDING),
+            ("sleep.feature", runs::SLEEP_RUNS, runs::SLEEP_PENDING),
         ] {
             let (failed, passed, not_built) = if file == "fork.feature" {
                 runs::run::<fork_world::ForkWorld>(path(file), remote).await

@@ -257,6 +257,7 @@ async fn step_order(m: &mut Model, rng: &mut Seed) {
                 name: "wrong".into(),
                 once: false,
                 input: None,
+                sleep_seconds: None,
             };
             m.failed(
                 0,

@@ -86,14 +86,14 @@ message Explanation {
   string run_id = 1 [json_name = "run_id"];
   // "queued", "running", "completed", "failed".
   string status = 2;
-  // One of an open set: "waiting_for_claim", "retry_delay", "leased", "lease_lapsed",
-  // "completed", "failed" in this release. A client that meets one it does not know reads the
+  // One of an open set: "waiting_for_claim", "retry_delay", "sleeping", "leased",
+  // "lease_lapsed", "completed", "failed" in this release. A client that meets one it does not know reads the
   // facts that are set.
   string reason = 3;
   // The run's code label.
   string code = 4;
   // waiting_for_claim: its due time, and the last thing that left it queued: "created",
-  // "forked", "released", "retried" or "relabelled".
+  // "forked", "released", "retried", "relabelled" or "slept".
   optional google.protobuf.Timestamp since = 5;
   optional string queued_because = 6 [json_name = "queued_because"];
   // waiting_for_claim, lease_lapsed: the function's code label, when it differs from the run's.
@@ -101,9 +101,10 @@ message Explanation {
   // waiting_for_claim, lease_lapsed: how many runs of the function on the run's label an
   // execution holds now. Zero: most likely nobody serves the label.
   optional uint64 leased_on_label = 8 [json_name = "leased_on_label"];
-  // retry_delay: when the run is due again.
+  // retry_delay: when the run is due again. sleeping: when the sleep is due.
   optional google.protobuf.Timestamp due_at = 9 [json_name = "due_at"];
-  // retry_delay: the step being retried, absent for the body. leased, lease_lapsed: the open step.
+  // retry_delay: the step being retried, absent for the body. sleeping: the sleep. leased,
+  // lease_lapsed: the open step.
   StepRef step = 10;
   // retry_delay: the failures so far of the step, or of the body, and the most allowed.
   optional uint32 attempt = 11;
@@ -433,6 +434,8 @@ message JournalStepBegan {
   bool once = 4;
   // JSON text, if one was sent.
   optional string input = 5 [(ironflowx.v1.json_text) = true];
+  // A sleep: when it is due.
+  optional google.protobuf.Timestamp sleep_until = 6 [json_name = "sleep_until"];
 }
 
 message JournalStepCompleted {

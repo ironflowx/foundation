@@ -473,7 +473,7 @@ fn the_whole_proto_generates() {
             .to_owned()
     };
     let begin = line("executions begin-step");
-    let shapes = r#"\"oneOf\":[{\"required\":[\"run\"]},{\"required\":[\"completed\"]},{\"required\":[\"ended\"]},{\"required\":[\"failed\"]}]"#;
+    let shapes = r#"\"oneOf\":[{\"required\":[\"run\"]},{\"required\":[\"completed\"]},{\"required\":[\"ended\"]},{\"required\":[\"failed\"]},{\"required\":[\"sleeping\"]}]"#;
     assert!(begin.contains(shapes), "{begin}");
     assert!(
         begin.contains(

@@ -189,6 +189,7 @@ impl ForkWorld {
             name: name.into(),
             once: false,
             input: input.map(|i| i.as_bytes().to_vec()),
+            sleep_seconds: None,
         };
         self.names.insert(position, name.into());
         self.ops().begin_step(&self.executor(), req).await.unwrap()

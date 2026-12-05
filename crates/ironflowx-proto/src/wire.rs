@@ -44,9 +44,10 @@ pub use generated::ironflowx::v1::{
     ListKeysResponse, ListRunsRequest, ListRunsResponse, ListedError, Next, PutFunctionRequest,
     PutFunctionResponse, RelabelRunRequest, RelabelRunResponse, ReleaseRunRequest,
     ReleaseRunResponse, Renewed, Retry, RevokeKeyRequest, RevokeKeyResponse, Run, RunEnd, RunError,
-    RunSummary, StartRunRequest, StartRunResponse, StepCompleted, StepFailed, StepRef, StepRun,
-    WhoamiRequest, WhoamiResponse, begin_step_response, complete_step_response, emit_batch_item,
-    fail_run_response, fail_step_response, heartbeat_result, journal_entry,
+    RunSummary, Sleeping, StartRunRequest, StartRunResponse, StepCompleted, StepFailed, StepRef,
+    StepRun, WhoamiRequest, WhoamiResponse, begin_step_request, begin_step_response,
+    complete_step_response, emit_batch_item, fail_run_response, fail_step_response,
+    heartbeat_result, journal_entry,
 };
 #[cfg(feature = "server")]
 pub use generated::ironflowx::v1::{
@@ -1015,6 +1016,7 @@ fn has_its_facts(e: &crate::Explanation) -> bool {
                 && e.max_attempts.is_some()
                 && e.error.is_some()
         }
+        "sleeping" => e.status == Queued && e.due_at.is_some() && e.step.is_some(),
         "leased" => {
             e.status == Running
                 && e.execution.is_some()
@@ -1047,7 +1049,7 @@ fn offered(e: &crate::Explanation, n: &crate::Next) -> bool {
     // Whatever its reason, an ended run is not relabelled (`run_ended`).
     let reason = !matches!(
         e.reason.as_str(),
-        "retry_delay" | "leased" | "completed" | "failed"
+        "retry_delay" | "sleeping" | "leased" | "completed" | "failed"
     ) && !matches!(e.status, RunStatus::Completed | RunStatus::Failed);
     let label = (1..=MAX_FUNCTION_NAME_BYTES).contains(&code.len())
         && code
@@ -1310,12 +1312,14 @@ impl From<crate::JournalEntry> for JournalEntry {
                 name,
                 once,
                 input,
+                sleep_until,
             } => Kind::from(JournalStepBegan {
                 execution,
                 position,
                 name,
                 once,
                 input: input.map(stored_text),
+                sleep_until: sleep_until.map(sent_time).into(),
                 ..JournalStepBegan::default()
             }),
             K::StepCompleted {
@@ -1474,6 +1478,7 @@ impl TryFrom<JournalEntry> for crate::JournalEntry {
                 name: b.name,
                 once: b.once,
                 input: b.input.map(String::into_bytes),
+                sleep_until: b.sleep_until.into_option().map(read_time).transpose()?,
             },
             Kind::StepCompleted(c) => K::StepCompleted {
                 execution: c.execution,
@@ -1795,6 +1800,9 @@ impl TryFrom<BeginStepRequest> for crate::BeginStepRequest {
             name: r.name,
             once: r.once,
             input: r.input.map(String::into_bytes),
+            sleep_seconds: r.sleep.map(|sleep| match sleep {
+                begin_step_request::Sleep::SleepSeconds(seconds) => seconds,
+            }),
         })
     }
 }
@@ -1809,6 +1817,7 @@ impl TryFrom<crate::BeginStepRequest> for BeginStepRequest {
             name: r.name,
             once: r.once,
             input: json_text(r.input, "a step input is not UTF-8")?,
+            sleep: r.sleep_seconds.map(begin_step_request::Sleep::SleepSeconds),
             ..Self::default()
         })
     }
@@ -1825,6 +1834,10 @@ impl From<crate::BeginStepResponse> for BeginStepResponse {
             crate::BeginStepResponse::Completed { output } => Answer::from(completed(output)),
             crate::BeginStepResponse::Failed { error } => Answer::from(failed(error)),
             crate::BeginStepResponse::Ended(end) => Answer::from(ended(end)),
+            crate::BeginStepResponse::Sleeping { due_at } => Answer::from(Sleeping {
+                due_at: Some(sent_time(due_at)).into(),
+                ..Sleeping::default()
+            }),
         };
         Self {
             answer: Some(answer),
@@ -1849,6 +1862,9 @@ impl TryFrom<BeginStepResponse> for crate::BeginStepResponse {
                 error: read_failed(*f)?,
             },
             Answer::Ended(e) => Self::Ended(read_ended(*e)?),
+            Answer::Sleeping(s) => Self::Sleeping {
+                due_at: read_time(s.due_at.into_option().ok_or(Undecodable)?)?,
+            },
         })
     }
 }

@@ -169,6 +169,7 @@ impl Runs {
             name: name.into(),
             once,
             input: None,
+            sleep_seconds: None,
         };
         let answer = self.ops().begin_step(&self.executor(), req).await;
         self.relabel.step = Some(answer.map(Answer::Begun));

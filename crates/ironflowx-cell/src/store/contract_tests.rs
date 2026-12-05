@@ -42,6 +42,7 @@ impl ExecutionTables for SqlTables {
         fn renew(run: RunId, lease_until: Timestamp);
         fn lose_lease(run: RunId, lost_leases: u32);
         fn release(run: RunId, at: Timestamp);
+        fn sleep(run: RunId, position: u32, due_at: Timestamp);
         fn begin_step(run: RunId, step: &Step);
         fn complete_step(run: RunId, position: u32, output: &[u8]);
         fn fail_step(run: RunId, position: u32, error: &RunError, counts: bool);
@@ -240,6 +241,7 @@ fn begin_first_step(t: &mut SqlTables) -> (RunId, Step) {
         failures: 0,
         output: None,
         error: None,
+        sleep_until: None,
     };
     t.begin_step(run, &step).unwrap();
     (run, step)
@@ -484,7 +486,7 @@ fn a_fork_fold_is_atomic_at_each_setter() {
         ("journal", "NEW.kind='fork_to'"),
         ("journal", "NEW.kind='fork_from'"),
         ("carried_steps", "1"),
-        ("journal_links", "1"),
+        ("journal_related", "1"),
         ("journal", "NEW.kind='carried'"),
     ] {
         let mut tables = SqlTables::empty();
@@ -645,14 +647,14 @@ fn fork_reads_refuse_damaged_links_and_outcomes() {
         ),
         (
             fork,
-            "UPDATE journal_links SET related_run=run_id WHERE number=2",
+            "UPDATE journal_related SET related_run=run_id WHERE number=2",
         ),
         (fork, "UPDATE steps SET once='text'"),
         (fork, "UPDATE steps SET name=X'FF'"),
         (fork, "UPDATE steps SET input='text'"),
         (
             fork,
-            "UPDATE journal_links SET related_run='bad' WHERE number=2",
+            "UPDATE journal_related SET related_run='bad' WHERE number=2",
         ),
         (
             fork,

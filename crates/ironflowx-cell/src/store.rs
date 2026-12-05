@@ -165,6 +165,8 @@ CREATE TABLE steps (
     failures INTEGER NOT NULL DEFAULT 0,
     error_step_position INTEGER,
     error_step_name TEXT,
+    -- A sleep's due time, which its companion sets after the begin (T13).
+    sleep_until INTEGER,
     PRIMARY KEY (run_id, position)
 );
 -- Each run's journal entries (O1): its kind, and the fields of that kind the rows above do not
@@ -192,8 +194,10 @@ CREATE TABLE journal (
     PRIMARY KEY (run_id, number)
 );
 -- A journal entry's related run: the fork kept it out of `journal`'s columns; the relabel's columns
--- change them, and an older writer rebuilds rather than insert into them (D153).
-CREATE TABLE journal_links (
+-- change them, and an older writer rebuilds rather than insert into them (D153). Named
+-- `journal_links` before the sleep: every writer from before probes that name at open, so it
+-- rebuilds a store this version wrote rather than read a sleep it does not know.
+CREATE TABLE journal_related (
     run_id TEXT NOT NULL,
     number INTEGER NOT NULL,
     related_run TEXT NOT NULL,
@@ -621,6 +625,23 @@ impl ExecutionTables for Tables<'_> {
         )?)
     }
 
+    fn sleep(&mut self, run: RunId, position: u32, due_at: Timestamp) -> rusqlite::Result<()> {
+        let id = run.to_string();
+        // The run first, only while its step is open and not a sleep yet, so a refusal changes
+        // nothing; then that step, by its primary key.
+        one(self.0.execute(
+            "UPDATE runs SET status = 'queued', due_at = ?3, lease_until = NULL
+             WHERE id = ?1 AND status = 'running' AND EXISTS (SELECT 1 FROM steps
+             WHERE run_id = ?1 AND position = ?2 AND output IS NULL AND error_message IS NULL
+             AND sleep_until IS NULL)",
+            params![id, position, Millis(due_at)],
+        )?)?;
+        one(self.0.execute(
+            "UPDATE steps SET sleep_until = ?3 WHERE run_id = ?1 AND position = ?2",
+            params![id, position, Millis(due_at)],
+        )?)
+    }
+
     fn begin_step(&mut self, run: RunId, s: &Step) -> rusqlite::Result<()> {
         let id = run.to_string();
         // Begun again: only the execution changes, only while the step is open, and only under
@@ -859,6 +880,11 @@ impl ExecutionTables for Tables<'_> {
                     )
                 }
                 Recorded::Released => ("released", None, None, None, None, None, None, None, None),
+                // A sleep's release, told apart by its due time.
+                Recorded::Slept { due_at } => {
+                    let due_at = Some(Millis(*due_at));
+                    ("released", None, None, None, None, None, None, due_at, None)
+                }
                 Recorded::StepBegan { position } => (
                     "step_began",
                     None,
@@ -977,7 +1003,7 @@ impl ExecutionTables for Tables<'_> {
         )?;
         if let Some(related) = related {
             self.0.execute(
-                "INSERT INTO journal_links VALUES (?1, ?2, ?3)",
+                "INSERT INTO journal_related VALUES (?1, ?2, ?3)",
                 params![run.to_string(), number, related.to_string()],
             )?;
         }
@@ -1141,7 +1167,7 @@ const SUMMARY_COLUMNS: &str = "id, sequence, function, code, status, input IS NO
 
 const JOURNAL_COLUMNS: &str = "number, at, by, kind, function, code, execution, lease_until, \
      lost_leases, position, due_at, error_code, error_message, error_step_position, \
-     error_step_name, (SELECT related_run FROM journal_links l WHERE l.run_id=journal.run_id \
+     error_step_name, (SELECT related_run FROM journal_related l WHERE l.run_id=journal.run_id \
      AND l.number=journal.number), from_code, ended FROM journal";
 
 /// Each journal row a page may read: its number, whether it is a claim, and its payload in bytes,
@@ -1160,7 +1186,7 @@ const JOURNAL_SIZES: &str = "SELECT j.number, j.kind = 'claimed', CASE j.kind
         + ifnull(length(CAST(j.error_message AS BLOB)), 0) END
     FROM journal j LEFT JOIN runs r ON r.id = j.run_id
     LEFT JOIN steps s ON s.run_id = j.run_id AND s.position = j.position
-    LEFT JOIN journal_links l ON l.run_id = j.run_id AND l.number = j.number AND j.kind = 'carried'
+    LEFT JOIN journal_related l ON l.run_id = j.run_id AND l.number = j.number AND j.kind = 'carried'
     LEFT JOIN steps c ON c.run_id = l.related_run AND c.position = j.position
     WHERE j.run_id = ?1 AND j.number > ?2 AND (?3 IS NULL OR j.kind = 'claimed'
         OR j.position = ?3 AND j.kind NOT IN ('fork_to', 'fork_from'))
@@ -1204,7 +1230,10 @@ fn row_journal(r: &rusqlite::Row<'_>) -> rusqlite::Result<JournalRow> {
             lease_until: time(7)?,
             lost_leases: r.get(8)?,
         },
-        "released" => Recorded::Released,
+        "released" => match r.get::<_, Option<Millis>>(10)? {
+            None => Recorded::Released,
+            Some(due_at) => Recorded::Slept { due_at: due_at.0 },
+        },
         "step_began" => Recorded::StepBegan {
             position: r.get(9)?,
         },
@@ -1244,7 +1273,7 @@ fn row_journal(r: &rusqlite::Row<'_>) -> rusqlite::Result<JournalRow> {
     })
 }
 
-const STEP_COLUMNS: &str = "position, name, once, input, execution, output, error_code, error_message, failures, error_step_position, error_step_name FROM steps";
+const STEP_COLUMNS: &str = "position, name, once, input, execution, output, error_code, error_message, failures, error_step_position, error_step_name, sleep_until FROM steps";
 
 // A local step may still be open. A carried step needs one outcome and matching origins
 // before either BeginStep or ForkRun may use it.
@@ -1255,7 +1284,7 @@ const STEP_AT: &str = "WHERE run_id = COALESCE(
     AND (error_step_position IS NULL) = (error_step_name IS NULL)
     AND (error_step_position IS NULL OR error_message IS NOT NULL)
     AND run_id = COALESCE((
-        SELECT l.related_run FROM journal_links l JOIN journal j USING (run_id, number)
+        SELECT l.related_run FROM journal_related l JOIN journal j USING (run_id, number)
         WHERE (l.run_id, l.number, j.kind, j.position) = (?1, ?2+1, 'carried', ?2)), ?1)";
 
 /// A status as stored, which only `Status::as_str` writes.
@@ -1612,6 +1641,7 @@ impl ExecutionView for ReadStore<'_> {
                     failures: r.get(8)?,
                     output: r.get(5)?,
                     error,
+                    sleep_until: r.get::<_, Option<Millis>>(11)?.map(|m| m.0),
                 })
             });
         // No row: a step the run counts is lost, so the read store has failed.
@@ -1793,8 +1823,10 @@ impl ExecutionView for ReadStore<'_> {
             .0
             .query_row(QUEUED_BECAUSE_SQL, [run.to_string()], |r| {
                 let kind: String = r.get(0)?;
+                let slept = r.get::<_, Option<Millis>>(1)?.is_some();
                 Ok(match kind.as_str() {
                     "created" => QueuedBecause::Created,
+                    "released" if slept => QueuedBecause::Slept,
                     "released" => QueuedBecause::Released,
                     "relabelled" => QueuedBecause::Relabelled,
                     "fork_from" => QueuedBecause::Forked,
@@ -1807,8 +1839,8 @@ impl ExecutionView for ReadStore<'_> {
     }
 }
 
-/// The kind of the latest journal entry that left the run ?1 queued.
-const QUEUED_BECAUSE_SQL: &str = "SELECT kind FROM journal WHERE run_id = ?1
+/// The kind and due time of the latest journal entry that left the run ?1 queued.
+const QUEUED_BECAUSE_SQL: &str = "SELECT kind, due_at FROM journal WHERE run_id = ?1
     AND (kind IN ('created', 'fork_from', 'released', 'relabelled', 'body_failed')
     OR (kind = 'step_failed' AND due_at IS NOT NULL))
     ORDER BY number DESC LIMIT 1";

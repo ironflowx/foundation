@@ -301,6 +301,7 @@ pub fn journal() -> RunJournal {
             name: "réserve\u{1}".into(),
             once: true,
             input: Some(METADATA.into()),
+            sleep_until: None,
         },
         JournalKind::StepBegan {
             execution: 5,
@@ -308,6 +309,7 @@ pub fn journal() -> RunJournal {
             name: "pay".into(),
             once: false,
             input: None,
+            sleep_until: None,
         },
         JournalKind::StepCompleted {
             execution: 6,

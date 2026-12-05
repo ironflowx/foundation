@@ -1,5 +1,5 @@
 //! `functions.feature`, `execution.feature`, `journal.feature`, `relabel.feature` and
-//! `explain.feature`, on the engine
+//! `explain.feature` and `sleep.feature`, on the engine
 //! and, but for what is `@local`, through the door. A scenario tagged `@pending` is not built yet:
 //! it runs apart, is reported, and fails the run if it passes, so its tag is dropped when it can
 //! be.
@@ -38,6 +38,8 @@ pub(super) mod journal;
 use super::adapter::Served;
 #[path = "relabel.rs"]
 mod relabel;
+#[path = "sleep.rs"]
+mod sleep;
 
 /// How many cases of each file pass on the engine, and through the door, an outline once per
 /// example; and how many are pending, on the engine and through the door.
@@ -53,6 +55,9 @@ pub const RELABEL_PENDING: (usize, usize) = (0, 0);
 /// `explain.feature`.
 pub const EXPLAIN_RUNS: (usize, usize) = (34, 27);
 pub const EXPLAIN_PENDING: (usize, usize) = (0, 0);
+/// `sleep.feature`.
+pub const SLEEP_RUNS: (usize, usize) = (6, 6);
+pub const SLEEP_PENDING: (usize, usize) = (11, 10);
 
 const T: i64 = 1_800_000_000_000;
 
@@ -139,6 +144,7 @@ pub struct Runs {
     journal_bytes: (Option<Vec<u8>>, Option<Vec<u8>>),
     relabel: relabel::State,
     explain: explain::State,
+    sleep: sleep::State,
 }
 
 impl Served for Runs {
@@ -255,6 +261,7 @@ impl Runs {
             journal_bytes: (None, None),
             relabel: relabel::State::default(),
             explain: explain::State::default(),
+            sleep: sleep::State::default(),
         }
     }
 
@@ -561,11 +568,11 @@ async fn executor(w: &mut Runs) {
     w.executor = Some(w.create(scopes("execute")).await);
 }
 
-#[given(regex = r#"^function "charge" with code "v1", no trigger and no policy$"#)]
-async fn charge(w: &mut Runs) {
+#[given(regex = r#"^function "(charge|remind)" with code "v1", no trigger and no policy$"#)]
+async fn charge(w: &mut Runs, name: String) {
     let builder = w.builder().await;
     let req = PutFunctionRequest {
-        name: "charge".into(),
+        name,
         code: "v1".into(),
         ..PutFunctionRequest::default()
     };
@@ -1329,6 +1336,7 @@ async fn began(w: &mut Runs, name: String, once: String, released: String) {
         name,
         once: !once.is_empty(),
         input: None,
+        sleep_seconds: None,
     };
     let begun = w.ops().begin_step(&cx, req).await.unwrap();
     assert_eq!(begun, BeginStepResponse::Run { attempt: 1 });
@@ -1551,6 +1559,7 @@ async fn third_execution(w: &mut Runs) {
         name: "email".into(),
         once: true,
         input: None,
+        sleep_seconds: None,
     };
     let begun = w.ops().begin_step(&another, req).await.unwrap();
     assert_eq!(Some(begun), w.begun);
@@ -2419,6 +2428,7 @@ async fn claimed_and_began_once(w: &mut Runs) {
         name: "email".into(),
         once: true,
         input: None,
+        sleep_seconds: None,
     };
     let begun = w.ops().begin_step(&w.executor(), req).await.unwrap();
     assert_eq!(begun, BeginStepResponse::Run { attempt: 1 });
@@ -2953,6 +2963,7 @@ async fn execution_that(w: &mut Runs, did: String) {
         name: "pay".into(),
         once: did.ends_with("as once"),
         input: None,
+        sleep_seconds: None,
     };
     if did.contains("step 1") && !did.starts_with("began") {
         assert_eq!(

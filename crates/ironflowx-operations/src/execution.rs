@@ -92,6 +92,7 @@ pub(crate) fn begin(req: BeginStepRequest) -> Command {
         name: req.name,
         once: req.once,
         input: req.input,
+        sleep_seconds: req.sleep_seconds,
     }
 }
 
@@ -201,6 +202,7 @@ pub(crate) fn begin_answer(o: execution::Outcome) -> BeginStepResponse {
             error: self::error(error),
         },
         Begun::Ended(end) => BeginStepResponse::Ended(self::end(end)),
+        Begun::Sleeping { due_at } => BeginStepResponse::Sleeping { due_at },
     }
 }
 
@@ -435,6 +437,10 @@ pub(crate) fn explanation(e: execution::Explanation) -> Explanation {
             out.max_attempts = Some(max_attempts);
             out.error = Some(error(e));
         }
+        R::Sleeping { due_at, step } => {
+            out.due_at = Some(due_at);
+            out.step = Some(step_ref(step));
+        }
         R::Leased {
             execution,
             held_by,
@@ -567,12 +573,14 @@ pub(crate) fn journal_entry(e: execution::JournalEntry) -> JournalEntry {
             name,
             once,
             input,
+            sleep_until,
         } => JournalKind::StepBegan {
             execution,
             position,
             name,
             once,
             input,
+            sleep_until,
         },
         K::StepCompleted {
             execution,

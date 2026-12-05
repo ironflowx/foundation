@@ -996,6 +996,7 @@ fn begin(lease: &str, position: u32, once: bool, input: &[u8]) -> Command {
         name: step_ref(position).name,
         once,
         input: Some(input.to_vec()),
+        sleep_seconds: None,
     }
 }
 
@@ -1186,6 +1187,7 @@ impl Model {
                 failures: 0,
                 output: None,
                 error: None,
+                sleep_until: None,
             });
         step.execution = lease.execution;
         let attempt = step.failures + 1;

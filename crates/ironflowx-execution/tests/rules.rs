@@ -151,6 +151,7 @@ fn begin(lease: &str, position: u32, name: &str) -> Command {
         name: name.to_owned(),
         once: false,
         input: None,
+        sleep_seconds: None,
     }
 }
 
@@ -1219,6 +1220,7 @@ fn begin_with(lease: &str, position: u32, name: &str, once: bool, input: Option<
         name: name.to_owned(),
         once,
         input: input.map(<[u8]>::to_vec),
+        sleep_seconds: None,
     }
 }
 
@@ -1612,6 +1614,7 @@ fn the_edges_of_a_put_a_claim_and_a_step_input() {
         name: "a".into(),
         once: false,
         input: Some(format!("\"{}\"", "x".repeat(len - 2)).into_bytes()),
+        sleep_seconds: None,
     };
     let refused = s
         .outcome(input(MAX_STEP_INPUT_BYTES + 1), &key(2))
@@ -4120,6 +4123,7 @@ fn a_journal_holds_every_change_of_a_run_in_order() {
                 name: "reserve".into(),
                 once: false,
                 input: Some(b"[ 1 ]".to_vec()),
+                sleep_until: None,
             },
             JournalKind::StepCompleted {
                 execution: 1,
@@ -4132,6 +4136,7 @@ fn a_journal_holds_every_change_of_a_run_in_order() {
                 name: "pay".into(),
                 once: false,
                 input: None,
+                sleep_until: None,
             },
             JournalKind::StepFailed {
                 execution: 1,
@@ -4151,6 +4156,7 @@ fn a_journal_holds_every_change_of_a_run_in_order() {
                 name: "pay".into(),
                 once: false,
                 input: None,
+                sleep_until: None,
             },
             JournalKind::StepFailed {
                 execution: 2,
@@ -4829,6 +4835,7 @@ fn a_full_fork_records_ranges_and_never_moves_a_steps_output() {
             failures: 0,
             output: None,
             error: None,
+            sleep_until: None,
         };
         s.tables.begin_step(source, &step).unwrap();
         s.tables.complete_step(source, position, &json).unwrap();
@@ -6340,6 +6347,7 @@ fn a_journal_entry_counts_its_inputs_outputs_and_errors_in_bytes() {
         name: "reserve".into(),
         once: true,
         input,
+        sleep_until: None,
     };
     for (kind, bytes) in [
         (created(Origin::Input(b"[1, 2]".to_vec())), 6),

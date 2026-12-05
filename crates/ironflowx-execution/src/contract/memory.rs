@@ -217,7 +217,8 @@ impl ExecutionView for MemoryTables {
             Recorded::ForkTo { .. }
             | Recorded::Relabelled { .. }
             | Recorded::Claimed { .. }
-            | Recorded::Released => 0,
+            | Recorded::Released
+            | Recorded::Slept { .. } => 0,
         };
         let mut rows = Vec::new();
         // By position, the latest claim not yet read, as the SQL read keeps it.
@@ -268,6 +269,7 @@ impl ExecutionView for MemoryTables {
             .find_map(|row| match row.recorded {
                 Recorded::Created { .. } => Some(QueuedBecause::Created),
                 Recorded::Released => Some(QueuedBecause::Released),
+                Recorded::Slept { .. } => Some(QueuedBecause::Slept),
                 Recorded::Relabelled { .. } => Some(QueuedBecause::Relabelled),
                 Recorded::ForkFrom { .. } => Some(QueuedBecause::Forked),
                 Recorded::BodyFailed { .. }
@@ -468,6 +470,19 @@ impl ExecutionTables for MemoryTables {
         Ok(())
     }
 
+    fn sleep(&mut self, run: RunId, position: u32, due_at: Timestamp) -> Result<(), String> {
+        let r = running_run(&mut self.runs, run)?;
+        let step = open_step(&mut self.steps, run, position)?;
+        if step.sleep_until.is_some() {
+            return Err(format!("step {position} of {run} already sleeps"));
+        }
+        step.sleep_until = Some(due_at);
+        r.status = Status::Queued;
+        r.due_at = Some(due_at);
+        r.lease_until = None;
+        Ok(())
+    }
+
     fn fail_run(&mut self, run: RunId, error: &RunError, at: Timestamp) -> Result<(), String> {
         let r = running_run(&mut self.runs, run)?;
         r.status = Status::Failed;
@@ -498,6 +513,7 @@ impl ExecutionTables for MemoryTables {
                     failures: 0,
                     output: None,
                     error: None,
+                    sleep_until: None,
                     ..step.clone()
                 },
             );
