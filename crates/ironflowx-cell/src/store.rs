@@ -408,6 +408,21 @@ pub(crate) fn apply(
 
 struct Tables<'a>(&'a Transaction<'a>);
 
+impl Tables<'_> {
+    /// The run's execution ends, in any way: its open step's deadline stops counting (D175), so
+    /// it leaves `steps_by_deadline` and no read passes over it (D178). By key: the run's last
+    /// step, while it is open; the next execution's begin and its companion set a new one.
+    fn end_execution(&self, run: RunId) -> rusqlite::Result<()> {
+        self.0.execute(
+            "UPDATE steps SET deadline = NULL WHERE run_id = ?1
+             AND position = (SELECT steps FROM runs WHERE id = ?1)
+             AND output IS NULL AND error_message IS NULL",
+            [run.to_string()],
+        )?;
+        Ok(())
+    }
+}
+
 impl EventTables for Tables<'_> {
     type Error = rusqlite::Error;
 
@@ -641,6 +656,8 @@ impl ExecutionTables for Tables<'_> {
         lease_seconds: u32,
         by: &Emitter,
     ) -> rusqlite::Result<()> {
+        // A claim that takes a running run ends the execution that held it.
+        self.end_execution(run)?;
         one(self.0.execute(
             "UPDATE runs SET status = 'running', execution = ?2, lease_until = ?3,
              lease_seconds = ?4, claimed_by = ?5, due_at = NULL, retry_target = NULL,
@@ -670,6 +687,7 @@ impl ExecutionTables for Tables<'_> {
     }
 
     fn release(&mut self, run: RunId, at: Timestamp) -> rusqlite::Result<()> {
+        self.end_execution(run)?;
         one(self.0.execute(
             "UPDATE runs SET status = 'queued', due_at = ?2, lease_until = NULL
              WHERE id = ?1 AND status = 'running'",
@@ -772,6 +790,7 @@ impl ExecutionTables for Tables<'_> {
         due_at: Timestamp,
         target: RetryTarget,
     ) -> rusqlite::Result<()> {
+        self.end_execution(run)?;
         let id = run.to_string();
         // At most one row by each primary key: the run, and for a step retry, its open step.
         let position = match target {
@@ -813,15 +832,7 @@ impl ExecutionTables for Tables<'_> {
     }
 
     fn fail_run(&mut self, run: RunId, error: &RunError, at: Timestamp) -> rusqlite::Result<()> {
-        // The open step's deadline counted only while its execution held the run: it leaves
-        // `steps_by_deadline` with the run, so fire reads no ended run. By key: the run's last
-        // step.
-        self.0.execute(
-            "UPDATE steps SET deadline = NULL WHERE run_id = ?1
-             AND position = (SELECT steps FROM runs WHERE id = ?1)
-             AND output IS NULL AND error_message IS NULL",
-            [run.to_string()],
-        )?;
+        self.end_execution(run)?;
         one(self.0.execute(
             "UPDATE runs SET status = 'failed', error_code = ?2, error_message = ?3, ended_at = ?4,
              lease_until = NULL, error_step_position = ?5, error_step_name = ?6, due_at = NULL,
@@ -844,6 +855,9 @@ impl ExecutionTables for Tables<'_> {
         ended: Option<Timestamp>,
     ) -> rusqlite::Result<()> {
         let id = run.to_string();
+        if ended.is_some() {
+            self.end_execution(run)?;
+        }
         one(match ended {
             Some(at) => self.0.execute(
                 "UPDATE runs SET code = ?2, lost_leases = 0, status = 'queued', due_at = ?3,

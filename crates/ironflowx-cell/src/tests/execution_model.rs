@@ -646,8 +646,9 @@ impl Model {
             run.due_at = Some(now);
             run.lease_until = None;
             run.relabelled = true;
+            self.end_execution(id);
         }
-        let after = run.clone();
+        let after = self.run(id).clone();
         let after = self.expected(&after);
         let changed = Answer::Relabelled {
             run: after,
@@ -1023,6 +1024,7 @@ impl Model {
                 }
             }
             let now = self.now();
+            self.end_execution(id);
             let run = self.run_mut(id);
             run.execution += 1;
             run.status = Status::Running;
@@ -1092,6 +1094,14 @@ impl Model {
         }
     }
 
+    /// The run's execution ends, in any way: its open step's deadline stops counting (D175, D178).
+    fn end_execution(&mut self, id: RunId) {
+        let last = (id, self.run(id).steps);
+        if let Some(open) = self.steps.get_mut(&last).filter(|step| !step.resolved()) {
+            open.deadline = None;
+        }
+    }
+
     fn end(&mut self, id: RunId, status: Status, error: Option<RunError>) -> RunEnd {
         let now = self.now();
         let run = self.run_mut(id);
@@ -1099,11 +1109,7 @@ impl Model {
         run.error = error.clone();
         run.lease_until = None;
         run.ended_at = Some(now);
-        // An open step's deadline leaves with its run (T5).
-        let last = (id, run.steps);
-        if let Some(open) = self.steps.get_mut(&last).filter(|step| !step.resolved()) {
-            open.deadline = None;
-        }
+        self.end_execution(id);
         RunEnd {
             run: id,
             status,
@@ -2141,6 +2147,7 @@ impl Model {
             "a step timeout's retry is due {delay} ms on, of {base}"
         );
         self.steps.get_mut(&(id, position)).unwrap().failures = failures;
+        self.end_execution(id);
         let run = self.run_mut(id);
         run.status = Status::Queued;
         run.due_at = Some(due_at);
@@ -2219,6 +2226,7 @@ impl Model {
             Answer::Released { due_at },
         )
         .await;
+        self.end_execution(lease.run);
         let run = self.run_mut(lease.run);
         run.status = Status::Queued;
         run.due_at = Some(due_at);
@@ -2241,6 +2249,7 @@ impl Model {
         if let RetryTarget::Step(position) = target {
             self.steps.get_mut(&(lease.run, position)).unwrap().failures += 1;
         }
+        self.end_execution(lease.run);
         let run = self.run_mut(lease.run);
         run.status = Status::Queued;
         run.due_at = Some(due_at);

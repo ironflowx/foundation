@@ -6898,6 +6898,19 @@ async fn after_a_reopen_steps_fire_in_effective_order() {
         (true, Some(ironflowx_execution::RetryTarget::Step(1))),
         "slow retried step 1"
     );
+    // The retry ended slow's execution, and with it its step's deadline (D178); the rebuild
+    // below folds the same rows.
+    let mut rows = step_rows(&ledger);
+    rows.sort_by_key(|(id, ..)| ids.iter().position(|i| i == id));
+    assert_eq!(
+        rows,
+        [
+            (ids[0].clone(), 1, None),
+            (ids[1].clone(), 1, millis(40)),
+            (ids[2].clone(), 1, millis(86_400))
+        ],
+        "the step rows after both fires"
+    );
     assert_eq!(ledger.next_deadline().await, Ok(at(86_400)));
     let read = ledger.get_run(&far.to_string()).await.unwrap();
     assert!(!read.timed_out, "far is a day ahead");

@@ -281,7 +281,7 @@ pub struct Step {
     pub sleep_until: Option<Timestamp>,
     /// The deadline its latest begin set: that begin's time plus the step timeout that applied
     /// (T5). It counts only while the execution that began it holds the run, and an open step
-    /// loses it when its run ends; the journal keeps the begin's.
+    /// loses it when that execution ends, in any way (D178); the journal keeps the begin's.
     pub deadline: Option<Timestamp>,
 }
 

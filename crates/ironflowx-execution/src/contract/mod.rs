@@ -39,6 +39,7 @@ where
     deadlines(&mut make());
     step_timeouts(&mut make());
     counting_step_deadlines(&mut make());
+    execution_ends(&mut make());
 }
 
 fn at(millis: i64) -> Timestamp {
@@ -2330,4 +2331,61 @@ fn counting_step_deadlines(
             .collect::<Vec<_>>(),
         "a run whose deadline has passed"
     );
+}
+
+/// Each way an execution ends clears its open step's deadline, which counted only while that
+/// execution held the run (D175, D178): a release, a retry of the step or of the body, a relabel
+/// that ends it, a claim that takes the run again, and the run's failure. A relabel that ends
+/// none, and a renewal, keep it; so does a step recorded before.
+fn execution_ends(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: Debug>)) {
+    let open = Step {
+        once: false,
+        ..step(2)
+    };
+    for (n, end) in [
+        (1, "release"),
+        (2, "step retry"),
+        (3, "body retry"),
+        (4, "relabel that ends it"),
+        (5, "claim"),
+        (6, "failure"),
+        (7, "relabel that ends none"),
+        (8, "renewal"),
+    ] {
+        let id = running(t, n);
+        t.begin_step(id, &step(1)).unwrap();
+        t.set_step_deadline(id, 1, at(3_000)).unwrap();
+        t.complete_step(id, 1, b"1").unwrap();
+        t.begin_step(id, &open).unwrap();
+        t.set_step_deadline(id, 2, at(5_000)).unwrap();
+        match end {
+            "release" => t.release(id, at(400)).unwrap(),
+            "step retry" => t
+                .retry(id, &step_error(&open, None), at(400), RetryTarget::Step(2))
+                .unwrap(),
+            "body retry" => t
+                .retry(id, &body_error(), at(400), RetryTarget::Body)
+                .unwrap(),
+            "relabel that ends it" => t.relabel(id, "v2", Some(at(400))).unwrap(),
+            "claim" => t.claim(id, 2, at(20_000), 10, &by(3)).unwrap(),
+            "failure" => t.fail_run(id, &body_error(), at(400)).unwrap(),
+            "relabel that ends none" => t.relabel(id, "v2", None).unwrap(),
+            _ => t.renew(id, at(20_000)).unwrap(),
+        }
+        let kept = n >= 7;
+        assert_eq!(
+            (
+                t.step(id, 2).unwrap().deadline,
+                t.step(id, 1).unwrap().deadline
+            ),
+            (kept.then_some(at(5_000)), Some(at(3_000))),
+            "{end}"
+        );
+        let listed = t.step_deadlines(at(0), at(0), 10).unwrap();
+        assert_eq!(
+            listed.iter().any(|&(run, ..)| run == id),
+            kept,
+            "{end}: {listed:?}"
+        );
+    }
 }
