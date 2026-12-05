@@ -984,6 +984,7 @@ impl From<crate::Explanation> for Explanation {
             max_lost_leases: e.max_lost_leases,
             ended_at: e.ended_at.map(sent_time).into(),
             forked_from: e.forked_from.map(Into::into).into(),
+            deadline: e.deadline.map(sent_time).into(),
             next: e.next.into_iter().map(next).collect(),
             ..Self::default()
         }
@@ -1151,6 +1152,7 @@ impl TryFrom<Explanation> for crate::Explanation {
                 .into_option()
                 .map(TryInto::try_into)
                 .transpose()?,
+            deadline: time(e.deadline.into_option())?,
             next: e.next.into_iter().map(next).collect::<Result<_, _>>()?,
         };
         has_its_facts(&explained)
@@ -1247,12 +1249,14 @@ impl From<crate::JournalEntry> for JournalEntry {
                 input,
                 event_id,
                 source,
+                deadline,
             } => Kind::from(JournalForked {
                 from: Some(source.into()).into(),
                 function: Some(function),
                 code: Some(code),
                 input: input.map(stored_text),
                 event_id: event_id.map(|id| id.to_string()),
+                deadline: deadline.map(sent_time).into(),
                 ..Default::default()
             }),
             K::Carried {
@@ -1420,13 +1424,15 @@ impl TryFrom<JournalEntry> for crate::JournalEntry {
                             .event_id
                             .map(|s| s.parse().map_err(|_| Undecodable))
                             .transpose()?,
+                        deadline: f.deadline.into_option().map(read_time).transpose()?,
                     }
                 }
                 (None, Some(target))
                     if f.input.is_none()
                         && f.event_id.is_none()
                         && f.function.is_none()
-                        && f.code.is_none() =>
+                        && f.code.is_none()
+                        && f.deadline.as_option().is_none() =>
                 {
                     K::ForkTo {
                         run: target.run_id.parse().map_err(|_| Undecodable)?,

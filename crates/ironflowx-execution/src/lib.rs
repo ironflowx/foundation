@@ -541,7 +541,8 @@ pub enum Entry {
         step: Option<u32>,
         run: Option<u32>,
     },
-    /// The companion of the `RunCreated` before it in its record: the run's deadline (T6).
+    /// The companion of the `RunCreated` or `RunForked` before it in its record: the run's deadline
+    /// (T6, D177).
     RunDeadline {
         run: RunId,
         deadline: Timestamp,
@@ -811,11 +812,13 @@ pub enum JournalKind {
         run: RunId,
         step: u32,
     },
+    /// The fork's side, with the fresh deadline its function's run timeout gave it (T6).
     ForkFrom {
         function: String,
         code: String,
         origin: Origin,
         source: crate::ForkSource,
+        deadline: Option<Timestamp>,
     },
     Carried {
         position: u32,
@@ -1274,6 +1277,7 @@ pub fn decide<V: ExecutionView>(
             *from_step,
             code.as_deref(),
             idempotency_key.as_deref(),
+            now,
             draws,
         ),
         Command::Claim {
@@ -1597,12 +1601,14 @@ fn fire<V: ExecutionView>(
 /// `ForkRun`: its rules, then the source, then the source's recorded steps, then the key
 /// (architecture.md, "Fork"). A key that started or forked a run of the source's function
 /// answers that run, whatever `from_step` and `code`; one of another function is `Conflict`.
+/// The fork is a new run: its deadline is `now` plus the function's run timeout now (T6).
 fn fork_run<V: ExecutionView>(
     view: &V,
     run_id: &str,
     from_step: u32,
     code: Option<&str>,
     key: Option<&str>,
+    now: Timestamp,
     draws: Draws<'_>,
 ) -> Result<Decision, Error<V::Error>> {
     if !(1..=MAX_STEPS + 1).contains(&from_step) {
@@ -1645,16 +1651,12 @@ fn fork_run<V: ExecutionView>(
     if let Some(first) = keyed_run(view, key, &source.function)? {
         return duplicate(first);
     }
-    let code = match code {
-        Some(code) => code.to_owned(),
-        None => {
-            view.function(&source.function)
-                .map_err(Error::Store)?
-                .ok_or_else(|| refused(Refusal::not_found("function not found")))?
-                .definition
-                .code
-        }
-    };
+    let function = view
+        .function(&source.function)
+        .map_err(Error::Store)?
+        .ok_or_else(|| refused(Refusal::not_found("function not found")))?
+        .definition;
+    let code = code.map_or(function.code, str::to_owned);
     let sequence = view
         .last_run_sequence()
         .map_err(Error::Store)?
@@ -1672,6 +1674,7 @@ fn fork_run<V: ExecutionView>(
         },
         origins,
     })];
+    entries.extend(deadline(run, function.run_timeout_seconds, now));
     if let Some(key) = key {
         entries.push(Entry::StartKey {
             key: key.to_owned(),
@@ -2963,9 +2966,9 @@ pub fn fold<T: ExecutionTables>(
 /// Whether each companion in a record's entries follows the entry it adds to, as [`decide`] writes
 /// it (D169): a `SleepScheduled` or a `StepDeadline` right after the `StepBegan` of its run and
 /// position, a `FunctionTimeouts` right after the `FunctionPut` of its function, and a
-/// `RunDeadline` right after the `RunCreated` of its run. Alone, a sleep would turn a step an
-/// earlier record began, and that begin's journal entry, into a sleep, and a timeout or a deadline
-/// would change a function, run or begin an earlier record made.
+/// `RunDeadline` right after the `RunCreated` or `RunForked` of its run. Alone, a sleep would turn
+/// a step an earlier record began, and that begin's journal entry, into a sleep, and a timeout or
+/// a deadline would change a function, run or begin an earlier record made.
 #[must_use]
 pub fn companions_paired(entries: &[Stored]) -> bool {
     entries.iter().enumerate().all(|(i, Stored(entry))| {
@@ -2978,9 +2981,11 @@ pub fn companions_paired(entries: &[Stored]) -> bool {
             Entry::FunctionTimeouts { function, .. } => {
                 matches!(before, Some(Entry::FunctionPut(d)) if d.name == *function)
             }
-            Entry::RunDeadline { run, .. } => {
-                matches!(before, Some(Entry::RunCreated { run: r, .. }) if r == run)
-            }
+            Entry::RunDeadline { run, .. } => match before {
+                Some(Entry::RunCreated { run: r, .. }) => r == run,
+                Some(Entry::RunForked(fork)) => fork.run == *run,
+                _ => false,
+            },
             Entry::StepDeadline { run, position, .. } => matches!(
                 before,
                 Some(Entry::StepBegan { run: r, position: p, .. }) if r == run && p == position
@@ -3454,6 +3459,7 @@ pub fn get_run_journal<V: ExecutionView>(
                 source,
                 function: run.function.clone(),
                 origin: run.origin.clone(),
+                deadline: run.deadline,
             },
             Recorded::Carried { position, origin } => {
                 let step = view.step(origin, position).map_err(Error::Store)?;
@@ -3602,7 +3608,8 @@ pub fn replay(run: RunId, entries: impl IntoIterator<Item = JournalEntry>) -> Op
             code,
             origin,
             source,
-        } => (function, code, origin, Some(source), None),
+            deadline,
+        } => (function, code, origin, Some(source), deadline),
         _ => return None,
     };
     let mut r = Run {
