@@ -56,6 +56,7 @@ mod scenarios;
 const OWNERS: [&str; 3] = ["model-a", "model-b", "model-c"];
 const LEASE_MS: i64 = 10_000;
 const TIMED_OUT: &str = "ironflowx.run_timed_out";
+const STEP_TIMED_OUT: &str = "ironflowx.step_timed_out";
 const UNKNOWN_LEASE: &str = "019a9f3e-7c2b-7d41-8a3e-5f6b7c8d9e0f.1";
 
 fn time(ms: i64) -> Timestamp {
@@ -137,6 +138,7 @@ enum Kind {
     RunRelabelled = 22,
     FunctionTimeouts = 23,
     RunDeadline = 24,
+    StepDeadline = 25,
     SleepScheduled = 26,
 }
 
@@ -154,6 +156,10 @@ struct Model {
     clock: ManualClock,
     last: Timestamp,
     opened: Timestamp,
+    /// Every open's time, the first included, for TMR-1's effective step deadlines.
+    opens: Vec<Timestamp>,
+    /// The runs a begin gave a step deadline, which TMR-1 and TMR-3 check in the store.
+    timed: std::collections::HashSet<RunId>,
     functions: BTreeMap<String, Function>,
     runs: Vec<Run>,
     steps: HashMap<(RunId, u32), Step>,
@@ -189,6 +195,8 @@ impl Model {
             clock,
             last: time(T),
             opened: time(T),
+            opens: vec![time(T)],
+            timed: std::collections::HashSet::new(),
             functions: BTreeMap::new(),
             runs: Vec::new(),
             steps: HashMap::new(),
@@ -243,7 +251,8 @@ impl Model {
     async fn settle(&self) {
         let first = self.runs.first().map(|run| run.id.to_string());
         if let Some(id) = first {
-            assert_eq!(self.ledger.get_run(&id).await.as_ref(), Ok(&self.runs[0]));
+            let expected = self.expected(&self.runs[0]);
+            assert_eq!(self.ledger.get_run(&id).await.as_ref(), Ok(&expected));
             self.sweep();
         }
     }
@@ -316,7 +325,7 @@ impl Model {
         if changed {
             let name = def.name.clone();
             self.functions.insert(def.name, function);
-            if def.run_timeout_seconds.is_some() {
+            if def.run_timeout_seconds.is_some() || def.step_timeout_seconds.is_some() {
                 self.committed(0, &[Kind::FunctionPut, Kind::FunctionTimeouts], vec![]);
             } else {
                 self.committed(0, &[Kind::FunctionPut], vec![]);
@@ -615,7 +624,7 @@ impl Model {
         }
         if before.code == code {
             let unchanged = Answer::Relabelled {
-                run: before,
+                run: self.expected(&before),
                 changed: false,
             };
             assert_eq!(result, Ok(unchanged), "relabel to the same label");
@@ -632,6 +641,7 @@ impl Model {
             run.relabelled = true;
         }
         let after = run.clone();
+        let after = self.expected(&after);
         let changed = Answer::Relabelled {
             run: after,
             changed: true,
@@ -764,7 +774,7 @@ impl Model {
         self.timeouts_hold();
         assert_eq!(
             self.ledger.get_run(&id.to_string()).await,
-            Ok(self.run(id).clone()),
+            Ok(self.expected(self.run(id))),
             "RUN-7/8/9/10/11 GetRun of sequence {}",
             self.run(id).sequence,
         );
@@ -818,6 +828,7 @@ impl Model {
         );
         let fresh: RunId = UNKNOWN_LEASE[..36].parse().unwrap();
         for run in &self.runs {
+            let run = &self.expected(run);
             let (id, sequence) = (run.id.to_string(), run.sequence);
             self.sleeps_kept(&view, run);
             times_out_once(&conn, &view, run.id, sequence);
@@ -908,6 +919,37 @@ impl Model {
         self.runs.iter_mut().find(|run| run.id == id).unwrap()
     }
 
+    /// `run` as `GetRun` reads it: with the open step's deadline while the execution that began
+    /// it holds the run.
+    fn expected(&self, run: &Run) -> Run {
+        let open = (run.status == Status::Running && run.step.is_some())
+            .then(|| &self.steps[&(run.id, run.steps)])
+            .filter(|step| step.execution == run.execution);
+        Run {
+            step_deadline: open.and_then(|step| step.deadline),
+            ..run.clone()
+        }
+    }
+
+    /// The open step of `run` a fire may time out, and its effective deadline: begun with a
+    /// deadline by the execution that holds the run, neither once nor on its last attempt, of a
+    /// run whose run deadline has not passed by `now`.
+    fn step_due(&self, run: &Run, now: Timestamp) -> Option<(u32, Timestamp)> {
+        let passed = run.deadline.is_some_and(|deadline| deadline <= now);
+        if run.status != Status::Running || run.step.is_none() || passed {
+            return None;
+        }
+        let step = &self.steps[&(run.id, run.steps)];
+        let max = self.functions[&run.function]
+            .definition
+            .max_attempts
+            .unwrap_or(10);
+        let deadline = step.deadline?;
+        let lease = plus(self.opened, i64::from(run.lease_seconds) * 1_000);
+        (step.execution == run.execution && !step.once && step.failures + 1 < max)
+            .then_some((run.steps, deadline.max(lease)))
+    }
+
     fn renew(&mut self, lease: &Lease) {
         let period = i64::from(self.run(lease.run).lease_seconds) * 1_000;
         let deadline = plus(self.now(), period);
@@ -979,6 +1021,7 @@ impl Model {
             run.lease_seconds = seconds;
             run.claimed_by = Some(attributed(who));
             run.relabelled = false;
+            run.timed_out = false;
             kinds.push(Kind::Claimed);
             let run = self.run(id);
             let origin = match &run.origin {
@@ -1440,6 +1483,7 @@ fn def(name: &str, code: &str, triggers: &[&str]) -> Definition {
 }
 
 const OVER: Option<&str> = Some("this execution is over");
+const TIMED_OUT_HINT: Option<&str> = Some("this execution timed out: stop working on this run");
 const STALE: Option<&str> = Some("this execution was superseded: stop working on this run");
 const FOREIGN: Option<&str> = Some("another key holds this lease");
 
@@ -1453,6 +1497,12 @@ impl Model {
         input: &[u8],
     ) {
         let cmd = begin(&lease.to_string(), position, once, input);
+        // A begin's deadline is its time plus its function's step timeout (T9).
+        let function = &self.run(lease.run).function;
+        let deadline = self.functions[function]
+            .definition
+            .step_timeout_seconds
+            .map(|seconds| plus(self.now(), i64::from(seconds) * 1_000));
         let step = self
             .steps
             .entry((lease.run, position))
@@ -1469,15 +1519,25 @@ impl Model {
                 deadline: None,
             });
         step.execution = lease.execution;
+        step.deadline = deadline;
         let attempt = step.failures + 1;
         let name = step.name.clone();
-        self.answered(who, cmd, Answer::StepBegun(Begun::Run { attempt, timeout_at: None }))
-            .await;
+        let begun = Begun::Run {
+            attempt,
+            timeout_at: deadline,
+        };
+        self.answered(who, cmd, Answer::StepBegun(begun)).await;
         let run = self.run_mut(lease.run);
         run.steps = position;
         run.step = Some(name);
         self.renew(lease);
-        self.committed(who, &[Kind::StepBegan, Kind::LeaseRenewed], vec![]);
+        if deadline.is_some() {
+            self.timed.insert(lease.run);
+            let kinds = [Kind::StepBegan, Kind::StepDeadline, Kind::LeaseRenewed];
+            self.committed(who, &kinds, vec![]);
+        } else {
+            self.committed(who, &[Kind::StepBegan, Kind::LeaseRenewed], vec![]);
+        }
         self.check_run(lease.run).await;
     }
 
@@ -1570,6 +1630,25 @@ impl Model {
                 assert_eq!(observed, expected, "{cmd:?}: {answer:?}");
             }
         }
+        self.settle().await;
+    }
+
+    /// TMR-3: a call of a timed-out execution answers `Conflict`, "this execution timed out",
+    /// never a retry, a due time or an outcome, and appends nothing.
+    async fn timed_out_refused(&self, who: usize, cmd: Command) {
+        let before = self.applied().await;
+        let result = self.send(who, cmd.clone()).await;
+        assert_eq!(
+            self.applied().await,
+            before,
+            "TMR-3 {cmd:?} appends nothing: {result:?}"
+        );
+        let observed = result.as_ref().err().map(|r| (r.kind(), r.hint()));
+        assert_eq!(
+            observed,
+            Some((ErrorKind::Conflict, TIMED_OUT_HINT)),
+            "TMR-3 {cmd:?}: {result:?}"
+        );
         self.settle().await;
     }
 
@@ -1705,26 +1784,88 @@ impl Model {
         for run in &self.runs {
             times_out_once(&conn, &view, run.id, run.sequence);
         }
+        self.steps_time_out_in_time(&view);
+    }
+
+    /// TMR-1 and TMR-3 for step deadlines, in the store, on each run a begin gave one: a step's
+    /// attempt timed out no earlier than its effective deadline, the later of its begin's deadline
+    /// and the open before it plus the execution's lease length; and from then until the next
+    /// claim, no call of the execution that held the run is in its journal.
+    fn steps_time_out_in_time(&self, view: &ReadStore<'_>) {
+        for &id in &self.timed {
+            let sequence = self.run(id).sequence;
+            let (mut lease_ms, mut claimant, mut timed_out) = (0, None, false);
+            let mut began: HashMap<u32, Option<Timestamp>> = HashMap::new();
+            for e in journal(view, id) {
+                let call = match &e.kind {
+                    JournalKind::Claimed { lease_until, .. } => {
+                        lease_ms = lease_until.as_millis() - e.at.as_millis();
+                        (claimant, timed_out) = (Some(e.by.clone()), false);
+                        false
+                    }
+                    JournalKind::StepFailed {
+                        position, error, ..
+                    } if error.code.as_deref() == Some(STEP_TIMED_OUT) => {
+                        let deadline = began.get(position).copied().flatten();
+                        let open = self.opens.iter().filter(|&&o| o <= e.at).max().unwrap();
+                        let effective = deadline.map(|d| d.max(plus(*open, lease_ms)));
+                        assert!(
+                            effective.is_some_and(|effective| e.at >= effective),
+                            "TMR-1 sequence {sequence}: step {position} timed out at {:?}, before \
+                             its effective deadline {effective:?}",
+                            e.at,
+                        );
+                        timed_out = true;
+                        false
+                    }
+                    JournalKind::StepBegan {
+                        position, deadline, ..
+                    } => {
+                        began.insert(*position, *deadline);
+                        true
+                    }
+                    JournalKind::StepCompleted { .. }
+                    | JournalKind::StepFailed { .. }
+                    | JournalKind::BodyFailed { .. }
+                    | JournalKind::Released { .. }
+                    | JournalKind::Completed { .. }
+                    | JournalKind::Failed { .. } => true,
+                    _ => false,
+                };
+                assert!(
+                    !(call && timed_out && claimant.as_ref() == Some(&e.by)),
+                    "TMR-3 sequence {sequence}: the timed-out execution changed the run: {:?}",
+                    e.kind,
+                );
+            }
+        }
     }
 
     /// `Fire` by `who`, an embedder here: the engine's own attribution is the engine's tests'.
-    /// Each queued or running run due at its deadline, earliest first then by ID as text, up to
-    /// `limit`, fails with `ironflowx.run_timed_out`, in one record with one end event each; the
-    /// answer names the first deadline left. Nothing due commits nothing.
+    /// Each queued or running run due at its deadline, and each open step due at its effective
+    /// deadline (`step_due`), earliest first then by run ID as text, up to `limit`, in one record:
+    /// a run fails with `ironflowx.run_timed_out`, with an end event; a step's attempt fails with
+    /// `ironflowx.step_timed_out`, retried, and its execution is over, timed out. The answer names
+    /// the first deadline left. Nothing due commits nothing.
     async fn fire(&mut self, who: usize, limit: FireLimit) {
         let now = self.now();
         let mut live: Vec<_> = self
             .runs
             .iter()
             .filter(|run| run.ended_at.is_none())
-            .filter_map(|run| Some((run.deadline?, run.id.to_string(), run.id)))
+            .filter_map(|run| Some((run.deadline?, run.id.to_string(), run.id, None)))
             .collect();
+        for run in &self.runs {
+            if let Some((position, effective)) = self.step_due(run, now) {
+                live.push((effective, run.id.to_string(), run.id, Some(position)));
+            }
+        }
         live.sort_unstable_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
         let fired: Vec<_> = live
             .iter()
             .take_while(|&&(deadline, ..)| deadline <= now)
             .take(usize::from(limit.get()))
-            .map(|&(deadline, _, id)| (deadline, id))
+            .map(|&(deadline, _, id, step)| (deadline, id, step))
             .collect();
         let next_due = live.get(fired.len()).map(|&(deadline, ..)| deadline);
         let result = self.send(who, Command::Fire { limit }).await;
@@ -1747,7 +1888,13 @@ impl Model {
             self.settle().await;
             return;
         }
-        for &(deadline, id) in &fired {
+        let (mut kinds, mut ends) = (Vec::new(), Vec::new());
+        for &(deadline, id, step) in &fired {
+            if let Some(position) = step {
+                self.step_timed_out(id, position).await;
+                kinds.push(Kind::RetryScheduled);
+                continue;
+            }
             let message = format!(
                 "the run passed its deadline, {} ms after the epoch",
                 deadline.as_millis()
@@ -1759,13 +1906,51 @@ impl Model {
                 Status::Failed,
                 Some(run_error(Some(TIMED_OUT), &message, None)),
             );
+            kinds.push(Kind::RunFailed);
+            ends.push(id);
         }
-        let ids: Vec<_> = fired.iter().map(|&(_, id)| id).collect();
-        self.commit_ends(who, &vec![Kind::RunFailed; ids.len()], &ids)
-            .await;
-        for id in ids {
+        self.commit_ends(who, &kinds, &ends).await;
+        for &(_, id, _) in &fired {
             self.check_run(id).await;
         }
+    }
+
+    /// A fire timed out step `position` of `id`: the attempt fails, retried after the policy's
+    /// delay, whose jitter the ledger draws, so its due time is read and checked against its
+    /// bounds; and the execution is over, timed out.
+    async fn step_timed_out(&mut self, id: RunId, position: u32) {
+        let now = self.now();
+        let step = &self.steps[&(id, position)];
+        let message = format!(
+            "step {position} {:?} passed its deadline, {} ms after the epoch",
+            step.name,
+            step.deadline.unwrap().as_millis()
+        );
+        let failures = step.failures + 1;
+        let policy = &self.functions[&self.run(id).function].definition;
+        let first = policy.first_delay_seconds.unwrap_or(1);
+        let longest = policy.max_delay_seconds.unwrap_or(300_u32.max(first));
+        let base = i64::from(first.saturating_mul(2_u32.pow(failures - 1)).min(longest)) * 1_000;
+        let due_at = self.ledger.get_run(&id.to_string()).await.unwrap().due_at;
+        let due_at = due_at.expect("a retried run is due");
+        let delay = due_at.as_millis() - now.as_millis();
+        assert!(
+            (base - base / 10..=base + base / 10).contains(&delay),
+            "a step timeout's retry is due {delay} ms on, of {base}"
+        );
+        self.steps.get_mut(&(id, position)).unwrap().failures = failures;
+        let run = self.run_mut(id);
+        run.status = Status::Queued;
+        run.due_at = Some(due_at);
+        run.lease_until = None;
+        run.lost_leases = 0;
+        run.retry = Some(RetryTarget::Step(position));
+        run.error = Some(run_error(
+            Some(STEP_TIMED_OUT),
+            &message,
+            Some(step_ref(position)),
+        ));
+        run.timed_out = true;
     }
 
     async fn record_output(&mut self, who: usize, lease: &Lease, position: u32, output: &[u8]) {

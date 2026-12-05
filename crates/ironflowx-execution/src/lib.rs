@@ -1733,9 +1733,14 @@ fn relabel<V: ExecutionView>(
         return Err(refused(r));
     }
     if run.code == code {
+        // The run as `GetRun` reads it, the open step's deadline included.
+        let step_deadline = open_deadline(view, &run)?;
         return answer(
             Outcome::Relabelled {
-                run,
+                run: Run {
+                    step_deadline,
+                    ..run
+                },
                 changed: false,
             },
             Vec::new(),

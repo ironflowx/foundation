@@ -73,6 +73,7 @@ impl Model {
 
     async fn queries(&self) {
         for expected in &self.runs {
+            let expected = &self.expected(expected);
             let found = self.ledger.get_run(&expected.id.to_string()).await.unwrap();
             assert_eq!(
                 &found, expected,
@@ -184,6 +185,7 @@ impl Model {
 
     pub(super) async fn reopen(mut self, rebuild: bool) -> Self {
         self.opened = self.now();
+        self.opens.push(self.opened);
         self.journals.get_mut().clear();
         self.ledger.close().await;
         if rebuild {
