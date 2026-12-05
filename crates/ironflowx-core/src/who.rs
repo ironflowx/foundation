@@ -183,6 +183,10 @@ mod tests {
             SubmitAs::embedder("engine"),
             Err(ParseError::new("embedder name"))
         );
-        assert!(SubmitAs::embedder("engines").is_ok());
+        // Only the exact name is reserved, and a near one is written as given.
+        for name in ["engines", "Engine", "engine "] {
+            let by = Emitter::from(SubmitAs::embedder(name).unwrap());
+            assert_eq!(by.to_string(), format!("embedder:{name}"));
+        }
     }
 }

@@ -83,10 +83,17 @@ pub(super) fn check(root: &Path, out: &mut impl Write) -> Result<bool> {
     if files.is_empty() {
         return Err(format!("{}: missing root Clippy config", root.display()).into());
     }
-    for entry in fs::read_dir(&crates)? {
-        let entry = entry?;
-        if fs::metadata(entry.path())?.is_dir() {
-            files.extend(configs(&entry.path())?);
+    // The standalone examples CI lints are crates too: a config of their own replaces the root's.
+    for dir in [crates.clone(), root.join("examples")] {
+        let entries = match fs::read_dir(&dir) {
+            Err(e) if e.kind() == ErrorKind::NotFound && dir != crates => continue,
+            entries => entries?,
+        };
+        for entry in entries {
+            let entry = entry?;
+            if fs::metadata(entry.path())?.is_dir() {
+                files.extend(configs(&entry.path())?);
+            }
         }
     }
     let mut failed = false;

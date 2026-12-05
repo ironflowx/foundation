@@ -298,10 +298,16 @@ async fn another_engines_grant_or_a_foreign_one_is_refused() {
 #[tokio::test]
 async fn no_embedder_call_may_take_the_engines_name() {
     let dir = tempfile::tempdir().unwrap();
-    let (engine, _, _) = open(dir.path()).await;
+    let (engine, admin, _) = open(dir.path()).await;
     let refused = engine.embedder_call("engine").unwrap_err();
     assert_eq!(refused.to_string(), "invalid embedder name");
-    assert!(engine.embedder_call("engines").is_ok());
+    // Only the exact name is reserved, and a near one's writes name it as given.
+    for name in ["engines", "Engine"] {
+        let call = engine.embedder_call(name).unwrap();
+        let sent = engine.emit(&call, emit("order.placed")).await.unwrap();
+        let by = emitted_by(&engine, &admin, sent.event_id.to_string()).await;
+        assert_eq!(by.to_string(), format!("embedder:{name}"));
+    }
 }
 
 fn charge() -> PutFunctionRequest {

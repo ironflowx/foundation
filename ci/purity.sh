@@ -22,6 +22,9 @@ ci/check-deps.sh crates/ironflowx-execution/Cargo.toml ci/purity/ironflowx-execu
 cargo test --locked --manifest-path ci/ban-check/Cargo.toml
 ci/no-event-clock-outside-ledger.sh crates
 ci/no-key-attribution.sh crates
+ci/no-engine-attribution.sh crates
+# A path that goes on after `::engine`, a field, a comment and a literal pass.
+ci/no-engine-attribution.sh ci/fixtures/engine-attribution-allowed
 ci/clippy-bans.sh .
 ci/no-digest-codec.sh crates
 ci/no-engine-event.sh .
@@ -195,7 +198,8 @@ done
     "crates/ironflowx-cell/clippy.toml: missing the ironflowx_core::SubmitAs::engine ban" \
     "crates/ironflowx-events/clippy.toml: missing the ironflowx_core::SequencedTime::from_event_clock ban" \
     "crates/ironflowx-authz/clippy.toml: its bans differ" \
-    "crates/ironflowx-execution/clippy.toml: its bans differ" -- \
+    "crates/ironflowx-execution/clippy.toml: its bans differ" \
+    "examples/embed/clippy.toml: missing the ironflowx_core::SubmitAs::engine ban" -- \
     ci/clippy-bans.sh ci/fixtures/missing-ban
   ci/must-reject.sh 'disallowed method `ironflowx_core::SubmitAs::key`' -- \
     cargo clippy --locked --manifest-path ci/fixtures/key-attribution-outside-authz/Cargo.toml -- -D warnings
@@ -208,6 +212,11 @@ done
     "ci/fixtures/key-attribution-outside-authz/escaped/aliased.rs" \
     "ci/fixtures/key-attribution-outside-authz/escaped/self_key.rs" -- \
     ci/no-key-attribution.sh ci/fixtures/key-attribution-outside-authz
+  ci/must-reject.sh \
+    "engine-attribution-outside-engine/escaped/in_core.rs:5:" \
+    "engine-attribution-outside-engine/escaped/in_core.rs:14:" \
+    "engine-attribution-outside-engine/src/lib.rs:7:" -- \
+    ci/no-engine-attribution.sh ci/fixtures/engine-attribution-outside-engine
   ci/must-reject.sh \
     "on-by-default/Cargo.toml: published crate can enable __fault-points on on-by-default" \
     "through-dependency/Cargo.toml: published crate can enable __fault-points on ironflowx-cell" \

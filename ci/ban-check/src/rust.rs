@@ -31,27 +31,49 @@ fn tokens(source: &str) -> impl Iterator<Item = Token<'_>> {
 
 fn identifiers(rule: Rule, source: &str, mut found: impl FnMut(usize)) {
     let mut colons = 0;
+    // A `::engine` counts unless a path goes on after it, as in `base64::engine::general_purpose`.
+    let mut pending = None;
     for token in tokens(source) {
         let name = token.text.strip_prefix("r#").unwrap_or(token.text);
         match token.kind {
-            TokenKind::Colon => colons += 1,
+            TokenKind::Colon => {
+                pending = None;
+                colons += 1;
+            }
             TokenKind::Whitespace
             | TokenKind::LineComment { .. }
             | TokenKind::BlockComment { .. } => {}
             TokenKind::Ident | TokenKind::RawIdent => {
+                if let Some(line) = pending.take() {
+                    found(line);
+                }
                 let banned = match rule {
                     Rule::Clock => name == "from_event_clock",
                     Rule::Key => name == "key" && colons == 2,
                     Rule::Digest => matches!(name, "from_stored" | "to_stored"),
                     Rule::Engine => name == "engine_event",
+                    Rule::Maker => {
+                        if name == "engine" && colons == 2 {
+                            pending = Some(token.line - 1);
+                        }
+                        false
+                    }
                 };
                 if banned {
                     found(token.line - 1);
                 }
                 colons = 0;
             }
-            _ => colons = 0,
+            _ => {
+                if let Some(line) = pending.take() {
+                    found(line);
+                }
+                colons = 0;
+            }
         }
+    }
+    if let Some(line) = pending {
+        found(line);
     }
 }
 

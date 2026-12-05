@@ -15,6 +15,7 @@ enum Rule {
     Key,
     Digest,
     Engine,
+    Maker,
 }
 
 impl Rule {
@@ -27,6 +28,10 @@ impl Rule {
             }
             Self::Key => {
                 path.starts_with(crates.join("ironflowx-authz"))
+                    || path == crates.join("ironflowx-core/src/who.rs")
+            }
+            Self::Maker => {
+                path.starts_with(crates.join("ironflowx-operations"))
                     || path == crates.join("ironflowx-core/src/who.rs")
             }
             Self::Digest => {
@@ -136,6 +141,7 @@ fn run() -> Result<bool> {
             Some("key-attribution") => Rule::Key,
             Some("digest-codec") => Rule::Digest,
             Some("engine-event") => Rule::Engine,
+            Some("engine-attribution") => Rule::Maker,
             _ => return Err("unknown check".into()),
         };
         scan(rule, &roots, &mut output)?
