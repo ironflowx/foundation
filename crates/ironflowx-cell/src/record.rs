@@ -156,6 +156,11 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<Decoded> {
                 }
                 events.push(event);
             }
+            // A record whose companion is not where `decide` writes it is not one this format
+            // writes (D168).
+            if !ironflowx_execution::companions_paired(&execution) {
+                return None;
+            }
             Decoded::Entries {
                 format,
                 token,

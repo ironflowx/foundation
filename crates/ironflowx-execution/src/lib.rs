@@ -2419,6 +2419,23 @@ pub fn fold<T: ExecutionTables>(
     Ok(())
 }
 
+/// Whether each companion in a record's entries follows the entry it adds to, as [`decide`] writes
+/// it: a `SleepScheduled` right after the `StepBegan` of its run and position (D168). Alone, it
+/// would turn a step an earlier record began, and that begin's journal entry, into a sleep.
+#[must_use]
+pub fn companions_paired(entries: &[Stored]) -> bool {
+    entries
+        .iter()
+        .enumerate()
+        .all(|(i, Stored(entry))| match entry {
+            Entry::SleepScheduled { run, position, .. } => matches!(
+                i.checked_sub(1).map(|j| &entries[j].0),
+                Some(Entry::StepBegan { run: r, position: p, .. }) if r == run && p == position
+            ),
+            _ => true,
+        })
+}
+
 /// The run an entry is about, if any.
 const fn entry_run(entry: &Entry) -> Option<RunId> {
     match entry {

@@ -569,9 +569,10 @@ An execution a relabel ended fares as a released one, but its `ReleaseRun` is `C
 | `1 ≤ p ≤ n`, another name is recorded at `p` | `ended { run }`: the run fails with `ironflowx.step_order`, `step <p> is "<recorded>", not "<sent>"`, naming step `p` and its recorded name (RUN-4) | The failure and `ironflowx.run.failed` |
 | `1 ≤ p ≤ n`, an outcome is recorded at `p` | That outcome: `completed { output }` byte for byte, or `failed { error }` (RUN-3) | Nothing |
 | `p = n`, open, begun by this execution | `run { attempt }` | Nothing |
-| `p = n`, open, begun by an earlier execution, not `once` | `run { attempt }` | The begin again, for this execution, and a renewal |
+| `p = n`, open, begun by an earlier execution, a sleep | `completed { output: null }` ([Sleep](#sleep)) | The completion and a renewal |
+| `p = n`, open, begun by an earlier execution, not `once`, not a sleep | `run { attempt }` | The begin again, for this execution, and a renewal |
 | `p = n`, open, begun by an earlier execution, `once` | `failed { error }`: the step fails with `ironflowx.unknown_outcome`, `step <p> "<name>" is once, and an earlier execution began it with no outcome recorded`, its recorded outcome and the run's last error; the execution goes on (RUN-5) | The failure and a renewal |
-| `p = n + 1 ≤ 1,000`, and `n = 0` or step `n` has an outcome | `run { attempt }` | The begin (D92) and a renewal |
+| `p = n + 1 ≤ 1,000`, and `n = 0` or step `n` has an outcome | `run { attempt }`; with `sleep_seconds`, `sleeping { due_at }` ([Sleep](#sleep)) | The begin (D92) and a renewal; for a sleep, the begin and its companion, and no renewal |
 | `p = n + 1`, step `n` open | `Invalid`: one step at a time | Nothing |
 | `p = n + 1 = 1,001`, step 1,000 has an outcome | `ended { run }`: the run fails with `ironflowx.too_many_steps`, `a run has at most 1000 steps`, naming no step | The failure and `ironflowx.run.failed` |
 | `p = 0`, or `p > n + 1` | `Invalid` | Nothing |

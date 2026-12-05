@@ -1549,6 +1549,44 @@ fn records_round_trip() {
         panic!("a terminal report decodes");
     };
     assert_eq!(back, single);
+    // A sleep's companion decodes only right after its step's begin (D168).
+    let began = ironflowx_execution::Entry::StepBegan {
+        run,
+        position: 2,
+        name: "nap".into(),
+        once: false,
+        input: None,
+        execution: 1,
+    };
+    let sleep = |position| ironflowx_execution::Entry::SleepScheduled {
+        run,
+        position,
+        due_at: Timestamp::from_millis(60_000),
+    };
+    let other: ironflowx_core::RunId = "019a8f3c-7e21-7b4a-9c3d-5e6f7a8b9c0f".parse().unwrap();
+    let elsewhere = ironflowx_execution::Entry::StepBegan {
+        run: other,
+        position: 2,
+        name: "nap".into(),
+        once: false,
+        input: None,
+        execution: 1,
+    };
+    let released = ironflowx_execution::Entry::Released { run };
+    for (pair, decodes) in [
+        (vec![began.clone(), sleep(2)], true),
+        (vec![sleep(2)], false),
+        (vec![began.clone(), sleep(3)], false),
+        (vec![elsewhere, sleep(2)], false),
+        (vec![began, released, sleep(2)], false),
+    ] {
+        let entries = Entries {
+            record: empty.clone(),
+            execution: pair.into_iter().map(Into::into).collect(),
+        };
+        let bytes = record::entries(env.token(), id, &emitter(), &entries);
+        assert_eq!(record::decode(&bytes).is_some(), decodes, "{entries:?}");
+    }
     // Change only the tag of the valid entry. Kind 20 is the next unassigned kind.
     for byte in [20, 0xFF] {
         unknown[kind] = byte;

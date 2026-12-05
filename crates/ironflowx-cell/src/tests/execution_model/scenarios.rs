@@ -865,7 +865,7 @@ async fn relabel_race(mut m: Model, rng: &mut Seed) -> Model {
     m
 }
 
-/// One run in each of the six situations an explanation names, made here when the case left
+/// One run in each of the seven situations an explanation names, made here when the case left
 /// none, forked from a step it allows or the one past it and relabelled, with or without
 /// `if_unheld`, at the end of a case, when no scripted step follows that a moved run would upset.
 async fn every_state(m: &mut Model, rng: &mut Seed) {
@@ -897,12 +897,17 @@ async fn every_state(m: &mut Model, rng: &mut Seed) {
     m.retried(2, &retried, RetryTarget::Body, cmd, body).await;
     m.start("every", &rng.bytes(), None).await;
     m.claim(2, &pair).await.unwrap();
+    // Sleeping: queued, due ahead, as the retried run is, but by a sleep.
+    m.start("every", &rng.bytes(), None).await;
+    let sleeping = m.claim(2, &pair).await.unwrap();
+    m.slept(2, &sleeping, 1, 3600).await;
     m.start("every", &rng.bytes(), None).await;
 
     let now = m.now();
     let situation = |run: &Run| {
         let due = Model::due(run, m.opened).map(|due| due <= now);
-        (run.status as u8, due)
+        let slept = run.status == Status::Queued && run.retry.is_none() && due == Some(false);
+        (run.status as u8, due, slept)
     };
     let mut picked = BTreeMap::new();
     for run in m.runs.iter().rev() {
@@ -910,7 +915,7 @@ async fn every_state(m: &mut Model, rng: &mut Seed) {
     }
     assert_eq!(
         picked.len(),
-        6,
+        7,
         "every situation is present: {:?}",
         picked.keys()
     );

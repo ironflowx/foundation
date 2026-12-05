@@ -25,8 +25,9 @@ pub struct State {
     due: Option<Timestamp>,
     /// What each begin of the scenario answered, in order.
     answers: Vec<BeginStepResponse>,
-    /// The ledger's log before a call that must append nothing.
+    /// The ledger's log, and the run and its journal, before a call that must append nothing.
     log: Vec<(std::ffi::OsString, Vec<u8>)>,
+    seen: Option<(ironflowx_proto::Run, Vec<ironflowx_proto::JournalEntry>)>,
 }
 
 impl Runs {
@@ -285,6 +286,7 @@ async fn replays(w: &mut Runs) {
 #[when(regex = r#"^execution 2 begins step 2 "nap" again$"#)]
 async fn begins_again(w: &mut Runs) {
     w.sleep.log = w.folded_log().await;
+    w.sleep.seen = Some((w.run().await, w.read_journal().await.entries));
     w.begin_sleep(2, "nap", Some(3600)).await;
 }
 
@@ -376,6 +378,13 @@ async fn completes_once(w: &mut Runs) {
         output: b"null".to_vec(),
     };
     assert_eq!(w.answer(0), &null);
+    // What a remote client can see, then the committed log, which this test's engine keeps.
+    let now = (w.run().await, w.read_journal().await.entries);
+    assert_eq!(
+        w.sleep.seen.as_ref(),
+        Some(&now),
+        "the run or its journal changed"
+    );
     assert!(w.sleep.log == w.folded_log().await, "the log changed");
 }
 
@@ -387,6 +396,19 @@ async fn attempts(w: &mut Runs) {
         journal.entries.iter().filter(at).count()
     };
     assert_eq!((began(1), began(2)), (2, 1));
+    // The attempts reported: step 1's first, retried as its second (the begin answered
+    // attempt 2), and none of step 2, the sleep.
+    let failed: Vec<_> = journal
+        .entries
+        .iter()
+        .filter_map(|e| match &e.kind {
+            JournalKind::StepFailed {
+                position, attempt, ..
+            } => Some((*position, *attempt)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(failed, [(1, 1)], "step 1 failed once, as attempt 1");
     let run = w.run().await;
     assert_eq!(
         (run.status, run.execution, run.lost_leases),

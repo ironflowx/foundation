@@ -2282,6 +2282,11 @@ fn a_sleep_crosses_whole() {
             sleep_until: Some(Timestamp::from_millis(1_800_003_600_000)),
         },
     };
-    let crossed = JournalEntry::try_from(wire::JournalEntry::from(began.clone()));
-    assert_eq!(crossed, Ok(began));
+    let mut crossed = wire::JournalEntry::from(began.clone());
+    assert_eq!(JournalEntry::try_from(crossed.clone()), Ok(began));
+    // A due time finer than a millisecond is no time: the entry does not decode.
+    if let Some(wire::journal_entry::Kind::StepBegan(b)) = crossed.kind.as_mut() {
+        b.sleep_until.as_option_mut().unwrap().nanos = 1;
+    }
+    assert_eq!(JournalEntry::try_from(crossed), Err(Undecodable));
 }

@@ -222,7 +222,7 @@ What one `GetRunJournal` answers: up to its limit of entries, oldest first, stop
 An executor's giving its run back: the run is due now, and nothing is counted against it.
 
 **Relabel**:
-Changing the code label of a run that has not ended (`RelabelRun`). The run keeps its ID, steps and attempt counts, and its lost leases in a row go to 0. A `running` run is queued due now, and its execution is over: its calls fare as a released one's, but its `ReleaseRun` is `Conflict`. With `if_unheld`, refused while an execution holds the run.
+Changing the code label of a run that has not ended (`RelabelRun`). The run keeps its ID, steps and attempt counts, and its lost leases in a row go to 0. A `running` run is queued due now, and its execution is over: its calls fare as a released one's, but its `ReleaseRun` is `Conflict`. A `queued` run, a sleeping one included, keeps its due time. With `if_unheld`, refused while an execution holds the run.
 
 **Superseded**:
 Of an execution: a later claim took its run, so each of its calls is refused `Conflict`.

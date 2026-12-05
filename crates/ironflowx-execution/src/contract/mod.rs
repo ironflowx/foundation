@@ -1722,8 +1722,9 @@ fn explain_reads(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Err
 }
 
 /// A sleep queues its running run until its due time, with no lease, and marks its open step; it
-/// touches no other run, and is refused for a queued run, a step with an outcome, a missing step
-/// and a step that sleeps already, each leaving the store as it was.
+/// touches no other run, and is refused for a queued run, a step with an output or a failure, a
+/// missing step beside an open one, and a step that sleeps already, each leaving the store as it
+/// was.
 fn sleeps(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: Debug>)) {
     let id = running(t, 1);
     let other = running(t, 2);
@@ -1789,4 +1790,33 @@ fn sleeps(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: Deb
         ..step(2)
     };
     assert_eq!(t.step(id, 2).unwrap(), done, "nor the step");
+
+    // A step with a final failure, then a sleep of a step that is not the open one.
+    t.begin_step(id, &step(3)).unwrap();
+    let error = step_error(&step(3), Some("final"));
+    t.fail_step(id, 3, &error, true).unwrap();
+    let failed = (read_run(t, id), t.step(id, 3).unwrap());
+    assert!(t.sleep(id, 3, at(90_000)).is_err(), "a failed step");
+    assert_eq!(
+        (read_run(t, id), t.step(id, 3).unwrap()),
+        failed,
+        "a failure's refusal changes nothing"
+    );
+    t.begin_step(id, &step(4)).unwrap();
+    let open = (
+        read_run(t, id),
+        t.step(id, 3).unwrap(),
+        t.step(id, 4).unwrap(),
+    );
+    assert!(t.sleep(id, 3, at(90_000)).is_err(), "not the open step");
+    assert!(t.sleep(id, 5, at(90_000)).is_err(), "a missing step");
+    assert_eq!(
+        (
+            read_run(t, id),
+            t.step(id, 3).unwrap(),
+            t.step(id, 4).unwrap()
+        ),
+        open,
+        "nor does another step's"
+    );
 }
