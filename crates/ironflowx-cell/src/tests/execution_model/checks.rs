@@ -267,9 +267,27 @@ impl Model {
                 .map(|run| view_journal(&view, run.id))
                 .collect::<Vec<_>>()
         };
+        // Runs' failures across runs, in the order the fold added them: live, from each decision,
+        // then after the rebuild, from the log. A fire's run order must survive the record.
+        let failures = |model: &Self| {
+            let conn = model.ledger.store.lock().unwrap();
+            let mut stmt = conn
+                .prepare("SELECT run_id FROM journal WHERE kind = 'failed' ORDER BY rowid")
+                .unwrap();
+            stmt.query_map([], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
         let before = journals(&self);
+        let failed = failures(&self);
         let rebuilt = self.reopen(true).await;
         assert_eq!(journals(&rebuilt), before, "OPR-2 journals after rebuild");
+        assert_eq!(
+            failures(&rebuilt),
+            failed,
+            "TMR-2 failures replay in their order after rebuild"
+        );
         rebuilt.queries().await;
         rebuilt.claim_queries(opened, now);
         rebuilt.ledger.close().await;
