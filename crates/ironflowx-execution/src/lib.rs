@@ -2696,9 +2696,9 @@ pub fn fold<T: ExecutionTables>(
 /// Whether each companion in a record's entries follows the entry it adds to, as [`decide`] writes
 /// it (D169): a `SleepScheduled` right after the `StepBegan` of its run and position, a
 /// `FunctionTimeouts` right after the `FunctionPut` of its function, and a `RunDeadline` right
-/// after the `RunCreated` or `RunForked` of its run. Alone, a sleep would turn a step an earlier record began,
-/// and that begin's journal entry, into a sleep, and a timeout or a deadline would change a
-/// function or run an earlier record made.
+/// after the `RunCreated` or `RunForked` of its run. Alone, a sleep would turn a step an earlier
+/// record began, and that begin's journal entry, into a sleep, and a timeout or a deadline would
+/// change a function or run an earlier record made.
 #[must_use]
 pub fn companions_paired(entries: &[Stored]) -> bool {
     entries.iter().enumerate().all(|(i, Stored(entry))| {
