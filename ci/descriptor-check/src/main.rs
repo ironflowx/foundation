@@ -810,27 +810,37 @@ fn proto_files(roots: &[String]) -> Result<BTreeSet<String>> {
 
 /// TMR-11: one line for each field of each message (nested ones included) and each extension
 /// declared in a file of `owned`: its message (an extension's, the one it extends), number, name
-/// (an extension's, in full), label, type (a named type with its kind, so a message turned enum
-/// differs), JSON name quoted, the oneof it is in, whether it is a proto3 `optional`, and whether
+/// (an extension's, in full), label, type (a named type with its kind, `map` for a map's entry, so
+/// a message turned enum or a map turned list differs), JSON name quoted, the oneof it is in,
+/// whether it is a proto3 `optional`, whether it has presence (proto2 or proto3 alike), and whether
 /// it is an extension, ordered by message and number. Field options do not count: OPR-9 compares
 /// them for what executors read. Imports from outside the roots, the well-known types, do not
-/// count either.
+/// count either. A file of editions, whose presence its features set, is refused.
 fn field_lines(set: &[u8], owned: &BTreeSet<String>) -> Result<Vec<String>> {
     use prost::Message;
+    use prost_types::field_descriptor_proto::{Label, Type};
     use prost_types::{DescriptorProto, FieldDescriptorProto, OneofDescriptorProto};
     type Lines = Vec<(String, i32, String)>;
+    /// What of a field's file and set its line reads: its map entries, and whether it is proto2.
+    struct Context<'a> {
+        maps: &'a BTreeSet<String>,
+        proto2: bool,
+    }
     fn line(
         owner: &str,
         name: &str,
         f: &FieldDescriptorProto,
         oneofs: &[OneofDescriptorProto],
+        context: &Context<'_>,
     ) -> String {
         let label = f.label().as_str_name().trim_start_matches("LABEL_");
-        let kind = f
-            .r#type()
-            .as_str_name()
-            .trim_start_matches("TYPE_")
-            .to_lowercase();
+        let kind = match f.r#type() {
+            Type::Message if context.maps.contains(f.type_name()) => "map".to_owned(),
+            other => other
+                .as_str_name()
+                .trim_start_matches("TYPE_")
+                .to_lowercase(),
+        };
         let r#type = match f.type_name() {
             "" => kind,
             named => format!("{kind} {named}"),
@@ -850,36 +860,74 @@ fn field_lines(set: &[u8], owned: &BTreeSet<String>) -> Result<Vec<String>> {
         if f.proto3_optional() {
             line.push_str(" proto3_optional");
         }
+        let presence = f.label() != Label::Repeated
+            && (context.proto2
+                || f.proto3_optional()
+                || f.oneof_index.is_some()
+                || matches!(f.r#type(), Type::Message | Type::Group));
+        if presence {
+            line.push_str(" presence");
+        }
         line
     }
-    fn extensions(scope: &str, declared: &[FieldDescriptorProto], out: &mut Lines) {
+    fn extensions(
+        scope: &str,
+        declared: &[FieldDescriptorProto],
+        context: &Context<'_>,
+        out: &mut Lines,
+    ) {
         for f in declared {
             let name = format!("{scope}.{}", f.name());
-            let line = line(f.extendee(), &name, f, &[]) + " extension";
+            let line = line(f.extendee(), &name, f, &[], context) + " extension";
             out.push((f.extendee().to_owned(), f.number(), line));
         }
     }
-    fn add(prefix: &str, message: &DescriptorProto, out: &mut Lines) {
+    fn add(prefix: &str, message: &DescriptorProto, context: &Context<'_>, out: &mut Lines) {
         let full = format!("{prefix}.{}", message.name());
         for nested in &message.nested_type {
-            add(&full, nested, out);
+            add(&full, nested, context, out);
         }
-        extensions(&full, &message.extension, out);
+        extensions(&full, &message.extension, context, out);
         for f in &message.field {
-            let line = line(&full, f.name(), f, &message.oneof_decl);
+            let line = line(&full, f.name(), f, &message.oneof_decl, context);
             out.push((full.clone(), f.number(), line));
         }
     }
+    fn map_entries(prefix: &str, message: &DescriptorProto, maps: &mut BTreeSet<String>) {
+        let full = format!("{prefix}.{}", message.name());
+        for nested in &message.nested_type {
+            map_entries(&full, nested, maps);
+        }
+        if message.options.as_ref().is_some_and(|o| o.map_entry()) {
+            maps.insert(full);
+        }
+    }
+    let prefix = |package: &str| match package {
+        "" => String::new(),
+        package => format!(".{package}"),
+    };
     let set = prost_types::FileDescriptorSet::decode(set).map_err(|e| e.to_string())?;
+    let mut maps = BTreeSet::new();
+    for file in &set.file {
+        for message in &file.message_type {
+            map_entries(&prefix(file.package()), message, &mut maps);
+        }
+    }
     let mut out = Vec::new();
     for file in set.file.iter().filter(|f| owned.contains(f.name())) {
-        let prefix = match file.package() {
-            "" => String::new(),
-            package => format!(".{package}"),
+        let proto2 = match file.syntax() {
+            "" | "proto2" => true,
+            "proto3" => false,
+            other => return Err(format!("{}: syntax {other} is not read", file.name())),
         };
-        extensions(&prefix, &file.extension, &mut out);
+        let context = Context {
+            maps: &maps,
+            proto2,
+        };
+        let prefix = prefix(file.package());
+        extensions(&prefix, &file.extension, &context, &mut out);
         for message in &file.message_type {
-            add(&prefix, message, &mut out);
+            add(&prefix, message, &context, &mut out);
         }
     }
     out.sort();
@@ -901,12 +949,12 @@ fn fields_of(roots: &[String]) -> Result<Vec<String>> {
 
 const FIELDS_HEADER: &str = "\
 # TMR-11: every field and extension of every message of the published proto set
-# (crates/ironflowx-proto/proto), one per line: message, number, name, label, type, JSON name, its
-# oneof, whether it is a proto3 `optional`, whether it is an extension. ci/proto-fields.sh, in
-# purity, fails when the proto's fields are not these, and when a field of v0.5.0 is not here as it
-# was. A field added is added here in the same change: run ci/proto-fields.sh --write, which only
-# adds. A field listed here stays as it is: changing or dropping a line is a change by hand, with
-# the maintainer's word.
+# (crates/ironflowx-proto/proto), one per line: message, number, name, label, type (`map` for a
+# map's entry), JSON name, its oneof, whether it is a proto3 `optional`, whether it has presence,
+# whether it is an extension. ci/proto-fields.sh, in purity, fails when the proto's fields are not
+# these, and when a field of v0.5.0 is not here as it was. A field added is added here in the same
+# change: run ci/proto-fields.sh --write, which only adds. A field listed here stays as it is:
+# changing or dropping a line is a change by hand, with the maintainer's word.
 ";
 
 /// The lines of `committed` but its comments, in order, or none when it does not exist.
@@ -940,7 +988,14 @@ fn write_fields(committed: &str, candidate: &[String]) -> Result<()> {
         ));
     }
     let text = format!("{FIELDS_HEADER}{}\n", lines.join("\n"));
-    std::fs::write(committed, text).map_err(|e| format!("{committed}: {e}"))
+    // Written whole beside it, then renamed over it: a write that fails leaves the file as it was.
+    let temporary = format!("{committed}.{}.tmp", std::process::id());
+    std::fs::write(&temporary, text)
+        .and_then(|()| std::fs::rename(&temporary, committed))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&temporary);
+            format!("{committed}: {e}")
+        })
 }
 
 /// `--fields`: the lines of `v0.5.0` missing from the candidate's, and the lines in one of the

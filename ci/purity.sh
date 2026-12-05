@@ -661,6 +661,9 @@ leases='.ironflowx.v1.Run 15 lost_leases'
   edit nested-added run.proto 's/(Timestamp deadline = 20;\n)/$1  message Inner {\n    string x = 1;\n  }\n/'
   # A field of v0.5.0 renumbered, with the file written from it: refused for v0.5.0 alone.
   edit v05-renumbered run.proto 's/(  uint32 lost_leases = )15 /${1}75 /'
+  # Proto2: each singular field has presence, as a proto3 `optional` has.
+  edit environment-proto2 environment.proto \
+    's/syntax = "proto3";/syntax = "proto2";/; s/^  (string|google\.protobuf\.Timestamp) /  optional $1 /mg'
 }
 for case in unimported google; do
   mkdir -p "$desc/$case/ironflowx/v1" "$desc/$case/google/protobuf"
@@ -694,19 +697,40 @@ reject field-added "$not_listed .ironflowx.v1.Run 536870911 note optional string
 reject nested-added "$not_listed .ironflowx.v1.Run.Inner 1 x optional string"
 reject unimported "$not_listed .ironflowx.v1.Extra 1 x optional string"
 reject google "$not_listed .google.protobuf.Independent 1 x optional string"
+reject environment-proto2 \
+  "$not_listed .ironflowx.v1.Environment 2 name optional string json=\"name\" presence" \
+  "v0.5.0's field is gone or changed: .ironflowx.v1.Environment 2 name optional string"
 # --write only adds: a listed 0.6 field renumbered is refused, and the file is left as it was.
 cp "$fields" "$desc/pins.txt"
 PROTO_FIELDS="$desc/pins.txt" ci/must-reject.sh \
   "it only adds, and these listed fields are gone or changed in the proto:" -- \
   ci/proto-fields.sh --write "$desc/deadline-renumbered" "$proto"
 cmp "$fields" "$desc/pins.txt"
+# A write that fails leaves the file as it was: written whole beside it, then renamed over it.
+cp "$fields" "$desc/torn.txt"
+check=${CARGO_TARGET_DIR:-ci/descriptor-check/target}/debug/descriptor-check
+[ -x "$check" ] || {
+  echo "purity: no $check to run under a file size limit"
+  exit 1
+}
+if (
+  ulimit -f 1
+  "$check" --write-fields "$desc/torn.txt" \
+    "$desc/field-added" "$proto"
+) 2>/dev/null; then
+  echo "purity: --write wrote past a file size limit"
+  exit 1
+fi
+cmp "$fields" "$desc/torn.txt"
 # A line twice: the file is as --write writes it, or refused.
 { cat "$fields"; tail -1 "$fields"; } >"$desc/twice.txt"
 PROTO_FIELDS="$desc/twice.txt" ci/must-reject.sh \
   "$desc/twice.txt is not as ci/proto-fields.sh --write writes it" -- ci/proto-fields.sh
-# A named type keeps its kind, and an extension of a message of ours is a field of it: each
-# refused against a file written without it.
-mkdir -p "$desc/kind-message/probe" "$desc/kind-enum/probe" "$desc/plain/probe" "$desc/extended/probe"
+# A named type keeps its kind, a map is not a list of its entries, and an extension of a message
+# of ours is a field of it, at file and message scope: each refused against a file written
+# without it.
+mkdir -p "$desc/kind-message/probe" "$desc/kind-enum/probe" "$desc/map/probe" "$desc/list/probe" \
+  "$desc/plain/probe" "$desc/extended/probe"
 printf '%s\n' 'syntax = "proto3";' 'package probe;' 'message Envelope {' '  State state = 1;' '}' \
   >"$desc/kind-message/probe/probe.proto"
 cp "$desc/kind-message/probe/probe.proto" "$desc/kind-enum/probe/probe.proto"
@@ -715,15 +739,26 @@ printf '%s\n' 'enum State {' '  STATE_ZERO = 0;' '}' >>"$desc/kind-enum/probe/pr
 printf '%s\n' 'syntax = "proto2";' 'package probe;' 'message Envelope {' '  extensions 100 to 199;' '}' \
   >"$desc/plain/probe/probe.proto"
 cp "$desc/plain/probe/probe.proto" "$desc/extended/probe/probe.proto"
-printf '%s\n' 'extend Envelope {' '  optional string note = 100;' '}' >>"$desc/extended/probe/probe.proto"
+printf '%s\n' 'message Namespace {' '}' >>"$desc/plain/probe/probe.proto"
+printf '%s\n' 'extend Envelope {' '  optional string note = 100;' '}' 'message Namespace {' '  extend Envelope {' \
+  '    optional bytes memo = 101;' '  }' '}' >>"$desc/extended/probe/probe.proto"
+printf '%s\n' 'syntax = "proto3";' 'package probe;' 'message Outer {' '  map<string, int32> attr = 1;' '}' \
+  >"$desc/map/probe/probe.proto"
+printf '%s\n' 'syntax = "proto3";' 'package probe;' 'message Outer {' '  message AttrEntry {' \
+  '    string key = 1;' '    int32 value = 2;' '  }' '  repeated AttrEntry attr = 1;' '}' >"$desc/list/probe/probe.proto"
 PROTO_FIELDS="$desc/kind.txt" ci/proto-fields.sh --write "$desc/kind-message" "$proto"
 PROTO_FIELDS="$desc/kind.txt" ci/must-reject.sh \
   "not in $desc/kind.txt: .probe.Envelope 1 state optional enum .probe.State" -- \
   ci/proto-fields.sh "$desc/kind-enum" "$proto"
 PROTO_FIELDS="$desc/plain.txt" ci/proto-fields.sh --write "$desc/plain" "$proto"
 PROTO_FIELDS="$desc/plain.txt" ci/must-reject.sh \
-  "not in $desc/plain.txt: .probe.Envelope 100 .probe.note optional string json=\"note\" extension" -- \
+  "not in $desc/plain.txt: .probe.Envelope 100 .probe.note optional string json=\"note\" presence extension" \
+  "not in $desc/plain.txt: .probe.Envelope 101 .probe.Namespace.memo optional bytes" -- \
   ci/proto-fields.sh "$desc/extended" "$proto"
+PROTO_FIELDS="$desc/map.txt" ci/proto-fields.sh --write "$desc/map" "$proto"
+PROTO_FIELDS="$desc/map.txt" ci/must-reject.sh \
+  "not in $desc/map.txt: .probe.Outer 1 attr repeated message .probe.Outer.AttrEntry" -- \
+  ci/proto-fields.sh "$desc/list" "$proto"
 PROTO_FIELDS="$desc/v05-renumbered.txt" ci/proto-fields.sh --write "$desc/v05-renumbered" "$proto"
 PROTO_FIELDS="$desc/v05-renumbered.txt" ci/must-reject.sh \
   "v0.5.0's field is gone or changed: $leases optional uint32" \
