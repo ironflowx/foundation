@@ -620,6 +620,7 @@ impl TryFrom<PutFunctionRequest> for crate::PutFunctionRequest {
             first_delay_seconds: r.first_delay_seconds,
             max_delay_seconds: r.max_delay_seconds,
             run_timeout_seconds: r.run_timeout_seconds,
+            step_timeout_seconds: r.step_timeout_seconds,
         })
     }
 }
@@ -636,6 +637,7 @@ impl TryFrom<crate::PutFunctionRequest> for PutFunctionRequest {
             first_delay_seconds: r.first_delay_seconds,
             max_delay_seconds: r.max_delay_seconds,
             run_timeout_seconds: r.run_timeout_seconds,
+            step_timeout_seconds: r.step_timeout_seconds,
             ..Self::default()
         })
     }
@@ -738,6 +740,7 @@ impl From<crate::Function> for Function {
             put_at: Some(sent_time(f.put_at)).into(),
             put_by: f.put_by.to_string(),
             run_timeout_seconds: f.run_timeout_seconds,
+            step_timeout_seconds: f.step_timeout_seconds,
             ..Self::default()
         }
     }
@@ -757,6 +760,7 @@ impl TryFrom<Function> for crate::Function {
             put_at: read_time(f.put_at.into_option().ok_or(Undecodable)?)?,
             put_by: f.put_by.parse().map_err(|_| Undecodable)?,
             run_timeout_seconds: f.run_timeout_seconds,
+            step_timeout_seconds: f.step_timeout_seconds,
         })
     }
 }
@@ -974,6 +978,7 @@ impl From<crate::Explanation> for Explanation {
             execution: e.execution,
             held_by: e.held_by.map(|by| by.to_string()),
             lease_until: e.lease_until.map(sent_time).into(),
+            step_deadline: e.step_deadline.map(sent_time).into(),
             claimable_at: e.claimable_at.map(sent_time).into(),
             lost_leases: e.lost_leases,
             max_lost_leases: e.max_lost_leases,
@@ -1137,6 +1142,7 @@ impl TryFrom<Explanation> for crate::Explanation {
                 .map(|by| by.parse().map_err(|_| Undecodable))
                 .transpose()?,
             lease_until: time(e.lease_until.into_option())?,
+            step_deadline: time(e.step_deadline.into_option())?,
             claimable_at: time(e.claimable_at.into_option())?,
             lost_leases: e.lost_leases,
             max_lost_leases: e.max_lost_leases,
@@ -1318,6 +1324,7 @@ impl From<crate::JournalEntry> for JournalEntry {
                 once,
                 input,
                 sleep_until,
+                deadline,
             } => Kind::from(JournalStepBegan {
                 execution,
                 position,
@@ -1325,6 +1332,7 @@ impl From<crate::JournalEntry> for JournalEntry {
                 once,
                 input: input.map(stored_text),
                 sleep_until: sleep_until.map(sent_time).into(),
+                deadline: deadline.map(sent_time).into(),
                 ..JournalStepBegan::default()
             }),
             K::StepCompleted {
@@ -1487,6 +1495,7 @@ impl TryFrom<JournalEntry> for crate::JournalEntry {
                 once: b.once,
                 input: b.input.map(String::into_bytes),
                 sleep_until: b.sleep_until.into_option().map(read_time).transpose()?,
+                deadline: b.deadline.into_option().map(read_time).transpose()?,
             },
             Kind::StepCompleted(c) => K::StepCompleted {
                 execution: c.execution,
@@ -1665,6 +1674,7 @@ impl From<crate::Run> for Run {
             body_failures: r.body_failures,
             error: r.error.map(run_error).into(),
             deadline: r.deadline.map(sent_time).into(),
+            step_deadline: r.step_deadline.map(sent_time).into(),
             ..Self::default()
         }
     }
@@ -1714,6 +1724,7 @@ impl TryFrom<Run> for crate::Run {
                 .map(|id| id.parse().map_err(|_| Undecodable))
                 .transpose()?,
             deadline: time(r.deadline.into_option())?,
+            step_deadline: time(r.step_deadline.into_option())?,
         })
     }
 }
@@ -1820,6 +1831,7 @@ impl TryFrom<BeginStepRequest> for crate::BeginStepRequest {
             input: r.input.map(String::into_bytes),
             sleep_seconds,
             sleep_until,
+            timeout_seconds: r.timeout_seconds,
         })
     }
 }
@@ -1847,6 +1859,7 @@ impl TryFrom<crate::BeginStepRequest> for BeginStepRequest {
                     });
                 }
             },
+            timeout_seconds: r.timeout_seconds,
             ..Self::default()
         })
     }
@@ -1856,8 +1869,12 @@ impl From<crate::BeginStepResponse> for BeginStepResponse {
     fn from(a: crate::BeginStepResponse) -> Self {
         use begin_step_response::Answer;
         let answer = match a {
-            crate::BeginStepResponse::Run { attempt } => Answer::from(StepRun {
+            crate::BeginStepResponse::Run {
                 attempt,
+                timeout_at,
+            } => Answer::from(StepRun {
+                attempt,
+                timeout_at: timeout_at.map(sent_time).into(),
                 ..StepRun::default()
             }),
             crate::BeginStepResponse::Completed { output } => Answer::from(completed(output)),
@@ -1883,6 +1900,7 @@ impl TryFrom<BeginStepResponse> for crate::BeginStepResponse {
         Ok(match a.answer.ok_or(Undecodable)? {
             Answer::Run(run) => Self::Run {
                 attempt: run.attempt,
+                timeout_at: run.timeout_at.into_option().map(read_time).transpose()?,
             },
             Answer::Completed(c) => Self::Completed {
                 output: read_completed(*c)?,

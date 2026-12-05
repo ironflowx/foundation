@@ -57,17 +57,12 @@ Feature: A run sleeps
     And nothing is appended
 
     Examples:
-      | fields                                | reason                  |
-      | sleep_seconds 0                       | sleep_out_of_range      |
-      | sleep_seconds 31622401                | sleep_out_of_range      |
-      | sleep_until 367 days ahead            | sleep_out_of_range      |
-      | sleep_seconds 60 and once             | sleep_with_step_fields  |
-      | sleep_seconds 60 and an input         | sleep_with_step_fields  |
-
-    # timeout_seconds arrives with step timeouts.
-    @pending
-    Examples:
       | fields                                 | reason                 |
+      | sleep_seconds 0                        | sleep_out_of_range     |
+      | sleep_seconds 31622401                 | sleep_out_of_range     |
+      | sleep_until 367 days ahead             | sleep_out_of_range     |
+      | sleep_seconds 60 and once              | sleep_with_step_fields |
+      | sleep_seconds 60 and an input          | sleep_with_step_fields |
       | sleep_seconds 60 and timeout_seconds 5 | sleep_with_step_fields |
 
   @TMR-007 @release-0.6

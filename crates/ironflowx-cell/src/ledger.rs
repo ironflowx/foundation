@@ -586,9 +586,9 @@ impl Ledger {
         .await
     }
 
-    /// The earliest deadline of a run that has not ended, passed or not, once the read store holds
-    /// every write acknowledged before this call; `None` when no such run has one. A run's
-    /// deadline is its effective deadline (T9).
+    /// The earliest effective deadline still pending, passed or not, once the read store holds
+    /// every write acknowledged before this call: of a run that has not ended, or of a step
+    /// deadline that counts, for this open (T9); `None` when there is neither.
     ///
     /// # Errors
     ///
@@ -598,12 +598,24 @@ impl Ledger {
     ///
     /// Outside a tokio runtime.
     pub async fn next_deadline(&self) -> Result<Option<Timestamp>, ReadError> {
-        self.read(|v| {
-            let first =
-                ironflowx_execution::ExecutionView::deadlines(v, 1).map_err(Error::Store)?;
-            Ok(first.first().map(|&(_, deadline)| deadline))
-        })
-        .await
+        let (opened, progress, clock) = (self.opened, self.progress.clone(), self.clock.clone());
+        let next = self
+            .read(move |v| {
+                use ironflowx_execution::ExecutionView as _;
+                // The event time, as a fire takes it, so a step whose run's own deadline has
+                // passed is left out as fire leaves it out.
+                let last = progress.borrow().time;
+                let Some(now) = read_clock(&clock) else {
+                    return Ok(None);
+                };
+                let now = last.map_or(now, |t| t.max(now));
+                let run = v.deadlines(1).map_err(Error::Store)?;
+                let step = v.step_deadlines(now, opened, 1).map_err(Error::Store)?;
+                let run = run.first().map(|&(_, deadline)| deadline);
+                Ok(Some(run.into_iter().chain(step.first().map(|s| s.2)).min()))
+            })
+            .await;
+        next.and_then(|n| n.ok_or(ReadError::Unavailable))
     }
 
     /// How many submissions wait in the writer's queue, not yet taken: a test of an interleaving

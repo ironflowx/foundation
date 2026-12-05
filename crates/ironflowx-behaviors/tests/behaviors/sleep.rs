@@ -62,6 +62,7 @@ impl Runs {
             name: name.into(),
             sleep_seconds: seconds,
             sleep_until: None,
+            timeout_seconds: None,
             ..BeginStepRequest::default()
         };
         let answer = self.ops().begin_step(&self.executor(), req).await.unwrap();
@@ -69,14 +70,14 @@ impl Runs {
     }
 
     /// Keeps the log, the run and its journal, for "nothing is appended".
-    async fn keep_seen(&mut self) {
+    pub(super) async fn keep_seen(&mut self) {
         self.sleep.log = self.folded_log().await;
         self.sleep.seen = Some((self.run().await, self.read_journal().await.entries));
     }
 
     /// Nothing was appended since [`Self::keep_seen`]: what a remote client can see, then the
     /// committed log, which this test's engine keeps.
-    async fn nothing_appended(&mut self) {
+    pub(super) async fn nothing_appended(&mut self) {
         let now = (self.run().await, self.read_journal().await.entries);
         assert_eq!(
             self.sleep.seen.as_ref(),
@@ -204,7 +205,13 @@ async fn retried_load(w: &mut Runs) {
     w.clock.step(due_at.as_millis() - w.clock.now().as_millis());
     assert_eq!(w.claim_remind().await, 2);
     w.begin_sleep(1, "load", None).await;
-    assert_eq!(w.answer(0), &BeginStepResponse::Run { attempt: 2 });
+    assert_eq!(
+        w.answer(0),
+        &BeginStepResponse::Run {
+            attempt: 2,
+            timeout_at: None
+        }
+    );
     w.complete_load().await;
 }
 
@@ -222,7 +229,13 @@ async fn woke_and_failed(w: &mut Runs) {
     w.begin_sleep(1, "load", None).await;
     w.begin_sleep(2, "nap", Some(3600)).await;
     w.begin_sleep(3, "send", None).await;
-    assert_eq!(w.answer(0), &BeginStepResponse::Run { attempt: 1 });
+    assert_eq!(
+        w.answer(0),
+        &BeginStepResponse::Run {
+            attempt: 1,
+            timeout_at: None
+        }
+    );
     w.tick();
     let req = FailStepRequest {
         lease: w.lease(),
@@ -347,15 +360,15 @@ async fn begins_sleep_passed(w: &mut Runs) {
         position: 1,
         name: "nap".into(),
         sleep_until: Some(Timestamp::from_millis(w.clock.now().as_millis() - 60_000)),
+        timeout_seconds: None,
         ..BeginStepRequest::default()
     };
     let answer = w.ops().begin_step(&w.executor(), req).await.unwrap();
     w.sleep.answers.push(answer);
 }
 
-// The timeout row waits for step timeouts: this step does not match it, so it stays pending.
 #[when(
-    regex = r#"^it begins step 1 "nap" with (sleep_seconds (\d+)|sleep_until 367 days ahead|sleep_seconds 60 and once|sleep_seconds 60 and an input)$"#
+    regex = r#"^it begins step 1 "nap" with (sleep_seconds (\d+)|sleep_until 367 days ahead|sleep_seconds 60 and once|sleep_seconds 60 and an input|sleep_seconds 60 and timeout_seconds 5)$"#
 )]
 async fn begins_refused(w: &mut Runs, fields: String, seconds: String) {
     w.keep_seen().await;
@@ -374,6 +387,7 @@ async fn begins_refused(w: &mut Runs, fields: String, seconds: String) {
         }
         "sleep_seconds 60 and once" => req.once = true,
         "sleep_seconds 60 and an input" => req.input = Some(b"{}".to_vec()),
+        "sleep_seconds 60 and timeout_seconds 5" => req.timeout_seconds = Some(5),
         _ => req.sleep_seconds = Some(seconds.parse().unwrap()),
     }
     let refused = w.ops().begin_step(&w.executor(), req).await.unwrap_err();
@@ -492,7 +506,13 @@ async fn goes_on_holding(w: &mut Runs) {
         (RunStatus::Running, 1, Some(lease_until), None)
     );
     w.begin_sleep(2, "send", None).await;
-    assert_eq!(w.answer(0), &BeginStepResponse::Run { attempt: 1 });
+    assert_eq!(
+        w.answer(0),
+        &BeginStepResponse::Run {
+            attempt: 1,
+            timeout_at: None
+        }
+    );
 }
 
 #[then(regex = r"^the (engine refuses it|fork is refused) as invalid with reason (\w+)$")]
@@ -531,6 +551,7 @@ fn pending_sleep_journal(w: &mut Runs) {
         once: false,
         input: None,
         sleep_until: Some(due),
+        deadline: None,
     };
     assert_eq!(*began, &expected);
 }

@@ -148,6 +148,7 @@ impl Fixed {
             ended_at: None,
             event_id: None,
             deadline: None,
+            step_deadline: None,
         }
     }
 
@@ -186,6 +187,7 @@ impl Fixed {
             execution: None,
             held_by: None,
             lease_until: None,
+            step_deadline: None,
             claimable_at: None,
             lost_leases: None,
             max_lost_leases: None,
@@ -219,7 +221,10 @@ impl Fixed {
     }
 
     fn begin_step(_req: BeginStepRequest) -> BeginStepResponse {
-        BeginStepResponse::Run { attempt: 1 }
+        BeginStepResponse::Run {
+            attempt: 1,
+            timeout_at: Some(Timestamp::from_millis(30_000)),
+        }
     }
 
     fn complete_step(req: CompleteStepRequest) -> CompleteStepResponse {
@@ -272,6 +277,7 @@ fn function(name: &str) -> Function {
         put_at: Timestamp::from_millis(0),
         put_by: "embedder:test".parse().unwrap(),
         run_timeout_seconds: None,
+        step_timeout_seconds: None,
     }
 }
 
@@ -490,7 +496,11 @@ fn drive<O: Operations>(ops: &O) {
         ..BeginStepRequest::default()
     };
     let begun = ready(assert_send(ops.begin_step(&cx, begin))).unwrap();
-    assert_eq!(begun, BeginStepResponse::Run { attempt: 1 });
+    let run = BeginStepResponse::Run {
+        attempt: 1,
+        timeout_at: Some(Timestamp::from_millis(30_000)),
+    };
+    assert_eq!(begun, run);
     let complete = CompleteStepRequest {
         lease: lease.clone(),
         position: 1,

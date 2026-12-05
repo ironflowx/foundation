@@ -488,6 +488,15 @@ fn the_whole_proto_generates() {
             format!(r#"Field {{ name: "{field}", kind: Kind::Text, list: false, default: None }}"#);
         assert!(begin.contains(&whole), "{field}: {begin}");
     }
+    // T9: a begin's `--timeout-seconds` and a put's `--step-timeout-seconds`, with no default.
+    for (path, field) in [
+        ("executions begin-step", "timeout_seconds"),
+        ("functions put", "step_timeout_seconds"),
+    ] {
+        let whole =
+            format!(r#"Field {{ name: "{field}", kind: Kind::Text, list: false, default: None }}"#);
+        assert!(line(path).contains(&whole), "{field}: {}", line(path));
+    }
     let complete = line("executions complete-step");
     assert!(
         complete

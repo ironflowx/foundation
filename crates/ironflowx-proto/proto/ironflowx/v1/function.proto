@@ -50,6 +50,10 @@ message PutFunctionRequest {
   // ironflowx.run_timed_out, in seconds, in the range of architecture.md's Functions table. 0 or
   // absent: no run timeout.
   optional uint32 run_timeout_seconds = 7 [json_name = "run_timeout_seconds"];
+  // How long one begin of a step may take before the engine fails the attempt with
+  // ironflowx.step_timed_out, in seconds, in the range of architecture.md's Functions table,
+  // unless the begin asks for less. 0 or absent: no step timeout.
+  optional uint32 step_timeout_seconds = 8 [json_name = "step_timeout_seconds"];
 }
 
 message PutFunctionResponse {
@@ -91,4 +95,6 @@ message Function {
   string put_by = 8 [json_name = "put_by"];
   // Absent: no run timeout.
   optional uint32 run_timeout_seconds = 9 [json_name = "run_timeout_seconds"];
+  // Absent: no step timeout of its own.
+  optional uint32 step_timeout_seconds = 10 [json_name = "step_timeout_seconds"];
 }

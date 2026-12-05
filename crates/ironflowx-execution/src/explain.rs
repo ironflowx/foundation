@@ -5,7 +5,8 @@ use ironflowx_core::{Emitter, RunId, Scope, SequencedTime, Timestamp};
 
 use crate::{
     DEFAULT_MAX_ATTEMPTS, Error, ExecutionView, ForkSource, Function, MAX_LOST_LEASES, Origin,
-    Refusal, RetryTarget, Run, RunError, Status, StepRef, TOO_MANY_STEPS, lapses_at, refused,
+    Refusal, RetryTarget, Run, RunError, Status, StepRef, TOO_MANY_STEPS, lapses_at, open_deadline,
+    refused,
 };
 
 /// The entry that last left a run queued, as a waiting run's `queued_because` names it.
@@ -63,12 +64,14 @@ pub enum Reason {
         due_at: Timestamp,
         step: StepRef,
     },
-    /// Running, and a claim may not take it: an execution holds it, with `step` open, if one is.
+    /// Running, and a claim may not take it: an execution holds it, with `step` open, if one is,
+    /// and that step's deadline, if this execution's begin set one.
     Leased {
         execution: u32,
         held_by: Emitter,
         lease_until: Timestamp,
         step: Option<StepRef>,
+        step_deadline: Option<Timestamp>,
     },
     /// Running, and a claim may take it, from `claimable_at` (O16).
     LeaseLapsed {
@@ -204,6 +207,7 @@ pub fn explain<V: ExecutionView>(
                     held_by: run.claimed_by.clone().expect("a running run was claimed"),
                     lease_until,
                     step: open_step(&run),
+                    step_deadline: open_deadline(view, &run)?,
                 }
             }
         }

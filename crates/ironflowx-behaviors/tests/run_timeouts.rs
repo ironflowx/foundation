@@ -78,6 +78,7 @@ async fn put_timed(o: &Opened) {
         name: "charge".into(),
         code: "v1".into(),
         run_timeout_seconds: Some(60),
+        step_timeout_seconds: None,
         ..Default::default()
     };
     o.engine.put_function(&o.admin, put).await.unwrap();
@@ -466,7 +467,10 @@ async fn a_claim_takes_an_overdue_run_and_the_next_fire_fences_that_execution() 
     assert_eq!((held.reason.as_str(), held.deadline), ("leased", deadline));
     assert_eq!(
         begin(&o, &lease, 1, "pay").await,
-        BeginStepResponse::Run { attempt: 1 }
+        BeginStepResponse::Run {
+            attempt: 1,
+            timeout_at: None
+        }
     );
     assert_eq!(
         fire(&o, 500).await,
@@ -547,7 +551,10 @@ async fn a_timed_out_runs_fork_sent_as_it_stands_gets_a_fresh_deadline() {
     let lease = claim(&o, run).await;
     assert_eq!(
         begin(&o, &lease, 1, "reserve").await,
-        BeginStepResponse::Run { attempt: 1 }
+        BeginStepResponse::Run {
+            attempt: 1,
+            timeout_at: None
+        }
     );
     let complete = CompleteStepRequest {
         lease: lease.clone(),
@@ -557,7 +564,10 @@ async fn a_timed_out_runs_fork_sent_as_it_stands_gets_a_fresh_deadline() {
     o.engine.complete_step(&o.admin, complete).await.unwrap();
     assert_eq!(
         begin(&o, &lease, 2, "pay").await,
-        BeginStepResponse::Run { attempt: 1 }
+        BeginStepResponse::Run {
+            attempt: 1,
+            timeout_at: None
+        }
     );
     o.clock.set(Timestamp::from_millis(DEADLINE));
     assert_eq!(fire(&o, 500).await.fired, 1);

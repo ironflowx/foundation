@@ -14,7 +14,7 @@ Feature: Nothing waits for ever
 
   # ---- Step timeouts ----
 
-  @TMR-020 @release-0.6 @pending
+  @TMR-020 @release-0.6
   Scenario: A step past its timeout fails that attempt and is retried
     Given function "charge" with code "v1", step_timeout_seconds 30 and max_attempts 3
     And an execution began step 1 "pay", and the engine answered run with timeout_at 30 seconds later
@@ -23,7 +23,7 @@ Feature: Nothing waits for ever
     When the clock moves 1 more second and the engine fires its timers
     Then the run reads queued in a retry delay, with error code "ironflowx.step_timed_out" on step 1, attempt 1 of 3
 
-  @TMR-021 @release-0.6 @pending
+  @TMR-021 @release-0.6
   Scenario: A step timeout is an entry by the engine, and its execution is over
     Given function "charge" with code "v1", step_timeout_seconds 30
     And an execution began step 1 "pay" and its step timed out
@@ -31,7 +31,7 @@ Feature: Nothing waits for ever
     Then its last entry is step_failed, by embedder:engine, with "ironflowx.step_timed_out", attempt 1 and a due time
     And the execution's heartbeat is a conflict, "this execution timed out"
 
-  @TMR-022 @release-0.6 @pending
+  @TMR-022 @release-0.6
   Scenario: A step reported before the fire counts
     Given function "charge" with code "v1", step_timeout_seconds 30
     And an execution began step 1 "pay"
@@ -39,7 +39,7 @@ Feature: Nothing waits for ever
     Then the step is completed
     And the engine fires its timers and appends nothing
 
-  @TMR-023 @release-0.6 @pending
+  @TMR-023 @release-0.6
   Scenario: A step reported after the fire is a conflict
     Given function "charge" with code "v1", step_timeout_seconds 30
     And an execution began step 1 "pay", and its step timed out
@@ -47,7 +47,7 @@ Feature: Nothing waits for ever
     Then the engine refuses it as a conflict, "this execution timed out"
     And step 1 has no outcome
 
-  @TMR-029 @release-0.6 @pending
+  @TMR-029 @release-0.6
   Scenario: A late failure report after a retried timeout is a conflict, not a retry
     Given function "charge" with code "v1", step_timeout_seconds 30 and max_attempts 3
     And an execution began step 1 "pay", and its step timed out, to be retried
@@ -70,7 +70,7 @@ Feature: Nothing waits for ever
     And an execution began step 1 "pay" as once, and its step timed out
     Then step 1 has failed for good with "ironflowx.step_timed_out", attempt 1
 
-  @TMR-026 @release-0.6 @pending
+  @TMR-026 @release-0.6
   Scenario Outline: The lower of the function's and the begin's timeout applies
     Given function "charge" with code "v1", step_timeout_seconds <function>
     When an execution begins step 1 "pay" with timeout_seconds <begin>
@@ -83,14 +83,14 @@ Feature: Nothing waits for ever
       | absent   | 60     | 60 seconds  |
       | absent   | absent | no deadline |
 
-  @TMR-027 @release-0.6 @pending
+  @TMR-027 @release-0.6
   Scenario: A step's deadline stops counting when its execution ends
     Given function "charge" with code "v1", step_timeout_seconds 30
     And an execution began step 1 "pay" and released the run
     When the clock moves 60 seconds and the engine fires its timers
     Then nothing is appended
 
-  @TMR-028 @release-0.6 @pending
+  @TMR-028 @release-0.6
   @local
   Scenario: After a reopen a step timeout waits one lease length
     Given function "charge" with code "v1", step_timeout_seconds 30
@@ -138,7 +138,7 @@ Feature: Nothing waits for ever
     When the engine fires its timers again
     Then the other 100 fail and next_due is none
 
-  @TMR-034 @release-0.6 @pending
+  @TMR-034 @release-0.6
   Scenario: A run with both timeouts due fails by its run timeout alone
     Given function "charge" with code "v1", step_timeout_seconds 30 and run_timeout_seconds 30
     And an execution began step 1 "pay" of a run of "charge" as soon as it was started
@@ -182,18 +182,14 @@ Feature: Nothing waits for ever
     When the builder puts "charge" with code "v1" and <field> <value>
     Then the engine refuses it as invalid
 
-    @pending
     Examples:
       | field                | value    |
       | step_timeout_seconds | 86401    |
-
-    Examples:
-      | field                | value    |
       | run_timeout_seconds  | 31622401 |
 
   # ---- Explain ----
 
-  @XPL-023 @release-0.6 @pending
+  @XPL-023 @release-0.6
   Scenario: A step timeout that will be retried is explained as a retry delay
     Given function "charge" with code "v1", step_timeout_seconds 30 and max_attempts 3
     And an execution began step 1 "pay" and its step timed out

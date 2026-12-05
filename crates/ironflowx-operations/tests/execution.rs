@@ -924,6 +924,7 @@ async fn a_listed_function_is_what_get_function_reads() {
         first_delay_seconds: Some(2),
         max_delay_seconds: Some(40),
         run_timeout_seconds: Some(120),
+        step_timeout_seconds: Some(45),
     };
     f.engine.put_function(&f.admin, put).await.unwrap();
     let req = ironflowx_proto::GetFunctionRequest {
@@ -977,7 +978,13 @@ async fn every_later_answer_returns_a_recorded_output_byte_for_byte() {
         let run = f.start().await;
         let lease = f.claim(&run).await;
         let begun = f.engine.begin_step(&f.executor, begin(&lease)).await;
-        assert_eq!(begun, Ok(BeginStepResponse::Run { attempt: 1 }));
+        assert_eq!(
+            begun,
+            Ok(BeginStepResponse::Run {
+                attempt: 1,
+                timeout_at: None
+            })
+        );
         let output = CompleteStepResponse::Completed {
             output: doc.clone(),
         };
@@ -1052,7 +1059,13 @@ async fn a_step_begun_again_is_the_new_executions_in_the_read_store() {
     let second = f.claim(&run).await;
     for _ in 0..2 {
         let begun = f.engine.begin_step(&f.executor, begin(&second)).await;
-        assert_eq!(begun, Ok(BeginStepResponse::Run { attempt: 1 }));
+        assert_eq!(
+            begun,
+            Ok(BeginStepResponse::Run {
+                attempt: 1,
+                timeout_at: None
+            })
+        );
     }
     let read = f.run(&run).await;
     assert_eq!(
@@ -1527,7 +1540,10 @@ async fn a_codeless_final_step_failure_stands_through_replay_and_rebuild() {
     };
     assert_eq!(
         engine.begin_step(&executor, begin.clone()).await.unwrap(),
-        BeginStepResponse::Run { attempt: 1 }
+        BeginStepResponse::Run {
+            attempt: 1,
+            timeout_at: None
+        }
     );
     let error = RunError {
         code: None,
@@ -1604,7 +1620,10 @@ async fn a_codeless_final_step_failure_stands_through_replay_and_rebuild() {
     };
     assert_eq!(
         engine.begin_step(&executor, begin_later).await.unwrap(),
-        BeginStepResponse::Run { attempt: 1 },
+        BeginStepResponse::Run {
+            attempt: 1,
+            timeout_at: None
+        },
     );
     let report_later = FailStepRequest {
         lease: lease.clone(),
@@ -1897,7 +1916,10 @@ async fn a_retried_execution_only_repeats_its_retry_or_a_recorded_step_outcome()
         };
         assert_eq!(
             f.engine.begin_step(&f.executor, begin).await.unwrap(),
-            ironflowx_proto::BeginStepResponse::Run { attempt: 1 },
+            ironflowx_proto::BeginStepResponse::Run {
+                attempt: 1,
+                timeout_at: None
+            },
         );
         let step = FailStepRequest {
             lease: lease.clone(),
@@ -2125,7 +2147,10 @@ async fn a_step_failure_requires_the_current_begin_and_renews_once() {
     };
     assert_eq!(
         f.engine.begin_step(&f.other, begin).await.unwrap(),
-        BeginStepResponse::Run { attempt: 1 },
+        BeginStepResponse::Run {
+            attempt: 1,
+            timeout_at: None
+        },
     );
     let began = f.run(&id).await;
     assert_eq!(began.lease_until, Some(Timestamp::from_millis(T + 120_000)));

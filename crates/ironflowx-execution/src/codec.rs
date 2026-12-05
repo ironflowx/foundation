@@ -37,8 +37,10 @@ const RUN_FORKED: u8 = 21;
 const RUN_RELABELLED: u8 = 22;
 /// A function's timeouts: its name, then a step timeout and a run timeout, each optional (T13).
 const FUNCTION_TIMEOUTS: u8 = 23;
-/// A run's deadline: the run and the time. Kind 25 is a step's.
+/// A run's deadline: the run and the time.
 const RUN_DEADLINE: u8 = 24;
+/// A begin's deadline: the run, the step's position and the time.
+const STEP_DEADLINE: u8 = 25;
 /// A sleep: the run, the step's position and the due time.
 const SLEEP_SCHEDULED: u8 = 26;
 
@@ -71,6 +73,16 @@ pub fn encode(Stored(entry): &Stored, out: &mut Vec<u8>) {
         Entry::RunDeadline { run, deadline } => {
             e.byte(RUN_DEADLINE);
             e.run(*run);
+            e.time(*deadline);
+        }
+        Entry::StepDeadline {
+            run,
+            position,
+            deadline,
+        } => {
+            e.byte(STEP_DEADLINE);
+            e.run(*run);
+            e.u32(*position);
             e.time(*deadline);
         }
         Entry::RunForked(crate::RunForked {
@@ -333,13 +345,16 @@ pub fn decode(bytes: &mut &[u8]) -> Option<Stored> {
                 first_delay_seconds: d.opt_u32()?,
                 max_delay_seconds: d.opt_u32()?,
                 run_timeout_seconds: None,
+                step_timeout_seconds: None,
             })
         }
         FUNCTION_TIMEOUTS => {
             let function = d.text()?;
             let (step, run) = (d.opt_u32()?, d.opt_u32()?);
-            // A step timeout is not one this version writes, and kind 23 holds a timeout in range.
-            if step.is_some() || run.is_none_or(|r| !crate::RUN_TIMEOUT_SECONDS.contains(&r)) {
+            // Kind 23 holds at least one timeout, and each in range.
+            let in_range = step.is_none_or(|s| crate::STEP_TIMEOUT_SECONDS.contains(&s))
+                && run.is_none_or(|r| crate::RUN_TIMEOUT_SECONDS.contains(&r));
+            if !in_range || (step.is_none() && run.is_none()) {
                 return None;
             }
             Entry::FunctionTimeouts {
@@ -350,6 +365,11 @@ pub fn decode(bytes: &mut &[u8]) -> Option<Stored> {
         }
         RUN_DEADLINE => Entry::RunDeadline {
             run: d.run()?,
+            deadline: d.time()?,
+        },
+        STEP_DEADLINE => Entry::StepDeadline {
+            run: d.run()?,
+            position: d.u32()?,
             deadline: d.time()?,
         },
         RUN_FORKED => {
