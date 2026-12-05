@@ -115,6 +115,19 @@ fn rust_block(kind: &CodeBlockKind<'_>) -> bool {
     explicit || !other_language
 }
 
+/// A line of a Rust example as rustdoc compiles it: a hidden line (`# ` or a lone `#`) without
+/// its marker, and `##` as `#`, so a path split across hidden lines still reads as one.
+fn unhide(line: &str) -> &str {
+    let trimmed = line.trim_start();
+    if trimmed == "#" {
+        ""
+    } else if trimmed.starts_with("##") {
+        &trimmed[1..]
+    } else {
+        trimmed.strip_prefix("# ").unwrap_or(line)
+    }
+}
+
 // CommonMark supplies both the example text (without list/quote prefixes) and its source range.
 fn markdown(rule: Rule, source: &str, mut found: impl FnMut(usize)) {
     let newlines: Vec<_> = source.match_indices('\n').map(|(i, _)| i).collect();
@@ -127,7 +140,11 @@ fn markdown(rule: Rule, source: &str, mut found: impl FnMut(usize)) {
             Event::Text(text) if active => {
                 let first = newlines.partition_point(|i| *i < range.start);
                 locations.extend((first..).take(text.lines().count()));
-                code.push_str(&text);
+                for line in text.split_inclusive('\n') {
+                    let (body, end) = line.strip_suffix('\n').map_or((line, ""), |b| (b, "\n"));
+                    code.push_str(unhide(body));
+                    code.push_str(end);
+                }
             }
             Event::End(TagEnd::CodeBlock) if active => {
                 identifiers(rule, &code, |n| found(locations[n]));
@@ -164,6 +181,25 @@ impl Docs {
 
 // cfg_attr(predicate, attr, ...) can contribute doc attributes even in a disabled feature.
 fn attribute(docs: &mut Docs, attr: &[Token<'_>]) -> Result<()> {
+    // doc = concat!("..", ..): its string literals, joined, as rustdoc reads them.
+    if let [name, eq, mac, bang, open, args @ .., close] = attr
+        && name.text == "doc"
+        && eq.kind == TokenKind::Eq
+        && mac.text == "concat"
+        && bang.kind == TokenKind::Bang
+        && open.kind == TokenKind::OpenParen
+        && close.kind == TokenKind::CloseParen
+    {
+        let mut text = String::new();
+        for arg in args {
+            if matches!(arg.kind, TokenKind::Literal { .. })
+                && let Ok(lit) = syn::parse_str::<syn::LitStr>(arg.text)
+            {
+                text.push_str(&lit.value());
+            }
+        }
+        docs.append(&text, mac.line, close.line - mac.line);
+    }
     if let [name, eq, value] = attr
         && name.text == "doc"
         && eq.kind == TokenKind::Eq

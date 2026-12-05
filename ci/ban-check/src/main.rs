@@ -30,14 +30,8 @@ impl Rule {
                 path.starts_with(crates.join("ironflowx-authz"))
                     || path == crates.join("ironflowx-core/src/who.rs")
             }
-            Self::Maker => [
-                "crates/ironflowx-operations",
-                "docs",
-                "CHANGELOG.md",
-                "ci/README.md",
-            ]
-            .iter()
-            .any(|p| path.starts_with(p)),
+            // The docs too: a crate may include one as its documentation.
+            Self::Maker => path.starts_with(crates.join("ironflowx-operations")),
             Self::Digest => {
                 path.starts_with(crates.join("ironflowx-store"))
                     || path == crates.join("ironflowx-authz/src/digest.rs")
@@ -100,7 +94,7 @@ fn scan(rule: Rule, roots: &[PathBuf], output: &mut impl Write) -> Result<bool> 
                 if code.is_empty() && lines.len() > 1 {
                     writeln!(
                         output,
-                        "{}: {} examples, beyond its one",
+                        "{}: {} uses in its doc examples, beyond its one",
                         path.display(),
                         lines.len()
                     )?;
