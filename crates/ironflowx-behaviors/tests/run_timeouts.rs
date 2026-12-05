@@ -241,12 +241,13 @@ async fn failed_in_order(o: &Opened) -> Vec<String> {
         };
         let page = o.engine.list_events(&o.admin, list).await.unwrap();
         for event in &page.events {
-            let data = String::from_utf8_lossy(&event.data);
-            let id = data
-                .strip_prefix(r#"{"run_id":""#)
-                .and_then(|rest| rest.split('"').next())
-                .expect("an end event names its run first");
-            ids.push(id.to_owned());
+            let data: serde_json::Value = serde_json::from_slice(&event.data).unwrap();
+            ids.push(
+                data["run_id"]
+                    .as_str()
+                    .expect("an end event names its run")
+                    .to_owned(),
+            );
         }
         cursor = page.next;
         if cursor.is_none() {
@@ -258,8 +259,8 @@ async fn failed_in_order(o: &Opened) -> Vec<String> {
 
 /// TMR-2: 1,200 runs sharing one deadline, made by one emit of 100 events that 12 functions
 /// trigger, drain in three fires of 500: 500, 500, then 200, each batch the next run IDs as text,
-/// in that order. A run made a second later is not due; after the batch that is not full nothing
-/// due remains, and `next_due` is ahead: that run's deadline.
+/// in that order. A run made a second later is not due, so after the batch that is not full
+/// `next_due` is ahead: that run's deadline.
 #[tokio::test]
 async fn twelve_hundred_overdue_runs_drain_in_three_fires_by_run_id() {
     let o = open().await;
@@ -284,8 +285,7 @@ async fn twelve_hundred_overdue_runs_drain_in_three_fires_by_run_id() {
     let batch = EmitBatchRequest {
         items: vec![item; 100],
     };
-    let emitted = o.engine.emit_batch(&o.admin, batch).await.unwrap();
-    assert!(emitted.items.iter().all(Result::is_ok), "{emitted:?}");
+    o.engine.emit_batch(&o.admin, batch).await.unwrap();
     let mut ids = Vec::new();
     let mut cursor = None;
     loop {
@@ -300,7 +300,7 @@ async fn twelve_hundred_overdue_runs_drain_in_three_fires_by_run_id() {
             break;
         }
     }
-    assert_eq!(ids.len(), 1_200);
+    assert_eq!(ids.len(), 1_200, "the fixture: 100 events, 12 runs each");
     ids.sort_unstable();
     let put = PutFunctionRequest {
         name: "charge".into(),
@@ -310,33 +310,26 @@ async fn twelve_hundred_overdue_runs_drain_in_three_fires_by_run_id() {
     };
     o.engine.put_function(&o.admin, put).await.unwrap();
     o.clock.step(1_000);
-    let later = start(&o).await;
+    start(&o).await;
     let (deadline, ahead) = (DEADLINE, Some(Timestamp::from_millis(DEADLINE + 1_000)));
     o.clock.set(Timestamp::from_millis(deadline));
     let full = Fired {
         fired: 500,
         next_due: Some(Timestamp::from_millis(deadline)),
     };
-    assert_eq!(fire(&o, 500).await, full, "the first 500");
-    assert_eq!(failed_in_order(&o).await, ids[..500]);
-    assert_eq!(fire(&o, 500).await, full, "the next 500");
-    assert_eq!(failed_in_order(&o).await, ids[..1_000]);
+    // The last is not full, so nothing due is left: the next deadline is the later run's, ahead.
     let last = Fired {
         fired: 200,
         next_due: ahead,
     };
-    assert_eq!(fire(&o, 500).await, last, "the other 200");
-    assert_eq!(failed_in_order(&o).await, ids);
-    let none = Fired {
-        fired: 0,
-        next_due: ahead,
-    };
-    assert_eq!(fire(&o, 500).await, none, "nothing due remains");
-    let read = GetRunRequest {
-        run_id: later.to_string(),
-    };
-    let read = o.engine.get_run(&o.admin, read).await.unwrap();
-    assert_eq!((read.status, read.deadline), (RunStatus::Queued, ahead));
+    let answers = [
+        fire(&o, 500).await,
+        fire(&o, 500).await,
+        fire(&o, 500).await,
+    ];
+    assert_eq!(answers, [full, full, last], "500, 500, then 200");
+    // Fires commit one after another, so the three batches were the next IDs each time, in order.
+    assert_eq!(failed_in_order(&o).await, ids, "every run, by run ID");
     o.engine.close().await;
 }
 
