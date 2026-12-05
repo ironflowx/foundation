@@ -1,19 +1,22 @@
 #!/usr/bin/env bash
 # Usage: ci/no-engine-attribution.sh <dir>...
-# D165: SubmitAs::engine by name, in code, doc examples and Markdown examples, outside the engine
-# crate and the fixtures, where clippy cannot see it: inside ironflowx-core, whose own path does
-# not resolve, behind an off feature, and in examples clippy does not lint, a README or docs page
-# among them. Core's who.rs may show it in one use in its doc examples, and use it in no code.
-# It reads a `doc =` value only when it is one string literal (`r#doc` and `r#cfg_attr` too), and
-# hidden lines (`# `, or `#` and whitespace) as rustdoc does; it refuses any other `doc =` value
-# (concat!, include_str!, a macro parameter, another literal), cfg_attr's included, since it
-# cannot see what it holds. It scans every code block of docs and Markdown, whatever its fence,
-# both as tokens and as raw text, so no fence, indent or quote can hide a call.
-# A `::engine` counts where its path ends, so `base64::engine::general_purpose` passes.
-# shortcut: tokens, not paths. It refuses another type's `engine` function (`Harness::engine()`),
-# a terminal import of another `engine` (`use base64::engine;`, `use crate::engine as eng;`), a
-# non-Rust block that names it (```text, ```sh) and a harmless computed doc
-# (`#![doc = include_str!("../README.md")]`, `#[doc = concat!(..)]`), and misses
-# `S::engine::<>()` in code, which clippy refuses only when it compiles; none of these is in this
-# repo. Upgrade if one ever needs to be.
+# D165: SubmitAs::engine by name, in the code and docs of every Rust file outside the engine crate
+# and the fixtures, where clippy cannot see it: inside ironflowx-core, whose own path does not
+# resolve, behind an off feature, and in doctests, which clippy does not lint. Core's who.rs may
+# name it once in its docs, and use it in no code.
+# Code is read as tokens. Doc text (`///`, `//!`, `/** */`, and a `doc =` string literal, `r#doc`
+# and cfg_attr's included) is read raw, prose and every branch included, with no model of how
+# rustdoc builds an example from it (fences, indent, quotes, hidden lines, owners, cfg_attr), so
+# no structure can hide a call; whitespace, `#` and comments between `::` and the name are skipped.
+# It refuses any other `doc =` value (concat!, include_str!, a macro parameter, another literal),
+# since it cannot see what it holds; so a Markdown file, an example only where a doc includes it,
+# is not read on its own.
+# A `::engine` counts where its path ends; `base64::engine::general_purpose` passes, its path
+# going on in the same line, and `::engine::<>` counts.
+# shortcut: names, not paths. It refuses another type's or module's `engine` (`Harness::engine()`,
+# `use base64::engine;`), in code or docs; in docs, a path that goes on after a line break or a
+# comment, a mention in prose or a string (`[`SubmitAs::engine`]`) and `engine` before a non-ASCII
+# identifier character (`engine\u{301}`); and a harmless computed doc
+# (`#![doc = include_str!("../README.md")]`, `#[doc = concat!(..)]`). None is in this repo but
+# who.rs's own one use; upgrade if one ever needs to be.
 exec "$(dirname "$0")/ban-check/run" engine-attribution "$@"

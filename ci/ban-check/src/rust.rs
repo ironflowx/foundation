@@ -36,15 +36,15 @@ fn identifiers(rule: Rule, source: &str, mut found: impl FnMut(usize)) {
     for token in tokens(source) {
         let name = token.text.strip_prefix("r#").unwrap_or(token.text);
         match token.kind {
-            TokenKind::Colon => {
-                pending = None;
-                colons += 1;
-            }
+            TokenKind::Colon => colons += 1,
             TokenKind::Whitespace
             | TokenKind::LineComment { .. }
             | TokenKind::BlockComment { .. } => {}
             TokenKind::Ident | TokenKind::RawIdent => {
-                if let Some(line) = pending.take() {
+                // Only `::` and a name go on with the path; `::<>` does not.
+                if let Some(line) = pending.take()
+                    && colons != 2
+                {
                     found(line);
                 }
                 let banned = match rule {
@@ -115,23 +115,63 @@ fn rust_block(kind: &CodeBlockKind<'_>) -> bool {
     explicit || !other_language
 }
 
-/// Each `::engine` that ends a path in `code`'s raw text, strings and prose included, by line, so
-/// no reading of a block's indent, fence or quotes can hide a call from the maker rule.
-fn raw_paths(code: &str, mut found: impl FnMut(usize)) {
-    for (n, line) in code.lines().enumerate() {
-        let mut rest = line;
-        while let Some(i) = rest.find("::") {
-            let after = rest[i + 2..].trim_start();
-            let tail = after.strip_prefix("engine").filter(|t| {
-                !t.starts_with(|c: char| c.is_alphanumeric() || c == '_')
-                    && !t.trim_start().starts_with("::")
-            });
-            if tail.is_some() {
-                found(n);
+// The maker rule reads doc text raw, with no model of how rustdoc builds an example from it:
+// whatever its fences, indent, quotes, owners or cfg_attr branches, each `engine` that ends a `::`
+// path anywhere in it counts, by line, prose included (D165).
+fn raw_paths(text: &str, mut found: impl FnMut(usize)) {
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    let starts =
+        (0..text.len()).filter(|&i| text.is_char_boundary(i) && text[i..].starts_with("::"));
+    for start in starts {
+        let mut rest = &text[start + 2..];
+        // Whitespace, a hidden line's `#` and comments may stand between `::` and the name.
+        loop {
+            rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '#');
+            if let Some(line) = rest.strip_prefix("//") {
+                rest = line.find('\n').map_or("", |n| &line[n..]);
+            } else if rest.starts_with("/*") {
+                rest = past_block_comment(rest);
+            } else {
+                break;
             }
-            rest = &rest[i + 2..];
+        }
+        let rest = rest.strip_prefix("r#").unwrap_or(rest);
+        let Some(tail) = rest
+            .strip_prefix("engine")
+            .filter(|t| !t.starts_with(ident))
+        else {
+            continue;
+        };
+        // Only a path that goes on in the same line passes, as `base64::engine::general_purpose`.
+        let on = |t: &str| t.trim_start_matches([' ', '\t']).to_owned();
+        let goes_on = on(tail)
+            .strip_prefix("::")
+            .is_some_and(|t| on(t).starts_with(|c: char| c.is_alphabetic() || c == '_'));
+        if !goes_on {
+            found(text[..text.len() - tail.len()].matches('\n').count());
         }
     }
+}
+
+/// What follows the block comment `text` starts with, nested ones included.
+fn past_block_comment(text: &str) -> &str {
+    let mut depth = 0;
+    let mut i = 0;
+    while i < text.len() {
+        if text[i..].starts_with("/*") {
+            depth += 1;
+            i += 2;
+        } else if text[i..].starts_with("*/") {
+            depth -= 1;
+            i += 2;
+            if depth == 0 {
+                return &text[i..];
+            }
+        } else {
+            i += text[i..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    ""
 }
 
 /// A line of a Rust example as rustdoc compiles it: a hidden line (`# `, or `#` and whitespace)
@@ -155,8 +195,7 @@ fn markdown(rule: Rule, source: &str, mut found: impl FnMut(usize)) {
     let mut active = false;
     for (event, range) in Parser::new(source).into_offset_iter() {
         match event {
-            // For the maker, every block: its fence may name another language and still be Rust.
-            Event::Start(Tag::CodeBlock(kind)) => active = rule == Rule::Maker || rust_block(&kind),
+            Event::Start(Tag::CodeBlock(kind)) => active = rust_block(&kind),
             Event::Text(text) if active => {
                 let first = newlines.partition_point(|i| *i < range.start);
                 locations.extend((first..).take(text.lines().count()));
@@ -167,17 +206,7 @@ fn markdown(rule: Rule, source: &str, mut found: impl FnMut(usize)) {
                 }
             }
             Event::End(TagEnd::CodeBlock) if active => {
-                // Per line, the more of the two readings' counts, so one use is never two.
-                let mut counts = std::collections::BTreeMap::<usize, (usize, usize)>::new();
-                identifiers(rule, &code, |n| counts.entry(n).or_default().0 += 1);
-                if rule == Rule::Maker {
-                    raw_paths(&code, |n| counts.entry(n).or_default().1 += 1);
-                }
-                for (n, (tokens, raw)) in counts {
-                    for _ in 0..tokens.max(raw) {
-                        found(locations[n]);
-                    }
-                }
+                identifiers(rule, &code, |n| found(locations[n]));
                 active = false;
                 code.clear();
                 locations.clear();
@@ -204,7 +233,12 @@ impl Docs {
     }
 
     fn finish(&mut self, rule: Rule, found: &mut Vec<usize>) {
-        markdown(rule, &self.markdown, |n| found.push(self.source_lines[n]));
+        let push = |n: usize| found.push(self.source_lines[n]);
+        if rule == Rule::Maker {
+            raw_paths(&self.markdown, push);
+        } else {
+            markdown(rule, &self.markdown, push);
+        }
         self.markdown.clear();
         self.source_lines.clear();
     }

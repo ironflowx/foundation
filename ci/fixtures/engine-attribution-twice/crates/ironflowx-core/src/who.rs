@@ -1,5 +1,5 @@
-// Fixture for ci/no-engine-attribution.sh: core's who.rs may show the engine's maker in one doc
-// example, and here shows it in two.
+// Fixture for ci/no-engine-attribution.sh: core's who.rs may name the engine's maker once in its
+// docs, and here names it twice.
 impl SubmitAs {
     /// ```
     /// let by = ironflowx_core::SubmitAs::engine();

@@ -36,8 +36,8 @@ impl SubmitAs {
     /// # Errors
     ///
     /// If `name` is empty, over [`MAX_EMBEDDER_NAME_BYTES`] bytes, holds a control, format or
-    /// line or paragraph separator character, or is the name reserved for [`Self::engine`], as
-    /// its example shows (D165).
+    /// line or paragraph separator character, or is `engine`, the name reserved for the engine's
+    /// own maker, as that maker's example shows (D165).
     pub fn embedder(name: &str) -> Result<Self, ParseError> {
         if name == ENGINE {
             return Err(ParseError::new("embedder name"));
@@ -71,7 +71,7 @@ impl SubmitAs {
     }
 }
 
-/// The embedder name only [`SubmitAs::engine`] writes.
+/// The embedder name only the engine's own maker, `SubmitAs`'s `engine()`, writes.
 const ENGINE: &str = "engine";
 
 fn embedder(name: &str) -> Result<Who, ParseError> {

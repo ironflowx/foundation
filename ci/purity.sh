@@ -232,8 +232,13 @@ done
     "engine-attribution-outside-engine/escaped/exclusive_cfg.rs:5:" \
     "engine-attribution-outside-engine/escaped/fence_tags.rs:4:" \
     "engine-attribution-outside-engine/escaped/fence_tags.rs:8:" \
-    "engine-attribution-outside-engine/escaped/README.md:4:" \
-    "engine-attribution-outside-engine/README.md:4:" \
+    "engine-attribution-outside-engine/escaped/conditional_raw.rs:5:" \
+    "engine-attribution-outside-engine/escaped/indented_split.rs:7:" \
+    "engine-attribution-outside-engine/escaped/doc_owners.rs:4:" \
+    "engine-attribution-outside-engine/escaped/turbofish.rs:3:" \
+    "engine-attribution-outside-engine/escaped/turbofish.rs:6:" \
+    "engine-attribution-outside-engine/escaped/comment_split.rs:3:" \
+    "engine-attribution-outside-engine/escaped/comment_split.rs:5:" \
     "engine-attribution-outside-engine/src/lib.rs:7:" -- \
     ci/no-engine-attribution.sh ci/fixtures/engine-attribution-outside-engine
   ci/must-reject.sh \
@@ -251,9 +256,9 @@ done
     "engine-attribution-unreadable/lib.rs:29: a doc value this check cannot read" \
     "engine-attribution-unreadable/lib.rs:31: a doc value this check cannot read" \
     -- ci/no-engine-attribution.sh ci/fixtures/engine-attribution-unreadable
-  ci/must-reject.sh "docs/guide.md:4:" -- \
+  ci/must-reject.sh "src/lib.rs:1: a doc value this check cannot read" -- \
     sh -c 'cd ci/fixtures/engine-attribution-in-docs && ../../no-engine-attribution.sh .'
-  ci/must-reject.sh "crates/ironflowx-core/src/who.rs: 2 uses in its doc examples, beyond its one" -- \
+  ci/must-reject.sh "crates/ironflowx-core/src/who.rs: 2 uses in its docs, beyond its one" -- \
     sh -c 'cd ci/fixtures/engine-attribution-twice && ../../no-engine-attribution.sh crates'
   ci/must-reject.sh "crates/ironflowx-core/src/who.rs:14:" -- \
     sh -c 'cd ci/fixtures/engine-attribution-in-who && ../../no-engine-attribution.sh crates'
