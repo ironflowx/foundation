@@ -2306,6 +2306,20 @@ fn counting_step_deadlines(
         stored,
         "the open's protection is from its time"
     );
+    // Opened so long before that every deadline is past the open plus the longest lease: each is
+    // its own effective deadline, which an index read in stored order gives, the same steps left
+    // out for the same reasons.
+    let long_before = at(-10_000_000);
+    assert_eq!(
+        t.step_deadlines(now, long_before, 20).unwrap(),
+        stored,
+        "past the cutoff"
+    );
+    assert_eq!(
+        t.step_deadlines(now, long_before, 2).unwrap(),
+        stored[..2],
+        "past the cutoff, at most the limit"
+    );
     // At the run's own deadline, its run timeout fails it alone.
     assert_eq!(
         t.step_deadlines(at(50_001), opened, 20).unwrap(),

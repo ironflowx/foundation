@@ -2229,29 +2229,29 @@ fn a_failed_read_of_the_caps_or_a_page_is_the_stores_error() {
     assert_eq!(page, Err(Error::Store("functions_after failed".into())));
 }
 
-/// A fire whose read of the step deadlines fails is the store's error, never a fire that found
-/// nothing due.
+/// A fire whose read of the step deadlines, or of a due step's function for its policy, fails is
+/// the store's error, never a fire that found nothing due or took the step as on its last attempt.
 #[test]
 fn a_failed_read_of_the_step_deadlines_is_the_stores_error() {
     let (s, _) = timed_step(30, Some(3));
-    let view = Failing {
-        store: &s,
-        read: "step_deadlines",
-    };
-    let draws = Draws {
-        run_ids: &mut std::iter::empty(),
-        retry_jitter: &mut std::iter::empty(),
-    };
-    let limit = ironflowx_execution::FireLimit::new(500).unwrap();
-    let decided = decide(
-        &view,
-        &Command::Fire { limit },
-        &key(9),
-        now(T + 30_000),
-        now(T),
-        draws,
-    );
-    assert_eq!(decided, Err(Error::Store("step_deadlines failed".into())));
+    for read in ["step_deadlines", "function"] {
+        let view = Failing { store: &s, read };
+        let draws = Draws {
+            run_ids: &mut std::iter::empty(),
+            retry_jitter: &mut std::iter::empty(),
+        };
+        let limit = ironflowx_execution::FireLimit::new(500).unwrap();
+        let decided = decide(
+            &view,
+            &Command::Fire { limit },
+            &key(9),
+            // Due: the claim's 60 s lease protects the 30 s deadline until then.
+            now(T + 60_000),
+            now(T),
+            draws,
+        );
+        assert_eq!(decided, Err(Error::Store(format!("{read} failed"))));
+    }
 }
 
 /// A store already over a cap, as a log written before the caps replays. Over a name's cap: a put
