@@ -543,6 +543,57 @@ fn a_fork_fold_is_atomic_at_each_setter() {
     }
 }
 
+/// A final step timeout folds as its step failure, the release and the timeout mark, all or none:
+/// refusing the mark, the last write, fails the fold with SQLite's error, and the run reads as it
+/// did, so a late call of the execution is not answered as if it still held the run (review
+/// round 1 of #362). Without the refusal, the same fold marks the run.
+#[test]
+fn a_final_step_timeout_folds_its_mark_or_nothing() {
+    use ironflowx_execution::{Entry, fold};
+    for refused in [true, false] {
+        let mut tables = SqlTables::empty();
+        let (run, _) = begin_first_step(&mut tables);
+        let before = tables.run(run).unwrap();
+        if refused {
+            tables.0.execute_batch("CREATE TRIGGER refuse BEFORE UPDATE OF timed_out ON runs WHEN NEW.timed_out = 1 BEGIN SELECT RAISE(ABORT,'refused timeout mark'); END").unwrap();
+        }
+        let error = RunError {
+            code: Some("ironflowx.step_timed_out".into()),
+            message: "step 1 timed out".into(),
+            step: None,
+        };
+        let entries = [
+            Entry::StepFailed {
+                run,
+                position: 1,
+                error,
+            }
+            .into(),
+            Entry::Released { run }.into(),
+        ];
+        let tx = tables.0.transaction().unwrap();
+        let result = fold(
+            &mut Tables(&tx),
+            &entries,
+            Timestamp::from_millis(42),
+            &emitter(),
+        );
+        if refused {
+            assert_eq!(result.unwrap_err().to_string(), "refused timeout mark");
+            tx.rollback().unwrap();
+            assert_eq!(tables.run(run).unwrap(), before);
+        } else {
+            result.unwrap();
+            tx.commit().unwrap();
+            let read = tables.run(run).unwrap().unwrap();
+            assert_eq!(
+                (read.status, read.timed_out),
+                (ironflowx_execution::Status::Queued, true)
+            );
+        }
+    }
+}
+
 #[test]
 fn a_journal_insert_from_before_the_relabel_never_reaches_this_store() {
     let mut tables = SqlTables::empty();

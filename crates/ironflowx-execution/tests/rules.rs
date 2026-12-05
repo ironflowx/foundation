@@ -8115,34 +8115,48 @@ fn a_begin_takes_the_lower_timeout_and_writes_its_deadline() {
     }
 }
 
-/// RUN-12: a step timeout's entry at its largest, a 256-byte name held in the step and quoted in
-/// the message, where a combining accent (U+0301, 2 bytes) escapes to `\u{301}`, 7 bytes, the
+/// RUN-12: a step timeout's entries at their largest, a 256-byte name held in the step and quoted
+/// in the message, where a combining accent (U+0301, 2 bytes) escapes to `\u{301}`, 7 bytes, the
 /// widest escape for its length; a quote doubles, and a longer character escapes to at most
-/// 9 bytes from 3 or 4. architecture.md quotes the size, which bounds a fire of 500 of them.
+/// 9 bytes from 3 or 4. A retried timeout writes one `RetryScheduled`, a final one a `StepFailed`
+/// and a `Released`. architecture.md quotes both sizes, which bound a fire of 500 of them.
 #[test]
 fn a_step_timeouts_entry_at_its_largest() {
-    let mut s = Store {
-        time: T,
-        ..Store::default()
-    };
-    let d = Definition {
-        step_timeout_seconds: Some(30),
-        max_attempts: Some(3),
-        ..definition()
-    };
-    put_def(&mut s, d).unwrap();
-    s.outcome(start(), &key(1)).unwrap();
-    let lease = claim_10(&mut s, &key(1)).unwrap().to_string();
-    let name = "\u{301}".repeat(128);
-    s.outcome(begin(&lease, 1, &name), &key(1)).unwrap();
-    s.time = T + 30_000;
-    let (_, entries, _) = fire(&mut s, 500).into_parts();
-    let [entry @ Entry::RetryScheduled { .. }] = entries.as_slice() else {
-        panic!("{entries:?}");
-    };
-    let mut bytes = Vec::new();
-    encode(&entry.clone().into(), &mut bytes);
-    assert_eq!(bytes.len(), 1_306, "the entry, before the record's framing");
+    for (max_attempts, size) in [(3, 1_306), (1, 1_342)] {
+        let mut s = Store {
+            time: T,
+            ..Store::default()
+        };
+        let d = Definition {
+            step_timeout_seconds: Some(30),
+            max_attempts: Some(max_attempts),
+            ..definition()
+        };
+        put_def(&mut s, d).unwrap();
+        s.outcome(start(), &key(1)).unwrap();
+        let lease = claim_10(&mut s, &key(1)).unwrap().to_string();
+        let name = "\u{301}".repeat(128);
+        s.outcome(begin(&lease, 1, &name), &key(1)).unwrap();
+        s.time = T + 30_000;
+        let (_, entries, _) = fire(&mut s, 500).into_parts();
+        assert!(
+            matches!(
+                (max_attempts, entries.as_slice()),
+                (3, [Entry::RetryScheduled { .. }])
+                    | (1, [Entry::StepFailed { .. }, Entry::Released { .. }])
+            ),
+            "{entries:?}"
+        );
+        let mut bytes = Vec::new();
+        for entry in entries {
+            encode(&entry.into(), &mut bytes);
+        }
+        assert_eq!(
+            bytes.len(),
+            size,
+            "the entries of {max_attempts} attempts, before the record's framing"
+        );
+    }
 }
 
 /// A run that ends with a timed step open takes the step's stored deadline with it. Every failing
@@ -8665,36 +8679,43 @@ fn a_step_timeout_fires_at_its_effective_deadline_not_before() {
     }
 }
 
-/// One call's answer, as the table below reads it.
-fn said(answer: Result<Outcome, Refusal>) -> String {
-    match answer {
-        Ok(Outcome::StepFailed { error }) => format!("failed {}", error.code.unwrap_or_default()),
-        Ok(Outcome::StepBegun(Begun::Ended(_)) | Outcome::RunEnded(_)) => "ended".into(),
-        Ok(Outcome::Renewed(beats)) => match beats.as_slice() {
-            [Err(e)] => format!("{:?}: {}", e.kind(), e.message()),
-            other => format!("{other:?}"),
-        },
-        Ok(other) => format!("{other:?}"),
-        Err(e) => format!("{:?}: {}", e.kind(), e.message()),
-    }
-}
-
 /// TMR-3, the table test: each call of the execution a timeout ended, after each kind of timeout,
-/// answers as architecture.md's "After a step timeout" and "After a run timeout" say, and changes
-/// nothing, the read store and the log compared before and after. For a step timeout, before and
-/// after the next claim, which supersedes the execution; for a run timeout, the ended-run answers,
-/// and no claim takes the run. None reads as accepted, and none answers `retry` or `due_at`.
+/// answers as architecture.md's "After a step timeout" and "After a run timeout" say, compared
+/// whole (the ended run, the recorded error, the refusal's message and hint), and changes nothing,
+/// the read store and the log compared before and after. For a step timeout, before and after the
+/// next claim, which supersedes the execution; for a run timeout, whose run has a completed step 1
+/// and an open step 2, the ended-run answers, and no claim takes the run. None reads as accepted,
+/// and none answers `retry` or `due_at`.
 #[test]
 fn every_call_after_each_kind_of_timeout() {
-    const TIMED_OUT: &str = "Conflict: this execution timed out";
-    const SUPERSEDED: &str = "Conflict: the lease is not the run's current execution";
-    const OVER: &str = "Conflict: the execution is over";
-    const FAILED: &str = "failed ironflowx.step_timed_out";
+    type Answer = Result<Outcome, Refusal>;
+    let refused =
+        |message: &str, hint: &str| -> Answer { Err(Refusal::conflict(message).with_hint(hint)) };
+    let timed_out = refused(
+        "this execution timed out",
+        "this execution timed out: stop working on this run",
+    );
+    let superseded = refused(
+        "the lease is not the run's current execution",
+        "this execution was superseded: stop working on this run",
+    );
+    let over = refused("the execution is over", "this execution is over");
+    let failed: Answer = Ok(Outcome::StepFailed {
+        error: step_timed_out_error(),
+    });
+    let completed: Answer = Ok(Outcome::StepCompleted {
+        output: b"1".to_vec(),
+    });
+    // The heartbeat's one lease, refused as the call would be.
+    let beat =
+        |a: &Answer| -> Answer { Ok(Outcome::Renewed(vec![a.clone().map(|_| unreachable!())])) };
     let calls = |lease: &str| {
         [
             ("BeginStep", begin(lease, 1, "pay")),
             ("CompleteStep", complete_step(lease, 1, b"1")),
             ("FailStep", fail_step(lease, 1, "declined", false)),
+            ("CompleteStep 2", complete_step(lease, 2, b"2")),
+            ("FailStep 2", fail_step(lease, 2, "declined", false)),
             (
                 "CompleteRun",
                 Command::Complete {
@@ -8716,25 +8737,18 @@ fn every_call_after_each_kind_of_timeout() {
             s.log.clone(),
         )
     };
-    let all = |answer: &'static str| [answer; 7];
-    let table = [
-        ("retried", "before the claim", all(TIMED_OUT)),
-        ("retried", "after the claim", all(SUPERSEDED)),
-        (
-            "final",
-            "before the claim",
-            [
-                TIMED_OUT, FAILED, FAILED, TIMED_OUT, TIMED_OUT, TIMED_OUT, TIMED_OUT,
-            ],
-        ),
-        ("final", "after the claim", all(SUPERSEDED)),
-        (
-            "run",
-            "ended",
-            ["ended", OVER, OVER, "ended", "ended", OVER, OVER],
-        ),
-    ];
-    for (kind, phase, expected) in table {
+    let all = |a: &Answer| {
+        let mut row = vec![a.clone(); 8];
+        row.push(beat(a));
+        row
+    };
+    for (kind, phase) in [
+        ("retried", "before the claim"),
+        ("retried", "after the claim"),
+        ("final", "before the claim"),
+        ("final", "after the claim"),
+        ("run", "ended"),
+    ] {
         let (mut s, lease) = if kind == "run" {
             let mut s = Store {
                 time: T,
@@ -8749,6 +8763,8 @@ fn every_call_after_each_kind_of_timeout() {
             s.outcome(start(), &key(1)).unwrap();
             let lease = claim_10(&mut s, &key(1)).unwrap().to_string();
             s.outcome(begin(&lease, 1, "pay"), &key(1)).unwrap();
+            s.outcome(complete_step(&lease, 1, b"1"), &key(1)).unwrap();
+            s.outcome(begin(&lease, 2, "ship"), &key(1)).unwrap();
             (s, lease)
         } else {
             timed_step(30, Some(if kind == "retried" { 3 } else { 1 }))
@@ -8760,18 +8776,51 @@ fn every_call_after_each_kind_of_timeout() {
             s.time = s.time.max(the_run(&s).due_at.unwrap().as_millis());
             claim_10(&mut s, &key(2)).expect("the next claim");
         }
+        let expected = match (kind, phase) {
+            ("final", "before the claim") => {
+                let mut row = all(&timed_out);
+                row[1] = failed.clone();
+                row[2] = failed.clone();
+                row
+            }
+            ("run", _) => {
+                let end = RunEnd {
+                    run: the_run(&s).id,
+                    status: Status::Failed,
+                    error: Some(RunError {
+                        code: Some("ironflowx.run_timed_out".into()),
+                        message: format!(
+                            "the run passed its deadline, {} ms after the epoch",
+                            T + 30_000
+                        ),
+                        step: None,
+                    }),
+                };
+                let ended: Answer = Ok(Outcome::RunEnded(end.clone()));
+                vec![
+                    Ok(Outcome::StepBegun(Begun::Ended(end))),
+                    completed.clone(),
+                    completed.clone(),
+                    over.clone(),
+                    over.clone(),
+                    ended.clone(),
+                    ended,
+                    over.clone(),
+                    beat(&over),
+                ]
+            }
+            (_, "before the claim") => all(&timed_out),
+            _ => all(&superseded),
+        };
         let before = seen(&s);
-        let answers: Vec<String> = calls(&lease)
-            .into_iter()
-            .map(|(_, cmd)| said(s.outcome(cmd, &key(1))))
-            .collect();
         let names = calls(&lease).map(|(name, _)| name);
+        let answers: Vec<(&str, Answer)> = calls(&lease)
+            .into_iter()
+            .map(|(name, cmd)| (name, s.outcome(cmd, &key(1))))
+            .collect();
         assert_eq!(
-            names.iter().zip(&answers).collect::<Vec<_>>(),
-            names
-                .iter()
-                .zip(&expected.map(String::from))
-                .collect::<Vec<_>>(),
+            answers,
+            names.into_iter().zip(expected).collect::<Vec<_>>(),
             "{kind}, {phase}"
         );
         assert!(

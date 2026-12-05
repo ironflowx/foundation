@@ -63,7 +63,18 @@ impl<T: std::str::FromStr<Err = ironflowx_core::ParseError>> FromSql for Text<T>
     }
 }
 
-const SCHEMA: &str = "
+/// `steps_by_deadline`: fire's and `next_deadline`'s step query reads the open steps with a
+/// deadline in its order, `once` or not, so it reads no run without one. In `SCHEMA`, and made again
+/// at open over a store whose index left out `once` steps ([`with_later_indexes`]).
+macro_rules! steps_by_deadline {
+    () => {
+        "CREATE INDEX steps_by_deadline ON steps (deadline, run_id)
+    WHERE deadline IS NOT NULL AND output IS NULL AND error_message IS NULL;"
+    };
+}
+
+const SCHEMA: &str = concat!(
+    "
 CREATE TABLE events (
     sequence INTEGER PRIMARY KEY,
     id TEXT NOT NULL UNIQUE,
@@ -186,10 +197,9 @@ CREATE TABLE steps (
     deadline INTEGER,
     PRIMARY KEY (run_id, position)
 );
--- Fire's and `next_deadline`'s query: the open steps with a deadline, by it, so they read no run
--- without one.
-CREATE INDEX steps_by_deadline ON steps (deadline, run_id)
-    WHERE deadline IS NOT NULL AND output IS NULL AND error_message IS NULL;
+",
+    steps_by_deadline!(),
+    "
 -- Each run's journal entries (O1): its kind, and the fields of that kind the rows above do not
 -- hold. A step's input and output stay in its row, a completed run's output in its run's.
 CREATE TABLE journal (
@@ -225,7 +235,8 @@ CREATE TABLE journal_related (
     related_run TEXT NOT NULL,
     PRIMARY KEY (run_id, number)
 );
-";
+"
+);
 
 /// Opens `read.db` if it exists, has `meta`, agrees with the genesis record and is not
 /// ahead of the log. Otherwise, or with `rebuild`, deletes it and creates an empty one at applied
@@ -253,14 +264,29 @@ pub(crate) fn open(
         .map_err(std::io::Error::other)
 }
 
-/// The indexes added after a store's tables were set: an existing store gains them at open, with
-/// no rebuild. A list's filters by an event's name, and by a run's code label (D139).
+/// The indexes added or changed after a store's tables were set: an existing store gains them at
+/// open, with no rebuild. A list's filters by an event's name, and by a run's code label (D139);
+/// `steps_by_deadline` with `once` steps, which a store #361 wrote left out (D178).
 fn with_later_indexes(conn: Connection) -> rusqlite::Result<Connection> {
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS events_by_name ON events (name, sequence);
          CREATE INDEX IF NOT EXISTS runs_by_code ON runs (code, sequence);
          CREATE INDEX IF NOT EXISTS runs_by_code_status ON runs (code, status, sequence);",
     )?;
+    let made: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'steps_by_deadline'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let want = steps_by_deadline!().trim_end_matches(';');
+    if made.as_deref() != Some(want) {
+        conn.execute_batch(concat!(
+            "DROP INDEX IF EXISTS steps_by_deadline;",
+            steps_by_deadline!()
+        ))?;
+    }
     Ok(conn)
 }
 
@@ -1810,24 +1836,48 @@ impl ExecutionView for ReadStore<'_> {
         store_err(rows.and_then(|rows| rows.collect()))
     }
 
+    /// Reads the steps in stored order, keeping the `limit` earliest by effective deadline, then
+    /// run ID as text, and stops at the first row whose stored deadline and ID sort after the last
+    /// one kept: an effective deadline is never before its stored one ([`step_due_at`]), so no
+    /// later row can be kept. So it reads one row past the limit when the open protects none of
+    /// them, and past that only the rows the open's protection could reorder.
+    ///
+    /// [`step_due_at`]: ironflowx_execution::step_due_at
     fn step_deadlines(
         &self,
         now: Timestamp,
         opened: Timestamp,
         limit: u32,
     ) -> Result<Vec<(RunId, u32, Timestamp)>, StoreError> {
-        let opened = opened.as_millis();
-        let cutoff = opened.saturating_add(longest_lease());
+        let limit = limit as usize;
         let mut stmt = store_err(self.0.prepare(STEP_DEADLINES_SQL))?;
-        let values = params![now.as_millis(), opened, cutoff, limit];
-        let rows = stmt.query_map(values, |r| {
-            Ok((
-                r.get::<_, Text<RunId>>(0)?.0,
-                r.get(1)?,
-                r.get::<_, Millis>(2)?.0,
-            ))
-        });
-        store_err(rows.and_then(|rows| rows.collect()))
+        let mut rows = store_err(stmt.query([now.as_millis()]))?;
+        // Kept in order: effective deadline, run ID as text, the ID, the position.
+        let mut kept: Vec<(Timestamp, String, RunId, u32)> = Vec::new();
+        while let Some(r) = store_err(rows.next())? {
+            let text: String = store_err(r.get(0))?;
+            let deadline = store_err(r.get::<_, Millis>(2))?.0;
+            if kept.len() == limit
+                && kept
+                    .last()
+                    .is_none_or(|last| (deadline, &text) > (last.0, &last.1))
+            {
+                break;
+            }
+            let id = store_err(text.parse().map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(0, Type::Text, Box::new(e))
+            }))?;
+            let effective =
+                ironflowx_execution::step_due_at(deadline, store_err(r.get(3))?, opened);
+            let key = (effective, text);
+            let at = kept.partition_point(|k| (k.0, &k.1) <= (key.0, &key.1));
+            kept.insert(at, (key.0, key.1, id, store_err(r.get(1))?));
+            kept.truncate(limit);
+        }
+        Ok(kept
+            .into_iter()
+            .map(|(effective, _, id, position)| (id, position, effective))
+            .collect())
     }
 
     fn journal_before(
@@ -1964,26 +2014,15 @@ impl ExecutionView for ReadStore<'_> {
     }
 }
 
-/// `ExecutionView::step_deadlines`: ?1 is the time, ?2 the open's time, ?3 the cutoff (the open's
-/// time plus the longest lease), ?4 the limit. A step's effective deadline is the later of its
-/// deadline and the open's time plus its run's lease length, that sum saturating as a deadline
-/// does. A deadline at or past the cutoff already is its effective one, so that range reads in the
-/// index's order and stops at the limit; only the range before the cutoff is sorted, as a claim's
-/// is ([`due_ranges`]).
-const STEP_DEADLINES_SQL: &str = "SELECT * FROM (SELECT r.id AS id, s.position, s.deadline AS due
+/// `ExecutionView::step_deadlines`: ?1 is the time. The open steps with a deadline that count, in
+/// `steps_by_deadline`'s order, with each run's lease length, for [`ExecutionView::step_deadlines`]
+/// to read only as far as it must.
+const STEP_DEADLINES_SQL: &str = "SELECT r.id, s.position, s.deadline, r.lease_seconds
     FROM steps s CROSS JOIN runs r ON r.id = s.run_id AND r.steps = s.position
-    WHERE s.deadline >= ?3 AND s.output IS NULL AND s.error_message IS NULL
+    WHERE s.deadline IS NOT NULL AND s.output IS NULL AND s.error_message IS NULL
     AND r.status = 'running' AND (r.deadline IS NULL OR r.deadline > ?1)
     AND s.execution = r.execution
-    ORDER BY s.deadline, s.run_id LIMIT ?4)
-    UNION ALL SELECT * FROM (SELECT r.id AS id, s.position, MAX(s.deadline,
-    MIN(?2, 9223372036854775807 - r.lease_seconds * 1000) + r.lease_seconds * 1000) AS due
-    FROM steps s CROSS JOIN runs r ON r.id = s.run_id AND r.steps = s.position
-    WHERE s.deadline < ?3 AND s.output IS NULL AND s.error_message IS NULL
-    AND r.status = 'running' AND (r.deadline IS NULL OR r.deadline > ?1)
-    AND s.execution = r.execution
-    ORDER BY due, id LIMIT ?4)
-    ORDER BY due, id LIMIT ?4";
+    ORDER BY s.deadline, s.run_id";
 
 /// The kind and due time of the latest journal entry that left the run ?1 queued.
 const QUEUED_BECAUSE_SQL: &str = "SELECT kind, due_at FROM journal WHERE run_id = ?1
@@ -2040,6 +2079,42 @@ mod event_index {
 mod retry_plan {
     use super::*;
 
+    /// A store #361 wrote holds `steps_by_deadline` without `once` steps: its open replaces the
+    /// index with this version's, so a final timeout's query reads it rather than scan the steps
+    /// (review round 1 of #362), and a store that has it keeps it.
+    #[test]
+    fn an_open_replaces_a_step_deadline_index_that_leaves_out_once_steps() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.execute_batch(
+            "DROP INDEX steps_by_deadline;
+             CREATE INDEX steps_by_deadline ON steps (deadline, run_id)
+                 WHERE deadline IS NOT NULL AND output IS NULL AND error_message IS NULL
+                 AND once = 0;",
+        )
+        .unwrap();
+        let index = |conn: &Connection| -> String {
+            conn.query_row(
+                "SELECT sql FROM sqlite_master WHERE name = 'steps_by_deadline'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let want = steps_by_deadline!().trim_end_matches(';');
+        assert_ne!(index(&conn), want);
+        let conn = with_later_indexes(conn).unwrap();
+        assert_eq!(index(&conn), want);
+        // Kept: a second open changes no schema.
+        let version = |conn: &Connection| -> i64 {
+            conn.query_row("PRAGMA schema_version", [], |r| r.get(0))
+                .unwrap()
+        };
+        let before = version(&conn);
+        let conn = with_later_indexes(conn).unwrap();
+        assert_eq!((version(&conn), index(&conn)), (before, want.to_owned()));
+    }
+
     #[test]
     fn retry_updates_find_only_the_run_and_its_step_by_primary_key() {
         let conn = Connection::open_in_memory().unwrap();
@@ -2070,12 +2145,24 @@ mod retry_plan {
     }
 
     /// `steps_by_deadline` holds an open step with a deadline, `once` or not, since a final
-    /// timeout fires too (T5), and no step that lacks either: two eligible steps and one ruled out
-    /// by each condition, counted by `ANALYZE`, whose first figure is the index's rows.
+    /// timeout fires too (T5), and no step that lacks either: each step is inserted alone, and the
+    /// index's rows, `ANALYZE`'s first figure, counted after each, so each one's membership reads.
     #[test]
     fn the_step_deadline_index_holds_only_open_timed_steps() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(SCHEMA).unwrap();
+        let rows = |conn: &Connection| -> u32 {
+            conn.execute_batch("ANALYZE steps").unwrap();
+            conn.query_row(
+                "SELECT stat FROM sqlite_stat1 WHERE idx = 'steps_by_deadline'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .unwrap()
+            .map_or(0, |stat| stat.split(' ').next().unwrap().parse().unwrap())
+        };
+        let mut held = Vec::new();
         for (position, deadline, output, error, once) in [
             (1, Some(5), None, None, 0),
             (2, None, None, None, 0),
@@ -2083,29 +2170,73 @@ mod retry_plan {
             (4, Some(5), None, Some("declined"), 0),
             (5, Some(5), None, None, 1),
         ] {
+            let before = rows(&conn);
             conn.execute(
                 "INSERT INTO steps (run_id, position, name, once, execution, output,
                  error_message, deadline) VALUES ('r', ?1, 'pay', ?2, 1, ?3, ?4, ?5)",
                 params![position, once, output, error, deadline],
             )
             .unwrap();
+            held.push((position, rows(&conn) - before));
         }
-        conn.execute_batch("ANALYZE steps").unwrap();
-        let stat: String = conn
-            .query_row(
-                "SELECT stat FROM sqlite_stat1 WHERE idx = 'steps_by_deadline'",
-                [],
-                |r| r.get(0),
+        assert_eq!(held, [(1, 1), (2, 0), (3, 0), (4, 0), (5, 1)]);
+    }
+
+    /// `step_deadlines` stops at the first row no later row can beat, reading it and none past
+    /// it: a row after it whose deadline is text, which sorts after every number and does not read
+    /// as a time, is never read at the limit, and is read, failing, at one more (review round 1 of
+    /// #362: the read was unbounded).
+    #[test]
+    fn the_step_deadline_read_stops_at_the_first_row_that_cannot_be_kept() {
+        use rusqlite::types::Value;
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        let first: RunId = "0190b5f0-0000-7000-8000-000000000001".parse().unwrap();
+        for (sequence, id, deadline) in [
+            (1, first.to_string(), Value::Integer(40_000)),
+            (
+                2,
+                "0190b5f0-0000-7000-8000-000000000002".into(),
+                Value::Integer(50_000),
+            ),
+            (
+                3,
+                "0190b5f0-0000-7000-8000-000000000003".into(),
+                Value::Text("later".into()),
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO runs (id, sequence, function, code, status, created_at, created_by,
+                 execution, lease_seconds, lost_leases, steps)
+                 VALUES (?1, ?2, 'charge', 'v1', 'running', 0, 'embedder:worker', 1, 30, 0, 1)",
+                params![id, sequence],
             )
             .unwrap();
-        assert_eq!(stat.split(' ').next(), Some("2"), "{stat}");
+            conn.execute(
+                "INSERT INTO steps (run_id, position, name, once, execution, deadline)
+                 VALUES (?1, 1, 'pay', 0, 1, ?2)",
+                params![id, deadline],
+            )
+            .unwrap();
+        }
+        let read = |limit| {
+            ReadStore(&conn).step_deadlines(
+                Timestamp::from_millis(0),
+                Timestamp::from_millis(0),
+                limit,
+            )
+        };
+        assert_eq!(
+            read(1).unwrap(),
+            [(first, 1, Timestamp::from_millis(40_000))]
+        );
+        assert!(read(2).is_err());
     }
 
     /// Fire's and `next_deadline`'s step query reads the open steps with a deadline through their
     /// index, then each one's run by key: no running run without a timed step is read (SPEC-9,
-    /// review round 4). The range at or past the cutoff reads in the index's order and sorts
-    /// nothing, so it stops at the limit; only the range before the cutoff, and the two ranges'
-    /// limits merged, are sorted. Each step of the plan is indented under its parent.
+    /// review round 4). It reads in the index's order and sorts nothing, so `step_deadlines` can
+    /// stop reading once no later row can win (review round 1 of #362).
     #[test]
     fn the_step_deadline_query_reads_only_timed_steps() {
         let conn = Connection::open_in_memory().unwrap();
@@ -2114,43 +2245,16 @@ mod retry_plan {
             .prepare(&format!("EXPLAIN QUERY PLAN {STEP_DEADLINES_SQL}"))
             .unwrap();
         let values = std::iter::repeat_n(rusqlite::types::Null, plan.parameter_count());
-        let rows = plan
-            .query_map(params_from_iter(values), |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, String>(3)?,
-                ))
-            })
+        let steps = plan
+            .query_map(params_from_iter(values), |r| r.get::<_, String>(3))
             .unwrap()
             .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap();
-        let mut depths = std::collections::HashMap::from([(0, 0)]);
-        let steps: Vec<String> = rows
-            .into_iter()
-            .map(|(id, parent, detail)| {
-                let depth = depths[&parent] + 1;
-                depths.insert(id, depth);
-                format!("{}{detail}", "  ".repeat(depth - 1))
-            })
-            .collect();
         assert_eq!(
             steps,
             [
-                "MERGE (UNION ALL)",
-                "  LEFT",
-                "    CO-ROUTINE (subquery-1)",
-                "      SEARCH s USING INDEX steps_by_deadline (deadline>?)",
-                "      SEARCH r USING INDEX sqlite_autoindex_runs_1 (id=?)",
-                "    SCAN (subquery-1)",
-                "    USE TEMP B-TREE FOR ORDER BY",
-                "  RIGHT",
-                "    CO-ROUTINE (subquery-3)",
-                "      SEARCH s USING INDEX steps_by_deadline (deadline<?)",
-                "      SEARCH r USING INDEX sqlite_autoindex_runs_1 (id=?)",
-                "      USE TEMP B-TREE FOR ORDER BY",
-                "    SCAN (subquery-3)",
-                "    USE TEMP B-TREE FOR ORDER BY",
+                "SEARCH s USING INDEX steps_by_deadline (deadline>?)",
+                "SEARCH r USING INDEX sqlite_autoindex_runs_1 (id=?)",
             ]
         );
     }

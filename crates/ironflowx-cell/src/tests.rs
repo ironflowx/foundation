@@ -6893,7 +6893,11 @@ async fn after_a_reopen_steps_fire_in_effective_order() {
     clock.set(Timestamp::from_millis(T + 320_000));
     assert_eq!(execute(&ledger, fire()).await.unwrap(), fired(at(86_400)));
     let read = ledger.get_run(&slow.to_string()).await.unwrap();
-    assert!(read.timed_out && read.retry.is_some(), "slow retried");
+    assert_eq!(
+        (read.timed_out, read.retry),
+        (true, Some(ironflowx_execution::RetryTarget::Step(1))),
+        "slow retried step 1"
+    );
     assert_eq!(ledger.next_deadline().await, Ok(at(86_400)));
     let read = ledger.get_run(&far.to_string()).await.unwrap();
     assert!(!read.timed_out, "far is a day ahead");
