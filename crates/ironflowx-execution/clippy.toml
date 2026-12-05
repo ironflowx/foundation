@@ -21,7 +21,7 @@ disallowed-methods = [
   # (verify's inputs are public) must not reach a ledger submission.
   { path = "ironflowx_authz::Grant::submit_as", reason = "only the engine attributes a submission to a verified key (D36)", allow-invalid = true },
   # The engine's own attribution. Inside core the path does not resolve, hence allow-invalid;
-  # ci/no-engine-attribution.sh covers core, but for SubmitAs::engine's own example.
+  # ci/no-engine-attribution.sh covers core, but for one example in SubmitAs::engine's docs.
   { path = "ironflowx_core::SubmitAs::engine", reason = "only the engine attributes a submission to itself (D165)", allow-invalid = true },
   # The key digest's storage codec: core does not depend on authz, hence allow-invalid. In authz's
   # copy the path resolves, so its own code cannot call the codec either; ci/no-digest-codec.sh

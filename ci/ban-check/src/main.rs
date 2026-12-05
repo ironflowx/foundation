@@ -30,7 +30,14 @@ impl Rule {
                 path.starts_with(crates.join("ironflowx-authz"))
                     || path == crates.join("ironflowx-core/src/who.rs")
             }
-            Self::Maker => path.starts_with(crates.join("ironflowx-operations")),
+            Self::Maker => [
+                "crates/ironflowx-operations",
+                "docs",
+                "CHANGELOG.md",
+                "ci/README.md",
+            ]
+            .iter()
+            .any(|p| path.starts_with(p)),
             Self::Digest => {
                 path.starts_with(crates.join("ironflowx-store"))
                     || path == crates.join("ironflowx-authz/src/digest.rs")
@@ -73,7 +80,9 @@ fn scan(rule: Rule, roots: &[PathBuf], output: &mut impl Write) -> Result<bool> 
                 !(rule.exempt(path)
                     || e.file_name() == ".git"
                     || e.file_name() == "target"
-                    || (rule == Rule::Engine && e.depth() > 0 && path == Path::new("ci/fixtures")))
+                    || (matches!(rule, Rule::Engine | Rule::Maker)
+                        && e.depth() > 0
+                        && path == Path::new("ci/fixtures")))
             });
         for entry in entries {
             let entry = entry?;
@@ -82,19 +91,30 @@ fn scan(rule: Rule, roots: &[PathBuf], output: &mut impl Write) -> Result<bool> 
                 continue;
             }
             let source = read(path)?;
-            let lines = rust::matches(rule, path, &source)?;
+            let mut lines = rust::matches(rule, path, &source)?;
             let relative = path.strip_prefix(&cwd).unwrap_or(path);
             let relative = relative.strip_prefix(".").unwrap_or(relative);
-            // Each file's one helper, or core's one example of the engine's maker.
-            let capped = (rule == Rule::Clock
+            // Core's who.rs may show the engine's maker in one doc example, and use it in no code.
+            if rule == Rule::Maker && relative == Path::new("crates/ironflowx-core/src/who.rs") {
+                let code = rust::code(rule, &source);
+                if code.is_empty() && lines.len() > 1 {
+                    writeln!(
+                        output,
+                        "{}: {} examples, beyond its one",
+                        path.display(),
+                        lines.len()
+                    )?;
+                    failed = true;
+                }
+                lines = code;
+            }
+            let capped = rule == Rule::Clock
                 && [
                     "crates/ironflowx-events/tests/rules.rs",
                     "crates/ironflowx-execution/tests/rules.rs",
                 ]
                 .iter()
-                .any(|p| relative == Path::new(p)))
-                || (rule == Rule::Maker
-                    && relative == Path::new("crates/ironflowx-core/src/who.rs"));
+                .any(|p| relative == Path::new(p));
             if capped {
                 if lines.len() > 1 {
                     writeln!(

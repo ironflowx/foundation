@@ -22,7 +22,7 @@ ci/check-deps.sh crates/ironflowx-execution/Cargo.toml ci/purity/ironflowx-execu
 cargo test --locked --manifest-path ci/ban-check/Cargo.toml
 ci/no-event-clock-outside-ledger.sh crates
 ci/no-key-attribution.sh crates
-ci/no-engine-attribution.sh crates examples
+ci/no-engine-attribution.sh .
 # A path that goes on after `::engine`, a field, a comment and a literal pass.
 ci/no-engine-attribution.sh ci/fixtures/engine-attribution-allowed
 ci/clippy-bans.sh .
@@ -201,8 +201,13 @@ done
     "crates/ironflowx-execution/clippy.toml: its bans differ" \
     "examples/embed/clippy.toml: missing the ironflowx_core::SubmitAs::engine ban" \
     "examples/clippy.toml: missing the ironflowx_core::SubmitAs::engine ban" \
-    "crates/ironflowx-operations/clippy.toml: carries the ironflowx_core::SubmitAs::engine ban it is exempt from" -- \
+    "crates/ironflowx-operations/clippy.toml: carries the ironflowx_core::SubmitAs::engine ban it is exempt from" \
+    "ci/tool/clippy.toml: missing the ironflowx_core::SubmitAs::engine ban" -- \
     ci/clippy-bans.sh ci/fixtures/missing-ban
+  ci/must-reject.sh \
+    "crates/ironflowx-operations: no Clippy config, so it inherits the ironflowx_core::SubmitAs::engine ban" \
+    "crates/ironflowx-operations: no Clippy config, so it inherits the ironflowx_authz::Grant::submit_as ban" -- \
+    ci/clippy-bans.sh ci/fixtures/exempt-without-config
   ci/must-reject.sh 'disallowed method `ironflowx_core::SubmitAs::key`' -- \
     cargo clippy --locked --manifest-path ci/fixtures/key-attribution-outside-authz/Cargo.toml -- -D warnings
   ci/must-reject.sh 'disallowed method `ironflowx_authz::Grant::submit_as`' -- \
@@ -219,10 +224,13 @@ done
     "engine-attribution-outside-engine/escaped/in_core.rs:14:" \
     "engine-attribution-outside-engine/escaped/doc_example.rs:3:" \
     "engine-attribution-outside-engine/escaped/README.md:4:" \
+    "engine-attribution-outside-engine/README.md:4:" \
     "engine-attribution-outside-engine/src/lib.rs:7:" -- \
     ci/no-engine-attribution.sh ci/fixtures/engine-attribution-outside-engine
-  ci/must-reject.sh "crates/ironflowx-core/src/who.rs: 2 uses, beyond its one helper" -- \
+  ci/must-reject.sh "crates/ironflowx-core/src/who.rs: 2 examples, beyond its one" -- \
     sh -c 'cd ci/fixtures/engine-attribution-twice && ../../no-engine-attribution.sh crates'
+  ci/must-reject.sh "crates/ironflowx-core/src/who.rs:14:" -- \
+    sh -c 'cd ci/fixtures/engine-attribution-in-who && ../../no-engine-attribution.sh crates'
   ci/must-reject.sh \
     "on-by-default/Cargo.toml: published crate can enable __fault-points on on-by-default" \
     "through-dependency/Cargo.toml: published crate can enable __fault-points on ironflowx-cell" \

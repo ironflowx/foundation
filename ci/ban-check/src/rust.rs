@@ -272,6 +272,13 @@ fn doc_examples(rule: Rule, source: &str, found: &mut Vec<usize>) -> Result<()> 
     Ok(())
 }
 
+/// The lines of a Rust file's matches in code alone, outside its doc examples.
+pub(super) fn code(rule: Rule, source: &str) -> Vec<usize> {
+    let mut lines = Vec::new();
+    identifiers(rule, source, |line| lines.push(line + 1));
+    lines
+}
+
 pub(super) fn matches(rule: Rule, path: &Path, source: &str) -> Result<Vec<usize>> {
     let mut lines = Vec::new();
     if path.extension().is_some_and(|s| s == "md") {

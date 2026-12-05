@@ -5,6 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use toml::{Table, Value};
+use walkdir::WalkDir;
 
 const KEY: &str = "ironflowx_core::SubmitAs::key";
 const ENGINE: &str = "ironflowx_events::engine_event";
@@ -83,22 +84,35 @@ pub(super) fn check(root: &Path, out: &mut impl Write) -> Result<bool> {
     if files.is_empty() {
         return Err(format!("{}: missing root Clippy config", root.display()).into());
     }
-    // The standalone examples CI lints are crates too: a config of their own replaces the root's.
-    // A config in crates/ or examples/ itself is the one their members without one inherit.
-    for dir in [crates.clone(), root.join("examples")] {
-        let entries = match fs::read_dir(&dir) {
-            Err(e) if e.kind() == ErrorKind::NotFound && dir != crates => continue,
-            entries => entries?,
-        };
-        files.extend(configs(&dir)?);
-        for entry in entries {
-            let entry = entry?;
-            if fs::metadata(entry.path())?.is_dir() {
-                files.extend(configs(&entry.path())?);
-            }
+    // Every config below the root: a crate's, a standalone example's or CI tool's (each replaces
+    // the root's), or a directory's that its members without one inherit. The fixtures are exempt.
+    let fixtures = root.join("ci/fixtures");
+    let dirs = WalkDir::new(root)
+        .min_depth(1)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|e| {
+            e.file_name() != ".git" && e.file_name() != "target" && e.path() != fixtures
+        });
+    for entry in dirs {
+        let entry = entry?;
+        if entry.file_type().is_dir() {
+            files.extend(configs(entry.path())?);
         }
     }
     let mut failed = false;
+    // A crate exempt from a ban that has no config of its own inherits the ban.
+    for &(ban, exempt) in BANS {
+        let dir = crates.join(exempt);
+        if dir.is_dir() && !files.iter().any(|(path, _)| path.parent() == Some(&dir)) {
+            writeln!(
+                out,
+                "{}: no Clippy config, so it inherits the {ban} ban",
+                dir.display()
+            )?;
+            failed = true;
+        }
+    }
     for (path, table) in &files {
         let crate_dir = path.parent().unwrap();
         let methods = table.get("disallowed-methods").and_then(Value::as_array);
