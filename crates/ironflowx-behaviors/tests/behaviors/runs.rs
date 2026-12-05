@@ -58,12 +58,13 @@ pub const RELABEL_PENDING: (usize, usize) = (0, 0);
 pub const EXPLAIN_RUNS: (usize, usize) = (34, 27);
 pub const EXPLAIN_PENDING: (usize, usize) = (0, 0);
 /// `sleep.feature`.
-pub const SLEEP_RUNS: (usize, usize) = (16, 15);
-pub const SLEEP_PENDING: (usize, usize) = (1, 1);
-/// `timeouts.feature`: TMR-030, TMR-031 and TMR-039's run row are built; TMR-028, TMR-033 and
-/// TMR-037 are `@local`.
-pub const TIMEOUT_RUNS: (usize, usize) = (3, 3);
-pub const TIMEOUT_PENDING: (usize, usize) = (24, 21);
+pub const SLEEP_RUNS: (usize, usize) = (17, 16);
+pub const SLEEP_PENDING: (usize, usize) = (0, 0);
+/// `timeouts.feature`: the step timeouts with attempts left (TMR-020 to 023, 026 to 029, 034 and
+/// XPL-023), TMR-030, TMR-031 and both rows of TMR-039 are built; TMR-028, TMR-033 and TMR-037 are
+/// `@local`, and TMR-038 runs only through the door.
+pub const TIMEOUT_RUNS: (usize, usize) = (17, 16);
+pub const TIMEOUT_PENDING: (usize, usize) = (10, 8);
 
 const T: i64 = 1_800_000_000_000;
 
@@ -151,6 +152,10 @@ pub struct Runs {
     relabel: relabel::State,
     explain: explain::State,
     sleep: sleep::State,
+    timeouts: timeouts::State,
+    /// The lease a claim asks for, unless its step names one: `timeouts.feature`'s 30 seconds
+    /// once its function is put, else the engine's default.
+    lease_seconds: Option<u32>,
 }
 
 impl Served for Runs {
@@ -268,6 +273,8 @@ impl Runs {
             relabel: relabel::State::default(),
             explain: explain::State::default(),
             sleep: sleep::State::default(),
+            timeouts: timeouts::State::default(),
+            lease_seconds: None,
         }
     }
 
@@ -317,7 +324,7 @@ impl Runs {
     }
 
     async fn claim(&self, cx: &Call, functions: &[&str]) -> Result<Option<Claim>, OpError> {
-        self.claim_for(cx, functions, None).await
+        self.claim_for(cx, functions, self.lease_seconds).await
     }
 
     /// A zero-wait claim that asks for a lease of `lease_seconds`.
@@ -1346,8 +1353,16 @@ async fn began(w: &mut Runs, name: String, once: String, released: String) {
         sleep_until: None,
         timeout_seconds: None,
     };
+    let at = w.clock.now();
     let begun = w.ops().begin_step(&cx, req).await.unwrap();
-    assert_eq!(begun, BeginStepResponse::Run { attempt: 1, timeout_at: None });
+    let BeginStepResponse::Run {
+        attempt: 1,
+        timeout_at,
+    } = begun
+    else {
+        panic!("run: {begun:?}");
+    };
+    w.timeouts.began(at, timeout_at);
     if !released.is_empty() {
         w.release(&cx, &lease).await.unwrap();
     }

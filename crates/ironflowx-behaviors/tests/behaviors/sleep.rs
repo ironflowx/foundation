@@ -70,14 +70,14 @@ impl Runs {
     }
 
     /// Keeps the log, the run and its journal, for "nothing is appended".
-    async fn keep_seen(&mut self) {
+    pub(super) async fn keep_seen(&mut self) {
         self.sleep.log = self.folded_log().await;
         self.sleep.seen = Some((self.run().await, self.read_journal().await.entries));
     }
 
     /// Nothing was appended since [`Self::keep_seen`]: what a remote client can see, then the
     /// committed log, which this test's engine keeps.
-    async fn nothing_appended(&mut self) {
+    pub(super) async fn nothing_appended(&mut self) {
         let now = (self.run().await, self.read_journal().await.entries);
         assert_eq!(
             self.sleep.seen.as_ref(),
@@ -349,9 +349,8 @@ async fn begins_sleep_passed(w: &mut Runs) {
     w.sleep.answers.push(answer);
 }
 
-// The timeout row waits for step timeouts: this step does not match it, so it stays pending.
 #[when(
-    regex = r#"^it begins step 1 "nap" with (sleep_seconds (\d+)|sleep_until 367 days ahead|sleep_seconds 60 and once|sleep_seconds 60 and an input)$"#
+    regex = r#"^it begins step 1 "nap" with (sleep_seconds (\d+)|sleep_until 367 days ahead|sleep_seconds 60 and once|sleep_seconds 60 and an input|sleep_seconds 60 and timeout_seconds 5)$"#
 )]
 async fn begins_refused(w: &mut Runs, fields: String, seconds: String) {
     w.keep_seen().await;
@@ -370,6 +369,7 @@ async fn begins_refused(w: &mut Runs, fields: String, seconds: String) {
         }
         "sleep_seconds 60 and once" => req.once = true,
         "sleep_seconds 60 and an input" => req.input = Some(b"{}".to_vec()),
+        "sleep_seconds 60 and timeout_seconds 5" => req.timeout_seconds = Some(5),
         _ => req.sleep_seconds = Some(seconds.parse().unwrap()),
     }
     let refused = w.ops().begin_step(&w.executor(), req).await.unwrap_err();
