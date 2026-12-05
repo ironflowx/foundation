@@ -188,7 +188,7 @@ Its creation record's event time plus its function's run timeout, fixed when the
 _Avoid_: due time, which only makes a queued run claimable
 
 **Fire**:
-`Engine::fire_due`: one submission, as the engine, that fails the runs whose deadline has passed, and the attempts of the steps whose effective deadline has, at most its limit of runs, and answers how many and the next effective deadline left. Not an operation.
+`Engine::fire_due`: one submission, as the engine, that fails the runs whose deadline has passed, and the attempts of the steps whose effective deadline has, at most its limit of runs (1 to 500), earliest effective deadline first, then run ID, and answers how many and the next effective deadline left. A batch that is not full leaves none due; after a full one, the next fire takes the next batch. Not an operation.
 _Avoid_: timer, tick
 
 **Run**:

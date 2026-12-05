@@ -383,7 +383,20 @@ pub enum Command {
 }
 
 /// How many runs one fire may time out: 1 to [`FireLimit::MAX`] (T10). It holds no more, so a
-/// fire's record stays bounded.
+/// fire's record stays bounded: [`FireLimit::new`] answers `None` outside that range, and its field
+/// is private.
+///
+/// ```
+/// use ironflowx_execution::FireLimit;
+/// assert_eq!(FireLimit::new(0), None);
+/// assert_eq!(FireLimit::new(1).map(FireLimit::get), Some(1));
+/// assert_eq!(FireLimit::new(500), Some(FireLimit::MAX));
+/// assert_eq!(FireLimit::new(501), None);
+/// ```
+///
+/// ```compile_fail,E0603
+/// let _ = ironflowx_execution::FireLimit(501);
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FireLimit(u16);
 
