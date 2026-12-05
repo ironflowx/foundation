@@ -463,7 +463,10 @@ async fn a_claim_takes_an_overdue_run_and_the_next_fire_fences_that_execution() 
     let lease = claim(&o, run).await;
     let held = explain(&o, run).await;
     assert_eq!((held.reason.as_str(), held.deadline), ("leased", deadline));
-    assert_eq!(begin(&o, &lease, 1, "pay").await, BeginStepResponse::Run { attempt: 1 });
+    assert_eq!(
+        begin(&o, &lease, 1, "pay").await,
+        BeginStepResponse::Run { attempt: 1 }
+    );
     assert_eq!(
         fire(&o, 500).await,
         Fired {
@@ -536,14 +539,20 @@ async fn a_timed_out_runs_fork_sent_as_it_stands_gets_a_fresh_deadline() {
     put_timed(&o).await;
     let run = start(&o).await;
     let lease = claim(&o, run).await;
-    assert_eq!(begin(&o, &lease, 1, "reserve").await, BeginStepResponse::Run { attempt: 1 });
+    assert_eq!(
+        begin(&o, &lease, 1, "reserve").await,
+        BeginStepResponse::Run { attempt: 1 }
+    );
     let complete = CompleteStepRequest {
         lease: lease.clone(),
         position: 1,
         output: Some(b"1".to_vec()),
     };
     o.engine.complete_step(&o.admin, complete).await.unwrap();
-    assert_eq!(begin(&o, &lease, 2, "pay").await, BeginStepResponse::Run { attempt: 1 });
+    assert_eq!(
+        begin(&o, &lease, 2, "pay").await,
+        BeginStepResponse::Run { attempt: 1 }
+    );
     o.clock.set(Timestamp::from_millis(DEADLINE));
     assert_eq!(fire(&o, 500).await.fired, 1);
     let explained = explain(&o, run).await;
@@ -553,7 +562,10 @@ async fn a_timed_out_runs_fork_sent_as_it_stands_gets_a_fresh_deadline() {
     assert_eq!(next.operation, "ForkRun");
     let wire: ironflowx_proto::wire::ForkRunRequest = serde_json::from_str(&next.request).unwrap();
     let req = ForkRunRequest::try_from(wire).unwrap();
-    assert_eq!((req.run_id.as_str(), req.from_step), (run.to_string().as_str(), 2));
+    assert_eq!(
+        (req.run_id.as_str(), req.from_step),
+        (run.to_string().as_str(), 2)
+    );
     o.clock.step(30_000);
     let forked = o.clock.now();
     let fork = o.engine.fork_run(&o.admin, req).await.unwrap();

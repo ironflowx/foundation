@@ -137,7 +137,10 @@ async fn began_pay_and_timed_out(w: &mut Runs) {
     w.claim_it().await;
     w.completes(1, "reserve", b"1").await;
     let begun = w.begin(&w.executor(), &w.lease(), 2, "pay").await;
-    assert_eq!(begun, ironflowx_proto::BeginStepResponse::Run { attempt: 1 });
+    assert_eq!(
+        begun,
+        ironflowx_proto::BeginStepResponse::Run { attempt: 1 }
+    );
     w.time_out().await;
 }
 
@@ -331,7 +334,10 @@ async fn failed_with_error(w: &mut Runs, code: String) {
         ("failed", RunStatus::Failed, &run.error, run.deadline)
     );
     let error = e.error.as_ref().expect("an error");
-    assert_eq!((error.code.as_deref(), &error.step), (Some(code.as_str()), &None));
+    assert_eq!(
+        (error.code.as_deref(), &error.step),
+        (Some(code.as_str()), &None)
+    );
     assert!(e.deadline.is_some());
 }
 

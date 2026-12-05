@@ -1711,7 +1711,10 @@ impl Model {
     /// never its source's, and no other run gets one. Checked before the comparison with the
     /// model, so a broken rule fails it.
     fn deadline_kept(&self, view: &ReadStore<'_>, id: RunId, sequence: u64) {
-        let found = view.run(id).unwrap().expect("a run the model holds is stored");
+        let found = view
+            .run(id)
+            .unwrap()
+            .expect("a run the model holds is stored");
         let mut seen = self.deadlines.borrow_mut();
         if let Some(&kept) = seen.get(&id) {
             assert_eq!(
