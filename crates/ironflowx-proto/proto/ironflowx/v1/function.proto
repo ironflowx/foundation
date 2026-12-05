@@ -47,7 +47,8 @@ message PutFunctionRequest {
   optional uint32 first_delay_seconds = 5 [json_name = "first_delay_seconds"];
   optional uint32 max_delay_seconds = 6 [json_name = "max_delay_seconds"];
   // How long a run of this function may take, from its creation, before the engine fails it with
-  // ironflowx.run_timed_out: 1 to 31622400 seconds. 0 or absent: no run timeout.
+  // ironflowx.run_timed_out, in seconds, in the range of architecture.md's Functions table. 0 or
+  // absent: no run timeout.
   optional uint32 run_timeout_seconds = 7 [json_name = "run_timeout_seconds"];
 }
 

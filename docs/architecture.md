@@ -638,7 +638,7 @@ A sleep is a step (D166). The executor sends `BeginStep` with its position, its 
 
 ### Run timeouts
 
-A function's `run_timeout_seconds` gives each run made of it a deadline: its creation record's event-clock time plus the timeout (D170). A start, a trigger and a put all fix it once. A later put of the function does not move a live run's deadline; a fork gets none in this version ([#359](https://github.com/ironflowx/foundation/issues/359) gives it a fresh one), and a relabel keeps the run's. `GetRun` shows `deadline`, the journal's `created` entry carries it, and `Ledger::next_deadline` answers the earliest deadline of a run that has not ended.
+A function's `run_timeout_seconds` gives each run made of it a deadline: its creation record's event-clock time plus the timeout (D170). A put stores only the duration; a start or a trigger fixes the deadline once, when it creates the run, so a later put of the function does not move a live run's deadline; a fork gets none in this version ([#359](https://github.com/ironflowx/foundation/issues/359) gives it a fresh one), and a relabel keeps the run's. `GetRun` shows `deadline`, the journal's `created` entry carries it, and `Ledger::next_deadline` answers the earliest deadline of a run that has not ended.
 
 A deadline ends a run whether or not anyone asks. Nothing checks it at a call: `Engine::fire_due(limit)` commits it (D171).
 

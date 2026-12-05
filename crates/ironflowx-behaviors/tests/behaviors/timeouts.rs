@@ -3,7 +3,7 @@
 //! and "the engine fires its timers" calls `fire_due` on the engine the test holds.
 
 use cucumber::{given, then, when};
-use ironflowx_core::{Emitter, ErrorKind};
+use ironflowx_core::{Clock, Emitter, ErrorKind};
 use ironflowx_operations::FireLimit;
 use ironflowx_proto::{
     CompleteRunRequest, GetRunJournalRequest, JournalKind, ListEventsRequest, Operations,
@@ -27,7 +27,13 @@ impl Runs {
             (run.status, error.code.as_deref(), error.step),
             (RunStatus::Failed, Some(TIMED_OUT), None)
         );
-        assert_eq!(run.ended_at, run.deadline, "it failed at its deadline");
+        // The clock moved to the deadline and stays there through the fire.
+        let now = Some(self.clock.now());
+        assert_eq!(
+            (run.ended_at, run.deadline),
+            (now, now),
+            "it failed at its deadline"
+        );
     }
 }
 

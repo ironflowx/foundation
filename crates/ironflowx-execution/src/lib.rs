@@ -2742,8 +2742,13 @@ fn apply<T: ExecutionTables>(
     by: &Emitter,
 ) -> Result<(), T::Error> {
     match entry {
+        // Only what kind 1 encodes: the run timeout is its companion's (T13), so an entry folds as
+        // it would decoded.
         Entry::FunctionPut(definition) => tables.put_function(&Function {
-            definition: definition.clone(),
+            definition: Definition {
+                run_timeout_seconds: None,
+                ..definition.clone()
+            },
             put_at: time,
             put_by: by.clone(),
         }),

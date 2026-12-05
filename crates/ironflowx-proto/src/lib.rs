@@ -694,7 +694,8 @@ pub struct PutFunctionRequest {
     pub max_attempts: Option<u32>,
     pub first_delay_seconds: Option<u32>,
     pub max_delay_seconds: Option<u32>,
-    /// 1 to 31,622,400 seconds from a run's creation to its deadline; `Some(0)` or `None`: none.
+    /// Seconds from a run's creation to its deadline, in the range of architecture.md's Functions
+    /// table; `Some(0)` or `None`: none.
     pub run_timeout_seconds: Option<u32>,
 }
 

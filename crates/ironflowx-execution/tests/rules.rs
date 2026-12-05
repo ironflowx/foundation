@@ -7255,6 +7255,33 @@ fn a_timeout_is_kind_23_and_a_deadline_kind_24() {
     assert!(decode(&mut bytes_of(None, Some(1)).as_slice()).is_some());
 }
 
+/// Kind 1 folds only the fields it encodes: a put's run timeout is its kind 23's, so a put folds
+/// the same as built and as decoded.
+#[test]
+fn a_put_folds_only_what_kind_1_encodes() {
+    let put = Entry::FunctionPut(Definition {
+        run_timeout_seconds: Some(60),
+        ..definition()
+    });
+    let mut written = Vec::new();
+    encode(&put.clone().into(), &mut written);
+    let decoded = decode(&mut written.as_slice()).expect("decodes");
+    let timeout_after = |entries: &[Stored]| {
+        let mut s = Store::default();
+        fold(&mut s.tables, entries, Timestamp::from_millis(T), &key(1)).unwrap();
+        let function = s.tables.function("charge").unwrap().expect("put");
+        function.definition.run_timeout_seconds
+    };
+    assert_eq!(timeout_after(&[put.clone().into()]), None, "as built");
+    assert_eq!(timeout_after(&[decoded]), None, "as decoded");
+    let timeouts = Entry::FunctionTimeouts {
+        function: "charge".into(),
+        step: None,
+        run: Some(60),
+    };
+    assert_eq!(timeout_after(&[put.into(), timeouts.into()]), Some(60));
+}
+
 /// D169: a function's timeouts follow the put of that function, and a deadline the creation of
 /// that run, in the same record, or the record is not one this format writes.
 #[test]
