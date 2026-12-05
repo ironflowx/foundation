@@ -938,6 +938,17 @@ fn field_lines(set: &[u8], owned: &BTreeSet<String>) -> Result<Vec<String>> {
 
 /// The field lines of every `.proto` file under the roots, each root searched in order.
 fn fields_of(roots: &[String]) -> Result<Vec<String>> {
+    // Absolute, in order: protox opens a name that is also a path under a relative root as that
+    // root's file, so a fixture's `crates/ironflowx-proto/proto/...` would stand for another.
+    let roots = roots
+        .iter()
+        .map(|root| {
+            std::fs::canonicalize(root)
+                .map(|path| path.to_string_lossy().into_owned())
+                .map_err(|e| format!("{root}: {e}"))
+        })
+        .collect::<Result<Vec<String>>>()?;
+    let roots = roots.as_slice();
     let owned = proto_files(roots)?;
     let set = protox::Compiler::new(roots)
         .map_err(|e| format!("{roots:?}: {e}"))?

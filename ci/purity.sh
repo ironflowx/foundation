@@ -672,6 +672,11 @@ printf '%s\n' 'syntax = "proto3";' 'package ironflowx.v1;' 'message Extra {' '  
   >"$desc/unimported/ironflowx/v1/extra.proto"
 printf '%s\n' 'syntax = "proto3";' 'package google.protobuf;' 'message Independent {' \
   '  string x = 1;' '}' >"$desc/google/google/protobuf/independent.proto"
+# A file whose path under its root starts with the proto's own relative root is that file, not
+# the proto's.
+mkdir -p "$desc/nested-root/$proto/ironflowx/v1"
+printf '%s\n' 'syntax = "proto3";' 'package review;' 'message PathProbe {' '  string note = 1;' '}' \
+  >"$desc/nested-root/$proto/ironflowx/v1/run.proto"
 # A singular proto3 extension has presence; a repeated one has none.
 printf '%s\n' 'syntax = "proto3";' 'package ironflowx.v1;' 'import "google/protobuf/descriptor.proto";' \
   'extend google.protobuf.FieldOptions {' '  string note = 51111;' '  repeated string notes = 51112;' '}' \
@@ -701,6 +706,7 @@ reject field-added "$not_listed .ironflowx.v1.Run 536870911 note optional string
 reject nested-added "$not_listed .ironflowx.v1.Run.Inner 1 x optional string"
 reject unimported "$not_listed .ironflowx.v1.Extra 1 x optional string"
 reject google "$not_listed .google.protobuf.Independent 1 x optional string"
+reject nested-root "$not_listed .review.PathProbe 1 note optional string json=\"note\""
 reject extension3 \
   "$not_listed .google.protobuf.FieldOptions 51111 .ironflowx.v1.note optional string json=\"note\" presence extension" \
   "$not_listed .google.protobuf.FieldOptions 51112 .ironflowx.v1.notes repeated string json=\"notes\" extension"
