@@ -1,8 +1,8 @@
 //! The timer driver at the engine (T12): a commit that sets a deadline earlier than the one it
 //! sleeps on is fired on time; with nothing due it submits nothing, so appends nothing, across its
 //! wake-ups; after a full batch it fires again, by the batch and not by its clock; and a drain
-//! between its read and its fire ends it with no fault. Its host's spawn and drain are `ironflowx-host`'s tests, and a ledger fault is
-//! `tests/driver_fault.rs`.
+//! between its read and its fire ends it with no fault. Its host's spawn and drain are
+//! `ironflowx-host`'s tests, and a ledger fault is `tests/driver_fault.rs`.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};

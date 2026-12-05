@@ -927,9 +927,9 @@ fn feature_file(path: &'static str) -> Feature {
 }
 
 /// How many cases carry `tag` and not `@pending`, an outline once per example, on the engine (not
-/// `@door:http`) and through the door (not `@local`). Read from the files, not from what ran, so a filter that
-/// takes more or fewer cases, or leaves out an adapter, does not match it. A case's tags are its
-/// scenario's and its `Examples` block's, as the run filters them.
+/// `@door:http`) and through the door (not `@local`). Read from the files, not from what ran, so a
+/// filter that takes more or fewer cases, or leaves out an adapter, does not match it. A case's
+/// tags are its scenario's and its `Examples` block's, as the run filters them.
 fn tagged_cases(tag: &str) -> (usize, usize) {
     let mut cases = (0, 0);
     for (file, _) in SCENARIOS {
