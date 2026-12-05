@@ -346,6 +346,13 @@ impl Ledger {
         }
     }
 
+    /// The event time of the last record folded, or `None` before the first. The writer's next
+    /// time is at least this and its clock's (D7), so a deadline at or before the later of the two
+    /// is due at the next fire.
+    pub fn event_time(&self) -> Option<Timestamp> {
+        self.progress.borrow().time
+    }
+
     /// Resolves once, when the ledger fails, with a call in flight or none; at once if it has
     /// failed already.
     ///

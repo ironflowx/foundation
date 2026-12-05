@@ -2,16 +2,13 @@
 //! driver calls it on time (T12).
 
 use std::fmt;
-use std::future::poll_fn;
-use std::pin::pin;
-use std::task::Poll;
 use std::time::Duration;
 
 use ironflowx_cell::{Fault, LedgerState, Submission, SubmitError};
 use ironflowx_core::{SubmitAs, Timestamp};
 use ironflowx_execution::{Command, FireLimit, Outcome};
 
-use crate::{Engine, RECHECK, execution, unless_drained};
+use crate::{Engine, RECHECK, changed_or_slept, execution, unless_drained};
 
 /// What one [`Engine::fire_due`] committed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,10 +86,12 @@ impl Engine {
     }
 
     /// The timer driver: fires each deadline once it has passed, with no request, until the engine
-    /// drains (T12). It reads the next deadline, and sleeps until the first of that deadline, a
-    /// commit (which may set an earlier one), 5 seconds, or [`Engine::begin_drain`]; then it reads
-    /// again, and calls [`Engine::fire_due`] with the most a fire takes only when a deadline has
-    /// passed by the engine's clock, again while a batch comes back full. So with nothing due it
+    /// drains (T12). It reads the next deadline and calls [`Engine::fire_due`] with the most a fire
+    /// takes only when that deadline has passed by the writer's lower bound, the later of the
+    /// engine's clock and the last record's time, so a clock set back delays nothing already due.
+    /// A full batch leaves the next deadline passed, so it fires again at once. Otherwise it
+    /// sleeps until the first of that deadline, by the clock, a commit (which may set an earlier
+    /// one), 5 seconds, or [`Engine::begin_drain`], then reads again. So with nothing due it
     /// submits nothing, and while it runs a timeout fires about as soon as it is due.
     ///
     /// Not an operation, and nothing starts it but its host: `ironflowx-host`'s `serve` spawns it
@@ -114,40 +113,39 @@ impl Engine {
         let mut fire = false;
         loop {
             // Taken before the read or the fire, so a commit after it wakes the wait below. A drain
-            // ends it there, at once if one has begun, or at a fire, which a drain refuses.
+            // ends a read or the wait, at once if one has begun, or a fire, which a drain refuses;
+            // a fire submitted is awaited.
             let mut changes = self.ledger.changes();
             let next = if fire {
                 match self.fire_due(FireLimit::MAX).await {
-                    Ok(Fired { fired, .. }) if fired == u32::from(FireLimit::MAX.get()) => continue,
                     Ok(Fired { next_due, .. }) => next_due,
                     Err(FireError::Draining) => return Ok(()),
                     Err(FireError::Unavailable | FireError::Unknown) => return Err(Fault),
                 }
             } else {
-                self.ledger.next_deadline().await.map_err(|_| Fault)?
+                let Some(next) = unless_drained(&mut drain, self.ledger.next_deadline()).await
+                else {
+                    return Ok(());
+                };
+                next.map_err(|_| Fault)?
             };
             let now = self.clock.now();
-            fire = next.is_some_and(|due| due <= now);
+            let at = self.ledger.event_time().map_or(now, |last| last.max(now));
+            fire = next.is_some_and(|due| due <= at);
             if fire {
                 continue;
             }
+            // Behind the last record, event time stands still until the clock passes it, or a
+            // commit, which wakes the wait, moves it: the distance is the clock's.
             let nap = next.map_or(RECHECK, |due| {
                 let millis = due.as_millis().saturating_sub(now.as_millis());
                 RECHECK.min(Duration::from_millis(u64::try_from(millis).unwrap_or(0)))
             });
-            let mut woken = pin!(changes.changed());
-            let mut slept = pin!(tokio::time::sleep(nap));
-            let either = poll_fn(|cx| {
-                let ready =
-                    woken.as_mut().poll(cx).is_ready() || slept.as_mut().poll(cx).is_ready();
-                if ready {
-                    Poll::Ready(())
-                } else {
-                    Poll::Pending
-                }
-            });
             // A failed ledger wakes it too, and the next read meets the fault.
-            if unless_drained(&mut drain, either).await.is_none() {
+            if unless_drained(&mut drain, changed_or_slept(&mut changes, nap))
+                .await
+                .is_none()
+            {
                 return Ok(());
             }
         }

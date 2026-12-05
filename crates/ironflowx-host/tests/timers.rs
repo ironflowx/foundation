@@ -2,14 +2,18 @@
 //! with no call (TMR-7), and a drain ends the driver, which `serve` joins before it closes the
 //! engine.
 
+mod common;
+
 use std::net::TcpListener;
 use std::time::Duration;
 
 use axum::Router;
+use common::ClockWatch;
 use ironflowx_host::{Mounts, ServeHandle, serve};
 use ironflowx_operations::{Engine, HostClock};
 use ironflowx_proto::{
-    Call, Client, GetRunRequest, Operations, PutFunctionRequest, RunStatus, StartRunRequest,
+    Call, Client, GetRunRequest, ListEventsRequest, Operations, PutFunctionRequest, RunStatus,
+    StartRunRequest,
 };
 use tokio::time::timeout;
 
@@ -74,9 +78,28 @@ async fn a_served_engine_fires_a_run_timeout_with_no_call() {
 #[tokio::test]
 async fn a_drain_ends_the_driver_and_serve_joins_it_before_the_engine_closes() {
     let dir = tempfile::tempdir().unwrap();
-    let (handle, _, _) = served(dir.path()).await;
-    // Let the driver start and settle into its wait.
-    tokio::task::yield_now().await;
+    let clock = ClockWatch::default();
+    let opened = Engine::open(dir.path(), clock.clone(), None).await.unwrap();
+    let admin = Call::with_key(opened.minted.unwrap());
+    // Read once, so the bootstrap's commits are folded: a later fold would wake the driver again.
+    let list = ListEventsRequest::default();
+    opened.engine.list_events(&admin, list).await.unwrap();
+    // The driver reads it twice as it starts, for the next deadline and to compare it, then waits.
+    let waiting = clock.after(2);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mounts = Mounts::default();
+    let handle = serve(
+        opened.engine,
+        listener,
+        Router::new(),
+        mounts,
+        Duration::from_secs(5),
+    );
+    let handle = handle.unwrap();
+    timeout(Duration::from_secs(2), waiting)
+        .await
+        .expect("the driver waits")
+        .unwrap();
     let closed = timeout(Duration::from_secs(2), handle.close()).await;
     closed.expect("the close ended").expect("the server joined");
     // Closed: the directory opens again.

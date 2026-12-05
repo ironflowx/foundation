@@ -6,7 +6,7 @@ use tokio::sync::oneshot;
 
 type Reading = (usize, oneshot::Sender<()>);
 
-/// Signals the test when the admitted claim reaches the engine's clock.
+/// Signals the test once the engine's clock has been read a given number of times.
 #[derive(Clone, Default)]
 pub struct ClockWatch(Arc<Mutex<Option<Reading>>>);
 
