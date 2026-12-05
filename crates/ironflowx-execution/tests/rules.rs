@@ -7683,8 +7683,8 @@ fn a_put_folds_only_what_kind_1_encodes() {
     assert_eq!(timeout_after(&[put.into(), timeouts.into()]), Some(60));
 }
 
-/// D169: a function's timeouts follow the put of that function, and a deadline the creation of
-/// that run, in the same record, or the record is not one this format writes.
+/// D169: a function's timeouts follow the put of that function, and a deadline the creation or
+/// the fork (D174) of that run, in the same record, or the record is not one this format writes.
 #[test]
 fn a_timeout_or_deadline_is_paired_with_what_it_adds_to() {
     use ironflowx_execution::companions_paired;
@@ -7707,11 +7707,25 @@ fn a_timeout_or_deadline_is_paired_with_what_it_adds_to() {
         run,
         deadline: Timestamp::from_millis(T),
     };
+    let forked = |run| {
+        Entry::RunForked(ironflowx_execution::RunForked {
+            run,
+            sequence: 2,
+            function: "charge".into(),
+            code: "v1".into(),
+            source: ironflowx_execution::ForkSource {
+                run_id: other,
+                step: 1,
+            },
+            origins: Vec::new(),
+        })
+    };
     let paired = |entries: Vec<Entry>| {
         companions_paired(&entries.into_iter().map(Stored::from).collect::<Vec<_>>())
     };
     assert!(paired(vec![put("charge"), timeouts("charge")]));
     assert!(paired(vec![created(run), deadline(run), created(other)]));
+    assert!(paired(vec![forked(run), deadline(run)]), "a fork's (D174)");
     assert!(!paired(vec![timeouts("charge")]), "alone");
     assert!(
         !paired(vec![put("refund"), timeouts("charge")]),
@@ -7723,6 +7737,7 @@ fn a_timeout_or_deadline_is_paired_with_what_it_adds_to() {
     );
     assert!(!paired(vec![deadline(run)]), "alone");
     assert!(!paired(vec![created(other), deadline(run)]), "another run");
+    assert!(!paired(vec![forked(other), deadline(run)]), "another fork");
     assert!(
         !paired(vec![created(run), put("charge"), deadline(run)]),
         "not right after"

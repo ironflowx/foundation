@@ -496,7 +496,8 @@ pub enum Entry {
         step: Option<u32>,
         run: Option<u32>,
     },
-    /// The companion of the `RunCreated` before it in its record: the run's deadline (T6).
+    /// The companion of the `RunCreated` or `RunForked` before it in its record: the run's deadline
+    /// (T6, D174).
     RunDeadline {
         run: RunId,
         deadline: Timestamp,

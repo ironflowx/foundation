@@ -14,7 +14,7 @@ mod ledger_log;
 use std::sync::Arc;
 
 use ironflowx_cell::ManualClock;
-use ironflowx_core::{Clock, Emitter, RunId, Timestamp};
+use ironflowx_core::{Clock, Emitter, ErrorKind, RunId, Timestamp};
 use ironflowx_doors::{Readiness, Slot, WaitingOn, router};
 use ironflowx_operations::{Engine, FireError, FireLimit, Fired};
 use ironflowx_proto::{
@@ -138,7 +138,7 @@ async fn end_events(o: &Opened) -> Vec<ironflowx_proto::Event> {
 
 /// TMR-4 and RUN-2 on `run`: failed by its run timeout at its deadline, its journal ending it
 /// once, by the engine, and one `ironflowx.run.failed` event naming it, emitted by the engine.
-async fn timed_out_once(o: &Opened, run: RunId, execution: u32) {
+async fn timed_out_once(o: &Opened, run: RunId, execution: u32, ended_at: i64) {
     let read = GetRunRequest {
         run_id: run.to_string(),
     };
@@ -155,7 +155,7 @@ async fn timed_out_once(o: &Opened, run: RunId, execution: u32) {
             RunStatus::Failed,
             Some(TIMED_OUT),
             None,
-            Some(Timestamp::from_millis(DEADLINE))
+            Some(Timestamp::from_millis(ended_at))
         ),
     );
     assert_eq!(
@@ -246,8 +246,8 @@ async fn a_run_timeout_ends_a_queued_run_and_a_held_one_once() {
             next_due: None
         }
     );
-    timed_out_once(&o, held, 1).await;
-    timed_out_once(&o, queued, 0).await;
+    timed_out_once(&o, held, 1, DEADLINE).await;
+    timed_out_once(&o, queued, 0, DEADLINE).await;
     // The execution that held it fares as for any ended run: its complete answers the end, and
     // appends nothing.
     let complete = CompleteRunRequest {
@@ -260,7 +260,7 @@ async fn a_run_timeout_ends_a_queued_run_and_a_held_one_once() {
         (end.run_id, end.status, end.error.and_then(|e| e.code)),
         (held, RunStatus::Failed, Some(TIMED_OUT.to_owned()))
     );
-    timed_out_once(&o, held, 1).await;
+    timed_out_once(&o, held, 1, DEADLINE).await;
     o.engine.close().await;
 }
 
@@ -452,8 +452,8 @@ async fn a_claim_takes_an_overdue_run_and_the_next_fire_fences_that_execution() 
     let o = open().await;
     put_timed(&o).await;
     let run = start(&o).await;
-    // Due at the deadline itself.
-    o.clock.set(Timestamp::from_millis(DEADLINE));
+    // Past the deadline, so a claim that refused an overdue run would fail here.
+    o.clock.set(Timestamp::from_millis(DEADLINE + 1));
     let deadline = Some(Timestamp::from_millis(DEADLINE));
     let waiting = explain(&o, run).await;
     assert_eq!(
@@ -474,7 +474,7 @@ async fn a_claim_takes_an_overdue_run_and_the_next_fire_fences_that_execution() 
             next_due: None
         }
     );
-    timed_out_once(&o, run, 1).await;
+    timed_out_once(&o, run, 1, DEADLINE + 1).await;
     let log = ledger_log::log(o._dir.path());
     let BeginStepResponse::Ended(end) = begin(&o, &lease, 1, "pay").await else {
         panic!("the begin of a timed-out run answers its end");
@@ -497,13 +497,18 @@ async fn a_claim_takes_an_overdue_run_and_the_next_fire_fences_that_execution() 
         leases: vec![lease],
     };
     let beat = o.engine.heartbeat(&o.admin, beat).await.unwrap();
-    assert!(
-        matches!(beat.results.as_slice(), [Err(_)]),
-        "{:?}",
-        beat.results
+    let [Err(refused)] = beat.results.as_slice() else {
+        panic!(
+            "the heartbeat of a fenced execution refuses: {:?}",
+            beat.results
+        );
+    };
+    assert_eq!(
+        (refused.kind, refused.hint.as_deref()),
+        (ErrorKind::Conflict, Some("this execution is over"))
     );
     assert!(ledger_log::log(o._dir.path()) == log, "the calls appended");
-    timed_out_once(&o, run, 1).await;
+    timed_out_once(&o, run, 1, DEADLINE + 1).await;
     o.engine.close().await;
 }
 

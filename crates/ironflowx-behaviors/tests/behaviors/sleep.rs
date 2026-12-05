@@ -21,7 +21,7 @@ const OUTPUT: &[u8] = br#"{"loaded":true}"#;
 #[derive(Default)]
 pub struct State {
     /// When the sleep began, and when it is due.
-    began: Option<Timestamp>,
+    pub(super) began: Option<Timestamp>,
     due: Option<Timestamp>,
     /// What each begin of the scenario answered, in order.
     answers: Vec<BeginStepResponse>,

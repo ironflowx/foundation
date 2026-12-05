@@ -61,10 +61,14 @@ impl Runs {
         );
         // Its deadline is its creation's time plus the timeout the scenario put first, and the
         // fire ended it at the clock's time, which no step moves after the fire.
-        assert_eq!(
-            (run.deadline, run.ended_at),
-            (Some(self.first_deadline(&run)), Some(self.clock.now()))
-        );
+        let now = self.clock.now();
+        let deadline = self.first_deadline(&run);
+        assert_eq!((run.deadline, run.ended_at), (Some(deadline), Some(now)));
+        // Due at the deadline itself (TMR-030): the clock moved there, unless a sleep's begin
+        // ticked it a second on the way.
+        if self.sleep.began.is_none() {
+            assert_eq!(now, deadline, "it failed at its deadline");
+        }
     }
 
     /// The deadline the scenario's first put gives `run`: its creation's time plus that timeout.
