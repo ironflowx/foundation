@@ -1335,13 +1335,16 @@ pub fn due<V: ExecutionView>(
     Ok(batch(view, now, opened, limit)?.0)
 }
 
+/// A fire's runs, and the earliest deadline it leaves pending.
+type Batch = (Vec<Due>, Option<Timestamp>);
+
 /// [`due`]'s batch, and the earliest deadline it leaves pending.
 fn batch<V: ExecutionView>(
     view: &V,
     now: Timestamp,
     _opened: Timestamp,
     limit: FireLimit,
-) -> Result<(Vec<Due>, Option<Timestamp>), Error<V::Error>> {
+) -> Result<Batch, Error<V::Error>> {
     let limit = usize::from(limit.get());
     // One more than the batch holds: the first one left is the next due.
     let mut deadlines = view
