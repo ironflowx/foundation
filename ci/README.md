@@ -123,7 +123,8 @@ when:
   `KeyParts`, as of 0.5;
 - it removes or moves a vendored helper file (`vendor/foundation` there), or changes a helper so
   that a name or value the app's tests use is removed, renamed or changed, or so that the helper
-  needs a dependency the app's tests lack;
+  needs a dependency the app's tests lack, or a file the app does not vendor (a module a helper
+  declares with `#[path]`, as `runs.rs` does `sleep.rs` from 0.6);
 - it bumps the version and the app's lockfile keeps the old git package versions, so Cargo reports
   the local patches unused.
 

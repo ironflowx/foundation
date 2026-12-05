@@ -142,9 +142,9 @@ pub struct Explanation {
 ///
 /// # Panics
 ///
-/// If the store holds a run its status does not fit: queued with no due time, running with no
-/// lease or, held, with no holder, retrying with no error, ended with no end time, or failed with
-/// no error; or a run waiting for a claim, in a retry delay or with a lapsed lease whose function
+/// If the store holds a run its status does not fit: queued with no due time, queued due ahead
+/// with no retry and no open step, running with no lease or, held, with no holder, retrying with
+/// no error, ended with no end time, or failed with no error; or a run waiting for a claim, in a retry delay or with a lapsed lease whose function
 /// it lacks, which no command removes.
 pub fn explain<V: ExecutionView>(
     view: &V,

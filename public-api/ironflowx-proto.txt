@@ -9,6 +9,8 @@ pub ironflowx_proto::BeginStepResponse::Failed
 pub ironflowx_proto::BeginStepResponse::Failed::error: ironflowx_proto::RunError
 pub ironflowx_proto::BeginStepResponse::Run
 pub ironflowx_proto::BeginStepResponse::Run::attempt: u32
+pub ironflowx_proto::BeginStepResponse::Sleeping
+pub ironflowx_proto::BeginStepResponse::Sleeping::due_at: ironflowx_core::time::Timestamp
 impl core::clone::Clone for ironflowx_proto::BeginStepResponse
 pub fn ironflowx_proto::BeginStepResponse::clone(&self) -> Self
 impl core::cmp::Eq for ironflowx_proto::BeginStepResponse
@@ -128,6 +130,7 @@ pub ironflowx_proto::JournalKind::StepBegan::input: core::option::Option<alloc::
 pub ironflowx_proto::JournalKind::StepBegan::name: alloc::string::String
 pub ironflowx_proto::JournalKind::StepBegan::once: bool
 pub ironflowx_proto::JournalKind::StepBegan::position: u32
+pub ironflowx_proto::JournalKind::StepBegan::sleep_until: core::option::Option<ironflowx_core::time::Timestamp>
 pub ironflowx_proto::JournalKind::StepCompleted
 pub ironflowx_proto::JournalKind::StepCompleted::execution: u32
 pub ironflowx_proto::JournalKind::StepCompleted::output: alloc::vec::Vec<u8>
@@ -230,6 +233,7 @@ pub ironflowx_proto::BeginStepRequest::lease: alloc::string::String
 pub ironflowx_proto::BeginStepRequest::name: alloc::string::String
 pub ironflowx_proto::BeginStepRequest::once: bool
 pub ironflowx_proto::BeginStepRequest::position: u32
+pub ironflowx_proto::BeginStepRequest::sleep_seconds: core::option::Option<u32>
 impl core::clone::Clone for ironflowx_proto::BeginStepRequest
 pub fn ironflowx_proto::BeginStepRequest::clone(&self) -> Self
 impl core::cmp::Eq for ironflowx_proto::BeginStepRequest
