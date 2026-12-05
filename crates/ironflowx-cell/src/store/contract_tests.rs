@@ -772,3 +772,30 @@ fn a_sleep_answers_sqlite_errors_and_refuses_damaged_times() {
         .unwrap();
     assert!(t.step(run, 1).is_err(), "the step");
 }
+
+/// A run's end that cannot clear its open step's deadline answers SQLite's error and changes
+/// nothing, rather than leave the step in fire's index behind an ended run.
+#[test]
+fn a_run_end_that_cannot_clear_its_steps_deadline_answers_the_error() {
+    let mut t = SqlTables::empty();
+    let (run, step) = begin_first_step(&mut t);
+    t.set_step_deadline(run, 1, Timestamp::from_millis(30_000))
+        .unwrap();
+    let before = (t.run(run).unwrap(), t.step(run, 1).unwrap());
+    t.0.execute_batch(
+        "CREATE TRIGGER refuse BEFORE UPDATE OF deadline ON steps
+         BEGIN SELECT RAISE(ABORT, 'refused deadline write'); END",
+    )
+    .unwrap();
+    let error = RunError {
+        code: None,
+        message: "bug".into(),
+        step: None,
+    };
+    let refused = t
+        .fail_run(run, &error, Timestamp::from_millis(20_000))
+        .unwrap_err();
+    assert_eq!(refused.to_string(), "refused deadline write");
+    let after = (t.run(run).unwrap(), t.step(run, 1).unwrap());
+    assert_eq!(after, before, "the run and {step:?} as they were");
+}

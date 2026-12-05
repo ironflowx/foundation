@@ -8145,6 +8145,59 @@ fn a_step_timeouts_entry_at_its_largest() {
     assert_eq!(bytes.len(), 1_306, "the entry, before the record's framing");
 }
 
+/// A run that ends with a timed step open takes the step's stored deadline with it, by each end
+/// that can leave one open: a body's final failure, the tenth lost lease and the run timeout
+/// (`CompleteRun` refuses an open step). The journal keeps the begin's deadline, and no step
+/// deadline is left to fire.
+#[test]
+fn a_run_that_ends_takes_its_open_steps_deadline() {
+    for end in ["body", "lost leases", "run timeout"] {
+        let mut s = Store {
+            time: T,
+            ..Store::default()
+        };
+        let d = Definition {
+            step_timeout_seconds: Some(30),
+            run_timeout_seconds: (end == "run timeout").then_some(10),
+            ..definition()
+        };
+        put_def(&mut s, d).unwrap();
+        s.outcome(start(), &key(1)).unwrap();
+        let lease = claim_10(&mut s, &key(1)).unwrap().to_string();
+        s.outcome(begin(&lease, 1, "pay"), &key(1)).unwrap();
+        let id = the_run(&s).id;
+        assert_eq!(step_deadline(&s), at(T + 30_000), "{end}: timed");
+        match end {
+            "body" => {
+                s.outcome(fail_body(&lease, true), &key(1)).unwrap();
+            }
+            "lost leases" => {
+                for _ in 0..10 {
+                    s.time += 60_000;
+                    claim_10(&mut s, &key(2));
+                }
+            }
+            _ => {
+                s.time = T + 10_000;
+                fire(&mut s, 500);
+            }
+        }
+        assert_eq!(the_run(&s).status, Status::Failed, "{end}");
+        let step = &s.tables.steps[&(id.to_string(), 1)];
+        assert_eq!(
+            (step.output.is_none(), step.error.is_none(), step.deadline),
+            (true, true, None),
+            "{end}: the open step's deadline left with the run"
+        );
+        let began = journal(&s).into_iter().find_map(|e| match e.kind {
+            JournalKind::StepBegan { deadline, .. } => Some(deadline),
+            _ => None,
+        });
+        assert_eq!(began, Some(at(T + 30_000)), "{end}: the journal keeps it");
+        assert_replays(&s);
+    }
+}
+
 /// T9, RUN-9, TMR-020: a step past its effective deadline, and not before, fails that attempt
 /// with `ironflowx.step_timed_out`, writing a retry, which counts one attempt as a reported
 /// failure does: the next execution's begin answers attempt 2. The execution ends timed out.

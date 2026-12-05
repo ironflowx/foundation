@@ -2071,6 +2071,56 @@ fn step_timeouts(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Err
     t.fail_step(failed, 1, &error, true).unwrap();
     refused(t, failed, 1, "a step with a recorded failure");
 
+    // A run's end takes its open step's deadline, which counts no more: fire's index holds no
+    // ended run. A step recorded before keeps its own.
+    let ended = running(t, 7);
+    t.begin_step(ended, &open(1)).unwrap();
+    t.set_step_deadline(ended, 1, at(4_000)).unwrap();
+    t.complete_step(ended, 1, b"1").unwrap();
+    let second = Step {
+        once: false,
+        ..step(2)
+    };
+    t.begin_step(ended, &second).unwrap();
+    t.set_step_deadline(ended, 2, at(8_000)).unwrap();
+    t.fail_run(ended, &step_error(&second, None), at(9_000))
+        .unwrap();
+    assert_eq!(
+        t.step(ended, 2).unwrap().deadline,
+        None,
+        "an ended run's open step"
+    );
+    assert_eq!(
+        t.step(ended, 1).unwrap().deadline,
+        Some(at(4_000)),
+        "a step recorded before"
+    );
+    // A last step recorded, completed or failed for good, keeps its deadline too.
+    for (n, failed) in [(8, false), (9, true)] {
+        let ended = running(t, n);
+        t.begin_step(ended, &open(1)).unwrap();
+        t.set_step_deadline(ended, 1, at(4_000)).unwrap();
+        let error = step_error(&open(1), None);
+        if failed {
+            t.fail_step(ended, 1, &error, true).unwrap();
+        } else {
+            t.complete_step(ended, 1, b"1").unwrap();
+        }
+        t.fail_run(ended, &error, at(9_000)).unwrap();
+        let kept = t.step(ended, 1).unwrap().deadline;
+        assert_eq!(
+            kept,
+            Some(at(4_000)),
+            "a recorded last step, failed: {failed}"
+        );
+    }
+    let other = t.step(id, 1).unwrap().deadline;
+    assert_eq!(
+        other,
+        Some(at(7_000)),
+        "another run's open step keeps its own"
+    );
+
     let before = read_run(t, id);
     assert!(t.time_out(id).is_err(), "a running run");
     assert_eq!(read_run(t, id), before, "a refusal changes nothing");

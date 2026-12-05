@@ -217,11 +217,17 @@ async fn began_at_start(w: &mut Runs) {
         .began
         .map(|t| Timestamp::from_millis(t.as_millis() + 30_000));
     assert!(at.is_some(), "a begin");
-    let three = (run.deadline, w.timeouts.timeout_at, run.lease_until);
+    // The step's deadline as answered and as stored, which fire reads.
+    let four = (
+        run.deadline,
+        w.timeouts.timeout_at,
+        run.step_deadline,
+        run.lease_until,
+    );
     assert_eq!(
-        three,
-        (at, at, at),
-        "run deadline, step deadline, lease: {run:?}"
+        four,
+        (at, at, at, at),
+        "run deadline, step deadline answered and stored, lease: {run:?}"
     );
 }
 

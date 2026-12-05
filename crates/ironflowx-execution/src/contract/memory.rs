@@ -549,6 +549,14 @@ impl ExecutionTables for MemoryTables {
         r.lease_until = None;
         r.due_at = None;
         r.retry = None;
+        let last = r.steps;
+        if let Some(open) = self
+            .steps
+            .get_mut(&(run.to_string(), last))
+            .filter(|s| s.output.is_none() && s.error.is_none())
+        {
+            open.deadline = None;
+        }
         Ok(())
     }
 

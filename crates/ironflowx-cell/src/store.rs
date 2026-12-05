@@ -787,6 +787,14 @@ impl ExecutionTables for Tables<'_> {
     }
 
     fn fail_run(&mut self, run: RunId, error: &RunError, at: Timestamp) -> rusqlite::Result<()> {
+        // The open step's deadline counted only while its execution held the run: it leaves
+        // `steps_by_deadline` with the run, so fire reads no ended run. By key: the run's last step.
+        self.0.execute(
+            "UPDATE steps SET deadline = NULL WHERE run_id = ?1
+             AND position = (SELECT steps FROM runs WHERE id = ?1)
+             AND output IS NULL AND error_message IS NULL",
+            [run.to_string()],
+        )?;
         one(self.0.execute(
             "UPDATE runs SET status = 'failed', error_code = ?2, error_message = ?3, ended_at = ?4,
              lease_until = NULL, error_step_position = ?5, error_step_name = ?6, due_at = NULL,
@@ -2049,6 +2057,38 @@ mod retry_plan {
                 .unwrap();
             assert_eq!(steps, [expected], "{sql}");
         }
+    }
+
+    /// `steps_by_deadline` holds an open step with a deadline that is not `once`, and no step
+    /// that lacks any of these: one eligible step and one ruled out by each condition, counted by
+    /// `ANALYZE`, whose first figure is the index's rows (S5-2, step 5 check 1).
+    #[test]
+    fn the_step_deadline_index_holds_only_open_timed_steps() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        for (position, deadline, output, error, once) in [
+            (1, Some(5), None, None, 0),
+            (2, None, None, None, 0),
+            (3, Some(5), Some(b"1".as_slice()), None, 0),
+            (4, Some(5), None, Some("declined"), 0),
+            (5, Some(5), None, None, 1),
+        ] {
+            conn.execute(
+                "INSERT INTO steps (run_id, position, name, once, execution, output,
+                 error_message, deadline) VALUES ('r', ?1, 'pay', ?2, 1, ?3, ?4, ?5)",
+                params![position, once, output, error, deadline],
+            )
+            .unwrap();
+        }
+        conn.execute_batch("ANALYZE steps").unwrap();
+        let stat: String = conn
+            .query_row(
+                "SELECT stat FROM sqlite_stat1 WHERE idx = 'steps_by_deadline'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stat.split(' ').next(), Some("1"), "{stat}");
     }
 
     /// Fire's and `next_deadline`'s step query reads the open steps with a deadline through their

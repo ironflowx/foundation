@@ -217,8 +217,8 @@ pub struct Run {
     /// timeout then. Fixed once set (TMR-6).
     pub deadline: Option<Timestamp>,
     /// A step timeout ended the current execution: until the next claim, while the run stays
-    /// queued, its calls are `Conflict`, never `retry` or `due_at`, but a report of a step it
-    /// recorded earlier, which answers that step's outcome (T15).
+    /// queued, its calls are `Conflict`, never `retry` or `due_at`, but a report of a step
+    /// recorded earlier, by any execution, which answers that step's outcome (T15).
     pub timed_out: bool,
     /// While running, the deadline of the open step its current execution began, if that begin
     /// set one. [`get_run`] reads it from the step: the tables neither keep nor fill it.
@@ -280,7 +280,8 @@ pub struct Step {
     /// A sleep's due time, set by its first begin; `None` for any other step.
     pub sleep_until: Option<Timestamp>,
     /// The deadline its latest begin set: that begin's time plus the step timeout that applied
-    /// (T5). It counts only while the execution that began it holds the run.
+    /// (T5). It counts only while the execution that began it holds the run, and an open step
+    /// loses it when its run ends; the journal keeps the begin's.
     pub deadline: Option<Timestamp>,
 }
 
@@ -1181,7 +1182,7 @@ pub trait ExecutionTables {
     fn complete_run(&mut self, run: RunId, output: &[u8], at: Timestamp)
     -> Result<(), Self::Error>;
     /// The run, queued or running, is failed with `error`, ended `at`, with no due time, retry or
-    /// lease deadline.
+    /// lease deadline; its open step, if any, has no deadline.
     fn fail_run(&mut self, run: RunId, error: &RunError, at: Timestamp) -> Result<(), Self::Error>;
     /// The start key `key` names `run`. A key already taken is a store that has failed.
     fn start_key(&mut self, key: &str, run: RunId) -> Result<(), Self::Error>;

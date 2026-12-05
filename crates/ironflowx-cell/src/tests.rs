@@ -5307,15 +5307,29 @@ async fn snapshot(ledger: &Ledger) -> Snapshot {
             .collect::<rusqlite::Result<_>>()
             .unwrap()
     };
-    (events, runs, listed.runs, keys)
+    (events, runs, listed.runs, keys, step_rows(ledger))
 }
 
-/// Events, runs, listed runs and start keys, as `snapshot` reads them.
+/// Each step's run, position and stored deadline, raw: a rebuild must fold them as the live store
+/// did, a deadline an ended run cleared included.
+fn step_rows(ledger: &Ledger) -> Vec<(String, u32, Option<i64>)> {
+    let conn = ledger.store.lock().unwrap();
+    let mut rows = conn
+        .prepare("SELECT run_id, position, deadline FROM steps ORDER BY run_id, position")
+        .unwrap();
+    rows.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+/// Events, runs, listed runs, start keys and step rows, as `snapshot` reads them.
 type Snapshot = (
     Vec<Event>,
     Vec<ironflowx_execution::Run>,
     Vec<crate::RunSummary>,
     Vec<(String, String)>,
+    Vec<(String, u32, Option<i64>)>,
 );
 
 /// LED-8, LED-12 extended (D117): after a record that holds each entry kind, a restart keeps the
@@ -6626,6 +6640,84 @@ async fn next_deadline_leaves_out_a_step_behind_its_runs_deadline() {
     db.execute_batch("DROP TABLE steps").unwrap();
     drop(db);
     assert_eq!(ledger.next_deadline().await, Err(ReadError::Unavailable));
+}
+
+/// A run timeout that ends a run with a timed step open clears the step's stored deadline in the
+/// live store, so neither fire's index nor `next_deadline` holds it, and a rebuild of `read.db`
+/// from the log folds the same rows.
+#[tokio::test]
+async fn an_ended_runs_open_step_leaves_no_deadline_live_or_rebuilt() {
+    use ironflowx_execution::{Command, FireLimit, Outcome as Answer};
+    let dir = tempfile::tempdir().unwrap();
+    let env = new_env_ref();
+    let clock = clock();
+    let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    let Command::PutFunction(def) = put("charge", "v1", &[]) else {
+        unreachable!()
+    };
+    let timed = ironflowx_execution::Definition {
+        run_timeout_seconds: Some(30),
+        step_timeout_seconds: Some(60),
+        ..def
+    };
+    execute(&ledger, Command::PutFunction(timed)).await.unwrap();
+    let run = started(&ledger, "charge").await;
+    let claim = Command::Claim {
+        functions: vec!["charge@v1".into()],
+        lease_seconds: Some(10),
+        wait_seconds: None,
+    };
+    let Answer::Claimed(Some(_)) = execute(&ledger, claim).await.unwrap() else {
+        panic!("a claim");
+    };
+    let begin = Command::BeginStep {
+        lease: format!("{run}.1"),
+        position: 1,
+        name: "pay".into(),
+        once: false,
+        input: None,
+        sleep_seconds: None,
+        sleep_until: None,
+        timeout_seconds: None,
+    };
+    execute(&ledger, begin).await.unwrap();
+    let open = (run.to_string(), 1, Some(T + 60_000));
+    assert_eq!(step_rows(&ledger), [open.clone()], "timed");
+    clock.step(30_000);
+    let fire = Command::Fire {
+        limit: FireLimit::MAX,
+    };
+    execute(&ledger, fire).await.unwrap();
+    let cleared = (run.to_string(), 1, None);
+    assert_eq!(
+        step_rows(&ledger),
+        [cleared.clone()],
+        "the run's end took it"
+    );
+    let indexed = "SELECT count(*) FROM steps WHERE deadline IS NOT NULL AND output IS NULL
+                   AND error_message IS NULL AND once = 0";
+    let held: u64 = {
+        let conn = ledger.store.lock().unwrap();
+        conn.query_row(indexed, [], |r| r.get(0)).unwrap()
+    };
+    assert_eq!(held, 0, "fire's index holds no ended run");
+    assert_eq!(ledger.next_deadline().await, Ok(None));
+    ledger.close().await;
+    let db = rusqlite::Connection::open(dir.path().join("read.db")).unwrap();
+    let other = uuid::Uuid::now_v7().to_string();
+    db.execute("UPDATE meta SET record_id = ?1", [other])
+        .unwrap();
+    db.execute_batch("CREATE TABLE sentinel (x)").unwrap();
+    drop(db);
+    let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    let kept: u64 = {
+        let conn = ledger.store.lock().unwrap();
+        let sentinel = "SELECT count(*) FROM sqlite_master WHERE name = 'sentinel'";
+        conn.query_row(sentinel, [], |r| r.get(0)).unwrap()
+    };
+    assert_eq!(kept, 0, "a rebuild");
+    assert_eq!(step_rows(&ledger), [cleared], "rebuilt from the log");
+    ledger.close().await;
 }
 
 /// TMR-3 at the committed head: a timeout is a lower bound. A `Complete` the ledger accepts after
