@@ -3,4 +3,5 @@ disallowed-methods = [
   { path = "ironflowx_core::SequencedTime::from_event_clock", reason = "fixture" },
   { path = "ironflowx_core::SubmitAs::key", reason = "fixture" },
   { path = "ironflowx_authz::Grant::submit_as", reason = "fixture" },
+  { path = "ironflowx_core::SubmitAs::engine", reason = "fixture" },
 ]

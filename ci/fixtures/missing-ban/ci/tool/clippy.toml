@@ -1,0 +1,2 @@
+# A standalone CI tool's config, which replaces the root's, and keeps no ban.
+msrv = "1.96"

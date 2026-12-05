@@ -319,6 +319,9 @@ An app that links foundation. One that calls the ledger directly, without keys, 
 **Embedder's call**:
 The call an embedder makes to its engine as itself, with no key (`Engine::embedder_call`): admitted as admin by any engine of its environment and incarnation, a copy of its directory included, as a key is, attributed `embedder:<name>`, never revoked or expired, and carried by no door (D121).
 
+**The engine's maker**:
+`embedder:engine`, the attribution of what the engine writes when no request asks it to (`SubmitAs::engine()`): only `ironflowx-operations` may build it, and no embedder may take the name (D165).
+
 **Host**:
 An embedder that opens an engine on a data directory and serves it through a door. The first is the `ironflowx` binary, built in `ironflowx/ironflow`, not here (D85).
 

@@ -1,0 +1,2 @@
+# An example with a config of its own that keeps no ban: clippy reads it in place of the root's.
+msrv = "1.96"
