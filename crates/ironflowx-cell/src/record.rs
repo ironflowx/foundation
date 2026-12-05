@@ -159,7 +159,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<Decoded> {
                 events.push(event);
             }
             // A record whose companion is not where `decide` writes it, right after its entry
-            // with no event between, is not one this format writes (D168).
+            // with no event between, is not one this format writes (D169).
             let mut start = 0;
             for end in breaks.into_iter().chain([execution.len()]) {
                 if !ironflowx_execution::companions_paired(&execution[start..end]) {

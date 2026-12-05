@@ -1549,7 +1549,7 @@ fn records_round_trip() {
         panic!("a terminal report decodes");
     };
     assert_eq!(back, single);
-    // A sleep's companion decodes only right after its step's begin (D168).
+    // A sleep's companion decodes only right after its step's begin (D169).
     let began = ironflowx_execution::Entry::StepBegan {
         run,
         position: 2,

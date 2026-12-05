@@ -2420,7 +2420,7 @@ pub fn fold<T: ExecutionTables>(
 }
 
 /// Whether each companion in a record's entries follows the entry it adds to, as [`decide`] writes
-/// it: a `SleepScheduled` right after the `StepBegan` of its run and position (D168). Alone, it
+/// it: a `SleepScheduled` right after the `StepBegan` of its run and position (D169). Alone, it
 /// would turn a step an earlier record began, and that begin's journal entry, into a sleep.
 #[must_use]
 pub fn companions_paired(entries: &[Stored]) -> bool {
