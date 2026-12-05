@@ -126,7 +126,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<Decoded> {
             let emitted_by = d.text()?.parse().ok()?;
             let time = Timestamp::from_millis(i64::from_le_bytes(d.take()?));
             let count = u32::from_le_bytes(d.take()?);
-            let (mut events, mut execution) = (Vec::new(), Vec::new());
+            let (mut events, mut execution, mut breaks) = (Vec::new(), Vec::new(), Vec::new());
             for _ in 0..count {
                 let typed = match *d.0.first()? {
                     EVENT => false,
@@ -137,6 +137,8 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<Decoded> {
                     }
                 };
                 d.take::<1>()?;
+                // An event parts the execution entries around it.
+                breaks.push(execution.len());
                 let mut event = NewEvent {
                     content_type: None,
                     sequence: u64::from_le_bytes(d.take()?),
@@ -155,6 +157,15 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<Decoded> {
                     event.content_type = Some(d.text()?.parse().ok()?);
                 }
                 events.push(event);
+            }
+            // A record whose companion is not where `decide` writes it, right after its entry
+            // with no event between, is not one this format writes (D169).
+            let mut start = 0;
+            for end in breaks.into_iter().chain([execution.len()]) {
+                if !ironflowx_execution::companions_paired(&execution[start..end]) {
+                    return None;
+                }
+                start = end;
             }
             Decoded::Entries {
                 format,

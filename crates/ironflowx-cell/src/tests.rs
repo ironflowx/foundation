@@ -428,6 +428,7 @@ async fn a_journal_survives_every_rebuild_and_its_read_appends_nothing() {
         name: name.into(),
         once: false,
         input: Some(b"[ 1 ]".to_vec()),
+        sleep_seconds: None,
     };
     let fail = |run, final_failure| Command::FailStep {
         lease: lease(run),
@@ -610,6 +611,7 @@ async fn journaled(ledger: &Ledger, input: &[u8], outputs: &[usize]) -> ironflow
         name: format!("s{position}"),
         once: false,
         input: None,
+        sleep_seconds: None,
     };
     let mut position = 0;
     for &bytes in outputs.iter().chain([&3]) {
@@ -746,6 +748,7 @@ async fn a_damaged_entry_fails_only_its_page() {
         name: "pay".into(),
         once: false,
         input: None,
+        sleep_seconds: None,
     };
     execute(&ledger, begin).await.unwrap();
     let run = run.to_string();
@@ -796,12 +799,16 @@ async fn a_read_store_without_an_execution_table_is_rebuilt() {
         "DROP TABLE runs",
         "DROP TABLE steps",
         "DROP TABLE carried_steps",
-        "DROP TABLE journal_links",
+        "DROP TABLE journal_related",
         "DROP TABLE start_keys",
         // A store made before the relabel: its runs lack the mark, its journal a relabel's fields.
         "ALTER TABLE runs DROP COLUMN relabelled",
         "ALTER TABLE journal DROP COLUMN from_code",
         "ALTER TABLE journal DROP COLUMN ended",
+        // A store made before the sleep: its steps lack the due time, and its journal's links
+        // table has 0.5's name.
+        "ALTER TABLE steps DROP COLUMN sleep_until",
+        "ALTER TABLE journal_related RENAME TO journal_links",
         // One a writer before the relabel made, with `idempotency`.
         "ALTER TABLE event_idempotency RENAME TO idempotency",
         // A column a lookup reads but does not return.
@@ -822,6 +829,7 @@ async fn a_read_store_without_an_execution_table_is_rebuilt() {
             name: "reserve".into(),
             once: false,
             input: None,
+            sleep_seconds: None,
         };
         execute(&ledger, begin.clone()).await.unwrap();
         let keyed = start_with("charge", None, Some("k-1"));
@@ -873,6 +881,7 @@ async fn every_state(ledger: &Ledger) -> Vec<ironflowx_core::RunId> {
         name: "pay".into(),
         once: false,
         input: None,
+        sleep_seconds: None,
     };
     let fail_body = |run, final_failure| Command::FailRun {
         lease: format!("{run}.1"),
@@ -1540,6 +1549,72 @@ fn records_round_trip() {
         panic!("a terminal report decodes");
     };
     assert_eq!(back, single);
+    // A sleep's companion decodes only right after its step's begin (D169).
+    let began = ironflowx_execution::Entry::StepBegan {
+        run,
+        position: 2,
+        name: "nap".into(),
+        once: false,
+        input: None,
+        execution: 1,
+    };
+    let sleep = |position| ironflowx_execution::Entry::SleepScheduled {
+        run,
+        position,
+        due_at: Timestamp::from_millis(60_000),
+    };
+    let other: ironflowx_core::RunId = "019a8f3c-7e21-7b4a-9c3d-5e6f7a8b9c0f".parse().unwrap();
+    let elsewhere = ironflowx_execution::Entry::StepBegan {
+        run: other,
+        position: 2,
+        name: "nap".into(),
+        once: false,
+        input: None,
+        execution: 1,
+    };
+    let released = ironflowx_execution::Entry::Released { run };
+    for (pair, decodes) in [
+        (vec![began.clone(), sleep(2)], true),
+        (vec![sleep(2)], false),
+        (vec![began.clone(), sleep(3)], false),
+        (vec![elsewhere, sleep(2)], false),
+        (vec![began.clone(), released, sleep(2)], false),
+    ] {
+        let entries = Entries {
+            record: empty.clone(),
+            execution: pair.into_iter().map(Into::into).collect(),
+        };
+        let bytes = record::entries(env.token(), id, &emitter(), &entries);
+        assert_eq!(record::decode(&bytes).is_some(), decodes, "{entries:?}");
+    }
+    // Nor with an event between them, of either kind: the encoder writes events first, so the
+    // event is moved between the pair by hand.
+    let pair: Vec<ironflowx_execution::Stored> = vec![began.into(), sleep(2).into()];
+    let (mut b1, mut b2) = (Vec::new(), Vec::new());
+    ironflowx_execution::encode(&pair[0], &mut b1);
+    ironflowx_execution::encode(&pair[1], &mut b2);
+    for content_type in [None, Some(ContentType::EventStream)] {
+        let event = ironflowx_events::NewEvent {
+            content_type,
+            ..record.events[0].clone()
+        };
+        let with = |events: Vec<ironflowx_events::NewEvent>| {
+            let entries = Entries {
+                record: ironflowx_events::Record {
+                    events,
+                    ..record.clone()
+                },
+                execution: pair.clone(),
+            };
+            record::entries(env.token(), id, &emitter(), &entries)
+        };
+        let first = with(vec![event]);
+        let head = with(vec![]).len() - b1.len() - b2.len();
+        let event_bytes = &first[head..first.len() - b1.len() - b2.len()];
+        assert!(record::decode(&first).is_some(), "the event first decodes");
+        let between = [&first[..head], &b1, event_bytes, &b2].concat();
+        assert_eq!(record::decode(&between), None, "{content_type:?} between");
+    }
     // Change only the tag of the valid entry. Kind 20 is the next unassigned kind.
     for byte in [20, 0xFF] {
         unknown[kind] = byte;
@@ -3070,6 +3145,7 @@ async fn a_steps_output_sets_the_lost_leases_back_to_0() {
         name: "pay".into(),
         once: false,
         input: None,
+        sleep_seconds: None,
     };
     execute(&ledger, begin).await.unwrap();
     let begun = ledger.get_run(&id).await.unwrap();
@@ -3169,6 +3245,7 @@ async fn a_replayed_step_appends_nothing() {
         name: "reserve".into(),
         once: false,
         input: None,
+        sleep_seconds: None,
     };
     let output = br#"{"id":  9007199254740993}"#.to_vec();
     let complete = Command::CompleteStep {
@@ -3458,6 +3535,7 @@ async fn a_lost_step_fails_the_ledger() {
         name: "reserve".into(),
         once: false,
         input: None,
+        sleep_seconds: None,
     };
     execute(&ledger, begin.clone()).await.unwrap();
     // A read waits for the fold of every acknowledged record, so the step is there to delete.
@@ -4029,6 +4107,7 @@ async fn a_fork_with_contradictory_source_outcomes_appends_nothing() {
             name: "pay".into(),
             once: false,
             input: None,
+            sleep_seconds: None,
         },
     )
     .await
@@ -5041,6 +5120,7 @@ entry_kinds! {
     Entry::StartKey { .. } => 19 at step 41,
     Entry::RunForked(_) => 21 at step 42,
     Entry::RunRelabelled { .. } => 22 at step 43,
+    Entry::SleepScheduled { .. } => 26 at step 45,
 }
 
 /// The kinds of the entries of the log's last record, events as 0, in order.
@@ -5133,7 +5213,8 @@ async fn a_restart_after_a_record_of_each_entry_kind_keeps_or_rebuilds_its_read_
     // A third run, from step 22, leaves a once step open, so its next execution's begin fails
     // the step (step 27) and a begin under another name fails the run, naming the step (28).
     // Step 41 starts a run with a key, step 42 forks the first run, and step 43 relabels the fork.
-    for i in 0..44 {
+    // Step 44 claims the keyed run, and its step 1 sleeps at step 45.
+    for i in 0..46 {
         let step = match i {
             0 => Step::Emit("a"),
             1 => Step::Execute(put("charge", "v1", &["order.placed"])),
@@ -5147,6 +5228,7 @@ async fn a_restart_after_a_record_of_each_entry_kind_keeps_or_rebuilds_its_read_
                 name: "pay".into(),
                 once: false,
                 input: None,
+                sleep_seconds: None,
             }),
             7 => Step::Execute(Command::CompleteStep {
                 lease: lease.clone(),
@@ -5190,6 +5272,7 @@ async fn a_restart_after_a_record_of_each_entry_kind_keeps_or_rebuilds_its_read_
                 name: if i == 28 { "other" } else { "email" }.into(),
                 once: true,
                 input: None,
+                sleep_seconds: None,
             }),
             40 => Step::Execute(Command::FailRun {
                 lease: lease.clone(),
@@ -5210,6 +5293,15 @@ async fn a_restart_after_a_record_of_each_entry_kind_keeps_or_rebuilds_its_read_
                 run: runs.last().unwrap().clone(),
                 code: "v2".into(),
                 if_unheld: false,
+            }),
+            44 => Step::Execute(claim_for(10)),
+            45 => Step::Execute(Command::BeginStep {
+                lease: lease.clone(),
+                position: 1,
+                name: "nap".into(),
+                once: false,
+                input: None,
+                sleep_seconds: Some(60),
             }),
             _ => {
                 if i > 11 {
@@ -5641,6 +5733,7 @@ async fn a_failure_at_a_step_is_listed_with_its_step_across_a_rebuild() {
         name: name.into(),
         once: false,
         input: None,
+        sleep_seconds: None,
     };
     execute(&ledger, begin("pay")).await.unwrap();
     let complete = Command::CompleteStep {
@@ -5758,6 +5851,7 @@ async fn the_log_keeps_each_report_with_its_error_time_and_execution() {
                     name: step.name,
                     once: false,
                     input: None,
+                    sleep_seconds: None,
                 };
                 let attempt = if execution == 4 { 3 } else { execution };
                 assert_eq!(
@@ -5936,6 +6030,7 @@ async fn malformed_error_fails_reads(set: &str) {
             name: "pay".into(),
             once: false,
             input: None,
+            sleep_seconds: None,
         },
     )
     .await
@@ -5972,6 +6067,7 @@ async fn a_step_failure_survives_a_store_without_its_step_reference() {
         name: "pay".into(),
         once: false,
         input: None,
+        sleep_seconds: None,
     };
     execute(&ledger, begin).await.unwrap();
     let fail = Command::FailStep {
@@ -6037,6 +6133,7 @@ async fn a_reported_retry_resets_lost_leases() {
                     name: "pay".into(),
                     once: false,
                     input: None,
+                    sleep_seconds: None,
                 },
             )
             .await
@@ -6110,6 +6207,7 @@ async fn a_codeless_failure_is_listed_as_an_error_across_a_rebuild() {
         name: "pay".into(),
         once: false,
         input: None,
+        sleep_seconds: None,
     };
     execute(&ledger, begin).await.unwrap();
     let fail_step = Command::FailStep {
@@ -6167,4 +6265,91 @@ async fn a_codeless_failure_is_listed_as_an_error_across_a_rebuild() {
         .unwrap();
     assert_eq!(rebuilt, all, "rebuilt alike");
     ledger.close().await;
+}
+
+/// TMR-5 at the committed head, and OPR-4 on the read store: a sleeping run holds no lease, so no
+/// claim takes it before its due time, and explain agrees with a claim a millisecond before it
+/// and at it; the execution that claims it then completes the sleep once, and a second begin of
+/// the completed sleep appends nothing. A read store rebuilt from the log reads it the same.
+#[tokio::test]
+async fn a_sleep_holds_no_lease_and_completes_once_at_the_committed_head() {
+    use crate::Reason;
+    use ironflowx_core::Clock;
+    use ironflowx_execution::{Begun, Command, Outcome as Answer};
+    let dir = tempfile::tempdir().unwrap();
+    let env = new_env_ref();
+    let clock = clock();
+    let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    execute(&ledger, put("charge", "v1", &[])).await.unwrap();
+    let run = started(&ledger, "charge").await;
+    assert_eq!(claim_of(&ledger, &["charge@v1"]).await, Some(run));
+    let nap = |execution: u32, sleep_seconds| Command::BeginStep {
+        lease: format!("{run}.{execution}"),
+        position: 1,
+        name: "nap".into(),
+        once: false,
+        input: None,
+        sleep_seconds,
+    };
+    let due = Timestamp::from_millis(T + 60_000);
+    assert_eq!(
+        execute(&ledger, nap(1, Some(60))).await.unwrap(),
+        Answer::StepBegun(Begun::Sleeping { due_at: due })
+    );
+    let read = ledger.get_run(&run.to_string()).await.unwrap();
+    assert_eq!(
+        (read.status, read.due_at, read.lease_until, read.lost_leases),
+        (ironflowx_execution::Status::Queued, Some(due), None, 0)
+    );
+    ledger.close().await;
+    // The sleep is one record: the step's begin and its companion.
+    let (records, _) = log_records(dir.path());
+    let Some(record::Decoded::Entries { entries, .. }) = records.last() else {
+        panic!("a record of entries");
+    };
+    let kinds: Vec<u8> = entries
+        .execution
+        .iter()
+        .map(|e| {
+            let mut bytes = Vec::new();
+            ironflowx_execution::encode(e, &mut bytes);
+            bytes[0]
+        })
+        .collect();
+    assert_eq!(kinds, [4, 26]);
+    std::fs::remove_file(dir.path().join("read.db")).unwrap();
+    let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    assert_eq!(
+        ledger.get_run(&run.to_string()).await.unwrap(),
+        read,
+        "rebuilt"
+    );
+    clock.step(due.as_millis() - clock.now().as_millis() - 1);
+    let (before, _) = ledger.explain(&run.to_string()).await.unwrap();
+    assert!(
+        matches!(before.reason, Reason::Sleeping { due_at, .. } if due_at == due),
+        "{before:?}"
+    );
+    assert_eq!(claim_of(&ledger, &["charge@v1"]).await, None);
+    clock.step(1);
+    let (at, _) = ledger.explain(&run.to_string()).await.unwrap();
+    assert!(
+        matches!(at.reason, Reason::WaitingForClaim { since, .. } if since == due),
+        "{at:?}"
+    );
+    assert_eq!(claim_of(&ledger, &["charge@v1"]).await, Some(run));
+    let null = Answer::StepBegun(Begun::Completed {
+        output: b"null".to_vec(),
+    });
+    assert_eq!(execute(&ledger, nap(2, None)).await.unwrap(), null);
+    ledger.close().await;
+    let (_, completed) = log_records(dir.path());
+    let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    assert_eq!(execute(&ledger, nap(2, Some(60))).await.unwrap(), null);
+    ledger.close().await;
+    assert_eq!(
+        log_records(dir.path()).1,
+        completed,
+        "a second begin of the completed sleep appends nothing"
+    );
 }

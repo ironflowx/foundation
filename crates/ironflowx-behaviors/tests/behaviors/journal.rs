@@ -76,7 +76,7 @@ impl Runs {
         self.entries().iter().map(|e| e.number).collect()
     }
 
-    async fn read_journal(&mut self) -> RunJournal {
+    pub(super) async fn read_journal(&mut self) -> RunJournal {
         let run_id = self.run_id.clone().expect("a run");
         let journal = self.journal_of(run_id).await;
         self.journal = Some(journal.clone());
@@ -104,6 +104,7 @@ impl Runs {
             name: name.into(),
             once: false,
             input: input.map(<[u8]>::to_vec),
+            sleep_seconds: None,
         };
         let begun = self.ops().begin_step(&self.executor(), req).await.unwrap();
         assert!(matches!(begun, BeginStepResponse::Run { .. }), "{begun:?}");
@@ -258,12 +259,14 @@ fn rules_entry(e: &JournalEntry) -> execution::JournalEntry {
             name,
             once,
             input,
+            sleep_until,
         } => K::StepBegan {
             execution: *execution,
             position: *position,
             name: name.clone(),
             once: *once,
             input: input.clone(),
+            sleep_until: *sleep_until,
         },
         JournalKind::StepCompleted {
             execution,
@@ -957,6 +960,7 @@ async fn pay_only(w: &mut Runs) {
                 name: "pay".into(),
                 once: false,
                 input: None,
+                sleep_until: None,
             },
             JournalKind::StepCompleted {
                 execution: 1,

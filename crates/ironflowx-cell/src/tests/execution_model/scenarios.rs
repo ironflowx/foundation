@@ -257,6 +257,7 @@ async fn step_order(m: &mut Model, rng: &mut Seed) {
                 name: "wrong".into(),
                 once: false,
                 input: None,
+                sleep_seconds: None,
             };
             m.failed(
                 0,
@@ -704,13 +705,26 @@ async fn walk(m: &mut Model, rng: &mut Seed) {
                 } else if run.relabelled {
                     // OPR-8: a relabel ended this execution, so even its release is over.
                     m.over(who, release(&text)).await;
+                } else if run.status == Status::Queued
+                    && m.steps
+                        .get(&(lease.run, run.steps))
+                        .is_some_and(|step| step.sleep_until.is_some())
+                {
+                    // TMR-001: its sleep ended this execution: a begin is over, and a release
+                    // answers the sleep's due time and appends nothing.
+                    let (due_at, next) = (run.due_at.unwrap(), run.steps + 1);
+                    m.over(who, begin(&text, next, false, b"null")).await;
+                    m.answered(who, release(&text), Answer::Released { due_at })
+                        .await;
                 } else if run.status == Status::Running {
                     let position = run.steps;
                     let open = run.step.is_some();
                     if open {
                         let step = &m.steps[&(lease.run, position)];
                         if step.execution != lease.execution {
-                            if step.once {
+                            if step.sleep_until.is_some() {
+                                m.woke(who, lease, position, rng).await;
+                            } else if step.once {
                                 let error = unknown_outcome(position);
                                 let cmd = begin(&text, position, false, &rng.bytes());
                                 m.record_step_error(who, lease, position, cmd, error).await;
@@ -731,6 +745,10 @@ async fn walk(m: &mut Model, rng: &mut Seed) {
                         (true, _) => m.record_output(who, lease, position, &rng.bytes()).await,
                         (false, 1) => {
                             m.finished(who, lease, &rng.bytes()).await;
+                        }
+                        (false, 2) => {
+                            let seconds = 1 + u32::try_from(rng.pick(30)).unwrap();
+                            m.slept(who, lease, position + 1, seconds).await;
                         }
                         (false, _) => {
                             m.open_step(who, lease, position + 1, rng.pick(2) == 0, &rng.bytes())
@@ -847,7 +865,7 @@ async fn relabel_race(mut m: Model, rng: &mut Seed) -> Model {
     m
 }
 
-/// One run in each of the six situations an explanation names, made here when the case left
+/// One run in each of the seven situations an explanation names, made here when the case left
 /// none, forked from a step it allows or the one past it and relabelled, with or without
 /// `if_unheld`, at the end of a case, when no scripted step follows that a moved run would upset.
 async fn every_state(m: &mut Model, rng: &mut Seed) {
@@ -879,12 +897,17 @@ async fn every_state(m: &mut Model, rng: &mut Seed) {
     m.retried(2, &retried, RetryTarget::Body, cmd, body).await;
     m.start("every", &rng.bytes(), None).await;
     m.claim(2, &pair).await.unwrap();
+    // Sleeping: queued, due ahead, as the retried run is, but by a sleep.
+    m.start("every", &rng.bytes(), None).await;
+    let sleeping = m.claim(2, &pair).await.unwrap();
+    m.slept(2, &sleeping, 1, 3600).await;
     m.start("every", &rng.bytes(), None).await;
 
     let now = m.now();
     let situation = |run: &Run| {
         let due = Model::due(run, m.opened).map(|due| due <= now);
-        (run.status as u8, due)
+        let slept = run.status == Status::Queued && run.retry.is_none() && due == Some(false);
+        (run.status as u8, due, slept)
     };
     let mut picked = BTreeMap::new();
     for run in m.runs.iter().rev() {
@@ -892,7 +915,7 @@ async fn every_state(m: &mut Model, rng: &mut Seed) {
     }
     assert_eq!(
         picked.len(),
-        6,
+        7,
         "every situation is present: {:?}",
         picked.keys()
     );
@@ -901,6 +924,89 @@ async fn every_state(m: &mut Model, rng: &mut Seed) {
         let from_step = 1 + u32::try_from(rng.pick(past)).unwrap();
         m.fork(1, id, from_step, None, None).await;
         m.relabel(2, id, "moved", rng.pick(2) == 0).await;
+    }
+}
+
+/// TMR-5 and TMR-001, TMR-003, TMR-007, TMR-010: runs sleep for a random length after a
+/// random number of steps. The execution is over: a begin is refused, and its release answers the
+/// due time. A sleeping run may be relabelled, and a fork past its sleep is refused. Clock steps
+/// of random length, landing a millisecond before the due time and on it among them, meet claims
+/// that take nothing until the run is due. The execution that claims it replays its steps and
+/// completes the sleep once; a fork from past the sleep carries it, and does not sleep again.
+async fn sleep_and_wake(m: &mut Model, rng: &mut Seed) {
+    m.put(def("nap", "v1", &[])).await;
+    let pairs = ["nap@v1", "nap@v2"];
+    for _ in 0..4 {
+        let id = m.start("nap", &rng.bytes(), None).await;
+        let lease = m.claim(0, &pairs).await.unwrap();
+        assert_eq!(lease.run, id);
+        let before = u32::try_from(rng.pick(3)).unwrap();
+        for position in 1..=before {
+            m.open_step(0, &lease, position, rng.pick(2) == 0, &rng.bytes())
+                .await;
+            m.record_output(0, &lease, position, &rng.bytes()).await;
+        }
+        let position = before + 1;
+        let seconds = 1 + u32::try_from(rng.pick(30)).unwrap();
+        m.slept(0, &lease, position, seconds).await;
+        let due = m.run(id).due_at.unwrap();
+        let text = lease.to_string();
+        m.over(0, begin(&text, position + 1, false, b"null")).await;
+        m.answered(0, release(&text), Answer::Released { due_at: due })
+            .await;
+        if rng.pick(2) == 0 {
+            m.relabel(1, id, "v2", rng.pick(2) == 0).await;
+        }
+        // Past the sleep is refused; up to it, a fork carries the steps before it.
+        let from_step = 1 + u32::try_from(rng.pick(u64::from(position) + 1)).unwrap();
+        let fork = m.fork(1, id, from_step, None, None).await;
+        assert_eq!(fork.is_some(), from_step <= position, "TMR-007");
+        // Due at once, unlike the sleeping run: claimed and finished before the clock moves.
+        if let Some(fork) = fork {
+            let taken = m.claim(1, &pairs).await.unwrap();
+            assert_eq!(taken.run, fork);
+            m.finished(1, &taken, &rng.bytes()).await;
+        }
+        let woken = loop {
+            let left = due.as_millis() - m.now().as_millis();
+            if left > 0 {
+                let jump = match rng.pick(3) {
+                    0 => left - 1,
+                    1 => left,
+                    _ => 1 + i64::try_from(rng.pick(u64::try_from(left).unwrap() * 2)).unwrap(),
+                };
+                m.clock.step(jump);
+            }
+            if let Some(taken) = m.claim(2, &pairs).await {
+                break taken;
+            }
+        };
+        assert_eq!(woken.run, id, "the sleeping run, once due");
+        let text = woken.to_string();
+        for at in 1..position {
+            let output = m.steps[&(id, at)].output.clone().unwrap();
+            m.answered(
+                2,
+                begin(&text, at, false, b"null"),
+                Answer::StepBegun(Begun::Completed { output }),
+            )
+            .await;
+        }
+        m.woke(2, &woken, position, rng).await;
+        let carried = m.fork(1, id, position + 1, None, None).await.unwrap();
+        let taken = m.claim(1, &pairs).await.unwrap();
+        assert_eq!(taken.run, carried);
+        for at in 1..=position {
+            let output = m.steps[&(carried, at)].output.clone().unwrap();
+            m.answered(
+                1,
+                sleep(&taken.to_string(), at, seconds),
+                Answer::StepBegun(Begun::Completed { output }),
+            )
+            .await;
+        }
+        m.finished(1, &taken, &rng.bytes()).await;
+        m.finished(2, &woken, &rng.bytes()).await;
     }
 }
 
@@ -1057,14 +1163,15 @@ async fn seeded_execution_model() {
         creation(&mut m, &mut rng).await;
         walk(&mut m, &mut rng).await;
         successive_forks(&mut m, &mut rng).await;
-        let order = rng.pick(5);
-        for shift in 0..5 {
-            match (order + shift) % 5 {
+        let order = rng.pick(6);
+        for shift in 0..6 {
+            match (order + shift) % 6 {
                 0 => step_order(&mut m, &mut rng).await,
                 1 => retry_and_replay(&mut m, &mut rng).await,
                 2 => once_and_named_failure(&mut m, &mut rng).await,
                 3 => heartbeat_and_fence(&mut m, &mut rng).await,
                 4 => m = relabel_race(m, &mut rng).await,
+                5 => sleep_and_wake(&mut m, &mut rng).await,
                 _ => unreachable!(),
             }
         }

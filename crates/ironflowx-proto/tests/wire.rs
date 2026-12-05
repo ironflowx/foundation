@@ -2126,7 +2126,7 @@ fn an_explanation_crosses_whole_or_does_not_decode() {
     let sent = wire::Explanation::from(longest.clone());
     assert_eq!(ironflowx_proto::Explanation::try_from(sent), Ok(longest));
     // A reason of this release decodes with its facts, and not without any one of them.
-    let facts: [(&str, &[(&str, Spoil)]); 6] = [
+    let facts: [(&str, &[(&str, Spoil)]); 7] = [
         (
             "waiting_for_claim",
             &[
@@ -2145,6 +2145,13 @@ fn an_explanation_crosses_whole_or_does_not_decode() {
                 ("attempt", |e| e.attempt = None),
                 ("most attempts", |e| e.max_attempts = None),
                 ("error", |e| e.error = None.into()),
+            ],
+        ),
+        (
+            "sleeping",
+            &[
+                ("due", |e| e.due_at = None.into()),
+                ("step", |e| e.step = None.into()),
             ],
         ),
         (
@@ -2192,7 +2199,7 @@ fn an_explanation_crosses_whole_or_does_not_decode() {
     for (reason, drops) in facts {
         use ironflowx_proto::RunStatus::{Completed, Failed, Queued, Running};
         let status = match reason {
-            "waiting_for_claim" | "retry_delay" => Queued,
+            "waiting_for_claim" | "retry_delay" | "sleeping" => Queued,
             "leased" | "lease_lapsed" => Running,
             "completed" => Completed,
             _ => Failed,
@@ -2233,4 +2240,53 @@ fn an_explanation_crosses_whole_or_does_not_decode() {
         let got = ironflowx_proto::Explanation::try_from(bad);
         assert_eq!(got, Err(Undecodable), "{reason} on another status");
     }
+}
+
+/// A sleep crosses whole: the request's seconds, the answer's due time, which it must have, and
+/// a journal's `step_began` with when the sleep is due.
+#[test]
+fn a_sleep_crosses_whole() {
+    use ironflowx_proto::{BeginStepRequest, BeginStepResponse, JournalEntry, JournalKind};
+    let begin = BeginStepRequest {
+        lease: "0190b5f0-0000-7000-8000-000000000001.1".into(),
+        position: 2,
+        name: "nap".into(),
+        sleep_seconds: Some(3600),
+        ..BeginStepRequest::default()
+    };
+    let sent = wire::BeginStepRequest::try_from(begin.clone()).unwrap();
+    assert_eq!(
+        sent.sleep,
+        Some(wire::begin_step_request::Sleep::SleepSeconds(3600))
+    );
+    assert_eq!(BeginStepRequest::try_from(sent), Ok(begin));
+    let sleeping = BeginStepResponse::Sleeping {
+        due_at: Timestamp::from_millis(1_800_003_600_000),
+    };
+    let mut wire = wire::BeginStepResponse::from(sleeping.clone());
+    assert_eq!(BeginStepResponse::try_from(wire.clone()), Ok(sleeping));
+    if let Some(wire::begin_step_response::Answer::Sleeping(s)) = wire.answer.as_mut() {
+        s.due_at = None.into();
+    }
+    assert_eq!(BeginStepResponse::try_from(wire), Err(Undecodable));
+    let began = JournalEntry {
+        number: 3,
+        at: Timestamp::from_millis(1_800_000_000_000),
+        by: "embedder:app".parse().unwrap(),
+        kind: JournalKind::StepBegan {
+            execution: 1,
+            position: 2,
+            name: "nap".into(),
+            once: false,
+            input: None,
+            sleep_until: Some(Timestamp::from_millis(1_800_003_600_000)),
+        },
+    };
+    let mut crossed = wire::JournalEntry::from(began.clone());
+    assert_eq!(JournalEntry::try_from(crossed.clone()), Ok(began));
+    // A due time finer than a millisecond is no time: the entry does not decode.
+    if let Some(wire::journal_entry::Kind::StepBegan(b)) = crossed.kind.as_mut() {
+        b.sleep_until.as_option_mut().unwrap().nanos = 1;
+    }
+    assert_eq!(JournalEntry::try_from(crossed), Err(Undecodable));
 }

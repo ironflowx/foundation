@@ -129,6 +129,12 @@ message BeginStepRequest {
   bool once = 4;
   // JSON text, at most 65,536 bytes.
   optional string input = 5 [(ironflowx.v1.json_text) = true];
+  // A sleep: the step's work is to wait, holding no lease. Begun new, the run is queued until
+  // then and the execution is over; begun once that time has passed, it completes with null.
+  oneof sleep {
+    // Seconds after the begin.
+    uint32 sleep_seconds = 6 [json_name = "sleep_seconds"];
+  }
 }
 
 message BeginStepResponse {
@@ -141,7 +147,15 @@ message BeginStepResponse {
     Ended ended = 3;
     // The step's recorded failure: do not do the work; the code sees the error.
     StepFailed failed = 4;
+    // The step is a sleep: the run is queued until due_at and this execution is over. Claim
+    // again: the run is claimable then.
+    Sleeping sleeping = 5;
   }
+}
+
+message Sleeping {
+  // Always there.
+  google.protobuf.Timestamp due_at = 1 [json_name = "due_at"];
 }
 
 message StepRun {
@@ -259,6 +273,7 @@ message ReleaseRunRequest {
 }
 
 message ReleaseRunResponse {
-  // The run is due from then: now, or when an earlier release made it due.
+  // The run is due from then: now, or when an earlier release, or the sleep that ended this
+  // execution, made it due.
   google.protobuf.Timestamp due_at = 1 [json_name = "due_at"];
 }

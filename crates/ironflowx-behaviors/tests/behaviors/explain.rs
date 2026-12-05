@@ -35,12 +35,12 @@ impl Runs {
     }
 
     /// The operator asks about `run_id`, and the answer is kept.
-    async fn ask(&mut self, run_id: String) {
+    pub(super) async fn ask(&mut self, run_id: String) {
         let operator = self.builder().await;
         self.explain.answer = Some(self.explain_as(&operator, run_id).await);
     }
 
-    fn explained(&self) -> &Explanation {
+    pub(super) fn explained(&self) -> &Explanation {
         match self.explain.answer.as_ref().expect("an explanation") {
             Ok(e) => e,
             Err(e) => panic!("the explanation was refused: {e:?}"),
@@ -159,6 +159,7 @@ impl Runs {
             name: "pay".into(),
             once,
             input: None,
+            sleep_seconds: None,
         };
         self.ops().begin_step(&self.executor(), req).await.unwrap();
     }
@@ -400,6 +401,7 @@ async fn told_unknown(w: &mut Runs) {
         name: "pay".into(),
         once: true,
         input: None,
+        sleep_seconds: None,
     };
     let begun = w.ops().begin_step(&another, req).await.unwrap();
     let BeginStepResponse::Failed { error } = begun else {

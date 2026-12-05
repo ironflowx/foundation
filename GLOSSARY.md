@@ -222,7 +222,7 @@ What one `GetRunJournal` answers: up to its limit of entries, oldest first, stop
 An executor's giving its run back: the run is due now, and nothing is counted against it.
 
 **Relabel**:
-Changing the code label of a run that has not ended (`RelabelRun`). The run keeps its ID, steps and attempt counts, and its lost leases in a row go to 0. A `running` run is queued due now, and its execution is over: its calls fare as a released one's, but its `ReleaseRun` is `Conflict`. With `if_unheld`, refused while an execution holds the run.
+Changing the code label of a run that has not ended (`RelabelRun`). The run keeps its ID, steps and attempt counts, and its lost leases in a row go to 0. A `running` run is queued due now, and its execution is over: its calls fare as a released one's, but its `ReleaseRun` is `Conflict`. A `queued` run, a sleeping one included, keeps its due time. With `if_unheld`, refused while an execution holds the run.
 
 **Superseded**:
 Of an execution: a later claim took its run, so each of its calls is refused `Conflict`.
@@ -254,6 +254,14 @@ The function's code outside any step. Its failures have their own count.
 **Retry**:
 A queued run due after the recorded delay, with the execution that reported the failure over. The next executor starts from the top and replays recorded step outcomes.
 
+**Due time**:
+When a queued run may be claimed: now for a new or released run, or one a relabel took from its execution, later for a retry or a sleep; a relabel of a queued run keeps its due time. A claim checks it, and nothing fires for it.
+_Avoid_: deadline, which ends something whether or not anyone asks
+
+**Sleep**:
+A step that waits: `BeginStep` with `sleep_seconds` answers `sleeping { due_at }`, queues the run, due then, with no lease, and ends the execution with nothing counted. The execution that claims it once due finds the sleep completed, with output `null`. Its due time is set at its first begin.
+_Avoid_: delay, timer, where a sleep is meant
+
 **Step order**:
 The names a run's code asks for, position by position. Asking for another name at a recorded position, or completing short of the steps begun, fails the run with `ironflowx.step_order`.
 
@@ -264,7 +272,7 @@ Running a function's code again from the top, where each step with a recorded ou
 The engine's answer to "why is this run where it is" (`ExplainRun`): one reason, the facts behind it, and the nexts that would move the run. It reads committed state, the event time and the open time, and appends nothing.
 
 **Reason** (of an explanation):
-Which of six situations a run is in: `waiting_for_claim`, `retry_delay`, `leased`, `lease_lapsed`, `completed` or `failed`, decided by its status and the claim rule's own predicate. The set is open: a later release may add one.
+Which of seven situations a run is in: `waiting_for_claim`, `retry_delay`, `sleeping`, `leased`, `lease_lapsed`, `completed` or `failed`, decided by its status and the claim rule's own predicate. The set is open: a later release may add one.
 _Avoid_: refusal reason, which says why a call was refused
 
 **Next** (of an explanation):

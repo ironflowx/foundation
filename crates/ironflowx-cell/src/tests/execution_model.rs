@@ -23,6 +23,10 @@
 //!   including recorded outcomes and retry/release replies. Heartbeat checks mixed items.
 //! - Fork and relabel (0.5): of runs in every state, from any step, to any label, refused and
 //!   not, in the walk; a relabel an explanation suggests, after a claim, a renewal or neither.
+//! - Sleep (0.6): of random length in the walk, woken by a later claim after clock steps of
+//!   random length, and forked and relabelled while it sleeps or once it completed. After every
+//!   command, TMR-5 on every run: no execution holds a sleeping run, no claim takes it before its
+//!   due time, and a sleep completes once.
 //!
 //! After each command the model checks every run, not only the one the command touched: `GetRun`,
 //! its journal replayed (OPR-1), two explanations at one time (OPR-4), and each `next` the model
@@ -126,6 +130,7 @@ enum Kind {
     StartKey = 19,
     RunForked = 21,
     RunRelabelled = 22,
+    SleepScheduled = 26,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -703,6 +708,10 @@ impl Model {
 
     /// The run a command touched, through the ledger's reads, then every run (`sweep`).
     async fn check_run(&self, id: RunId) {
+        // A read waits for the fold; TMR-5 is checked first, so a broken sleep fails it, not the
+        // comparison with the model.
+        self.ledger.get_run(&id.to_string()).await.unwrap();
+        self.sleeps_hold(id);
         assert_eq!(
             self.ledger.get_run(&id.to_string()).await,
             Ok(self.run(id).clone()),
@@ -769,7 +778,9 @@ impl Model {
                 journal.reread(&view, run.id, true, sequence);
             }
             let replayed = replay(run.id, journal.entries.iter().cloned()).unwrap();
+            completes_once(&journal.entries, sequence);
             drop(journals);
+            holds_no_sleep(&view, run, sequence);
             // No entry holds the sequence, which replay leaves 0, or a renewed deadline.
             assert_eq!(
                 Run {
@@ -791,6 +802,7 @@ impl Model {
             let due = Self::due(run, self.opened);
             let expected = match run.status {
                 Status::Queued if due <= Some(now) => "waiting_for_claim",
+                Status::Queued if run.retry.is_none() => "sleeping",
                 Status::Queued => "retry_delay",
                 Status::Running if due <= Some(now) => "lease_lapsed",
                 Status::Running => "leased",
@@ -867,6 +879,13 @@ impl Model {
     }
 
     async fn claim_with(&mut self, who: usize, pairs: &[&str], seconds: u32) -> Option<Lease> {
+        // When each run may be claimed, before the claim moves any: a sleeping run's due time is
+        // its sleep's.
+        let dues: HashMap<RunId, Option<Timestamp>> = self
+            .runs
+            .iter()
+            .map(|run| (run.id, Self::due(run, self.opened)))
+            .collect();
         let mut ready: Vec<_> = self
             .runs
             .iter()
@@ -939,6 +958,14 @@ impl Model {
                 },
             )
             .await;
+        if let Ok(Answer::Claimed(Some(claim))) = &result {
+            let due = dues.get(&claim.lease.run).copied().flatten();
+            assert!(
+                due.is_some_and(|due| due <= self.now()),
+                "TMR-5 a claim took a run due at {due:?} at {:?}",
+                self.now(),
+            );
+        }
         assert_eq!(
             result,
             Ok(Answer::Claimed(expected.clone())),
@@ -982,6 +1009,58 @@ fn run_error(code: Option<&str>, message: &str, step: Option<StepRef>) -> RunErr
     }
 }
 
+/// TMR-5: no execution holds a sleeping run. A run whose last step the store holds as a sleep with
+/// no outcome, begun by the run's latest execution, is queued, due at the sleep's due time, with
+/// no lease. A later execution has claimed it once due, and completes the sleep.
+fn holds_no_sleep(view: &ReadStore<'_>, run: &Run, sequence: u64) {
+    if run.steps == 0 {
+        return;
+    }
+    let step = view.step(run.id, run.steps).unwrap();
+    let found = ironflowx_execution::get_run(view, &run.id.to_string()).unwrap();
+    let asleep = step.output.is_none() && step.execution == found.execution;
+    if let Some(until) = step.sleep_until.filter(|_| asleep) {
+        assert_eq!(
+            (found.status, found.due_at, found.lease_until),
+            (Status::Queued, Some(until), None),
+            "TMR-5 no execution holds the sleeping run of sequence {sequence}",
+        );
+    }
+}
+
+/// TMR-5: a sleep completes once. Each position a run's journal began as a sleep was begun once,
+/// as a sleep, and completed at most once, with output null.
+fn completes_once(entries: &[JournalEntry], sequence: u64) {
+    let slept = entries.iter().filter_map(|e| match &e.kind {
+        JournalKind::StepBegan {
+            position,
+            sleep_until: Some(_),
+            ..
+        } => Some(*position),
+        _ => None,
+    });
+    for at in slept {
+        let began = entries
+            .iter()
+            .filter(|e| matches!(e.kind, JournalKind::StepBegan { position, .. } if position == at))
+            .count();
+        let completed: Vec<_> = entries
+            .iter()
+            .filter_map(|e| match &e.kind {
+                JournalKind::StepCompleted {
+                    position, output, ..
+                } if *position == at => Some(output.as_slice()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            began == 1 && (completed.is_empty() || completed == [b"null".as_slice()]),
+            "TMR-5 the sleep at step {at} of sequence {sequence} completes once: \
+             {began} begun, completed {completed:?}",
+        );
+    }
+}
+
 fn step_ref(position: u32) -> StepRef {
     StepRef {
         position,
@@ -996,6 +1075,18 @@ fn begin(lease: &str, position: u32, once: bool, input: &[u8]) -> Command {
         name: step_ref(position).name,
         once,
         input: Some(input.to_vec()),
+        sleep_seconds: None,
+    }
+}
+
+fn sleep(lease: &str, position: u32, seconds: u32) -> Command {
+    Command::BeginStep {
+        lease: lease.into(),
+        position,
+        name: step_ref(position).name,
+        once: false,
+        input: None,
+        sleep_seconds: Some(seconds),
     }
 }
 
@@ -1186,6 +1277,7 @@ impl Model {
                 failures: 0,
                 output: None,
                 error: None,
+                sleep_until: None,
             });
         step.execution = lease.execution;
         let attempt = step.failures + 1;
@@ -1198,6 +1290,77 @@ impl Model {
         self.renew(lease);
         self.committed(who, &[Kind::StepBegan, Kind::LeaseRenewed], vec![]);
         self.check_run(lease.run).await;
+    }
+
+    /// Step `position` sleeps for `seconds`: the run is queued until then, with no lease, and the
+    /// execution is over.
+    async fn slept(&mut self, who: usize, lease: &Lease, position: u32, seconds: u32) {
+        let due_at = plus(self.now(), i64::from(seconds) * 1_000);
+        let cmd = sleep(&lease.to_string(), position, seconds);
+        self.answered(who, cmd, Answer::StepBegun(Begun::Sleeping { due_at }))
+            .await;
+        let name = step_ref(position).name;
+        self.steps.insert(
+            (lease.run, position),
+            Step {
+                position,
+                name: name.clone(),
+                once: false,
+                input: None,
+                execution: lease.execution,
+                failures: 0,
+                output: None,
+                error: None,
+                sleep_until: Some(due_at),
+            },
+        );
+        let run = self.run_mut(lease.run);
+        run.steps = position;
+        run.step = Some(name);
+        run.status = Status::Queued;
+        run.due_at = Some(due_at);
+        run.lease_until = None;
+        self.committed(who, &[Kind::StepBegan, Kind::SleepScheduled], vec![]);
+        self.check_run(lease.run).await;
+    }
+
+    /// The execution that claimed a sleeping run once due begins the sleep: it completes with
+    /// output null. Begun again, as a sleep or not, it answers the same and appends nothing.
+    async fn woke(&mut self, who: usize, lease: &Lease, position: u32, rng: &mut Seed) {
+        let null = Answer::StepBegun(Begun::Completed {
+            output: b"null".to_vec(),
+        });
+        let text = lease.to_string();
+        self.answered(who, begin(&text, position, false, b"null"), null.clone())
+            .await;
+        let step = self.steps.get_mut(&(lease.run, position)).unwrap();
+        step.output = Some(b"null".to_vec());
+        let run = self.run_mut(lease.run);
+        run.step = None;
+        run.lost_leases = 0;
+        self.renew(lease);
+        self.committed(who, &[Kind::StepCompleted, Kind::LeaseRenewed], vec![]);
+        self.check_run(lease.run).await;
+        let seconds = 1 + u32::try_from(rng.pick(30)).unwrap();
+        self.answered(who, sleep(&text, position, seconds), null)
+            .await;
+    }
+
+    /// TMR-5 on `id` in the store: no execution holds it while it sleeps, and each of its
+    /// sleeps completes once. Its journal is read whole only when the model holds a sleep of it.
+    fn sleeps_hold(&self, id: RunId) {
+        let conn = self.ledger.store.lock().unwrap();
+        let view = ReadStore(&conn);
+        let run = self.run(id);
+        holds_no_sleep(&view, run, run.sequence);
+        let slept = (1..=run.steps).any(|position| {
+            self.steps
+                .get(&(id, position))
+                .is_some_and(|step| step.sleep_until.is_some())
+        });
+        if slept {
+            completes_once(&journal(&view, id), run.sequence);
+        }
     }
 
     async fn record_output(&mut self, who: usize, lease: &Lease, position: u32, output: &[u8]) {

@@ -827,25 +827,25 @@ pub struct ExplainRunRequest {
 pub struct Explanation {
     pub run_id: RunId,
     pub status: RunStatus,
-    /// `waiting_for_claim`, `retry_delay`, `leased`, `lease_lapsed`, `completed` or `failed`
-    /// in this release.
+    /// `waiting_for_claim`, `retry_delay`, `sleeping`, `leased`, `lease_lapsed`, `completed` or
+    /// `failed` in this release.
     pub reason: String,
     /// The run's code label.
     pub code: String,
     /// `waiting_for_claim`: its due time.
     pub since: Option<Timestamp>,
-    /// `waiting_for_claim`: `created`, `forked`, `released`, `retried` or `relabelled`, the last
-    /// thing that left the run queued.
+    /// `waiting_for_claim`: `created`, `forked`, `released`, `retried`, `relabelled` or `slept`,
+    /// the last thing that left the run queued.
     pub queued_because: Option<String>,
     /// `waiting_for_claim`, `lease_lapsed`: the function's code label, when it differs.
     pub function_code: Option<String>,
     /// `waiting_for_claim`, `lease_lapsed`: how many runs of the function on the run's label an
     /// execution holds.
     pub leased_on_label: Option<u64>,
-    /// `retry_delay`: when the run is due again.
+    /// `retry_delay`: when the run is due again; `sleeping`: when the sleep is due.
     pub due_at: Option<Timestamp>,
-    /// `retry_delay`: the step retried, `None` for the body; `leased`, `lease_lapsed`: the open
-    /// step.
+    /// `retry_delay`: the step retried, `None` for the body; `sleeping`: the sleep; `leased`,
+    /// `lease_lapsed`: the open step.
     pub step: Option<StepRef>,
     /// `retry_delay`: the failures so far, and the most allowed.
     pub attempt: Option<u32>,
@@ -965,7 +965,7 @@ pub enum JournalKind {
         lease_until: Timestamp,
         lost_leases: Option<u32>,
     },
-    /// The executor gave the run back.
+    /// The executor gave the run back, or a sleep queued it until `due_at`.
     Released {
         execution: u32,
         due_at: Timestamp,
@@ -985,6 +985,8 @@ pub enum JournalKind {
         once: bool,
         /// JSON text, if one was sent.
         input: Option<Vec<u8>>,
+        /// A sleep: when it is due.
+        sleep_until: Option<Timestamp>,
     },
     /// A step's output was recorded, JSON text.
     StepCompleted {
@@ -1188,6 +1190,8 @@ pub struct BeginStepRequest {
     pub once: bool,
     /// JSON text.
     pub input: Option<Vec<u8>>,
+    /// A sleep of this many seconds after the begin: the step's work is to wait, holding no lease.
+    pub sleep_seconds: Option<u32>,
 }
 
 /// What a step call answers.
@@ -1201,6 +1205,9 @@ pub enum BeginStepResponse {
     Failed { error: RunError },
     /// The run has ended: stop.
     Ended(RunEnd),
+    /// The step is a sleep: the run is queued until `due_at` and this execution is over. Claim
+    /// again.
+    Sleeping { due_at: Timestamp },
 }
 
 /// A run that has ended.

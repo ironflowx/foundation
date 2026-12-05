@@ -18,6 +18,8 @@ pub enum QueuedBecause {
     Relabelled,
     /// The run is a fork, created queued.
     Forked,
+    /// A sleep queued it, and its due time has come.
+    Slept,
 }
 
 impl QueuedBecause {
@@ -29,11 +31,12 @@ impl QueuedBecause {
             Self::Retried => "retried",
             Self::Relabelled => "relabelled",
             Self::Forked => "forked",
+            Self::Slept => "slept",
         }
     }
 }
 
-/// Which of six situations a run is in, with that situation's facts. Exactly one matches any
+/// Which of seven situations a run is in, with that situation's facts. Exactly one matches any
 /// run; the set is exhaustive here and open on the wire (O4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reason {
@@ -53,6 +56,12 @@ pub enum Reason {
         attempt: u32,
         max_attempts: u32,
         error: RunError,
+    },
+    /// Queued, due ahead: the open `step` is a sleep, due then. Nothing fires for it: a claim
+    /// takes the run once it is due (T1).
+    Sleeping {
+        due_at: Timestamp,
+        step: StepRef,
     },
     /// Running, and a claim may not take it: an execution holds it, with `step` open, if one is.
     Leased {
@@ -88,6 +97,7 @@ impl Reason {
         match self {
             Self::WaitingForClaim { .. } => "waiting_for_claim",
             Self::RetryDelay { .. } => "retry_delay",
+            Self::Sleeping { .. } => "sleeping",
             Self::Leased { .. } => "leased",
             Self::LeaseLapsed { .. } => "lease_lapsed",
             Self::Completed { .. } => "completed",
@@ -132,10 +142,10 @@ pub struct Explanation {
 ///
 /// # Panics
 ///
-/// If the store holds a run its status does not fit: queued with no due time, running with no
-/// lease or, held, with no holder, retrying with no error, ended with no end time, or failed with
-/// no error; or a run waiting for a claim, in a retry delay or with a lapsed lease whose function
-/// it lacks, which no command removes.
+/// If the store holds a run its status does not fit: queued with no due time, queued due ahead
+/// with no retry and no open step, running with no lease or, held, with no holder, retrying with
+/// no error, ended with no end time, or failed with no error; or a run waiting for a claim, in a
+/// retry delay or with a lapsed lease whose function it lacks, which no command removes.
 pub fn explain<V: ExecutionView>(
     view: &V,
     id: &str,
@@ -159,6 +169,12 @@ pub fn explain<V: ExecutionView>(
                     queued_because: view.queued_because(run.id).map_err(store)?,
                     function_code,
                     leased_on_label: held(view, &run, now, opened)?,
+                }
+            } else if run.retry.is_none() {
+                // Only a retry and a sleep queue a run due ahead; a sleep leaves no retry target.
+                Reason::Sleeping {
+                    due_at,
+                    step: open_step(&run).expect("a sleeping run's sleep is its open step"),
                 }
             } else {
                 retry_delay(view, &run, due_at)?
@@ -327,7 +343,6 @@ fn retry_delay<V: ExecutionView>(
             let name = step.name;
             (Some(StepRef { position, name }), step.failures)
         }
-        // Only a retry queues a run due ahead (a release is due at once).
         Some(RetryTarget::Body) | None => (None, run.body_failures),
     };
     Ok(Reason::RetryDelay {
