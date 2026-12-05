@@ -510,7 +510,8 @@ ci/must-reject.sh \
 # place, is refused there: one a build script decoded into prost-types and encoded again, which
 # has lost the custom options; one without an import's file; one with execution.proto twice; one
 # with Event declared in two files; one whose options.proto lost its import of descriptor.proto;
-# one with options on content_type's synthetic oneof, which v0.5.0 has without (ci/descriptor-check).
+# one with options on content_type's synthetic oneof, which v0.5.0 has without
+# (ci/descriptor-check).
 cargo run --quiet --locked --manifest-path ci/descriptor-check/Cargo.toml -- \
   --write-defective "$desc"
 exported() {

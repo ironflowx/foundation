@@ -697,7 +697,8 @@ async fn run_validate_step(
             fail_run_from_step(ctx, run_id, execution, lease, pos, name, false, &error).await;
             StepFlow::Stop
         }
-        Ok(BeginStepResponse::Ended(_)) => StepFlow::Stop,
+        // No step here sleeps, and a sleep would end the execution too.
+        Ok(BeginStepResponse::Ended(_) | BeginStepResponse::Sleeping { .. }) => StepFlow::Stop,
         Err(err) => {
             log_op_error(ctx.worker_id, "begin_step(validate_order)", &err);
             StepFlow::Stop
@@ -810,7 +811,8 @@ async fn run_charge_step(
             fail_run_from_step(ctx, run_id, execution, lease, pos, name, once, &error).await;
             StepFlow::Stop
         }
-        Ok(BeginStepResponse::Ended(_)) => StepFlow::Stop,
+        // No step here sleeps, and a sleep would end the execution too.
+        Ok(BeginStepResponse::Ended(_) | BeginStepResponse::Sleeping { .. }) => StepFlow::Stop,
         Err(err) => {
             log_op_error(ctx.worker_id, "begin_step(charge_payment)", &err);
             StepFlow::Stop
@@ -943,7 +945,8 @@ async fn run_brew_step(
             fail_run_from_step(ctx, run_id, execution, lease, pos, name, false, &error).await;
             StepFlow::Stop
         }
-        Ok(BeginStepResponse::Ended(_)) => StepFlow::Stop,
+        // No step here sleeps, and a sleep would end the execution too.
+        Ok(BeginStepResponse::Ended(_) | BeginStepResponse::Sleeping { .. }) => StepFlow::Stop,
         Err(err) => {
             log_op_error(ctx.worker_id, "begin_step(brew_drink)", &err);
             StepFlow::Stop
@@ -1019,7 +1022,8 @@ async fn run_serve_step(
             fail_run_from_step(ctx, run_id, execution, lease, pos, name, false, &error).await;
             StepFlow::Stop
         }
-        Ok(BeginStepResponse::Ended(_)) => StepFlow::Stop,
+        // No step here sleeps, and a sleep would end the execution too.
+        Ok(BeginStepResponse::Ended(_) | BeginStepResponse::Sleeping { .. }) => StepFlow::Stop,
         Err(err) => {
             log_op_error(ctx.worker_id, "begin_step(serve_order)", &err);
             StepFlow::Stop
@@ -1044,6 +1048,7 @@ async fn begin(
                 name: name.to_owned(),
                 once,
                 input,
+                sleep_seconds: None,
             },
         )
         .await

@@ -6796,7 +6796,10 @@ fn a_sleep_queues_the_run_until_its_due_time_and_completes_once() {
     let null = Outcome::StepBegun(Begun::Completed {
         output: b"null".to_vec(),
     });
-    let woke = s.run_cmd(begin(&lease, 2, "nap"), &key(1)).unwrap().into_parts();
+    let woke = s
+        .run_cmd(begin(&lease, 2, "nap"), &key(1))
+        .unwrap()
+        .into_parts();
     assert_eq!(woke.0, null);
     assert!(
         matches!(

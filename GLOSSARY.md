@@ -254,6 +254,14 @@ The function's code outside any step. Its failures have their own count.
 **Retry**:
 A queued run due after the recorded delay, with the execution that reported the failure over. The next executor starts from the top and replays recorded step outcomes.
 
+**Due time**:
+When a queued run may be claimed: now for a new, released or relabelled run, later for a retry or a sleep. A claim checks it, and nothing fires for it.
+_Avoid_: deadline, which ends something whether or not anyone asks
+
+**Sleep**:
+A step that waits: `BeginStep` with `sleep_seconds` answers `sleeping { due_at }`, queues the run, due then, with no lease, and ends the execution with nothing counted. The execution that claims it once due finds the sleep completed, with output `null`. Its due time is set at its first begin.
+_Avoid_: delay, timer, where a sleep is meant
+
 **Step order**:
 The names a run's code asks for, position by position. Asking for another name at a recorded position, or completing short of the steps begun, fails the run with `ironflowx.step_order`.
 
@@ -264,7 +272,7 @@ Running a function's code again from the top, where each step with a recorded ou
 The engine's answer to "why is this run where it is" (`ExplainRun`): one reason, the facts behind it, and the nexts that would move the run. It reads committed state, the event time and the open time, and appends nothing.
 
 **Reason** (of an explanation):
-Which of six situations a run is in: `waiting_for_claim`, `retry_delay`, `leased`, `lease_lapsed`, `completed` or `failed`, decided by its status and the claim rule's own predicate. The set is open: a later release may add one.
+Which of seven situations a run is in: `waiting_for_claim`, `retry_delay`, `sleeping`, `leased`, `lease_lapsed`, `completed` or `failed`, decided by its status and the claim rule's own predicate. The set is open: a later release may add one.
 _Avoid_: refusal reason, which says why a call was refused
 
 **Next** (of an explanation):
