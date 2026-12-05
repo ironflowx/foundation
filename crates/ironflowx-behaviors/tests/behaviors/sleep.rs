@@ -489,16 +489,18 @@ async fn goes_on_holding(w: &mut Runs) {
     assert_eq!(w.answer(0), &BeginStepResponse::Run { attempt: 1 });
 }
 
-#[then(regex = r"^the (?:engine refuses it|fork is refused) as invalid with reason (\w+)$")]
-async fn refused_invalid(w: &mut Runs, reason: String) {
+#[then(regex = r"^the (engine refuses it|fork is refused) as invalid with reason (\w+)$")]
+async fn refused_invalid(w: &mut Runs, refused: String, reason: String) {
     let e = w.sleep.refused.as_ref().expect("a refusal");
     assert_eq!(
         (e.kind, e.reason.as_deref()),
         (ErrorKind::Invalid, Some(reason.as_str())),
         "{e:?}"
     );
-    // A refusal appends nothing, whether or not the scenario says so.
-    w.nothing_appended().await;
+    // TMR-006 says "nothing is appended" in a step of its own; TMR-007's fork does not.
+    if refused == "fork is refused" {
+        w.nothing_appended().await;
+    }
 }
 
 #[then("nothing is appended")]
@@ -516,10 +518,15 @@ fn pending_sleep_journal(w: &mut Runs) {
     let [began] = kinds.as_slice() else {
         panic!("one entry: {kinds:?}");
     };
-    assert!(
-        matches!(began, JournalKind::StepBegan { execution: 1, position: 1, sleep_until: Some(at), .. } if *at == due),
-        "{began:?}"
-    );
+    let expected = JournalKind::StepBegan {
+        execution: 1,
+        position: 1,
+        name: "nap".into(),
+        once: false,
+        input: None,
+        sleep_until: Some(due),
+    };
+    assert_eq!(*began, &expected);
 }
 
 #[then("the run reads queued, due at the same time")]

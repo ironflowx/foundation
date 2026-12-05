@@ -481,12 +481,12 @@ fn the_whole_proto_generates() {
         ),
         "{begin}"
     );
-    // T4: the CLI takes a sleep as `--sleep-seconds` or `--sleep-until`.
+    // T4: the CLI takes a sleep as `--sleep-seconds` or `--sleep-until`, each a value it parses
+    // as the wire's JSON, with no default.
     for field in ["sleep_seconds", "sleep_until"] {
-        assert!(
-            begin.contains(&format!("Field {{ name: \"{field}\"")),
-            "{field}: {begin}"
-        );
+        let whole =
+            format!(r#"Field {{ name: "{field}", kind: Kind::Text, list: false, default: None }}"#);
+        assert!(begin.contains(&whole), "{field}: {begin}");
     }
     let complete = line("executions complete-step");
     assert!(

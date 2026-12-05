@@ -629,7 +629,7 @@ A sleep is a step (D166). The executor sends `BeginStep` with its position, its 
 |---|---|---|
 | New, and its due time is ahead | `sleeping { due_at }`: stop, and claim again | `StepBegan`, then its companion `SleepScheduled` (kind 26) in the same record. The run is `queued`, due at `due_at`, with no lease. The execution is over and nothing is counted, as with a release |
 | New, and `sleep_until` is the begin's time or before it | `completed`, output `null`; the execution goes on | `StepBegan`, `StepCompleted` and a renewal. No `SleepScheduled`: the step holds no `sleep_until` |
-| Begun as a sleep, by an execution that claimed it once due | `completed`, output `null`, whatever the request's sleep field | `StepCompleted`, the first time only |
+| Begun as a sleep, by an execution that claimed it once due | `completed`, output `null`, whatever the request's valid sleep field | `StepCompleted`, the first time only |
 | Completed | `completed`, output `null` | Nothing, as for any recorded step |
 
 `due_at` is the begin record's event-clock time plus `sleep_seconds`, or `sleep_until` itself. A sleep is checked like any step: a name that differs fails the run with `ironflowx.step_order`. Its due time is set at its first begin, so a later begin of a sleep step answers by what was recorded, not by the request. The execution a sleep ended fares as a released one until the next claim: its next `BeginStep` is `Conflict`, `this execution is over`, and its `ReleaseRun` answers the sleep's `due_at` and appends nothing. A relabel keeps the due time, and a fork carries a completed sleep like any step.
@@ -641,7 +641,7 @@ These checks run before the fence, after the step's position and name, and refus
 | At most one of `sleep_seconds` and `sleep_until`. `sleep_seconds` is 1–31,622,400 (366 days), and `sleep_until` at most 31,622,400 seconds after the begin's event time | `Invalid`, reason `sleep_out_of_range` |
 | No `once`, no `input` | `Invalid`, reason `sleep_with_step_fields` |
 
-The wire's oneof holds one of the two, so only an embedder can send both; the proto client refuses a request that holds both as the engine does, with `sleep_out_of_range`, and a JSON body that sets both to values other than `null` does not decode. A time the wire cannot hold, finer than a millisecond or outside years 0001 to 9999, is `Invalid`, as for a key's expiry. A later begin of a sleep step is checked as any begin is, so a refused sleep field is refused there too, before the recorded sleep answers.
+A decoded request holds one of the two: a binary message that sends both reads as the last one sent, and a JSON body that sets both to values other than `null` does not decode. So only an embedder can send both; the proto client refuses a request that holds both as the engine does, with `sleep_out_of_range`. A time the wire cannot hold, finer than a millisecond or outside years 0001 to 9999, is `Invalid`, as for a key's expiry. A later begin of a sleep step is checked as any begin is, so a refused sleep field is refused there too, before the recorded sleep answers.
 
 ### Forking a run
 

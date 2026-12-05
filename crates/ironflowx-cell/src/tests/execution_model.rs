@@ -1564,8 +1564,9 @@ impl Model {
 
     /// TMR-6 on `run` in the store: each of its sleeps keeps the due time its first begin set,
     /// through relabels, wakes, repeated begins and reopens, and a fork's copy keeps it too. Each
-    /// completed sleep reads null, one that completed as it began too, in its run and in a fork
-    /// that carries it (TMR-010). Checked before the journal's checks, which read the same step.
+    /// pending sleep reads no output, and each completed one null, one that completed as it began
+    /// too, in its run and in a fork that carries it (TMR-010). Checked before the journal's
+    /// checks, which read the same step.
     fn sleeps_kept(&self, view: &ReadStore<'_>, run: &Run) {
         let sequence = run.sequence;
         for position in 1..=run.steps {
@@ -1580,15 +1581,13 @@ impl Model {
                 step.sleep_until, model.sleep_until,
                 "TMR-6 the due time of step {position} of sequence {sequence} did not move",
             );
-            if model.output.is_some() {
-                let carried = run.forked_from.as_ref().is_some_and(|f| position < f.step);
-                assert_eq!(
-                    step.output.as_deref(),
-                    Some(b"null".as_slice()),
-                    "TMR-010 step {position} of sequence {sequence}, a completed sleep (carried \
-                     by a fork: {carried}), reads null",
-                );
-            }
+            // Pending, a sleep reads no output; completed, null, in its run and in a fork's copy.
+            let carried = run.forked_from.as_ref().is_some_and(|f| position < f.step);
+            assert_eq!(
+                step.output, model.output,
+                "TMR-010 step {position} of sequence {sequence}, a sleep (carried by a fork: \
+                 {carried}), reads null once completed and nothing before",
+            );
         }
     }
 

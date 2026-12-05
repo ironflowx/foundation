@@ -52,7 +52,8 @@ const MAX_ATTEMPTS: RangeInclusive<u32> = 1..=100;
 const DEFAULT_MAX_ATTEMPTS: u32 = 10;
 const FIRST_DELAY_SECONDS: RangeInclusive<u32> = 1..=3_600;
 const MAX_DELAY_SECONDS: RangeInclusive<u32> = 1..=86_400;
-/// A sleep's length, and how far ahead its time may be: 1 second to 366 days (T4).
+/// A `sleep_seconds`: 1 second to 366 days; its end is also how far ahead a `sleep_until` may be,
+/// which has no lower bound (T4).
 const SLEEP_SECONDS: RangeInclusive<u32> = 1..=31_622_400;
 /// A page of functions or runs: 20 when no limit is asked, at most 200.
 const DEFAULT_PAGE: u32 = 20;
@@ -1917,7 +1918,7 @@ struct Begin<'a> {
 /// A begin's sleep, checked.
 #[derive(Clone, Copy)]
 enum Sleep {
-    /// Due then, ahead of the begin.
+    /// Scheduled: due then.
     Due(Timestamp),
     /// A `sleep_until` at the begin's time or before it: over as it begins.
     Passed,

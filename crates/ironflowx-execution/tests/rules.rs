@@ -6860,6 +6860,22 @@ fn woke() -> (Store, String, Timestamp) {
     (s, claim.lease.to_string(), due_at)
 }
 
+/// What the begin that completes a woken sleep of step 1 "nap" writes: its outcome and a renewal of
+/// the waking execution's 60-second lease from now.
+fn woken(s: &Store, run: RunId) -> Vec<Entry> {
+    vec![
+        Entry::StepCompleted {
+            run,
+            position: 1,
+            output: b"null".to_vec(),
+        },
+        Entry::LeaseRenewed {
+            run,
+            lease_until: Timestamp::from_millis(s.time + 60_000),
+        },
+    ]
+}
+
 /// A `sleep_seconds` is due after the begin even where the time saturates at the last timestamp:
 /// only a `sleep_until` that has passed completes at once.
 #[test]
@@ -6906,16 +6922,9 @@ fn a_second_begin_of_a_sleep_answers_by_the_recorded_due_time() {
             output: b"null".to_vec(),
         });
         assert_eq!(outcome, null, "{asked}");
-        assert!(
-            matches!(
-                entries.as_slice(),
-                [Entry::StepCompleted { position: 1, output, .. }, Entry::LeaseRenewed { .. }]
-                    if output == b"null"
-            ),
-            "{asked}: {entries:?}"
-        );
-        assert!(events.is_empty(), "{asked}");
         let r = the_run(&s);
+        assert_eq!(entries, woken(&s, r.id), "{asked}");
+        assert!(events.is_empty(), "{asked}");
         assert_eq!(s.step(r.id, 1).unwrap().sleep_until, Some(due), "{asked}");
         assert_eq!((r.status, r.execution), (Status::Running, 2), "{asked}");
         // Asked again, it answers the recorded outcome and appends nothing.
@@ -6965,13 +6974,7 @@ fn a_second_begin_of_a_sleep_answers_by_the_recorded_due_time() {
         .unwrap()
         .into_parts();
     assert_eq!(outcome, null);
-    assert!(
-        matches!(
-            entries.as_slice(),
-            [Entry::StepCompleted { .. }, Entry::LeaseRenewed { .. }]
-        ),
-        "{entries:?}"
-    );
+    assert_eq!(entries, woken(&s, the_run(&s).id));
     refuse_all(&mut s, "after");
     let again = s.run_cmd(begin(&lease, 1, "nap"), &key(1)).unwrap();
     assert_eq!(again.into_parts(), (null, Vec::new(), Vec::new()));
