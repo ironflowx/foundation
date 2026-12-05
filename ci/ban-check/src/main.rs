@@ -85,7 +85,19 @@ fn scan(rule: Rule, roots: &[PathBuf], output: &mut impl Write) -> Result<bool> 
                 continue;
             }
             let source = read(path)?;
-            let mut lines = rust::matches(rule, path, &source)?;
+            let (mut lines, unreadable) = rust::matches(rule, path, &source)?;
+            // Fail closed: a doc value the check cannot read may hold an example of the maker.
+            if rule == Rule::Maker {
+                for line in unreadable {
+                    let text = source.lines().nth(line - 1).unwrap_or_default();
+                    writeln!(
+                        output,
+                        "{}:{line}: a doc value this check cannot read, so it refuses it: {text}",
+                        path.display()
+                    )?;
+                    failed = true;
+                }
+            }
             let relative = path.strip_prefix(&cwd).unwrap_or(path);
             let relative = relative.strip_prefix(".").unwrap_or(relative);
             // Core's who.rs may show the engine's maker in one doc example, and use it in no code.

@@ -23,8 +23,10 @@ cargo test --locked --manifest-path ci/ban-check/Cargo.toml
 ci/no-event-clock-outside-ledger.sh crates
 ci/no-key-attribution.sh crates
 ci/no-engine-attribution.sh .
-# A path that goes on after `::engine`, a field, a comment and a literal pass.
+# A path that goes on after `::engine`, a field, a comment, a literal and doc values it reads in
+# full pass, and so does the doors' doc, a raw string inside cfg_attr.
 ci/no-engine-attribution.sh ci/fixtures/engine-attribution-allowed
+ci/no-engine-attribution.sh crates/ironflowx-doors
 ci/clippy-bans.sh .
 ci/no-digest-codec.sh crates
 ci/no-engine-event.sh .
@@ -223,12 +225,25 @@ done
     "engine-attribution-outside-engine/escaped/in_core.rs:5:" \
     "engine-attribution-outside-engine/escaped/in_core.rs:14:" \
     "engine-attribution-outside-engine/escaped/doc_example.rs:3:" \
-    "engine-attribution-outside-engine/escaped/concat_doc.rs:2:" \
     "engine-attribution-outside-engine/escaped/hidden_split.rs:4:" \
+    "engine-attribution-outside-engine/escaped/hidden_blank.rs:5:" \
     "engine-attribution-outside-engine/escaped/README.md:4:" \
     "engine-attribution-outside-engine/README.md:4:" \
     "engine-attribution-outside-engine/src/lib.rs:7:" -- \
     ci/no-engine-attribution.sh ci/fixtures/engine-attribution-outside-engine
+  ci/must-reject.sh \
+    "engine-attribution-unreadable/lib.rs:3: a doc value this check cannot read" \
+    "engine-attribution-unreadable/lib.rs:5: a doc value this check cannot read" \
+    "engine-attribution-unreadable/lib.rs:7: a doc value this check cannot read" \
+    "engine-attribution-unreadable/lib.rs:9: a doc value this check cannot read" \
+    "engine-attribution-unreadable/lib.rs:11: a doc value this check cannot read" \
+    "engine-attribution-unreadable/lib.rs:13: a doc value this check cannot read" \
+    "engine-attribution-unreadable/lib.rs:15: a doc value this check cannot read" \
+    "engine-attribution-unreadable/lib.rs:17: a doc value this check cannot read" \
+    "engine-attribution-unreadable/lib.rs:21: a doc value this check cannot read" \
+    "engine-attribution-unreadable/lib.rs:25: a doc value this check cannot read" \
+    "engine-attribution-unreadable/lib.rs:27: a doc value this check cannot read" \
+    -- ci/no-engine-attribution.sh ci/fixtures/engine-attribution-unreadable
   ci/must-reject.sh "docs/guide.md:4:" -- \
     sh -c 'cd ci/fixtures/engine-attribution-in-docs && ../../no-engine-attribution.sh .'
   ci/must-reject.sh "crates/ironflowx-core/src/who.rs: 2 uses in its doc examples, beyond its one" -- \

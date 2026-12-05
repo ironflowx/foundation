@@ -115,11 +115,11 @@ fn rust_block(kind: &CodeBlockKind<'_>) -> bool {
     explicit || !other_language
 }
 
-/// A line of a Rust example as rustdoc compiles it: a hidden line (`# ` or a lone `#`) without
-/// its marker, and `##` as `#`, so a path split across hidden lines still reads as one.
+/// A line of a Rust example as rustdoc compiles it: a hidden line (`# `, or `#` and whitespace)
+/// without its marker, and `##` as `#`, so a path split across hidden lines still reads as one.
 fn unhide(line: &str) -> &str {
     let trimmed = line.trim_start();
-    if trimmed == "#" {
+    if trimmed.trim_end() == "#" {
         ""
     } else if trimmed.starts_with("##") {
         &trimmed[1..]
@@ -161,6 +161,7 @@ fn markdown(rule: Rule, source: &str, mut found: impl FnMut(usize)) {
 struct Docs {
     markdown: String,
     source_lines: Vec<usize>,
+    unreadable: Vec<usize>,
 }
 
 impl Docs {
@@ -180,36 +181,25 @@ impl Docs {
 }
 
 // cfg_attr(predicate, attr, ...) can contribute doc attributes even in a disabled feature.
+// A `doc =` value other than one string literal (a macro, a parameter, another literal) is not
+// read: its line goes to `unreadable`, which a rule may refuse.
 fn attribute(docs: &mut Docs, attr: &[Token<'_>]) -> Result<()> {
-    // doc = concat!("..", ..): its string literals, joined, as rustdoc reads them.
-    if let [name, eq, mac, bang, open, args @ .., close] = attr
+    if let [name, eq, value @ ..] = attr
         && name.text == "doc"
         && eq.kind == TokenKind::Eq
-        && mac.text == "concat"
-        && bang.kind == TokenKind::Bang
-        && open.kind == TokenKind::OpenParen
-        && close.kind == TokenKind::CloseParen
     {
-        let mut text = String::new();
-        for arg in args {
-            if matches!(arg.kind, TokenKind::Literal { .. })
-                && let Ok(lit) = syn::parse_str::<syn::LitStr>(arg.text)
-            {
-                text.push_str(&lit.value());
+        let text = match value {
+            [lit] if matches!(lit.kind, TokenKind::Literal { .. }) => {
+                syn::parse_str::<syn::LitStr>(lit.text)
+                    .ok()
+                    .map(|s| (s.value(), lit))
             }
+            _ => None,
+        };
+        match text {
+            Some((text, lit)) => docs.append(&text, lit.line, lit.height),
+            None => docs.unreadable.push(name.line),
         }
-        docs.append(&text, mac.line, close.line - mac.line);
-    }
-    if let [name, eq, value] = attr
-        && name.text == "doc"
-        && eq.kind == TokenKind::Eq
-        && matches!(value.kind, TokenKind::Literal { .. })
-    {
-        docs.append(
-            &syn::parse_str::<syn::LitStr>(value.text)?.value(),
-            value.line,
-            value.height,
-        );
     }
     if let [name, open, args @ .., close] = attr
         && name.text == "cfg_attr"
@@ -240,7 +230,9 @@ fn attribute(docs: &mut Docs, attr: &[Token<'_>]) -> Result<()> {
     Ok(())
 }
 
-fn doc_examples(rule: Rule, source: &str, found: &mut Vec<usize>) -> Result<()> {
+/// Pushes each match in a doc example to `found`, and returns the lines of `doc =` values it cannot
+/// read.
+fn doc_examples(rule: Rule, source: &str, found: &mut Vec<usize>) -> Result<Vec<usize>> {
     let mut docs = Docs::default();
     let mut tokens = tokens(source)
         .filter(|t| {
@@ -305,7 +297,7 @@ fn doc_examples(rule: Rule, source: &str, found: &mut Vec<usize>) -> Result<()> 
         }
     }
     docs.finish(rule, found);
-    Ok(())
+    Ok(docs.unreadable)
 }
 
 /// The lines of a Rust file's matches in code alone, outside its doc examples.
@@ -315,16 +307,18 @@ pub(super) fn code(rule: Rule, source: &str) -> Vec<usize> {
     lines
 }
 
-pub(super) fn matches(rule: Rule, path: &Path, source: &str) -> Result<Vec<usize>> {
+/// The lines of a file's matches, and of the `doc =` values it cannot read.
+pub(super) fn matches(rule: Rule, path: &Path, source: &str) -> Result<(Vec<usize>, Vec<usize>)> {
     let mut lines = Vec::new();
+    let mut unreadable = Vec::new();
     if path.extension().is_some_and(|s| s == "md") {
         markdown(rule, source, |line| lines.push(line + 1));
     } else {
         identifiers(rule, source, |line| lines.push(line + 1));
         if matches!(rule, Rule::Engine | Rule::Maker) {
-            doc_examples(rule, source, &mut lines)?;
+            unreadable = doc_examples(rule, source, &mut lines)?;
             lines.sort_unstable();
         }
     }
-    Ok(lines)
+    Ok((lines, unreadable))
 }
