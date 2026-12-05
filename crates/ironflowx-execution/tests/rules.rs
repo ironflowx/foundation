@@ -8132,11 +8132,12 @@ fn a_begin_takes_the_lower_timeout_and_writes_its_deadline() {
     }
 }
 
-/// RUN-12: a step timeout's entries at their largest, a 256-byte name held in the step and quoted
-/// in the message, where a combining accent (U+0301, 2 bytes) escapes to `\u{301}`, 7 bytes, the
-/// widest escape for its length; a quote doubles, and a longer character escapes to at most
-/// 9 bytes from 3 or 4. A retried timeout writes one `RetryScheduled`, a final one a `StepFailed`
-/// and a `Released`. architecture.md quotes both sizes, which bound a fire of 500 of them.
+/// RUN-12: a step timeout's entries at step 1 at their largest (each digit more in the position
+/// adds a byte), a 256-byte name held in the step and quoted in the message, where a combining
+/// accent (U+0301, 2 bytes) escapes to `\u{301}`, 7 bytes, the widest escape for its length; a
+/// quote doubles, and a longer character escapes to at most 9 bytes from 3 or 4. A retried
+/// timeout writes one `RetryScheduled`, a final one a `StepFailed` and a `Released`.
+/// architecture.md quotes both sizes, which bound a fire of 500 of them.
 #[test]
 fn a_step_timeouts_entry_at_its_largest() {
     for (max_attempts, size) in [(3, 1_306), (1, 1_342)] {
@@ -8767,7 +8768,8 @@ fn every_call_after_each_kind_of_timeout() {
     let calls = |lease: &str| {
         [
             ("BeginStep", begin(lease, 1, "pay")),
-            ("CompleteStep", complete_step(lease, 1, b"1")),
+            // Not the recorded output, so the answer cannot be an echo (review round 4).
+            ("CompleteStep", complete_step(lease, 1, b"2")),
             ("FailStep", fail_step(lease, 1, "declined", false)),
             ("CompleteStep 2", complete_step(lease, 2, b"2")),
             ("FailStep 2", fail_step(lease, 2, "declined", false)),

@@ -268,7 +268,9 @@ pub(crate) fn open(
 /// open, with no rebuild. A list's filters by an event's name, and by a run's code label (D139);
 /// `steps_by_deadline` with `once` steps, which a store #361 wrote left out (D178). Replacing that
 /// one also clears each open step deadline whose execution ended, which #361 kept, so the store
-/// matches a rebuild's; before the index, so an open that fails between them clears again.
+/// matches a rebuild's: a step's still open, and a `once` step's a later begin failed with
+/// `ironflowx.unknown_outcome`, open when its execution ended. Before the index, so an open that
+/// fails between them clears again.
 fn with_later_indexes(conn: Connection) -> rusqlite::Result<Connection> {
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS events_by_name ON events (name, sequence);
@@ -287,7 +289,8 @@ fn with_later_indexes(conn: Connection) -> rusqlite::Result<Connection> {
         conn.execute_batch(concat!(
             "UPDATE steps SET deadline = NULL WHERE output IS NULL AND error_message IS NULL
              AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.id = steps.run_id
-                 AND r.status = 'running' AND r.execution = steps.execution);
+                 AND r.status = 'running' AND r.execution = steps.execution)
+             OR error_code = 'ironflowx.unknown_outcome';
              DROP INDEX IF EXISTS steps_by_deadline;",
             steps_by_deadline!()
         ))?;
@@ -2100,8 +2103,9 @@ mod retry_plan {
     /// index with this version's, so a final timeout's query reads it rather than scan the steps
     /// (review round 1 of #362), and a store that has it keeps it. That build also kept an open
     /// step's deadline after its execution ended, short of the run's failure: the replacement
-    /// clears those, a queued run's and one an earlier execution began, and keeps a running
-    /// execution's own and a step's that has its outcome, as a rebuild does (review round 3).
+    /// clears those, a queued run's, one an earlier execution began and a `once` step's whose
+    /// later begin recorded an unknown outcome, and keeps a running execution's own and a step's
+    /// its own execution resolved, as a rebuild does (review rounds 3 and 4).
     #[test]
     fn an_open_replaces_a_step_deadline_index_that_leaves_out_once_steps() {
         let conn = Connection::open_in_memory().unwrap();
@@ -2113,11 +2117,12 @@ mod retry_plan {
                  AND once = 0;",
         )
         .unwrap();
-        let ids = [1, 2, 3].map(|n| format!("0190b5f0-0000-7000-8000-00000000000{n}"));
+        let ids = [1, 2, 3, 4].map(|n| format!("0190b5f0-0000-7000-8000-00000000000{n}"));
         for (sequence, (id, status, execution, steps)) in [
             (&ids[0], "queued", 1, 3),
             (&ids[1], "running", 2, 1),
             (&ids[2], "running", 1, 1),
+            (&ids[3], "running", 2, 1),
         ]
         .into_iter()
         .enumerate()
@@ -2130,17 +2135,26 @@ mod retry_plan {
             )
             .unwrap();
         }
-        for (id, position, output, error) in [
-            (&ids[0], 1, Some(b"1".as_slice()), None),
-            (&ids[0], 2, None, Some("declined")),
-            (&ids[0], 3, None, None),
-            (&ids[1], 1, None, None),
-            (&ids[2], 1, None, None),
+        for (id, position, output, error, code) in [
+            (&ids[0], 1, Some(b"1".as_slice()), None, None),
+            (&ids[0], 2, None, Some("declined"), Some("card")),
+            (&ids[0], 3, None, None, None),
+            (&ids[1], 1, None, None, None),
+            (&ids[2], 1, None, None, None),
+            // Execution 2's begin of execution 1's open `once` step (RUN-5).
+            (
+                &ids[3],
+                1,
+                None,
+                Some("unknown"),
+                Some("ironflowx.unknown_outcome"),
+            ),
         ] {
             conn.execute(
                 "INSERT INTO steps (run_id, position, name, once, execution, output,
-                 error_message, deadline) VALUES (?1, ?2, 'pay', 0, 1, ?3, ?4, ?2 * 10000)",
-                params![id, position, output, error],
+                 error_message, error_code, deadline)
+                 VALUES (?1, ?2, 'pay', 0, 1, ?3, ?4, ?5, ?2 * 10000)",
+                params![id, position, output, error, code],
             )
             .unwrap();
         }
@@ -2160,6 +2174,7 @@ mod retry_plan {
                 Some(20_000),
                 Some(30_000),
                 Some(10_000),
+                Some(10_000),
                 Some(10_000)
             ]
         );
@@ -2177,7 +2192,7 @@ mod retry_plan {
         assert_eq!(index(&conn), want);
         assert_eq!(
             deadlines(&conn),
-            [Some(10_000), Some(20_000), None, None, Some(10_000)]
+            [Some(10_000), Some(20_000), None, None, Some(10_000), None]
         );
         let entries: u32 = conn
             .query_row(
