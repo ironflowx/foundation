@@ -636,37 +636,97 @@ rejects until-out-of-oneof "execution.proto: message BeginStepRequest differs"
 rejects new-message-changed "execution.proto: message Sleeping is new"
 rejects moved-type ".ironflowx.v1.StepRef: moved from ironflowx/v1/run.proto to ironflowx/v1/step_ref.proto"
 
-# TMR-11: every field of every message the proto set publishes is ci/descriptor-check/fields.txt's,
-# and v0.5.0's are among them as they were. Run.deadline (0.6), which ExecutionService does not
-# reach, renumbered, retyped and removed; a field added without the file; a comment passes.
+# TMR-11: every field and extension of every message the proto set publishes is
+# ci/descriptor-check/fields.txt's, and v0.5.0's are among them as they were. Run.deadline (0.6),
+# which ExecutionService does not reach, renumbered, retyped, removed, renamed and made implicit;
+# a 0.5 field's label and JSON name; a JSON name that spells the rest of a line; a field added,
+# nested, in a file nothing imports and in one under google/: each refused against the file.
 fields=ci/descriptor-check/fields.txt
-deadline='.ironflowx.v1.Run 20 deadline optional .google.protobuf.Timestamp json=deadline'
+deadline='.ironflowx.v1.Run 20 deadline optional message .google.protobuf.Timestamp json="deadline"'
+leases='.ironflowx.v1.Run 15 lost_leases'
 # The patterns quote the proto, `$1` included, so they stay in single quotes.
 # shellcheck disable=SC2016
 {
   edit deadline-renumbered run.proto 's/(Timestamp deadline = )20;/${1}72;/'
   edit deadline-retyped run.proto 's/google.protobuf.Timestamp (deadline = 20;)/string $1/'
   edit deadline-removed run.proto 's/  optional google.protobuf.Timestamp deadline = 20;\n//'
-  edit field-added run.proto 's/(Timestamp deadline = 20;\n)/$1  optional string note = 99;\n/'
-  # A field of v0.5.0 renumbered, Run.run_id, with the file written from it: still refused.
-  edit v05-renumbered run.proto 's/(message Run \{\n  string run_id = )1 /${1}71 /'
+  edit deadline-renamed run.proto 's/(Timestamp )deadline( = 20;)/${1}deadline_at$2/'
+  edit deadline-implicit run.proto 's/optional (google.protobuf.Timestamp deadline = 20;)/$1/'
+  edit leases-repeated run.proto 's/  uint32 (lost_leases = 15 )/  repeated uint32 $1/'
+  edit leases-json run.proto 's/(lost_leases = 15 \[json_name = )"lost_leases"/$1"lostLeases"/'
+  edit json-spells-line function.proto \
+    's/optional (uint32 max_attempts = 4 \[json_name = )"max_attempts"/$1"max_attempts oneof=_max_attempts proto3_optional"/'
+  # The highest field number there is, which no field of ours takes.
+  edit field-added run.proto 's/(Timestamp deadline = 20;\n)/$1  optional string note = 536870911;\n/'
+  edit nested-added run.proto 's/(Timestamp deadline = 20;\n)/$1  message Inner {\n    string x = 1;\n  }\n/'
+  # A field of v0.5.0 renumbered, with the file written from it: refused for v0.5.0 alone.
+  edit v05-renumbered run.proto 's/(  uint32 lost_leases = )15 /${1}75 /'
 }
+for case in unimported google; do
+  mkdir -p "$desc/$case/ironflowx/v1" "$desc/$case/google/protobuf"
+done
+printf '%s\n' 'syntax = "proto3";' 'package ironflowx.v1;' 'message Extra {' '  string x = 1;' '}' \
+  >"$desc/unimported/ironflowx/v1/extra.proto"
+printf '%s\n' 'syntax = "proto3";' 'package google.protobuf;' 'message Independent {' \
+  '  string x = 1;' '}' >"$desc/google/google/protobuf/independent.proto"
 ci/proto-fields.sh
 ci/proto-fields.sh "$desc/comment" "$proto"
-ci/must-reject.sh "not in the proto: $deadline" \
-  "not in $fields: .ironflowx.v1.Run 72 deadline optional .google.protobuf.Timestamp" \
-  "run ci/proto-fields.sh --write" -- ci/proto-fields.sh "$desc/deadline-renumbered" "$proto"
-ci/must-reject.sh "not in the proto: $deadline" \
-  "not in $fields: .ironflowx.v1.Run 20 deadline optional string json=deadline" -- \
-  ci/proto-fields.sh "$desc/deadline-retyped" "$proto"
-ci/must-reject.sh "not in the proto: $deadline" "run ci/proto-fields.sh --write" -- \
-  ci/proto-fields.sh "$desc/deadline-removed" "$proto"
-ci/must-reject.sh "not in $fields: .ironflowx.v1.Run 99 note optional string json=note" \
-  "run ci/proto-fields.sh --write and commit $fields" -- \
-  ci/proto-fields.sh "$desc/field-added" "$proto"
+not_listed="not in $fields:"
+reject() {
+  local case=$1
+  shift
+  ci/must-reject.sh "$@" -- ci/proto-fields.sh "$desc/$case" "$proto"
+}
+reject deadline-renumbered "not in the proto: $deadline" \
+  "$not_listed .ironflowx.v1.Run 72 deadline optional message" \
+  "a field $fields lists keeps its number, name, label and type"
+reject deadline-retyped "not in the proto: $deadline" \
+  "$not_listed .ironflowx.v1.Run 20 deadline optional string json=\"deadline\""
+reject deadline-removed "not in the proto: $deadline" "keeps its number, name, label and type"
+reject deadline-renamed "not in the proto: $deadline" "$not_listed .ironflowx.v1.Run 20 deadline_at"
+reject deadline-implicit "not in the proto: $deadline" "$not_listed $deadline"
+reject leases-repeated "not in the proto: $leases optional" "$not_listed $leases repeated uint32"
+reject leases-json "not in the proto: $leases optional" "$not_listed $leases optional uint32 json=\"lostLeases\""
+reject json-spells-line \
+  "$not_listed .ironflowx.v1.PutFunctionRequest 4 max_attempts optional uint32 json=\"max_attempts oneof"
+reject field-added "$not_listed .ironflowx.v1.Run 536870911 note optional string json=\"note\"" \
+  "a field is new: if it is meant, run ci/proto-fields.sh --write and commit $fields"
+reject nested-added "$not_listed .ironflowx.v1.Run.Inner 1 x optional string"
+reject unimported "$not_listed .ironflowx.v1.Extra 1 x optional string"
+reject google "$not_listed .google.protobuf.Independent 1 x optional string"
+# --write only adds: a listed 0.6 field renumbered is refused, and the file is left as it was.
+cp "$fields" "$desc/pins.txt"
+PROTO_FIELDS="$desc/pins.txt" ci/must-reject.sh \
+  "it only adds, and these listed fields are gone or changed in the proto:" -- \
+  ci/proto-fields.sh --write "$desc/deadline-renumbered" "$proto"
+cmp "$fields" "$desc/pins.txt"
+# A line twice: the file is as --write writes it, or refused.
+{ cat "$fields"; tail -1 "$fields"; } >"$desc/twice.txt"
+PROTO_FIELDS="$desc/twice.txt" ci/must-reject.sh \
+  "$desc/twice.txt is not as ci/proto-fields.sh --write writes it" -- ci/proto-fields.sh
+# A named type keeps its kind, and an extension of a message of ours is a field of it: each
+# refused against a file written without it.
+mkdir -p "$desc/kind-message/probe" "$desc/kind-enum/probe" "$desc/plain/probe" "$desc/extended/probe"
+printf '%s\n' 'syntax = "proto3";' 'package probe;' 'message Envelope {' '  State state = 1;' '}' \
+  >"$desc/kind-message/probe/probe.proto"
+cp "$desc/kind-message/probe/probe.proto" "$desc/kind-enum/probe/probe.proto"
+printf '%s\n' 'message State {' '}' >>"$desc/kind-message/probe/probe.proto"
+printf '%s\n' 'enum State {' '  STATE_ZERO = 0;' '}' >>"$desc/kind-enum/probe/probe.proto"
+printf '%s\n' 'syntax = "proto2";' 'package probe;' 'message Envelope {' '  extensions 100 to 199;' '}' \
+  >"$desc/plain/probe/probe.proto"
+cp "$desc/plain/probe/probe.proto" "$desc/extended/probe/probe.proto"
+printf '%s\n' 'extend Envelope {' '  optional string note = 100;' '}' >>"$desc/extended/probe/probe.proto"
+PROTO_FIELDS="$desc/kind.txt" ci/proto-fields.sh --write "$desc/kind-message" "$proto"
+PROTO_FIELDS="$desc/kind.txt" ci/must-reject.sh \
+  "not in $desc/kind.txt: .probe.Envelope 1 state optional enum .probe.State" -- \
+  ci/proto-fields.sh "$desc/kind-enum" "$proto"
+PROTO_FIELDS="$desc/plain.txt" ci/proto-fields.sh --write "$desc/plain" "$proto"
+PROTO_FIELDS="$desc/plain.txt" ci/must-reject.sh \
+  "not in $desc/plain.txt: .probe.Envelope 100 .probe.note optional string json=\"note\" extension" -- \
+  ci/proto-fields.sh "$desc/extended" "$proto"
 PROTO_FIELDS="$desc/v05-renumbered.txt" ci/proto-fields.sh --write "$desc/v05-renumbered" "$proto"
 PROTO_FIELDS="$desc/v05-renumbered.txt" ci/must-reject.sh \
-  "v0.5.0's field is gone or changed: .ironflowx.v1.Run 1 run_id optional string" \
+  "v0.5.0's field is gone or changed: $leases optional uint32" \
   "a field of v0.5.0 keeps its number, name, label and type" -- \
   ci/proto-fields.sh "$desc/v05-renumbered" "$proto"
 # Refused for v0.5.0 alone: the file written from it matches.
