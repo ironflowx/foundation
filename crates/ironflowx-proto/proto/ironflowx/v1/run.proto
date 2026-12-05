@@ -117,6 +117,9 @@ message Explanation {
   optional string held_by = 15 [json_name = "held_by"];
   // leased, lease_lapsed: the lease's deadline.
   optional google.protobuf.Timestamp lease_until = 16 [json_name = "lease_until"];
+  // leased: the open step's deadline, when the begin of the execution that holds the run set
+  // one.
+  optional google.protobuf.Timestamp step_deadline = 23 [json_name = "step_deadline"];
   // lease_lapsed: when a claim may take it.
   optional google.protobuf.Timestamp claimable_at = 17 [json_name = "claimable_at"];
   // lease_lapsed: leases lost in a row, and how many fail the run.
@@ -285,6 +288,9 @@ message Run {
   // When the engine fails the run with ironflowx.run_timed_out if it has not ended: its
   // creation's time plus its function's run timeout. Absent: none.
   optional google.protobuf.Timestamp deadline = 20;
+  // While running, when the engine fails the open step's attempt with ironflowx.step_timed_out,
+  // if the begin of the execution that holds the run set a deadline. Absent: none.
+  optional google.protobuf.Timestamp step_deadline = 21 [json_name = "step_deadline"];
 }
 
 // A run as a list shows it: without its input or output, and its error without its message.
@@ -442,6 +448,8 @@ message JournalStepBegan {
   optional string input = 5 [(ironflowx.v1.json_text) = true];
   // A sleep: when it is due.
   optional google.protobuf.Timestamp sleep_until = 6 [json_name = "sleep_until"];
+  // The deadline this begin set, if any.
+  optional google.protobuf.Timestamp deadline = 7;
 }
 
 message JournalStepCompleted {

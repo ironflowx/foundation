@@ -107,6 +107,7 @@ fn definition() -> Definition {
         first_delay_seconds: None,
         max_delay_seconds: None,
         run_timeout_seconds: None,
+        step_timeout_seconds: None,
     }
 }
 
@@ -154,6 +155,7 @@ fn begin(lease: &str, position: u32, name: &str) -> Command {
         input: None,
         sleep_seconds: None,
         sleep_until: None,
+        timeout_seconds: None,
     }
 }
 
@@ -191,7 +193,7 @@ fn a_run_is_put_started_claimed_stepped_and_completed() {
     assert_eq!(run.claimed_by, Some(key(1)));
     let lease = lease.to_string();
     let begun = s.outcome(begin(&lease, 1, "reserve"), &key(1)).unwrap();
-    assert_eq!(begun, Outcome::StepBegun(Begun::Run { attempt: 1 }));
+    assert_eq!(begun, Outcome::StepBegun(Begun::Run { attempt: 1, timeout_at: None }));
     let output = br#"{"id":  9007199254740993}"#;
     let done = s
         .outcome(complete_step(&lease, 1, output), &key(1))
@@ -370,7 +372,7 @@ fn a_step_answers_by_its_position() {
         .run_cmd(begin(&lease, 1, "a"), &key(1))
         .unwrap()
         .into_parts();
-    assert_eq!(again.0, Outcome::StepBegun(Begun::Run { attempt: 1 }));
+    assert_eq!(again.0, Outcome::StepBegun(Begun::Run { attempt: 1, timeout_at: None }));
     assert!(again.1.is_empty());
     invalid(&mut s, begin(&lease, 2, "b"));
     invalid(&mut s, complete(&lease, 1));
@@ -401,7 +403,7 @@ fn a_step_answers_by_its_position() {
     }
     invalid(&mut s, begin(&lease, 3, "c"));
     let next = s.outcome(begin(&lease, 2, "b"), &key(1)).unwrap();
-    assert_eq!(next, Outcome::StepBegun(Begun::Run { attempt: 1 }));
+    assert_eq!(next, Outcome::StepBegun(Begun::Run { attempt: 1, timeout_at: None }));
 }
 
 /// LED-4 and LED-5: both inputs and both outputs use the event data JSON rules.
@@ -463,7 +465,7 @@ fn every_execution_json_field_uses_the_event_data_rules() {
     let begun = s
         .outcome(begin_with(&lease, 1, "pay", false, Some(valid)), &key(1))
         .unwrap();
-    assert_eq!(begun, Outcome::StepBegun(Begun::Run { attempt: 1 }));
+    assert_eq!(begun, Outcome::StepBegun(Begun::Run { attempt: 1, timeout_at: None }));
     let completed = s.outcome(complete_step(&lease, 1, valid), &key(1)).unwrap();
     assert_eq!(
         completed,
@@ -1224,6 +1226,7 @@ fn begin_with(lease: &str, position: u32, name: &str, once: bool, input: Option<
         input: input.map(<[u8]>::to_vec),
         sleep_seconds: None,
         sleep_until: None,
+        timeout_seconds: None,
     }
 }
 
@@ -1451,7 +1454,7 @@ fn a_step_left_open_by_an_earlier_execution_runs_again_as_first_begun() {
         )
         .unwrap()
         .into_parts();
-    assert_eq!(outcome, Outcome::StepBegun(Begun::Run { attempt: 1 }));
+    assert_eq!(outcome, Outcome::StepBegun(Begun::Run { attempt: 1, timeout_at: None }));
     let run = the_run(&s);
     let renewed = Timestamp::from_millis(s.time + 60_000);
     assert_eq!(
@@ -1484,7 +1487,7 @@ fn a_step_left_open_by_an_earlier_execution_runs_again_as_first_begun() {
         .into_parts();
     assert_eq!(
         (outcome, entries),
-        (Outcome::StepBegun(Begun::Run { attempt: 1 }), Vec::new())
+        (Outcome::StepBegun(Begun::Run { attempt: 1, timeout_at: None }), Vec::new())
     );
     let completed = s.outcome(complete_step(&lease, 1, b"9"), &key(1)).unwrap();
     assert_eq!(
@@ -1510,7 +1513,7 @@ fn a_once_step_left_open_fails_with_an_unknown_outcome() {
         .run_cmd(begin_with(&first, 1, "email", true, None), &key(1))
         .unwrap()
         .into_parts();
-    let runs = Outcome::StepBegun(Begun::Run { attempt: 1 });
+    let runs = Outcome::StepBegun(Begun::Run { attempt: 1, timeout_at: None });
     assert_eq!(
         (again_by_it, entries, events),
         (runs, Vec::new(), Vec::new())
@@ -1558,7 +1561,7 @@ fn a_once_step_left_open_fails_with_an_unknown_outcome() {
     );
     assert_eq!(s.step(run.id, 1).unwrap().error.as_ref(), Some(&error));
     let next = s.outcome(begin(&lease, 2, "check"), &key(1)).unwrap();
-    assert_eq!(next, Outcome::StepBegun(Begun::Run { attempt: 1 }));
+    assert_eq!(next, Outcome::StepBegun(Begun::Run { attempt: 1, timeout_at: None }));
     let lease = again(&mut s, &lease);
     for (cmd, answer) in [
         (begin_with(&lease, 1, "email", true, None), failed),
@@ -1619,6 +1622,7 @@ fn the_edges_of_a_put_a_claim_and_a_step_input() {
         input: Some(format!("\"{}\"", "x".repeat(len - 2)).into_bytes()),
         sleep_seconds: None,
         sleep_until: None,
+        timeout_seconds: None,
     };
     let refused = s
         .outcome(input(MAX_STEP_INPUT_BYTES + 1), &key(2))
@@ -1633,7 +1637,7 @@ fn the_edges_of_a_put_a_claim_and_a_step_input() {
         "before the fence, which would answer another key"
     );
     let begun = s.outcome(input(MAX_STEP_INPUT_BYTES), &key(1)).unwrap();
-    assert_eq!(begun, Outcome::StepBegun(Begun::Run { attempt: 1 }));
+    assert_eq!(begun, Outcome::StepBegun(Begun::Run { attempt: 1, timeout_at: None }));
     assert_eq!(
         s.steps
             .values()
@@ -2139,6 +2143,16 @@ impl ExecutionView for Failing<'_> {
     fn deadlines(&self, limit: u32) -> Result<Vec<(RunId, Timestamp)>, String> {
         self.fail("deadlines", self.store.deadlines(limit))
     }
+
+    fn step_deadlines(
+        &self,
+        now: Timestamp,
+        opened: Timestamp,
+        limit: u32,
+    ) -> Result<Vec<(RunId, u32, Timestamp)>, String> {
+        let ok = self.store.step_deadlines(now, opened, limit);
+        self.fail("step_deadlines", ok)
+    }
 }
 
 /// A read the caps or a page need that fails is the store's error, never a put that passes a cap
@@ -2568,7 +2582,7 @@ fn a_lapsed_lease_is_claimed_again_counting_one_lost_lease() {
     );
     let second = claim.lease.to_string();
     let begun = s.outcome(begin(&second, 1, "a"), &key(2)).unwrap();
-    assert_eq!(begun, Outcome::StepBegun(Begun::Run { attempt: 1 }));
+    assert_eq!(begun, Outcome::StepBegun(Begun::Run { attempt: 1, timeout_at: None }));
 }
 
 /// RUN-18: after an open, a running run is claimed only once its deadline, and the open's time plus
@@ -4133,6 +4147,7 @@ fn a_journal_holds_every_change_of_a_run_in_order() {
                 once: false,
                 input: Some(b"[ 1 ]".to_vec()),
                 sleep_until: None,
+                deadline: None,
             },
             JournalKind::StepCompleted {
                 execution: 1,
@@ -4146,6 +4161,7 @@ fn a_journal_holds_every_change_of_a_run_in_order() {
                 once: false,
                 input: None,
                 sleep_until: None,
+                deadline: None,
             },
             JournalKind::StepFailed {
                 execution: 1,
@@ -4166,6 +4182,7 @@ fn a_journal_holds_every_change_of_a_run_in_order() {
                 once: false,
                 input: None,
                 sleep_until: None,
+                deadline: None,
             },
             JournalKind::StepFailed {
                 execution: 2,
@@ -4846,6 +4863,7 @@ fn a_full_fork_records_ranges_and_never_moves_a_steps_output() {
             output: None,
             error: None,
             sleep_until: None,
+            deadline: None,
         };
         s.tables.begin_step(source, &step).unwrap();
         s.tables.complete_step(source, position, &json).unwrap();
@@ -5250,7 +5268,7 @@ fn a_relabel_keeps_a_retry_and_every_attempt_count() {
     };
     let lease = c.lease.to_string();
     let begun = s.outcome(begin(&lease, 1, "pay"), &key(2)).unwrap();
-    assert_eq!(begun, Outcome::StepBegun(Begun::Run { attempt: 2 }));
+    assert_eq!(begun, Outcome::StepBegun(Begun::Run { attempt: 2, timeout_at: None }));
 }
 
 /// A relabel is checked in its order, the first failure answering: the label's rules, the run
@@ -5788,6 +5806,7 @@ fn a_held_run_is_leased_until_a_claim_may_take_it() {
         held_by: key(1),
         lease_until: deadline,
         step: step.clone(),
+        step_deadline: None,
     };
     let lapsed = |claimable_at, function_code: Option<&str>| Reason::LeaseLapsed {
         lease_until: deadline,
@@ -6359,6 +6378,7 @@ fn a_journal_entry_counts_its_inputs_outputs_and_errors_in_bytes() {
         once: true,
         input,
         sleep_until: None,
+        deadline: None,
     };
     for (kind, bytes) in [
         (created(Origin::Input(b"[1, 2]".to_vec())), 6),
@@ -6719,6 +6739,7 @@ fn sleep(lease: &str, position: u32, name: &str, seconds: u32) -> Command {
         input: None,
         sleep_seconds: Some(seconds),
         sleep_until: None,
+        timeout_seconds: None,
     }
 }
 
@@ -6835,7 +6856,7 @@ fn a_sleep_queues_the_run_until_its_due_time_and_completes_once() {
     );
     assert_eq!(
         s.outcome(begin(&lease, 3, "send"), &key(1)),
-        Ok(Outcome::StepBegun(Begun::Run { attempt: 1 }))
+        Ok(Outcome::StepBegun(Begun::Run { attempt: 1, timeout_at: None }))
     );
     assert_replays(&s);
 }
@@ -6849,6 +6870,7 @@ fn sleep_until(lease: &str, position: u32, name: &str, until: i64) -> Command {
         input: None,
         sleep_seconds: None,
         sleep_until: Some(Timestamp::from_millis(until)),
+        timeout_seconds: None,
     }
 }
 
@@ -7105,7 +7127,7 @@ fn a_sleep_until_ahead_is_the_due_time_even_1_ms_ahead_and_one_passed_completes_
         assert_eq!(s.step(r.id, 1).unwrap().sleep_until, None, "{passed}");
         assert_eq!(
             s.outcome(begin(&lease, 2, "send"), &key(1)),
-            Ok(Outcome::StepBegun(Begun::Run { attempt: 1 })),
+            Ok(Outcome::StepBegun(Begun::Run { attempt: 1, timeout_at: None })),
             "{passed}"
         );
         assert_replays(&s);
@@ -7114,8 +7136,8 @@ fn a_sleep_until_ahead_is_the_due_time_even_1_ms_ahead_and_one_passed_completes_
 
 /// T4, Limits: `sleep_seconds` is 1 to 31,622,400, and `sleep_until` at most that many seconds
 /// after the begin; outside that, or both at once, the begin is `Invalid` with reason
-/// `sleep_out_of_range`. A sleep with `once` or an input is `Invalid` with reason
-/// `sleep_with_step_fields`. Both are checked before the fence, and nothing is appended.
+/// `sleep_out_of_range`. A sleep with `once`, an input or a `timeout_seconds` is `Invalid` with
+/// reason `sleep_with_step_fields`. Both are checked before the fence, and nothing is appended.
 #[test]
 fn a_sleep_out_of_range_or_with_step_fields_is_refused_before_the_fence() {
     const MAX: u32 = 31_622_400;
@@ -7123,7 +7145,7 @@ fn a_sleep_out_of_range_or_with_step_fields_is_refused_before_the_fence() {
         Some(Timestamp::from_millis(s.time + seconds * 1_000))
     }
     type Fields = fn(&Store) -> (Option<u32>, Option<Timestamp>, bool, Option<Vec<u8>>);
-    let refused: [(&str, Fields, &str); 7] = [
+    let refused: [(&str, Fields, &str); 8] = [
         (
             "0 seconds",
             |_| (Some(0), None, false, None),
@@ -7166,6 +7188,11 @@ fn a_sleep_out_of_range_or_with_step_fields_is_refused_before_the_fence() {
             |_| (Some(60), None, false, Some(b"1".to_vec())),
             "sleep_with_step_fields",
         ),
+        (
+            "a timeout",
+            |_| (Some(60), None, false, None),
+            "sleep_with_step_fields",
+        ),
     ];
     let messages = [
         (
@@ -7173,7 +7200,10 @@ fn a_sleep_out_of_range_or_with_step_fields_is_refused_before_the_fence() {
             "a sleep is sleep_seconds, 1 to 31622400, or sleep_until, at most 31622400 seconds \
              ahead, not both",
         ),
-        ("sleep_with_step_fields", "a sleep has no once and no input"),
+        (
+            "sleep_with_step_fields",
+            "a sleep has no once, no input and no timeout_seconds",
+        ),
     ];
     for (case, fields, reason) in refused {
         let (mut s, lease) = claimed();
@@ -7189,6 +7219,7 @@ fn a_sleep_out_of_range_or_with_step_fields_is_refused_before_the_fence() {
                 input: input.clone(),
                 sleep_seconds,
                 sleep_until,
+                timeout_seconds: (case == "a timeout").then_some(30),
             };
             let e = s.outcome(cmd, &key(1)).unwrap_err();
             let message = messages.iter().find(|(r, _)| *r == reason).unwrap().1;
@@ -7225,6 +7256,7 @@ fn a_sleep_out_of_range_or_with_step_fields_is_refused_before_the_fence() {
             input,
             sleep_seconds,
             sleep_until,
+            timeout_seconds: None,
         };
         let due_at = Timestamp::from_millis(s.time + after);
         assert_eq!(
@@ -7375,6 +7407,7 @@ fn a_new_run_gets_its_deadline_from_its_function() {
         &mut s,
         Definition {
             run_timeout_seconds: Some(1),
+            step_timeout_seconds: None,
             ..named_fn("charge", &["order.placed"])
         },
     )
@@ -7593,11 +7626,10 @@ fn a_run_completed_before_the_fire_counts() {
     assert_eq!(the_run(&s).status, Status::Completed);
 }
 
-/// Kinds 23 and 24: a function's timeouts and a run's deadline; cut anywhere, each is no entry.
-/// Kind 23 decodes only with a run timeout in range and no step timeout, which this version does
-/// not write.
+/// Kinds 23, 24 and 25: a function's timeouts, a run's deadline and a step's; cut anywhere, each
+/// is no entry. Kind 23 decodes only with each timeout it holds in range, and at least one.
 #[test]
-fn a_timeout_is_kind_23_and_a_deadline_kind_24() {
+fn a_timeout_is_kind_23_a_deadline_kind_24_and_a_step_deadline_kind_25() {
     let run: RunId = "0190b5f0-0000-7000-8000-000000000123".parse().unwrap();
     let timeouts = |step: Option<u32>, run: Option<u32>| Entry::FunctionTimeouts {
         function: "charge".into(),
@@ -7621,10 +7653,24 @@ fn a_timeout_is_kind_23_and_a_deadline_kind_24() {
     let mut deadline = vec![24];
     field(&mut deadline, run.to_string().as_bytes());
     deadline.extend_from_slice(&(T + 60_000).to_le_bytes());
+    let mut step_deadline = vec![25];
+    field(&mut step_deadline, run.to_string().as_bytes());
+    step_deadline.extend_from_slice(&7_u32.to_le_bytes());
+    step_deadline.extend_from_slice(&(T + 30_000).to_le_bytes());
     for (entry, expected) in [
         (
             timeouts(None, Some(31_622_400)),
             bytes_of(None, Some(31_622_400)),
+        ),
+        (timeouts(Some(86_400), None), bytes_of(Some(86_400), None)),
+        (timeouts(Some(1), Some(60)), bytes_of(Some(1), Some(60))),
+        (
+            Entry::StepDeadline {
+                run,
+                position: 7,
+                deadline: Timestamp::from_millis(T + 30_000),
+            },
+            step_deadline,
         ),
         (
             Entry::RunDeadline {
@@ -7643,10 +7689,11 @@ fn a_timeout_is_kind_23_and_a_deadline_kind_24() {
         }
     }
     for (step, run) in [
-        (Some(30), Some(60)),
         (None, None),
         (None, Some(0)),
         (None, Some(31_622_401)),
+        (Some(0), None),
+        (Some(86_401), Some(60)),
     ] {
         let written = bytes_of(step, run);
         assert_eq!(decode(&mut written.as_slice()), None, "{step:?} {run:?}");
@@ -7660,6 +7707,7 @@ fn a_timeout_is_kind_23_and_a_deadline_kind_24() {
 fn a_put_folds_only_what_kind_1_encodes() {
     let put = Entry::FunctionPut(Definition {
         run_timeout_seconds: Some(60),
+        step_timeout_seconds: None,
         ..definition()
     });
     let mut written = Vec::new();

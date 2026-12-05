@@ -162,6 +162,7 @@ async fn ask_one(client: &Client, cx: &Call, op: Operation) -> Result<String, Op
                 first_delay_seconds: Some(u32::MAX),
                 max_delay_seconds: None,
                 run_timeout_seconds: Some(0),
+                step_timeout_seconds: Some(86_400),
             };
             let answer = client.put_function(cx, request).await;
             answer.map(|a| format!("{a:?}"))
@@ -261,6 +262,7 @@ async fn ask_one(client: &Client, cx: &Call, op: Operation) -> Result<String, Op
                 input: Some(DATA.into()),
                 sleep_seconds: Some(60),
                 sleep_until: None,
+                timeout_seconds: Some(1),
             };
             let answer = client.begin_step(cx, request).await;
             answer.map(|a| format!("{a:?}"))

@@ -526,7 +526,11 @@ async fn the_embedder_steps_its_own_claim() {
         ..BeginStepRequest::default()
     };
     let begun = engine.begin_step(&app_call, begin).await.unwrap();
-    assert_eq!(begun, BeginStepResponse::Run { attempt: 1 });
+    let run = BeginStepResponse::Run {
+        attempt: 1,
+        timeout_at: None,
+    };
+    assert_eq!(begun, run);
     let req = CompleteStepRequest {
         lease,
         position: 1,
@@ -648,7 +652,10 @@ async fn a_run_the_embedder_fails_is_its_event() {
     };
     assert_eq!(
         engine.begin_step(&app_call, begin).await.unwrap(),
-        BeginStepResponse::Run { attempt: 1 }
+        BeginStepResponse::Run {
+            attempt: 1,
+            timeout_at: None
+        }
     );
     let req = FailStepRequest {
         lease: lease.clone(),

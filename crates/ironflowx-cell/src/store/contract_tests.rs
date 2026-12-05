@@ -54,6 +54,9 @@ impl ExecutionTables for SqlTables {
         fn relabel(run: RunId, code: &str, ended: Option<Timestamp>);
         fn set_run_timeout(function: &str, seconds: u32);
         fn set_deadline(run: RunId, deadline: Timestamp);
+        fn set_step_timeout(function: &str, seconds: u32);
+        fn set_step_deadline(run: RunId, position: u32, deadline: Timestamp);
+        fn time_out(run: RunId);
         fn journal(run: RunId, at: Timestamp, by: &Emitter, entry: &Recorded);
     }
 }
@@ -88,6 +91,7 @@ impl ExecutionView for SqlTables {
         fn held(function: &str, code: &str, now: Timestamp, opened: Timestamp) -> u64;
         fn queued_because(run: RunId) -> QueuedBecause;
         fn deadlines(limit: u32) -> Vec<(RunId, Timestamp)>;
+        fn step_deadlines(now: Timestamp, opened: Timestamp, limit: u32) -> Vec<(RunId, u32, Timestamp)>;
     }
 }
 
@@ -195,7 +199,10 @@ fn sql_a_journal_rows_size_is_its_payload_in_bytes() {
         ..step.clone()
     };
     t.begin_step(run, &second).unwrap();
-    t.journal(run, at, &by, &Recorded::StepBegan { position: 2 })
+    t.journal(run, at, &by, &Recorded::StepBegan {
+            position: 2,
+            deadline: None,
+        })
         .unwrap();
     t.complete_step(run, 2, b"output").unwrap();
     t.journal(run, at, &by, &Recorded::StepCompleted { position: 2 })
@@ -245,6 +252,7 @@ fn begin_first_step(t: &mut SqlTables) -> (RunId, Step) {
         output: None,
         error: None,
         sleep_until: None,
+        deadline: None,
     };
     t.begin_step(run, &step).unwrap();
     (run, step)
@@ -488,7 +496,7 @@ fn a_fork_fold_is_atomic_at_each_setter() {
         ("runs", "1"),
         ("journal", "NEW.kind='fork_to'"),
         ("journal", "NEW.kind='fork_from'"),
-        ("carried_steps", "1"),
+        ("carried_step_origins", "1"),
         ("journal_related", "1"),
         ("journal", "NEW.kind='carried'"),
     ] {
@@ -592,7 +600,7 @@ fn fork_reads_refuse_damaged_links_and_outcomes() {
     tables
         .0
         .execute(
-            "UPDATE carried_steps SET origin=?1",
+            "UPDATE carried_step_origins SET origin=?1",
             [unrelated.to_string()],
         )
         .unwrap();
@@ -709,7 +717,7 @@ fn fork_reads_refuse_damaged_links_and_outcomes() {
     }
     tables
         .0
-        .execute_batch("UPDATE carried_steps SET origin='bad'")
+        .execute_batch("UPDATE carried_step_origins SET origin='bad'")
         .unwrap();
     assert!(tables.recorded_origin(fork, 1).is_err());
 }

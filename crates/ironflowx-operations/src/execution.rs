@@ -45,6 +45,7 @@ pub(crate) fn put(req: PutFunctionRequest) -> Command {
         first_delay_seconds: req.first_delay_seconds,
         max_delay_seconds: req.max_delay_seconds,
         run_timeout_seconds: req.run_timeout_seconds,
+        step_timeout_seconds: req.step_timeout_seconds,
     })
 }
 
@@ -95,6 +96,7 @@ pub(crate) fn begin(req: BeginStepRequest) -> Command {
         input: req.input,
         sleep_seconds: req.sleep_seconds,
         sleep_until: req.sleep_until,
+        timeout_seconds: req.timeout_seconds,
     }
 }
 
@@ -198,7 +200,13 @@ pub(crate) fn begin_answer(o: execution::Outcome) -> BeginStepResponse {
         unreachable!("a begin answers StepBegun: {o:?}")
     };
     match begun {
-        Begun::Run { attempt } => BeginStepResponse::Run { attempt },
+        Begun::Run {
+            attempt,
+            timeout_at,
+        } => BeginStepResponse::Run {
+            attempt,
+            timeout_at,
+        },
         Begun::Completed { output } => BeginStepResponse::Completed { output },
         Begun::Failed { error } => BeginStepResponse::Failed {
             error: self::error(error),
@@ -311,6 +319,7 @@ pub(crate) fn function(f: execution::Function) -> Function {
         put_at: f.put_at,
         put_by: f.put_by,
         run_timeout_seconds: d.run_timeout_seconds,
+        step_timeout_seconds: d.step_timeout_seconds,
     }
 }
 
@@ -370,6 +379,7 @@ pub(crate) fn run(r: execution::Run) -> Run {
         ended_at: r.ended_at,
         event_id,
         deadline: r.deadline,
+        step_deadline: r.step_deadline,
     }
 }
 
@@ -397,6 +407,7 @@ pub(crate) fn explanation(e: execution::Explanation) -> Explanation {
         execution: None,
         held_by: None,
         lease_until: None,
+        step_deadline: None,
         claimable_at: None,
         lost_leases: None,
         max_lost_leases: None,
@@ -450,10 +461,12 @@ pub(crate) fn explanation(e: execution::Explanation) -> Explanation {
             held_by,
             lease_until,
             step,
+            step_deadline,
         } => {
             out.execution = Some(execution);
             out.held_by = Some(held_by);
             out.lease_until = Some(lease_until);
+            out.step_deadline = step_deadline;
             out.step = step.map(step_ref);
         }
         R::LeaseLapsed {
@@ -580,6 +593,7 @@ pub(crate) fn journal_entry(e: execution::JournalEntry) -> JournalEntry {
             once,
             input,
             sleep_until,
+            deadline,
         } => JournalKind::StepBegan {
             execution,
             position,
@@ -587,6 +601,7 @@ pub(crate) fn journal_entry(e: execution::JournalEntry) -> JournalEntry {
             once,
             input,
             sleep_until,
+            deadline,
         },
         K::StepCompleted {
             execution,

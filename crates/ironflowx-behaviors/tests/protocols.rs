@@ -133,7 +133,7 @@ async fn a_recorded_output_is_answered_byte_for_byte_on_every_protocol() {
             let lease = claim().await;
             assert_eq!(
                 begin(&lease, None).await,
-                BeginStepResponse::Run { attempt: 1 }
+                BeginStepResponse::Run { attempt: 1, timeout_at: None }
             );
             let recorded = CompleteStepResponse::Completed {
                 output: first.clone().into_bytes(),
@@ -257,7 +257,7 @@ async fn repeat_lost_reply(operation: Operation) {
     if matches!(operation, Operation::CompleteStep | Operation::FailStep) {
         assert_eq!(
             engine.begin_step(&admin, begin.clone()).await.unwrap(),
-            BeginStepResponse::Run { attempt: 1 }
+            BeginStepResponse::Run { attempt: 1, timeout_at: None }
         );
     }
     let assert_lost = |err: OpError| {
@@ -298,7 +298,7 @@ async fn repeat_lost_reply(operation: Operation) {
     let due_at = Timestamp::from_millis(AT + 2_000);
     match operation {
         Operation::BeginStep => {
-            replay!(begin_step, begin, BeginStepResponse::Run { attempt: 1 })
+            replay!(begin_step, begin, BeginStepResponse::Run { attempt: 1, timeout_at: None })
         }
         Operation::CompleteStep => replay!(
             complete_step,

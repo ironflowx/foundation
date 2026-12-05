@@ -554,6 +554,7 @@ async fn record_run_operations(protocol: &str, addr: SocketAddr, recording: &Rec
                     first_delay_seconds: Some(2),
                     max_delay_seconds: Some(90),
                     run_timeout_seconds: Some(60),
+                    step_timeout_seconds: Some(30),
                 },
                 wire::PutFunctionRequest {
                     name: "charge".into(),
@@ -563,6 +564,7 @@ async fn record_run_operations(protocol: &str, addr: SocketAddr, recording: &Rec
                     first_delay_seconds: Some(2),
                     max_delay_seconds: Some(90),
                     run_timeout_seconds: Some(60),
+                    step_timeout_seconds: Some(30),
                     ..Default::default()
                 },
                 replies::put(),
@@ -771,6 +773,7 @@ async fn record_run_operations(protocol: &str, addr: SocketAddr, recording: &Rec
                     input: Some(DATA.into()),
                     sleep_seconds: None,
                     sleep_until: None,
+                    timeout_seconds: Some(5),
                 },
                 wire::BeginStepRequest {
                     lease: "lease.7".into(),
@@ -778,6 +781,7 @@ async fn record_run_operations(protocol: &str, addr: SocketAddr, recording: &Rec
                     name: "réserver".into(),
                     once: true,
                     input: Some(DATA.into()),
+                    timeout_seconds: Some(5),
                     ..Default::default()
                 },
                 replies::begun(),

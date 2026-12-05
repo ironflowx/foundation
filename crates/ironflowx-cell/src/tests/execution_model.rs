@@ -372,7 +372,9 @@ impl Model {
             error: None,
             ended_at: None,
             relabelled: false,
+            timed_out: false,
             deadline,
+            step_deadline: None,
         });
         let mut kinds = vec![created];
         kinds.extend(deadline.map(|_| Kind::RunDeadline));
@@ -1124,6 +1126,7 @@ fn completes_once(entries: &[JournalEntry], sequence: u64) {
         JournalKind::StepBegan {
             position,
             sleep_until: Some(_),
+            deadline: None,
             ..
         } => Some(*position),
         _ => None,
@@ -1166,6 +1169,7 @@ fn begin(lease: &str, position: u32, once: bool, input: &[u8]) -> Command {
         input: Some(input.to_vec()),
         sleep_seconds: None,
         sleep_until: None,
+        timeout_seconds: None,
     }
 }
 
@@ -1178,6 +1182,7 @@ fn sleep(lease: &str, position: u32, seconds: u32) -> Command {
         input: None,
         sleep_seconds: Some(seconds),
         sleep_until: None,
+        timeout_seconds: None,
     }
 }
 
@@ -1190,6 +1195,7 @@ fn sleep_until(lease: &str, position: u32, until: Timestamp) -> Command {
         input: None,
         sleep_seconds: None,
         sleep_until: Some(until),
+        timeout_seconds: None,
     }
 }
 
@@ -1429,6 +1435,7 @@ fn def(name: &str, code: &str, triggers: &[&str]) -> Definition {
         first_delay_seconds: Some(1),
         max_delay_seconds: Some(1),
         run_timeout_seconds: None,
+        step_timeout_seconds: None,
     }
 }
 
@@ -1459,11 +1466,12 @@ impl Model {
                 output: None,
                 error: None,
                 sleep_until: None,
+                deadline: None,
             });
         step.execution = lease.execution;
         let attempt = step.failures + 1;
         let name = step.name.clone();
-        self.answered(who, cmd, Answer::StepBegun(Begun::Run { attempt }))
+        self.answered(who, cmd, Answer::StepBegun(Begun::Run { attempt, timeout_at: None }))
             .await;
         let run = self.run_mut(lease.run);
         run.steps = position;
@@ -1505,6 +1513,7 @@ impl Model {
                 output: Some(b"null".to_vec()),
                 error: None,
                 sleep_until: None,
+                deadline: None,
             },
         );
         self.passed.insert((lease.run, position));
@@ -1597,6 +1606,7 @@ impl Model {
                 output: None,
                 error: None,
                 sleep_until: Some(due_at),
+                deadline: None,
             },
         );
         let run = self.run_mut(lease.run);

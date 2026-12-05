@@ -235,7 +235,7 @@ async fn step_order(m: &mut Model, rng: &mut Seed) {
         m.answered(
             0,
             begin(&text, 1, true, &rng.bytes()),
-            Answer::StepBegun(Begun::Run { attempt: 1 }),
+            Answer::StepBegun(Begun::Run { attempt: 1, timeout_at: None }),
         )
         .await;
         m.invalid(0, begin(&text, 2, false, b"null")).await;
@@ -259,6 +259,7 @@ async fn step_order(m: &mut Model, rng: &mut Seed) {
                 input: None,
                 sleep_seconds: None,
                 sleep_until: None,
+                timeout_seconds: None,
             };
             m.failed(
                 0,
@@ -651,6 +652,7 @@ async fn walk(m: &mut Model, rng: &mut Seed) {
     let walk = def("walk", "v1", &[]);
     m.put(Definition {
         run_timeout_seconds: Some(8),
+        step_timeout_seconds: None,
         ..walk
     })
     .await;
@@ -703,6 +705,7 @@ async fn walk(m: &mut Model, rng: &mut Seed) {
                 let walk = def("walk", label, &[]);
                 m.put(Definition {
                     run_timeout_seconds,
+                    step_timeout_seconds: None,
                     ..walk
                 })
                 .await;

@@ -49,7 +49,7 @@ const MAX_PER_EVENT: u64 = 20;
 const MAX_FUNCTIONS: u64 = 1_000;
 const MAX_ATTEMPTS: RangeInclusive<u32> = 1..=100;
 /// A function's attempts when its policy names none.
-const DEFAULT_MAX_ATTEMPTS: u32 = 10;
+pub const DEFAULT_MAX_ATTEMPTS: u32 = 10;
 const FIRST_DELAY_SECONDS: RangeInclusive<u32> = 1..=3_600;
 const MAX_DELAY_SECONDS: RangeInclusive<u32> = 1..=86_400;
 /// A `sleep_seconds`: 1 second to 366 days; its end is also how far ahead a `sleep_until` may be,
@@ -83,6 +83,11 @@ const UNKNOWN_OUTCOME: &str = "ironflowx.unknown_outcome";
 const RUN_TIMED_OUT: &str = "ironflowx.run_timed_out";
 /// A run timeout's seconds, when one is put: 366 days at most. 0 means none, as absent does.
 const RUN_TIMEOUT_SECONDS: RangeInclusive<u32> = 1..=31_622_400;
+/// The engine's error code for an attempt of a step that outlived its step timeout (T5).
+const STEP_TIMED_OUT: &str = "ironflowx.step_timed_out";
+/// A step timeout's seconds, a function's default or a begin's: a day at most. 0 means none, as
+/// absent does.
+const STEP_TIMEOUT_SECONDS: RangeInclusive<u32> = 1..=86_400;
 /// An absent run input, step output or run output: JSON `null`.
 const NULL: &[u8] = b"null";
 
@@ -100,6 +105,9 @@ pub struct Definition {
     /// How long a run of the function may live, from its creation: its deadline is fixed when it
     /// is made (T6). A put of 0 stores `None`, as one without it does.
     pub run_timeout_seconds: Option<u32>,
+    /// How long one begin of a step may take, unless the begin asks for less: the lower one
+    /// applies (T5). A put of 0 stores `None`, as one without it does.
+    pub step_timeout_seconds: Option<u32>,
 }
 
 /// A stored function: its definition, with the time and attribution of the record that put it.
@@ -208,6 +216,12 @@ pub struct Run {
     /// When the run fails if it has not ended: its creation's time plus its function's run
     /// timeout then. Fixed once set (TMR-6).
     pub deadline: Option<Timestamp>,
+    /// A step timeout ended the current execution: until the next claim, its calls are
+    /// `Conflict`, never `retry` or `due_at` (T15).
+    pub timed_out: bool,
+    /// While running, the deadline of the open step its current execution began, if that begin
+    /// set one. [`get_run`] reads it from the step: the tables neither keep nor fill it.
+    pub step_deadline: Option<Timestamp>,
 }
 
 /// A run's error. A code that begins with `ironflowx.` is the engine's own (D111).
@@ -222,6 +236,12 @@ pub struct RunError {
 /// The namespace reserved for engine errors (D111).
 fn is_engine_code(code: &str) -> bool {
     code.starts_with("ironflowx.")
+}
+
+/// Whether a step failure with this code counts an attempt of its step: an executor's, and a step
+/// timeout, which the engine writes as a `FailStep` would be (RUN-9); no other engine failure.
+fn counts_attempt(code: Option<&str>) -> bool {
+    code.is_none_or(|code| code == STEP_TIMED_OUT || !is_engine_code(code))
 }
 
 /// Whether a retry counts against the body or a step at the given position.
@@ -258,6 +278,9 @@ pub struct Step {
     pub error: Option<RunError>,
     /// A sleep's due time, set by its first begin; `None` for any other step.
     pub sleep_until: Option<Timestamp>,
+    /// The deadline its latest begin set: that begin's time plus the step timeout that applied
+    /// (T5). It counts only while the execution that began it holds the run.
+    pub deadline: Option<Timestamp>,
 }
 
 impl Step {
@@ -296,7 +319,9 @@ pub enum Command {
     },
     /// With `sleep_seconds` or `sleep_until`, the step is a sleep: begun new, it queues the run
     /// until the begin's time plus that many seconds, or until that time, and ends the execution;
-    /// a time that has passed completes it at once (architecture.md, "Sleep").
+    /// a time that has passed completes it at once (architecture.md, "Sleep"). `timeout_seconds`
+    /// bounds this begin of a step that is not a sleep, with the function's default: the lower
+    /// one applies, and 0 means none, as absent does.
     BeginStep {
         lease: String,
         position: u32,
@@ -305,6 +330,7 @@ pub enum Command {
         input: Option<Vec<u8>>,
         sleep_seconds: Option<u32>,
         sleep_until: Option<Timestamp>,
+        timeout_seconds: Option<u32>,
     },
     CompleteStep {
         lease: String,
@@ -348,8 +374,9 @@ pub enum Command {
         code: String,
         if_unheld: bool,
     },
-    /// Fails, as the engine, each run whose deadline has passed by the writer's time, at most
-    /// `limit` of them, earliest first ([`due`]). Only the engine submits it (T3, T8).
+    /// Times out, as the engine, each run whose deadline has passed by the writer's time, and
+    /// each step whose effective deadline has, at most `limit` of them, earliest first ([`due`]).
+    /// Only the engine submits it (T3, T8).
     Fire {
         limit: FireLimit,
     },
@@ -382,6 +409,22 @@ impl FireLimit {
 pub enum Due {
     /// The run's deadline, its effective deadline (T9).
     Run { run: RunId, deadline: Timestamp },
+    /// The open step's deadline, with its effective deadline ([`step_due_at`]).
+    Step {
+        run: RunId,
+        position: u32,
+        effective: Timestamp,
+    },
+}
+
+impl Due {
+    /// Its effective deadline, and its run's ID as text: [`due`]'s order.
+    fn key(&self) -> (Timestamp, String) {
+        match *self {
+            Self::Run { run, deadline } => (deadline, run.to_string()),
+            Self::Step { run, effective, .. } => (effective, run.to_string()),
+        }
+    }
 }
 
 /// One entry of a record. It carries every value [`decide`] computed. [`fold`] derives table
@@ -486,6 +529,12 @@ pub enum Entry {
     /// The companion of the `RunCreated` before it in its record: the run's deadline (T6).
     RunDeadline {
         run: RunId,
+        deadline: Timestamp,
+    },
+    /// The companion of the `StepBegan` before it in its record: that begin's deadline (T5).
+    StepDeadline {
+        run: RunId,
+        position: u32,
         deadline: Timestamp,
     },
 }
@@ -605,8 +654,10 @@ pub enum Recorded {
     Slept {
         due_at: Timestamp,
     },
+    /// `deadline`: the one this begin set, if any.
     StepBegan {
         position: u32,
+        deadline: Option<Timestamp>,
     },
     StepCompleted {
         position: u32,
@@ -641,7 +692,7 @@ impl Recorded {
     /// and a fork's entries name the source's step, not one of this run's.
     pub const fn position(&self) -> Option<u32> {
         match self {
-            Self::StepBegan { position }
+            Self::StepBegan { position, .. }
             | Self::StepCompleted { position }
             | Self::StepFailed { position, .. }
             | Self::Carried { position, .. } => Some(*position),
@@ -780,7 +831,7 @@ pub enum JournalKind {
         due_at: Timestamp,
     },
     /// A step was begun, for the first time or again by a later execution. `sleep_until`: the
-    /// step is a sleep, due then.
+    /// step is a sleep, due then. `deadline`: the one this begin set, if any.
     StepBegan {
         execution: u32,
         position: u32,
@@ -788,6 +839,7 @@ pub enum JournalKind {
         once: bool,
         input: Option<Vec<u8>>,
         sleep_until: Option<Timestamp>,
+        deadline: Option<Timestamp>,
     },
     StepCompleted {
         execution: u32,
@@ -856,8 +908,11 @@ pub struct RunEnd {
 /// What `BeginStep` answers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Begun {
-    /// Do the work.
-    Run { attempt: u32 },
+    /// Do the work; by `timeout_at`, when this begin has a deadline.
+    Run {
+        attempt: u32,
+        timeout_at: Option<Timestamp>,
+    },
     /// The step's recorded output, byte for byte.
     Completed { output: Vec<u8> },
     /// The step's recorded failure.
@@ -1026,6 +1081,19 @@ pub trait ExecutionView {
     /// Up to `limit` runs that have a deadline and have not ended, each with its deadline, the
     /// earliest first, then by run ID as text: passed or not.
     fn deadlines(&self, limit: u32) -> Result<Vec<(RunId, Timestamp)>, Self::Error>;
+    /// Up to `limit` step deadlines that count, passed or not, each with its run, its position
+    /// and its effective deadline ([`step_due_at`] for a ledger opened at `opened`), the earliest
+    /// effective first, then by run ID as text. One counts when its run is running, its step is
+    /// the run's last, open, and begun by the current execution, and has attempts left: it is not
+    /// `once`, and its failures plus one are below its function's `max_attempts`
+    /// ([`DEFAULT_MAX_ATTEMPTS`] when none). Left out too: a run whose own deadline is at or
+    /// before `now`, which its run timeout fails alone.
+    fn step_deadlines(
+        &self,
+        now: Timestamp,
+        opened: Timestamp,
+        limit: u32,
+    ) -> Result<Vec<(RunId, u32, Timestamp)>, Self::Error>;
 }
 
 /// The read store, as `fold` writes it.
@@ -1063,7 +1131,8 @@ pub trait ExecutionTables {
     /// `due_at`, and the run is queued, due then, with no lease deadline.
     fn sleep(&mut self, run: RunId, position: u32, due_at: Timestamp) -> Result<(), Self::Error>;
     /// Records the step, open, and counts it among the run's steps; or, for a step the run
-    /// counts, which must be open, records the execution that began it again and keeps the rest.
+    /// counts, which must be open, records the execution that began it again, with no deadline
+    /// until its companion sets one, and keeps the rest.
     fn begin_step(&mut self, run: RunId, step: &Step) -> Result<(), Self::Error>;
     /// Records the step's output; no step is open after it, and the run has lost no lease in a
     /// row. A step with an outcome is the store's error (RUN-3).
@@ -1113,6 +1182,18 @@ pub trait ExecutionTables {
     ) -> Result<(), Self::Error>;
     /// The function, which must exist, has a run timeout of `seconds`.
     fn set_run_timeout(&mut self, function: &str, seconds: u32) -> Result<(), Self::Error>;
+    /// The function, which must exist, has a step timeout of `seconds`.
+    fn set_step_timeout(&mut self, function: &str, seconds: u32) -> Result<(), Self::Error>;
+    /// The running run's step at `position`, which must be its last, open, begun by its current
+    /// execution and have no deadline yet, has the deadline `deadline`.
+    fn set_step_deadline(
+        &mut self,
+        run: RunId,
+        position: u32,
+        deadline: Timestamp,
+    ) -> Result<(), Self::Error>;
+    /// The queued run's execution timed out ([`Run::timed_out`]), until the next claim.
+    fn time_out(&mut self, run: RunId) -> Result<(), Self::Error>;
     /// The run, which must exist, be queued and have none, has the deadline `deadline` (TMR-6).
     fn set_deadline(&mut self, run: RunId, deadline: Timestamp) -> Result<(), Self::Error>;
     /// Appends `entry` to the run's journal, numbered one past the run's last entry, from 1.
@@ -1196,6 +1277,7 @@ pub fn decide<V: ExecutionView>(
             input,
             sleep_seconds,
             sleep_until,
+            timeout_seconds,
         } => {
             if *position == 0 {
                 return Err(invalid("a step position is from 1"));
@@ -1207,7 +1289,13 @@ pub fn decide<V: ExecutionView>(
                     "a step name is 1 to {MAX_STEP_NAME_BYTES} bytes with no control character"
                 )));
             }
-            let sleep = sleep_due(*sleep_seconds, *sleep_until, *once, input.is_some(), now)?;
+            let timeout_seconds = step_timeout("timeout_seconds", *timeout_seconds)?;
+            let fields = StepFields {
+                once: *once,
+                input: input.is_some(),
+                timeout: timeout_seconds.is_some(),
+            };
+            let sleep = sleep_due(*sleep_seconds, *sleep_until, fields, now)?;
             if let Some(input) = input {
                 check_value("step input", input, MAX_STEP_INPUT_BYTES).map_err(refused)?;
             }
@@ -1218,6 +1306,7 @@ pub fn decide<V: ExecutionView>(
                 once: *once,
                 input: input.as_deref(),
                 sleep,
+                timeout_seconds,
             };
             begin_step(view, &run, &step, now)
         }
@@ -1308,12 +1397,13 @@ pub fn decide<V: ExecutionView>(
                     let entry = Entry::Released { run: run.id };
                     answer(Outcome::Released { due_at: now }, vec![entry])
                 }
-                // A relabel ended it: its release must not read as success (O14).
-                Status::Queued if run.retry.is_none() && !run.relabelled => {
+                // A relabel or a step timeout ended it: its release must not read as success
+                // (O14, T15).
+                Status::Queued if run.retry.is_none() && !run.relabelled && !run.timed_out => {
                     let due_at = run.due_at.expect("a queued run is due");
                     answer(Outcome::Released { due_at }, Vec::new())
                 }
-                Status::Queued | Status::Completed | Status::Failed => Err(over()),
+                Status::Queued | Status::Completed | Status::Failed => Err(over(run)),
             }
         }
         Command::Relabel {
@@ -1321,14 +1411,15 @@ pub fn decide<V: ExecutionView>(
             code,
             if_unheld,
         } => relabel(view, run, code, *if_unheld, now, opened.timestamp()),
-        Command::Fire { limit } => fire(view, now, opened.timestamp(), *limit),
+        Command::Fire { limit } => fire(view, now, opened.timestamp(), *limit, draws),
     }
 }
 
 /// The timeouts whose effective deadlines have passed by `now`, at most `limit`, the earliest
 /// first, then by run ID (T10). `now` and `opened` are the writer's two times, as a claim's
 /// decision takes them, so "passed" means what "due" means to a claim (TMR-1). A run's effective
-/// deadline is its deadline; `opened` is for a step's, which adds the open's protection (T9).
+/// deadline is its deadline; a step's adds the open's protection ([`step_due_at`], T9). Only a
+/// step deadline that counts is due ([`ExecutionView::step_deadlines`]).
 ///
 /// # Errors
 ///
@@ -1353,33 +1444,64 @@ pub type Triggered = (String, String, Option<u32>);
 fn batch<V: ExecutionView>(
     view: &V,
     now: Timestamp,
-    _opened: Timestamp,
+    opened: Timestamp,
     limit: FireLimit,
 ) -> Result<Batch, Error<V::Error>> {
     let limit = usize::from(limit.get());
-    // One more than the batch holds: the first one left is the next due.
-    let mut deadlines = view
-        .deadlines(u32::try_from(limit + 1).expect("a fire limit fits"))
-        .map_err(Error::Store)?
-        .into_iter();
+    // One more than the batch holds, of each kind: the first one left is the next due.
+    let more = u32::try_from(limit + 1).expect("a fire limit fits");
+    let runs = view.deadlines(more).map_err(Error::Store)?;
+    let steps = view
+        .step_deadlines(now, opened, more)
+        .map_err(Error::Store)?;
+    // No run is due twice: the view lists no step of a run whose own deadline has passed.
+    let mut deadlines: Vec<Due> = runs
+        .into_iter()
+        .map(|(run, deadline)| Due::Run { run, deadline })
+        .chain(
+            steps
+                .into_iter()
+                .map(|(run, position, effective)| Due::Step {
+                    run,
+                    position,
+                    effective,
+                }),
+        )
+        .collect();
+    deadlines.sort_by_key(Due::key);
     let mut batch = Vec::new();
-    for (run, deadline) in deadlines.by_ref() {
-        if deadline > now || batch.len() == limit {
-            return Ok((batch, Some(deadline)));
+    for due in deadlines {
+        let (at, _) = due.key();
+        if at > now || batch.len() == limit {
+            return Ok((batch, Some(at)));
         }
-        batch.push(Due::Run { run, deadline });
+        batch.push(due);
     }
     Ok((batch, None))
 }
 
+/// When a step's deadline may fire, for a ledger opened at `opened`: the later of the deadline and
+/// the open's time plus its execution's lease length, the claim's rule ([`lapses_at`], T9), so a
+/// slow restart does not time out work that is still alive.
+pub fn step_due_at(deadline: Timestamp, lease_seconds: u32, opened: Timestamp) -> Timestamp {
+    let length = i64::from(lease_seconds) * 1_000;
+    deadline.max(Timestamp::from_millis(opened.as_millis().saturating_add(length)))
+}
+
 /// `Command::Fire`: each due run fails with `ironflowx.run_timed_out` alone, as the engine's
-/// other failures write it, with its end event, in one record (TMR-4). The writer decides it, so
-/// a call it accepted before counts, and an ended run is not due (T7).
+/// other failures write it, with its end event (TMR-4); each due step's attempt fails with
+/// `ironflowx.step_timed_out`, retried as a `FailStep` would be (T5); all in one record. The
+/// writer decides it, so a call it accepted before counts, and an ended run or a resolved step is
+/// not due (T7).
+///
+/// shortcut: a step on its last attempt, or `once`, is not due, so its timeout does not fire;
+/// #362 records it as the step's outcome.
 fn fire<V: ExecutionView>(
     view: &V,
     now: Timestamp,
     opened: Timestamp,
     limit: FireLimit,
+    draws: Draws<'_>,
 ) -> Result<Decision, Error<V::Error>> {
     let (due, next_due) = batch(view, now, opened, limit)?;
     let mut decision = Decision {
@@ -1390,9 +1512,55 @@ fn fire<V: ExecutionView>(
         entries: Vec::new(),
         engine_events: Vec::new(),
     };
-    for Due::Run { run, deadline } in due {
+    let Draws {
+        run_ids,
+        retry_jitter,
+    } = draws;
+    for due in due {
+        let (id, deadline) = match due {
+            Due::Run { run, deadline } => (run, deadline),
+            Due::Step { run, position, .. } => {
+                let run = view
+                    .run(run)
+                    .map_err(Error::Store)?
+                    .expect("the view holds each run it lists");
+                let step = step_at(view, &run, position)?;
+                let deadline = step.deadline.expect("a step the view lists has a deadline");
+                let error = RunError {
+                    code: Some(STEP_TIMED_OUT.to_owned()),
+                    message: format!(
+                        "step {position} {:?} passed its deadline, {} ms after the epoch",
+                        step.name,
+                        deadline.as_millis()
+                    ),
+                    step: Some(StepRef {
+                        position,
+                        name: step.name,
+                    }),
+                };
+                // As a report with no delay of its own: the policy's.
+                let report = Failure {
+                    code: None,
+                    message: "",
+                    final_failure: false,
+                    retry_after_seconds: 0,
+                };
+                let draws = Draws {
+                    run_ids: &mut *run_ids,
+                    retry_jitter: &mut *retry_jitter,
+                };
+                let due_at = retry_due(view, &run, step.failures + 1, &report, now, draws)?
+                    .expect("the view lists only a step with attempts left");
+                decision.entries.push(Entry::RetryScheduled {
+                    run: run.id,
+                    error,
+                    due_at,
+                });
+                continue;
+            }
+        };
         let run = view
-            .run(run)
+            .run(id)
             .map_err(Error::Store)?
             .expect("the view holds each run it lists");
         let error = RunError {
@@ -1782,7 +1950,7 @@ fn heartbeat<V: ExecutionView>(
                 });
                 Ok(lease_until)
             }
-            Ok(_) => Err(over_refusal()),
+            Ok(fenced) => Err(over_refusal(fenced.run())),
             Err(Error::Refused(r)) => Err(r),
             Err(e) => return Err(e),
         };
@@ -1830,9 +1998,11 @@ fn put_function<V: ExecutionView>(
             RUN_TIMEOUT_SECONDS.end()
         )));
     }
+    let step_timeout_seconds = step_timeout("step_timeout_seconds", definition.step_timeout_seconds)?;
     let definition = Definition {
         triggers: triggers.into_iter().collect(),
         run_timeout_seconds: definition.run_timeout_seconds.filter(|&s| s != 0),
+        step_timeout_seconds,
         ..definition.clone()
     };
     let current = view.function(&definition.name).map_err(Error::Store)?;
@@ -1876,16 +2046,18 @@ fn put_function<V: ExecutionView>(
         function,
         changed: true,
     };
-    // Kind 1's fields stay as they were; the timeout rides in its companion (T13).
+    // Kind 1's fields stay as they were; the timeouts ride in its companion (T13).
     let mut entries = vec![Entry::FunctionPut(Definition {
         run_timeout_seconds: None,
+        step_timeout_seconds: None,
         ..definition.clone()
     })];
-    if let Some(run) = definition.run_timeout_seconds {
+    let (step, run) = (definition.step_timeout_seconds, definition.run_timeout_seconds);
+    if step.is_some() || run.is_some() {
         entries.push(Entry::FunctionTimeouts {
             function: definition.name,
-            step: None,
-            run: Some(run),
+            step,
+            run,
         });
     }
     answer(outcome, entries)
@@ -2077,12 +2249,19 @@ fn recorded(step: &Step) -> Option<Begun> {
     }
 }
 
-fn over_refusal() -> Refusal {
-    Refusal::conflict("the execution is over").with_hint("this execution is over")
+/// Why a call of the run's current execution is refused once it no longer holds the run: while a
+/// step timeout's mark lasts, because it timed out (T15).
+fn over_refusal(run: &Run) -> Refusal {
+    if run.timed_out && run.status == Status::Queued {
+        Refusal::conflict("this execution timed out")
+            .with_hint("this execution timed out: stop working on this run")
+    } else {
+        Refusal::conflict("the execution is over").with_hint("this execution is over")
+    }
 }
 
-fn over<E>() -> Error<E> {
-    refused(over_refusal())
+fn over<E>(run: &Run) -> Error<E> {
+    refused(over_refusal(run))
 }
 
 /// A decision with no engine event: every one but a run's end.
@@ -2107,6 +2286,16 @@ struct Begin<'a> {
     input: Option<&'a [u8]>,
     /// A sleep, checked.
     sleep: Option<Sleep>,
+    /// The begin's own step timeout, checked: `None` for none.
+    timeout_seconds: Option<u32>,
+}
+
+/// What a begin sends beside its sleep fields, which a sleep refuses.
+#[derive(Clone, Copy)]
+struct StepFields {
+    once: bool,
+    input: bool,
+    timeout: bool,
 }
 
 /// A begin's sleep, checked.
@@ -2123,8 +2312,7 @@ enum Sleep {
 fn sleep_due<E>(
     seconds: Option<u32>,
     until: Option<Timestamp>,
-    once: bool,
-    input: bool,
+    fields: StepFields,
     now: Timestamp,
 ) -> Result<Option<Sleep>, Error<E>> {
     let sleep = match (seconds, until) {
@@ -2144,11 +2332,56 @@ fn sleep_due<E>(
             return Err(refused(r.with_reason("sleep_out_of_range")));
         }
     };
-    if once || input {
-        let r = Refusal::invalid("a sleep has no once and no input");
+    if fields.once || fields.input || fields.timeout {
+        let r = Refusal::invalid("a sleep has no once, no input and no timeout_seconds");
         return Err(refused(r.with_reason("sleep_with_step_fields")));
     }
     Ok(Some(sleep))
+}
+
+/// A step timeout as sent, a function's or a begin's (`what` names it): `None` for none, absent or
+/// 0; else 1 to a day.
+fn step_timeout<E>(what: &str, seconds: Option<u32>) -> Result<Option<u32>, Error<E>> {
+    match seconds {
+        None | Some(0) => Ok(None),
+        Some(s) if STEP_TIMEOUT_SECONDS.contains(&s) => Ok(Some(s)),
+        Some(_) => Err(invalid(format!(
+            "{what} is {} to {}, or 0 for none",
+            STEP_TIMEOUT_SECONDS.start(),
+            STEP_TIMEOUT_SECONDS.end()
+        ))),
+    }
+}
+
+/// A begin's deadline: its time plus the lower of its function's step timeout, read now, and its
+/// own, when either is set (T5).
+fn begin_deadline<V: ExecutionView>(
+    view: &V,
+    run: &Run,
+    timeout_seconds: Option<u32>,
+    now: Timestamp,
+) -> Result<Option<Timestamp>, Error<V::Error>> {
+    let default = view
+        .function(&run.function)
+        .map_err(Error::Store)?
+        .expect("a run's function cannot be deleted")
+        .definition
+        .step_timeout_seconds;
+    let applied = default.into_iter().chain(timeout_seconds).min();
+    Ok(applied.map(|seconds| after(now, seconds)))
+}
+
+/// A `StepBegan`, then its deadline's companion when it has one (T13).
+fn began(entry: Entry, deadline: Option<Timestamp>) -> Vec<Entry> {
+    let Entry::StepBegan { run, position, .. } = entry else {
+        unreachable!("only a begin has a deadline")
+    };
+    let deadline = deadline.map(|deadline| Entry::StepDeadline {
+        run,
+        position,
+        deadline,
+    });
+    std::iter::once(entry).chain(deadline).collect()
 }
 
 /// `BeginStep` after the fence: the Steps table (architecture.md, "Steps", "Sleep").
@@ -2164,17 +2397,21 @@ fn begin_step<V: ExecutionView>(
         once,
         input,
         sleep,
+        timeout_seconds,
     } = begin;
     let run = fenced.run();
     match run.status {
         Status::Completed | Status::Failed => {
             return answer(Outcome::StepBegun(Begun::Ended(ended(run))), Vec::new());
         }
-        Status::Queued => return Err(over()),
+        Status::Queued => return Err(over(run)),
         Status::Running => {}
     }
     let n = run.steps;
-    let begun = |attempt| Outcome::StepBegun(Begun::Run { attempt });
+    let begun = |attempt, timeout_at| Outcome::StepBegun(Begun::Run {
+        attempt,
+        timeout_at,
+    });
     let ended = |end| Outcome::StepBegun(Begun::Ended(end));
     if position <= n {
         let step = step_at(view, run, position)?;
@@ -2209,7 +2446,7 @@ fn begin_step<V: ExecutionView>(
         // Only step `n` can be open: one step at a time.
         let attempt = step.failures + 1;
         if step.execution == run.execution {
-            return answer(begun(attempt), Vec::new());
+            return answer(begun(attempt, step.deadline), Vec::new());
         }
         let Step {
             name, once, input, ..
@@ -2232,7 +2469,7 @@ fn begin_step<V: ExecutionView>(
             let outcome = Outcome::StepBegun(Begun::Failed { error });
             return answer(outcome, vec![entry, renewal(run, now)]);
         }
-        // The first begin's name, `once` and input stand.
+        // The first begin's name, `once` and input stand; the deadline is this begin's.
         let entry = Entry::StepBegan {
             run: run.id,
             position,
@@ -2241,7 +2478,10 @@ fn begin_step<V: ExecutionView>(
             input,
             execution: run.execution,
         };
-        return answer(begun(attempt), vec![entry, renewal(run, now)]);
+        let deadline = begin_deadline(view, run, timeout_seconds, now)?;
+        let mut entries = began(entry, deadline);
+        entries.push(renewal(run, now));
+        return answer(begun(attempt, deadline), entries);
     }
     if position > n.saturating_add(1) {
         return Err(invalid(format!(
@@ -2292,7 +2532,10 @@ fn begin_step<V: ExecutionView>(
             vec![entry, sleep],
         );
     }
-    answer(begun(1), vec![entry, renewal(run, now)])
+    let deadline = begin_deadline(view, run, timeout_seconds, now)?;
+    let mut entries = began(entry, deadline);
+    entries.push(renewal(run, now));
+    answer(begun(1, deadline), entries)
 }
 
 /// `CompleteStep` after the fence. The first outcome of a step stands.
@@ -2309,7 +2552,7 @@ fn complete_step<V: ExecutionView>(
         return answer(outcome, Vec::new());
     }
     if run.status != Status::Running {
-        return Err(over());
+        return Err(over(run));
     }
     match step {
         Some(step) if step.execution == run.execution => {
@@ -2425,10 +2668,11 @@ fn report_step<V: ExecutionView>(
         return answer(outcome, Vec::new());
     }
     if run.status != Status::Running {
-        return if run.retry == Some(RetryTarget::Step(position)) {
+        // The engine's retry of a timed-out attempt is not this report taken (T15).
+        return if run.retry == Some(RetryTarget::Step(position)) && !run.timed_out {
             retry_answer(run)
         } else {
-            Err(over())
+            Err(over(run))
         };
     }
     let step = step
@@ -2471,7 +2715,7 @@ fn report_run<V: ExecutionView>(
             return if run.retry == Some(RetryTarget::Body) {
                 retry_answer(run)
             } else {
-                Err(over())
+                Err(over(run))
             };
         }
         Status::Running => {}
@@ -2557,7 +2801,7 @@ fn complete<V: ExecutionView>(
         Status::Completed | Status::Failed => {
             return answer(Outcome::RunEnded(ended(run)), Vec::new());
         }
-        Status::Queued => return Err(over()),
+        Status::Queued => return Err(over(run)),
         Status::Running => {}
     }
     let n = run.steps;
@@ -2671,7 +2915,19 @@ pub fn fold<T: ExecutionTables>(
             }
             _ => None,
         };
-        if let Some((run, recorded)) = journal_entry(entry, lost_leases) {
+        // A begin's deadline is its companion's, right after it (T13).
+        let deadline = match (entry, entries.get(i + 1).map(|next| &next.0)) {
+            (
+                Entry::StepBegan { run, position, .. },
+                Some(Entry::StepDeadline {
+                    run: r,
+                    position: p,
+                    deadline,
+                }),
+            ) if r == run && p == position => Some(*deadline),
+            _ => None,
+        };
+        if let Some((run, recorded)) = journal_entry(entry, lost_leases, deadline) {
             tables.journal(run, time, by, &recorded)?;
         }
     }
@@ -2679,11 +2935,11 @@ pub fn fold<T: ExecutionTables>(
 }
 
 /// Whether each companion in a record's entries follows the entry it adds to, as [`decide`] writes
-/// it (D169): a `SleepScheduled` right after the `StepBegan` of its run and position, a
-/// `FunctionTimeouts` right after the `FunctionPut` of its function, and a `RunDeadline` right
-/// after the `RunCreated` of its run. Alone, a sleep would turn a step an earlier record began,
-/// and that begin's journal entry, into a sleep, and a timeout or a deadline would change a
-/// function or run an earlier record made.
+/// it (D169): a `SleepScheduled` or a `StepDeadline` right after the `StepBegan` of its run and
+/// position, a `FunctionTimeouts` right after the `FunctionPut` of its function, and a
+/// `RunDeadline` right after the `RunCreated` of its run. Alone, a sleep would turn a step an
+/// earlier record began, and that begin's journal entry, into a sleep, and a timeout or a deadline
+/// would change a function, run or begin an earlier record made.
 #[must_use]
 pub fn companions_paired(entries: &[Stored]) -> bool {
     entries.iter().enumerate().all(|(i, Stored(entry))| {
@@ -2699,6 +2955,10 @@ pub fn companions_paired(entries: &[Stored]) -> bool {
             Entry::RunDeadline { run, .. } => {
                 matches!(before, Some(Entry::RunCreated { run: r, .. }) if r == run)
             }
+            Entry::StepDeadline { run, position, .. } => matches!(
+                before,
+                Some(Entry::StepBegan { run: r, position: p, .. }) if r == run && p == position
+            ),
             _ => true,
         }
     })
@@ -2721,7 +2981,8 @@ const fn entry_run(entry: &Entry) -> Option<RunId> {
         | Entry::RetryScheduled { run, .. }
         | Entry::TerminalFailureReported { run, .. }
         | Entry::RunRelabelled { run, .. }
-        | Entry::RunDeadline { run, .. } => Some(*run),
+        | Entry::RunDeadline { run, .. }
+        | Entry::StepDeadline { run, .. } => Some(*run),
         Entry::RunCompleted(c) => Some(c.run),
         Entry::RunFailed(f) => Some(f.run),
     }
@@ -2729,13 +2990,18 @@ const fn entry_run(entry: &Entry) -> Option<RunId> {
 
 /// The journal entry an entry makes, and its run: none for a renewal, a lost lease (its claim
 /// or failure holds it), a report's bookkeeping, a put, its timeouts, a start key or a deadline
-/// (the creation's entry reads it).
-fn journal_entry(entry: &Entry, lost_leases: Option<u32>) -> Option<(RunId, Recorded)> {
+/// (the creation's or the begin's entry reads it). `deadline`: a begin's, from its companion.
+fn journal_entry(
+    entry: &Entry,
+    lost_leases: Option<u32>,
+    deadline: Option<Timestamp>,
+) -> Option<(RunId, Recorded)> {
     let recorded = match entry {
         Entry::RunForked(_) => return None,
         Entry::FunctionPut(_)
         | Entry::FunctionTimeouts { .. }
         | Entry::RunDeadline { .. }
+        | Entry::StepDeadline { .. }
         | Entry::StartKey { .. }
         | Entry::LeaseRenewed { .. }
         | Entry::LeaseLost { .. }
@@ -2757,6 +3023,7 @@ fn journal_entry(entry: &Entry, lost_leases: Option<u32>) -> Option<(RunId, Reco
         Entry::SleepScheduled { due_at, .. } => Recorded::Slept { due_at: *due_at },
         Entry::StepBegan { position, .. } => Recorded::StepBegan {
             position: *position,
+            deadline,
         },
         Entry::StepCompleted { position, .. } => Recorded::StepCompleted {
             position: *position,
@@ -2803,11 +3070,12 @@ fn apply<T: ExecutionTables>(
     by: &Emitter,
 ) -> Result<(), T::Error> {
     match entry {
-        // Only what kind 1 encodes: the run timeout is its companion's (T13), so an entry folds as
+        // Only what kind 1 encodes: the timeouts are its companion's (T13), so an entry folds as
         // it would decoded.
         Entry::FunctionPut(definition) => tables.put_function(&Function {
             definition: Definition {
                 run_timeout_seconds: None,
+                step_timeout_seconds: None,
                 ..definition.clone()
             },
             put_at: time,
@@ -2889,6 +3157,8 @@ fn apply<T: ExecutionTables>(
             ended_at: None,
             relabelled: false,
             deadline: None,
+            timed_out: false,
+            step_deadline: None,
         }),
         Entry::Claimed {
             run,
@@ -2932,6 +3202,7 @@ fn apply<T: ExecutionTables>(
                 output: None,
                 error: None,
                 sleep_until: None,
+                deadline: None,
             },
         ),
         Entry::SleepScheduled {
@@ -2949,7 +3220,7 @@ fn apply<T: ExecutionTables>(
             position,
             error,
         } => {
-            let counts = !error.code.as_deref().is_some_and(is_engine_code);
+            let counts = counts_attempt(error.code.as_deref());
             tables.fail_step(*run, *position, error, counts)
         }
         Entry::RetryScheduled { run, error, due_at } => {
@@ -2957,7 +3228,12 @@ fn apply<T: ExecutionTables>(
                 .step
                 .as_ref()
                 .map_or(RetryTarget::Body, |step| RetryTarget::Step(step.position));
-            tables.retry(*run, error, *due_at, target)
+            tables.retry(*run, error, *due_at, target)?;
+            // Only the engine writes its own codes (D111), and only a fire this one (T15).
+            if error.code.as_deref() == Some(STEP_TIMED_OUT) {
+                tables.time_out(*run)?;
+            }
+            Ok(())
         }
         Entry::TerminalFailureReported { run, body } => {
             tables.terminal_failure_reported(*run, *body)
@@ -2970,12 +3246,25 @@ fn apply<T: ExecutionTables>(
         Entry::RunRelabelled { run, to, ended, .. } => {
             tables.relabel(*run, to, ended.then_some(time))
         }
-        // Only a run timeout: a step timeout is not one this version decodes.
-        Entry::FunctionTimeouts { function, run, .. } => match run {
-            Some(seconds) => tables.set_run_timeout(function, *seconds),
-            None => Ok(()),
-        },
+        Entry::FunctionTimeouts {
+            function,
+            step,
+            run,
+        } => {
+            if let Some(seconds) = step {
+                tables.set_step_timeout(function, *seconds)?;
+            }
+            match run {
+                Some(seconds) => tables.set_run_timeout(function, *seconds),
+                None => Ok(()),
+            }
+        }
         Entry::RunDeadline { run, deadline } => tables.set_deadline(*run, *deadline),
+        Entry::StepDeadline {
+            run,
+            position,
+            deadline,
+        } => tables.set_step_deadline(*run, *position, *deadline),
     }
 }
 
@@ -3038,7 +3327,22 @@ pub fn list_functions<V: ExecutionView>(
 pub fn get_run<V: ExecutionView>(view: &V, id: &str) -> Result<Run, Error<V::Error>> {
     let not_found = || refused(Refusal::not_found("run not found"));
     let id = id.parse().map_err(|_| not_found())?;
-    view.run(id).map_err(Error::Store)?.ok_or_else(not_found)
+    let mut run = view.run(id).map_err(Error::Store)?.ok_or_else(not_found)?;
+    run.step_deadline = open_deadline(view, &run)?;
+    Ok(run)
+}
+
+/// [`Run::step_deadline`]: while the run is running, its open step's deadline, if its current
+/// execution's begin set one.
+fn open_deadline<V: ExecutionView>(
+    view: &V,
+    run: &Run,
+) -> Result<Option<Timestamp>, Error<V::Error>> {
+    if run.status != Status::Running || run.step.is_none() {
+        return Ok(None);
+    }
+    let step = step_at(view, run, run.steps)?;
+    Ok(step.deadline.filter(|_| step.execution == run.execution))
 }
 
 /// A page of a run's journal, oldest first, and with `position` only that step's entries: each
@@ -3108,8 +3412,9 @@ pub fn get_run_journal<V: ExecutionView>(
     let mut execution = before.execution;
     let mut step_failures = std::collections::BTreeMap::<u32, u32>::new();
     for (position, code, count) in before.step_failures {
-        // As `fold` counts it: an engine's failure of a step is no attempt of its own.
-        if !code.as_deref().is_some_and(is_engine_code) {
+        // As `fold` counts it: an engine's failure of a step is no attempt of its own, but for a
+        // step timeout's.
+        if counts_attempt(code.as_deref()) {
             *step_failures.entry(position).or_default() += count;
         }
     }
@@ -3163,7 +3468,7 @@ pub fn get_run_journal<V: ExecutionView>(
                 due_at: row.at,
             },
             Recorded::Slept { due_at } => JournalKind::Released { execution, due_at },
-            Recorded::StepBegan { position } => {
+            Recorded::StepBegan { position, deadline } => {
                 let step = view.step(run.id, position).map_err(Error::Store)?;
                 JournalKind::StepBegan {
                     execution,
@@ -3172,6 +3477,7 @@ pub fn get_run_journal<V: ExecutionView>(
                     once: step.once,
                     input: step.input,
                     sleep_until: step.sleep_until,
+                    deadline,
                 }
             }
             Recorded::StepCompleted { position } => {
@@ -3187,10 +3493,11 @@ pub fn get_run_journal<V: ExecutionView>(
                 error,
                 due_at,
             } => {
-                // As `fold` counts it: an engine's failure of a step is no attempt of its own.
+                // As `fold` counts it: an engine's failure of a step is no attempt of its own, but
+                // for a step timeout's.
                 let failures = step_failures.entry(position).or_default();
                 let attempt = *failures + 1;
-                if !error.code.as_deref().is_some_and(is_engine_code) {
+                if counts_attempt(error.code.as_deref()) {
                     *failures += 1;
                 }
                 JournalKind::StepFailed {
@@ -3297,8 +3604,18 @@ pub fn replay(run: RunId, entries: impl IntoIterator<Item = JournalEntry>) -> Op
         ended_at: None,
         relabelled: false,
         deadline,
+        timed_out: false,
+        step_deadline: None,
     };
     for JournalEntry { at, by, kind, .. } in entries {
+        // Only a begin leaves a step deadline that counts, until the next entry that moves the
+        // run or resolves its step.
+        if !matches!(
+            kind,
+            JournalKind::ForkTo { .. } | JournalKind::Relabelled { execution: None, .. }
+        ) {
+            r.step_deadline = None;
+        }
         match kind {
             JournalKind::Created { .. } | JournalKind::ForkFrom { .. } => return None,
             JournalKind::ForkTo { .. } => {}
@@ -3319,14 +3636,19 @@ pub fn replay(run: RunId, entries: impl IntoIterator<Item = JournalEntry>) -> Op
                 r.lease_seconds = u32::try_from(millis.saturating_add(999) / 1_000)
                     .unwrap_or(u32::MAX)
                     .clamp(*LEASE_SECONDS.start(), *LEASE_SECONDS.end());
-                (r.due_at, r.retry, r.relabelled) = (None, None, false);
+                (r.due_at, r.retry, r.relabelled, r.timed_out) = (None, None, false, false);
                 r.lost_leases = lost_leases.unwrap_or(r.lost_leases);
             }
             JournalKind::Released { due_at, .. } => {
                 (r.status, r.due_at, r.lease_until) = (Status::Queued, Some(due_at), None);
             }
-            JournalKind::StepBegan { position, name, .. } => {
-                (r.steps, r.step) = (position, Some(name));
+            JournalKind::StepBegan {
+                position,
+                name,
+                deadline,
+                ..
+            } => {
+                (r.steps, r.step, r.step_deadline) = (position, Some(name), deadline);
             }
             JournalKind::StepCompleted { .. } => (r.step, r.lost_leases) = (None, 0),
             JournalKind::StepFailed {
@@ -3337,8 +3659,12 @@ pub fn replay(run: RunId, entries: impl IntoIterator<Item = JournalEntry>) -> Op
             } => {
                 (r.error, r.lost_leases) = (Some(error), 0);
                 match due_at {
-                    // A retried step stays open.
+                    // A retried step stays open. The engine retries a timed-out attempt (T15).
                     Some(due_at) => {
+                        if r.error.as_ref().and_then(|e| e.code.as_deref()) == Some(STEP_TIMED_OUT)
+                        {
+                            r.timed_out = true;
+                        }
                         r.status = Status::Queued;
                         (r.due_at, r.lease_until) = (Some(due_at), None);
                         r.retry = Some(RetryTarget::Step(position));

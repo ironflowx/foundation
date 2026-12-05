@@ -1019,6 +1019,7 @@ fn function(name: &str) -> ironflowx_proto::Function {
         put_at: Timestamp::from_millis(1_800_000_000_000),
         put_by: format!("key:{ID}").parse().unwrap(),
         run_timeout_seconds: Some(86_400),
+        step_timeout_seconds: Some(30),
     }
 }
 
@@ -1243,6 +1244,7 @@ fn a_run_with_a_failed_step_can_have_no_open_step() {
         output: None,
         ended_at: None,
         deadline: None,
+        step_deadline: Some(Timestamp::from_millis(30_000)),
         lost_leases: 0,
         body_failures: 0,
         error: Some(RunError {
@@ -1289,6 +1291,7 @@ fn a_runs_event_that_does_not_decode_spoils_the_answer() {
         error: None,
         event_id: Some(event_id),
         deadline: Some(Timestamp::from_millis(3_600_000)),
+        step_deadline: None,
     };
     assert_eq!(Run::try_from(wire::Run::from(run.clone())), Ok(run.clone()));
     let good_run = wire::Run::from(run);
@@ -1835,6 +1838,7 @@ fn a_fork_crosses_only_as_the_engine_offers_it() {
         max_attempts: None,
         held_by: None,
         lease_until: None,
+        step_deadline: None,
         claimable_at: None,
         lost_leases: None,
         max_lost_leases: None,
@@ -1954,6 +1958,7 @@ fn an_explanation_crosses_whole_or_does_not_decode() {
         execution: Some(5),
         held_by: Some("embedder:app".parse().unwrap()),
         lease_until: at(6),
+        step_deadline: at(11),
         claimable_at: at(7),
         lost_leases: Some(8),
         max_lost_leases: Some(10),
@@ -2257,6 +2262,7 @@ fn a_sleep_crosses_whole() {
         name: "nap".into(),
         sleep_seconds: Some(3600),
         sleep_until: None,
+        timeout_seconds: None,
         ..BeginStepRequest::default()
     };
     let sent = wire::BeginStepRequest::try_from(begin.clone()).unwrap();
@@ -2270,6 +2276,7 @@ fn a_sleep_crosses_whole() {
     let begin = BeginStepRequest {
         sleep_seconds: None,
         sleep_until: Some(until),
+        timeout_seconds: None,
         ..begin
     };
     let sent = wire::BeginStepRequest::try_from(begin.clone()).unwrap();
@@ -2310,6 +2317,7 @@ fn a_sleep_crosses_whole() {
     );
     let past = BeginStepRequest {
         sleep_until: Some(Timestamp::from_millis(i64::MAX)),
+        timeout_seconds: None,
         ..begin
     };
     assert_eq!(wire::BeginStepRequest::try_from(past), Err(no_time));
@@ -2333,6 +2341,7 @@ fn a_sleep_crosses_whole() {
             once: false,
             input: None,
             sleep_until: Some(Timestamp::from_millis(1_800_003_600_000)),
+            deadline: None,
         },
     };
     let mut crossed = wire::JournalEntry::from(began.clone());

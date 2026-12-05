@@ -286,7 +286,7 @@ async fn step_limits<O: Operations>(cases: &mut Cases<'_, O>, claim: &Claim) {
         .await;
     assert_eq!(
         cases.ops.begin_step(cases.admin, begin).await.unwrap(),
-        BeginStepResponse::Run { attempt: 1 }
+        BeginStepResponse::Run { attempt: 1, timeout_at: None }
     );
     let output = json(524_288);
     let request = CompleteStepRequest {

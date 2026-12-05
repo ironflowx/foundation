@@ -43,6 +43,7 @@ async fn timed(w: &mut Runs, seconds: u32) {
         name: "charge".into(),
         code: "v1".into(),
         run_timeout_seconds: Some(seconds),
+        step_timeout_seconds: None,
         ..PutFunctionRequest::default()
     };
     w.put_def(req).await.unwrap();
@@ -73,6 +74,7 @@ async fn puts_timeout(w: &mut Runs, _field: String, seconds: u32) {
         name: "charge".into(),
         code: "v1".into(),
         run_timeout_seconds: Some(seconds),
+        step_timeout_seconds: None,
         ..PutFunctionRequest::default()
     };
     w.outcome = Some(w.put_def(req).await.map(drop));

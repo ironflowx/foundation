@@ -138,6 +138,10 @@ message BeginStepRequest {
     // at once, and the execution goes on.
     google.protobuf.Timestamp sleep_until = 7 [json_name = "sleep_until"];
   }
+  // Seconds this begin may take, 1 to 86400, with the function's step timeout: the lower one
+  // applies. 0 or absent: none of its own. A sleep takes none: Invalid, reason
+  // sleep_with_step_fields.
+  optional uint32 timeout_seconds = 8 [json_name = "timeout_seconds"];
 }
 
 message BeginStepResponse {
@@ -164,6 +168,9 @@ message Sleeping {
 message StepRun {
   // The failures reported for the step, plus one.
   uint32 attempt = 1;
+  // When the engine fails this attempt with ironflowx.step_timed_out, and a report of it is
+  // Conflict. Absent: no deadline.
+  optional google.protobuf.Timestamp timeout_at = 2 [json_name = "timeout_at"];
 }
 
 message StepCompleted {

@@ -330,6 +330,7 @@ async fn begin_as(w: &mut ForkWorld, position: u32, name: String, once: bool) ->
         input: None,
         sleep_seconds: None,
         sleep_until: None,
+        timeout_seconds: None,
     };
     w.ops().begin_step(&w.executor(), req).await.unwrap()
 }
@@ -358,7 +359,7 @@ async fn bytes(w: &mut ForkWorld, json: String) {
 }
 #[then(regex = r"^the engine answers run(?:, with attempt 1)?$")]
 fn runs(w: &mut ForkWorld) {
-    assert_eq!(w.fork.begun, Some(BeginStepResponse::Run { attempt: 1 }));
+    assert_eq!(w.fork.begun, Some(BeginStepResponse::Run { attempt: 1, timeout_at: None }));
 }
 
 #[given(r#"an execution failed step 1 "lookup" for good with code "missing", completed step 2 "fallback" and completed the run"#)]
@@ -560,7 +561,7 @@ async fn exhausted(w: &mut ForkWorld) {
     for attempt in 1..=3 {
         assert_eq!(
             w.begin(2, "pay", None).await,
-            BeginStepResponse::Run { attempt }
+            BeginStepResponse::Run { attempt, timeout_at: None }
         );
         let req = FailStepRequest {
             lease: w.lease(),
@@ -659,7 +660,7 @@ async fn open_once(w: &mut ForkWorld) {
     w.claim().await;
     assert_eq!(
         begin_as(w, 1, "pay".into(), true).await,
-        BeginStepResponse::Run { attempt: 1 }
+        BeginStepResponse::Run { attempt: 1, timeout_at: None }
     );
     w.clock.step(10_001);
 }
