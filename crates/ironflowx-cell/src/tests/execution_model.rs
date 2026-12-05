@@ -1453,8 +1453,9 @@ impl Model {
 
     /// TMR-2 on a fire of `limit` at `now`, read from the store: `live` holds the runs the model
     /// had live with a deadline before the fire, by deadline, then ID as text. The fire failed at
-    /// most `limit` of them, wrote their end events earliest first, then by ID, and left none due
-    /// that sorts before one it failed; after a batch that is not full, it left none due.
+    /// most `limit` of them, wrote their failures and their end events earliest first, then by ID,
+    /// and left none due that sorts before one it failed; after a batch that is not full, it left
+    /// none due.
     fn batch_holds(&self, limit: FireLimit, now: Timestamp, live: &[(Timestamp, String, RunId)]) {
         let conn = self.ledger.store.lock().unwrap();
         let view = ReadStore(&conn);
@@ -1480,10 +1481,25 @@ impl Model {
                     |row| row.get(0),
                 )
                 .unwrap();
-            batch.push((sequence, key));
+            // The fold adds a journal row for each entry in the record's order, and the journal
+            // deletes none, so its rowid is the order of the fire's entries.
+            let entry: i64 = conn
+                .query_row(
+                    "SELECT rowid FROM journal WHERE run_id = ?1 AND kind = 'failed'",
+                    [text],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            batch.push((sequence, entry, key));
         }
-        batch.sort_unstable();
-        let written: Vec<_> = batch.into_iter().map(|(_, key)| key).collect();
+        batch.sort_unstable_by_key(|&(_, entry, _)| entry);
+        let entries: Vec<_> = batch.iter().map(|(_, _, key)| key.clone()).collect();
+        batch.sort_unstable_by_key(|&(sequence, ..)| sequence);
+        let written: Vec<_> = batch.into_iter().map(|(_, _, key)| key).collect();
+        assert_eq!(
+            entries, written,
+            "TMR-2 a fire's failures and end events are in one order"
+        );
         let limit = usize::from(limit.get());
         assert!(
             written.len() <= limit,
