@@ -24,7 +24,12 @@
 # name check sees; core has no `macro_rules!`, and outside core clippy refuses it once expanded
 # in code it lints, not in a doctest. Nor a `::` in a `mod x;` declaration's outer docs whose
 # `engine` is in `x.rs`'s inner docs, since each file is read alone (a fence there with the whole
-# call in `x.rs` is caught); no `mod x;` here carries doc text.
+# call in `x.rs` is caught); no `mod x;` here carries doc text. Nor a `doc = include_str!(..)`
+# forwarded through a macro into `#[$meta]` (`documented!(doc = include_str!("guide.md"))`), which
+# reaches no `#[..]` it reads; `rg --pcre2 '#!?\[\s*\$\w+\s*\]|:\s*meta\b'` finds none here.
+# Nor a non-`.rs` file an `include!` loads behind an off feature
+# (`#[cfg(feature = "x")] include!("cases.inc");`), since it reads only `.rs`; the one `include!`
+# here, in ironflowx-proto's wire.rs, loads prost's generated code from OUT_DIR, outside core.
 # shortcut: names, not paths. It refuses another type's or module's `engine` (`Harness::engine()`,
 # `use base64::engine;`, `use codec::engine::{A, B};`, `use codec::engine::*;`), in code or docs;
 # a path going on with a macro variable (`codec::engine::$name`); tokens used as data
