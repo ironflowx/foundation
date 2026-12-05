@@ -254,6 +254,8 @@ async fn with_no_deadline_the_driver_wakes_every_five_seconds_and_submits_nothin
     let waiting = Instant::now();
     o.clock.read_off_writer(read + 4).await;
     let took = waiting.elapsed();
+    // One reading more, the driver has decided after that wake: a fire it decided then is counted.
+    o.clock.read_off_writer(read + 5).await;
     assert_eq!(
         o.clock.on_writer(),
         submitted,
