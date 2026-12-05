@@ -239,6 +239,8 @@ done
     "engine-attribution-outside-engine/escaped/turbofish.rs:6:" \
     "engine-attribution-outside-engine/escaped/comment_split.rs:3:" \
     "engine-attribution-outside-engine/escaped/comment_split.rs:5:" \
+    "engine-attribution-outside-engine/escaped/quoted.rs:4:" \
+    "engine-attribution-outside-engine/escaped/cfg_path_end.rs:5:" \
     "engine-attribution-outside-engine/src/lib.rs:7:" -- \
     ci/no-engine-attribution.sh ci/fixtures/engine-attribution-outside-engine
   ci/must-reject.sh \

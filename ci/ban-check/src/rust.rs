@@ -1,6 +1,7 @@
 use super::{Result, Rule};
 use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
 use ra_ap_rustc_lexer::{FrontmatterAllowed, TokenKind, tokenize};
+use std::ops::Range;
 use std::path::Path;
 
 #[derive(Clone, Copy)]
@@ -117,40 +118,54 @@ fn rust_block(kind: &CodeBlockKind<'_>) -> bool {
 
 // The maker rule reads doc text raw, with no model of how rustdoc builds an example from it:
 // whatever its fences, indent, quotes, owners or cfg_attr branches, each `engine` that ends a `::`
-// path anywhere in it counts, by line, prose included (D165).
-fn raw_paths(text: &str, mut found: impl FnMut(usize)) {
-    let ident = |c: char| c.is_alphanumeric() || c == '_';
+// path anywhere in it counts, by line, prose included (D165). `optional` holds the byte ranges a
+// cfg_attr contributes, which rustdoc may or may not see.
+fn raw_paths(text: &str, optional: &[Range<usize>], mut found: impl FnMut(usize)) {
     let starts =
         (0..text.len()).filter(|&i| text.is_char_boundary(i) && text[i..].starts_with("::"));
     for start in starts {
-        let mut rest = &text[start + 2..];
-        // Whitespace, a hidden line's `#` and comments may stand between `::` and the name.
-        loop {
-            rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '#');
-            if let Some(line) = rest.strip_prefix("//") {
-                rest = line.find('\n').map_or("", |n| &line[n..]);
-            } else if rest.starts_with("/*") {
-                rest = past_block_comment(rest);
-            } else {
-                break;
-            }
-        }
-        let rest = rest.strip_prefix("r#").unwrap_or(rest);
-        let Some(tail) = rest
-            .strip_prefix("engine")
-            .filter(|t| !t.starts_with(ident))
-        else {
-            continue;
-        };
-        // Only a path that goes on in the same line passes, as `base64::engine::general_purpose`.
-        let on = |t: &str| t.trim_start_matches([' ', '\t']).to_owned();
-        let goes_on = on(tail)
-            .strip_prefix("::")
-            .is_some_and(|t| on(t).starts_with(|c: char| c.is_alphabetic() || c == '_'));
-        if !goes_on {
-            found(text[..text.len() - tail.len()].matches('\n').count());
+        if let Some(at) = path_end(text, start + 2, start, optional) {
+            found(text[..at].matches('\n').count());
         }
     }
+}
+
+/// Where an `engine` that ends the path of the `::` at `origin` starts, reading on from `from`.
+/// Each cfg_attr fragment after `origin` is read both ways, there and absent.
+fn path_end(text: &str, from: usize, origin: usize, optional: &[Range<usize>]) -> Option<usize> {
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    let mut rest = &text[from..];
+    // Whitespace, a hidden line's `#`, a block quote's `>` and comments may stand between `::`
+    // and the name.
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '#' || c == '>');
+        let at = text.len() - rest.len();
+        let absent = optional
+            .iter()
+            .filter(|r| r.start > origin && r.contains(&at))
+            .find_map(|r| path_end(text, r.end, origin, optional));
+        if absent.is_some() {
+            return absent;
+        }
+        if let Some(line) = rest.strip_prefix("//") {
+            rest = line.find('\n').map_or("", |n| &line[n..]);
+        } else if rest.starts_with("/*") {
+            rest = past_block_comment(rest);
+        } else {
+            break;
+        }
+    }
+    let rest = rest.strip_prefix("r#").unwrap_or(rest);
+    let at = text.len() - rest.len();
+    let tail = rest
+        .strip_prefix("engine")
+        .filter(|t| !t.starts_with(ident))?;
+    // Only a path that goes on in the same line passes, as `base64::engine::general_purpose`.
+    let on = |t: &str| t.trim_start_matches([' ', '\t']).to_owned();
+    let goes_on = on(tail)
+        .strip_prefix("::")
+        .is_some_and(|t| on(t).starts_with(|c: char| c.is_alphabetic() || c == '_'));
+    (!goes_on).then_some(at)
 }
 
 /// What follows the block comment `text` starts with, nested ones included.
@@ -221,26 +236,35 @@ struct Docs {
     markdown: String,
     source_lines: Vec<usize>,
     unreadable: Vec<usize>,
+    // The byte ranges of `markdown` a cfg_attr contributes, and how many cfg_attrs enclose the
+    // attribute being read.
+    optional: Vec<Range<usize>>,
+    in_cfg: usize,
 }
 
 impl Docs {
     fn append(&mut self, text: &str, line: usize, source_height: usize) {
+        let start = self.markdown.len();
         for (i, chunk) in text.split('\n').enumerate() {
             self.markdown.push_str(chunk);
             self.markdown.push('\n');
             self.source_lines.push(line + i.min(source_height));
+        }
+        if self.in_cfg > 0 {
+            self.optional.push(start..self.markdown.len());
         }
     }
 
     fn finish(&mut self, rule: Rule, found: &mut Vec<usize>) {
         let push = |n: usize| found.push(self.source_lines[n]);
         if rule == Rule::Maker {
-            raw_paths(&self.markdown, push);
+            raw_paths(&self.markdown, &self.optional, push);
         } else {
             markdown(rule, &self.markdown, push);
         }
         self.markdown.clear();
         self.source_lines.clear();
+        self.optional.clear();
     }
 }
 
@@ -274,6 +298,7 @@ fn attribute(docs: &mut Docs, attr: &[Token<'_>]) -> Result<()> {
     {
         let mut depth = 0;
         let mut start = None;
+        docs.in_cfg += 1;
         for (i, token) in args.iter().enumerate() {
             match token.kind {
                 TokenKind::OpenParen | TokenKind::OpenBrace | TokenKind::OpenBracket => depth += 1,
@@ -292,6 +317,7 @@ fn attribute(docs: &mut Docs, attr: &[Token<'_>]) -> Result<()> {
         if let Some(start) = start {
             attribute(docs, &args[start..])?;
         }
+        docs.in_cfg -= 1;
     }
     Ok(())
 }
