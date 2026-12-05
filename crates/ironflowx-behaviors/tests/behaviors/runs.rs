@@ -60,10 +60,10 @@ pub const EXPLAIN_PENDING: (usize, usize) = (0, 0);
 /// `sleep.feature`.
 pub const SLEEP_RUNS: (usize, usize) = (16, 15);
 pub const SLEEP_PENDING: (usize, usize) = (1, 1);
-/// `timeouts.feature`: TMR-030, TMR-031, TMR-033 and TMR-039's run row are built; TMR-028, TMR-033
-/// and TMR-037 are `@local`.
-pub const TIMEOUT_RUNS: (usize, usize) = (4, 3);
-pub const TIMEOUT_PENDING: (usize, usize) = (23, 21);
+/// `timeouts.feature`: TMR-030 to TMR-033, TMR-035 to TMR-037, TMR-039's run row, XPL-024 and
+/// XPL-025 are built; TMR-028, TMR-033 and TMR-037 are `@local`.
+pub const TIMEOUT_RUNS: (usize, usize) = (10, 8);
+pub const TIMEOUT_PENDING: (usize, usize) = (17, 16);
 
 const T: i64 = 1_800_000_000_000;
 

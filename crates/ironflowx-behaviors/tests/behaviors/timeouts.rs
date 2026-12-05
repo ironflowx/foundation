@@ -6,8 +6,8 @@ use cucumber::{given, then, when};
 use ironflowx_core::{Clock, Emitter, ErrorKind, Timestamp};
 use ironflowx_operations::{FireLimit, Fired};
 use ironflowx_proto::{
-    CompleteRunRequest, GetRunJournalRequest, GetRunRequest, JournalKind, ListEventsRequest,
-    Operations, PutFunctionRequest, RunStatus,
+    CompleteRunRequest, ForkRunRequest, GetRunJournalRequest, GetRunRequest, JournalKind,
+    ListEventsRequest, Operations, PutFunctionRequest, RelabelRunRequest, RunStatus,
 };
 
 use super::Runs;
@@ -22,6 +22,10 @@ pub struct State {
     started_at: Vec<Timestamp>,
     /// What the last fire answered.
     fired: Option<Fired>,
+    /// A run's deadline as a step read it, for a later step to compare.
+    kept: Option<Timestamp>,
+    /// The fork the operator made, and when.
+    fork: Option<(String, Timestamp)>,
 }
 
 impl Runs {
@@ -50,31 +54,135 @@ impl Runs {
 
     async fn reads_timed_out(&mut self) {
         let run = self.run().await;
-        let error = run.error.expect("an error");
+        let error = run.error.clone().expect("an error");
         assert_eq!(
             (run.status, error.code.as_deref(), error.step),
             (RunStatus::Failed, Some(TIMED_OUT), None)
         );
-        // The clock moved to the deadline and stays there through the fire.
-        let now = Some(self.clock.now());
+        // Its deadline is its creation's time plus the timeout the scenario put first, and the
+        // fire ended it at the clock's time, which no step moves after the fire.
         assert_eq!(
-            (run.ended_at, run.deadline),
-            (now, now),
-            "it failed at its deadline"
+            (run.deadline, run.ended_at),
+            (Some(self.first_deadline(&run)), Some(self.clock.now()))
         );
+    }
+
+    /// The deadline the scenario's first put gives `run`: its creation's time plus that timeout.
+    fn first_deadline(&self, run: &ironflowx_proto::Run) -> Timestamp {
+        let timeout = i64::from(self.timeouts.run_timeout_seconds.expect("a run timeout"));
+        Timestamp::from_millis(run.created_at.as_millis() + timeout * 1_000)
+    }
+
+    /// Puts `name` on "v1" with a run timeout of `seconds`.
+    async fn put_timed(&mut self, name: &str, seconds: u32) {
+        let req = PutFunctionRequest {
+            name: name.into(),
+            code: "v1".into(),
+            run_timeout_seconds: Some(seconds),
+            ..PutFunctionRequest::default()
+        };
+        self.put_def(req).await.unwrap();
+    }
+
+    /// Steps the clock to the run's deadline and fires: the run has timed out.
+    async fn time_out(&mut self) {
+        let deadline = self.run().await.deadline.expect("a deadline");
+        self.clock
+            .step(deadline.as_millis() - self.clock.now().as_millis());
+        self.fire_timers().await;
+        self.reads_timed_out().await;
+    }
+
+    /// Keeps the run's deadline, which its function's run timeout set.
+    async fn keep_deadline(&mut self) {
+        let run = self.run().await;
+        assert_eq!(run.deadline, Some(self.first_deadline(&run)));
+        self.timeouts.kept = run.deadline;
     }
 }
 
-#[given(regex = r#"^function "charge" with code "v1", run_timeout_seconds (\d+)$"#)]
-async fn timed(w: &mut Runs, seconds: u32) {
+#[given(regex = r#"^function "(charge|remind)" with code "v1", run_timeout_seconds (\d+)$"#)]
+async fn timed(w: &mut Runs, name: String, seconds: u32) {
     w.timeouts.run_timeout_seconds = Some(seconds);
-    let req = PutFunctionRequest {
-        name: "charge".into(),
-        code: "v1".into(),
-        run_timeout_seconds: Some(seconds),
-        ..PutFunctionRequest::default()
+    w.put_timed(&name, seconds).await;
+}
+
+#[given(
+    regex = r#"^function "charge" with code "v1", run_timeout_seconds (\d+), and a run of it was started$"#
+)]
+async fn timed_and_started(w: &mut Runs, seconds: u32) {
+    w.timeouts.run_timeout_seconds = Some(seconds);
+    w.put_timed("charge", seconds).await;
+    w.start().await;
+    w.keep_deadline().await;
+}
+
+#[given(regex = r#"^a run of "charge" timed out$"#)]
+async fn timed_out(w: &mut Runs) {
+    w.start().await;
+    w.time_out().await;
+}
+
+#[given(regex = r#"^another run of "charge" was started$"#)]
+async fn another_started(w: &mut Runs) {
+    w.start().await;
+    w.keep_deadline().await;
+}
+
+#[given(
+    regex = r#"^an execution completed step 1 "reserve" and began step 2 "pay", and the run timed out$"#
+)]
+async fn began_pay_and_timed_out(w: &mut Runs) {
+    w.start().await;
+    w.claim_it().await;
+    w.completes(1, "reserve", b"1").await;
+    let begun = w.begin(&w.executor(), &w.lease(), 2, "pay").await;
+    assert_eq!(begun, ironflowx_proto::BeginStepResponse::Run { attempt: 1 });
+    w.time_out().await;
+}
+
+/// TMR-035: the put takes, so the run timeout the run keeps is not the function's.
+#[when(regex = r#"^the builder puts "charge" with run_timeout_seconds (\d+)$"#)]
+async fn puts_another_timeout(w: &mut Runs, seconds: u32) {
+    w.put_timed("charge", seconds).await;
+    assert_eq!(w.get("charge").await.run_timeout_seconds, Some(seconds));
+}
+
+#[when(regex = r"^the operator forks it from step 1 after (\d+) seconds more$")]
+async fn forks_later(w: &mut Runs, seconds: i64) {
+    w.clock.step(seconds * 1_000);
+    let operator = w.builder().await;
+    let req = ForkRunRequest {
+        run_id: w.run_id.clone().expect("a run"),
+        from_step: 1,
+        code: None,
+        idempotency_key: None,
     };
-    w.put_def(req).await.unwrap();
+    let fork = w.ops().fork_run(&operator, req).await.unwrap();
+    assert!(!fork.duplicate);
+    w.timeouts.fork = Some((fork.run_id.to_string(), w.clock.now()));
+}
+
+#[when(regex = r#"^the operator relabels it to "(\w+)" (\d+) seconds later$"#)]
+async fn relabels_later(w: &mut Runs, code: String, seconds: i64) {
+    w.clock.step(seconds * 1_000);
+    let operator = w.builder().await;
+    let req = RelabelRunRequest {
+        run_id: w.run_id.clone().expect("a run"),
+        code: code.clone(),
+        if_unheld: false,
+    };
+    let relabelled = w.ops().relabel_run(&operator, req).await.unwrap();
+    assert_eq!((relabelled.changed, relabelled.run.code), (true, code));
+}
+
+#[when(
+    regex = r"^the clock moves (\d+) seconds and the operator asks for an explanation before the engine fires its timers$"
+)]
+async fn moves_and_asks(w: &mut Runs, seconds: i64) {
+    w.clock.step(seconds * 1_000);
+    let run_id = w.run_id.clone().expect("a run");
+    w.ask(run_id).await;
 }
 
 #[given(regex = r#"^a run of "charge" was started and nobody claimed it$"#)]
@@ -172,6 +280,77 @@ async fn puts_timeout(w: &mut Runs, _field: String, seconds: u32) {
         ..PutFunctionRequest::default()
     };
     w.outcome = Some(w.put_def(req).await.map(drop));
+}
+
+/// TMR-036: the fork's `GetRun` and its journal's `forked` entry carry one fresh deadline.
+#[then(regex = r"^the fork's deadline is (\d+) seconds after the fork was made$")]
+async fn fork_deadline(w: &mut Runs, seconds: i64) {
+    let (fork, made) = w.timeouts.fork.clone().expect("a fork");
+    let deadline = Some(Timestamp::from_millis(made.as_millis() + seconds * 1_000));
+    let operator = w.builder().await;
+    let req = GetRunRequest {
+        run_id: fork.clone(),
+    };
+    let run = w.ops().get_run(&operator, req).await.unwrap();
+    assert_eq!(
+        (run.status, run.created_at, run.deadline),
+        (RunStatus::Queued, made, deadline)
+    );
+    let req = GetRunJournalRequest {
+        run_id: fork,
+        ..GetRunJournalRequest::default()
+    };
+    let journal = w.ops().get_run_journal(&operator, req).await.unwrap();
+    let first = journal.entries.first().map(|e| &e.kind);
+    assert!(
+        matches!(first, Some(JournalKind::ForkFrom { deadline: d, .. }) if *d == deadline),
+        "{first:?}"
+    );
+}
+
+#[then("its deadline is unchanged")]
+#[then("the run's deadline is unchanged")]
+async fn deadline_unchanged(w: &mut Runs) {
+    let kept = w.timeouts.kept.expect("a deadline kept");
+    assert_eq!(w.run().await.deadline, Some(kept));
+    let journal = w.read_journal().await;
+    let first = journal.entries.first().map(|e| &e.kind);
+    assert!(
+        matches!(first, Some(JournalKind::Created { deadline: Some(d), .. }) if *d == kept),
+        "{first:?}"
+    );
+}
+
+/// XPL-024: the explanation carries the run's deadline too, as every reason does.
+#[then(regex = r#"^the reason is failed, with the error "([^"]+)"$"#)]
+async fn failed_with_error(w: &mut Runs, code: String) {
+    let run = w.run().await;
+    let e = w.explained();
+    assert_eq!(
+        (e.reason.as_str(), e.status, &e.error, e.deadline),
+        ("failed", RunStatus::Failed, &run.error, run.deadline)
+    );
+    let error = e.error.as_ref().expect("an error");
+    assert_eq!((error.code.as_deref(), &error.step), (Some(code.as_str()), &None));
+    assert!(e.deadline.is_some());
+}
+
+/// XPL-025: the deadline has passed, and the run is still queued, where a claim would find it.
+#[then(regex = r"^the reason is waiting_for_claim, with a deadline (\d+) seconds after the start$")]
+async fn waiting_past_deadline(w: &mut Runs, seconds: i64) {
+    let run = w.run().await;
+    let deadline = Timestamp::from_millis(run.created_at.as_millis() + seconds * 1_000);
+    let e = w.explained();
+    assert_eq!(
+        (e.reason.as_str(), e.status, e.deadline, run.status),
+        (
+            "waiting_for_claim",
+            RunStatus::Queued,
+            Some(deadline),
+            RunStatus::Queued
+        )
+    );
+    assert!(deadline < w.clock.now(), "the deadline has passed");
 }
 
 #[then(regex = r#"^the run reads failed with (?:error code )?"ironflowx.run_timed_out"$"#)]

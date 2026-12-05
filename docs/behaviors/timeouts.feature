@@ -120,7 +120,7 @@ Feature: Nothing waits for ever
     Then the run reads failed with "ironflowx.run_timed_out"
     And the execution's next call answers that the run has ended
 
-  @TMR-032 @release-0.6 @pending
+  @TMR-032 @release-0.6
   Scenario: A run timeout fires during a sleep
     Given function "remind" with code "v1", run_timeout_seconds 60
     And a run of "remind" sleeps in step 1 "nap" for 3600 seconds
@@ -145,14 +145,14 @@ Feature: Nothing waits for ever
     When the clock moves 31 seconds and the engine fires its timers
     Then the run reads failed with "ironflowx.run_timed_out", and step 1 has no failure
 
-  @TMR-035 @release-0.6 @pending
+  @TMR-035 @release-0.6
   Scenario: A put does not move a live run's deadline
     Given function "charge" with code "v1", run_timeout_seconds 60, and a run of it was started
     When the builder puts "charge" with run_timeout_seconds 3600
     And the clock moves 60 seconds and the engine fires its timers
     Then the run reads failed with "ironflowx.run_timed_out"
 
-  @TMR-036 @release-0.6 @pending
+  @TMR-036 @release-0.6
   Scenario: A fork gets a fresh run timeout, and a relabel keeps the run's
     Given function "charge" with code "v1", run_timeout_seconds 60
     And a run of "charge" timed out
@@ -162,7 +162,7 @@ Feature: Nothing waits for ever
     When the operator relabels it to "v2" 30 seconds later
     Then its deadline is unchanged
 
-  @TMR-037 @release-0.6 @pending
+  @TMR-037 @release-0.6
   @local
   Scenario: Deadlines survive a reopen and a rebuilt store
     Given function "charge" with code "v1", run_timeout_seconds 3600, and a run of it was started
@@ -200,7 +200,7 @@ Feature: Nothing waits for ever
     When the operator asks for an explanation of the run
     Then the reason is retry_delay, with step 1 "pay", attempt 1 of 3 and the error "ironflowx.step_timed_out"
 
-  @XPL-024 @release-0.6 @pending
+  @XPL-024 @release-0.6
   Scenario: A timed-out run is explained as failed, with a fork from where it stood
     Given function "charge" with code "v1", run_timeout_seconds 60
     And an execution completed step 1 "reserve" and began step 2 "pay", and the run timed out
@@ -208,7 +208,7 @@ Feature: Nothing waits for ever
     Then the reason is failed, with the error "ironflowx.run_timed_out"
     And the one next is ForkRun from step 2
 
-  @XPL-025 @release-0.6 @pending
+  @XPL-025 @release-0.6
   Scenario: A deadline that has passed but not fired is a fact, not a reason
     Given function "charge" with code "v1", run_timeout_seconds 60
     And a run of "charge" was started
