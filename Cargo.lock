@@ -1254,13 +1254,13 @@ dependencies = [
  "futures",
  "ironflowx-cell",
  "ironflowx-core 0.5.0",
- "ironflowx-core 0.5.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ironflowx-core 0.5.0 (git+https://github.com/ironflowx/foundation?tag=v0.5.0)",
  "ironflowx-doors",
  "ironflowx-events",
  "ironflowx-execution",
  "ironflowx-operations",
  "ironflowx-proto 0.5.0",
- "ironflowx-proto 0.5.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ironflowx-proto 0.5.0 (git+https://github.com/ironflowx/foundation?tag=v0.5.0)",
  "serde_json",
  "tempfile",
  "tokio",
@@ -1304,8 +1304,7 @@ dependencies = [
 [[package]]
 name = "ironflowx-core"
 version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc3c7f882f8300d6089d26d1d187cab7cd4e38c231f876d2552cafaf50cdf139"
+source = "git+https://github.com/ironflowx/foundation?tag=v0.5.0#a3a8c934da744ee48c12e4e2f949d54d8d6beb4a"
 dependencies = [
  "uuid",
  "zeroize",
@@ -1421,8 +1420,7 @@ dependencies = [
 [[package]]
 name = "ironflowx-proto"
 version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9061532835419326c094918b693a07a902bb625d1da59c31bdb9e29d9c7996a1"
+source = "git+https://github.com/ironflowx/foundation?tag=v0.5.0#a3a8c934da744ee48c12e4e2f949d54d8d6beb4a"
 dependencies = [
  "base64 0.22.1",
  "buffa",
@@ -1431,7 +1429,7 @@ dependencies = [
  "connectrpc-build",
  "http",
  "hyper-util",
- "ironflowx-core 0.5.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ironflowx-core 0.5.0 (git+https://github.com/ironflowx/foundation?tag=v0.5.0)",
  "protox",
  "serde",
  "serde_json",
