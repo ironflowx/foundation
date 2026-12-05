@@ -171,12 +171,24 @@ A function's `max_attempts`, `first_delay_seconds` and `max_delay_seconds`, each
 **Run timeout**:
 A function's `run_timeout_seconds`: how long a run of it may take from its creation before the engine fails it with `ironflowx.run_timed_out`.
 
+**Step timeout**:
+A function's `step_timeout_seconds`, a default, or a begin's `timeout_seconds`, the lower of the two when both are set: how long the execution that begins a step may take over it before the engine fails that attempt with `ironflowx.step_timed_out`.
+
+**Deadline** (of a step):
+The begin record's event time plus the step timeout that applied, set by each begin that has one and given to the executor as `timeout_at`. It belongs to the execution that began the step and stops counting when that execution ends.
+
+**Effective deadline**:
+When a deadline may fire: a run's is its deadline; a step's is the later of its deadline and the open's time plus its execution's lease length, the claim's own rule, so a restart does not time out work that is still alive.
+
+**Timed out** (an execution):
+The execution a step timeout ended. The run's `timed_out` mark says so until the next claim clears it, and that execution's calls answer `Conflict`, `this execution timed out`.
+
 **Deadline** (of a run):
 Its creation record's event time plus its function's run timeout, fixed when the run is made. The engine fails a run that has not ended once its deadline has passed, whether or not anyone asks: a deadline is fired, a due time is checked.
 _Avoid_: due time, which only makes a queued run claimable
 
 **Fire**:
-`Engine::fire_due`: one submission, as the engine, that fails the runs whose deadline has passed, at most its limit of them, and answers how many and the next deadline left. Not an operation.
+`Engine::fire_due`: one submission, as the engine, that fails the runs whose deadline has passed, and the attempts of the steps whose effective deadline has, at most its limit of runs, and answers how many and the next effective deadline left. Not an operation.
 _Avoid_: timer, tick
 
 **Run**:
