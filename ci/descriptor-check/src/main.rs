@@ -784,7 +784,7 @@ fn write_defective(dir: &str) -> Result<()> {
 }
 
 /// Every `.proto` file under `roots`, by its path from its root, each once.
-fn proto_files(roots: &[String]) -> Result<BTreeSet<String>> {
+fn proto_files(roots: &[std::path::PathBuf]) -> Result<BTreeSet<String>> {
     fn walk(
         root: &std::path::Path,
         dir: &std::path::Path,
@@ -796,14 +796,18 @@ fn proto_files(roots: &[String]) -> Result<BTreeSet<String>> {
                 walk(root, &path, out)?;
             } else if path.extension().is_some_and(|x| x == "proto") {
                 let relative = path.strip_prefix(root).map_err(|e| e.to_string())?;
-                out.insert(relative.to_string_lossy().into_owned());
+                // A proto file's name is text: one not UTF-8 is refused, not read as another.
+                let name = relative
+                    .to_str()
+                    .ok_or_else(|| format!("{}: not a UTF-8 name", path.display()))?;
+                out.insert(name.to_owned());
             }
         }
         Ok(())
     }
     let mut out = BTreeSet::new();
     for root in roots {
-        walk(root.as_ref(), root.as_ref(), &mut out)?;
+        walk(root, root, &mut out)?;
     }
     Ok(out)
 }
@@ -940,14 +944,11 @@ fn field_lines(set: &[u8], owned: &BTreeSet<String>) -> Result<Vec<String>> {
 fn fields_of(roots: &[String]) -> Result<Vec<String>> {
     // Absolute, in order: protox opens a name that is also a path under a relative root as that
     // root's file, so a fixture's `crates/ironflowx-proto/proto/...` would stand for another.
+    // Kept as paths: a root that is not UTF-8 read as text would name another directory.
     let roots = roots
         .iter()
-        .map(|root| {
-            std::fs::canonicalize(root)
-                .map(|path| path.to_string_lossy().into_owned())
-                .map_err(|e| format!("{root}: {e}"))
-        })
-        .collect::<Result<Vec<String>>>()?;
+        .map(|root| std::fs::canonicalize(root).map_err(|e| format!("{root}: {e}")))
+        .collect::<Result<Vec<_>>>()?;
     let roots = roots.as_slice();
     let owned = proto_files(roots)?;
     let set = protox::Compiler::new(roots)

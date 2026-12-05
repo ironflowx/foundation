@@ -707,6 +707,19 @@ reject nested-added "$not_listed .ironflowx.v1.Run.Inner 1 x optional string"
 reject unimported "$not_listed .ironflowx.v1.Extra 1 x optional string"
 reject google "$not_listed .google.protobuf.Independent 1 x optional string"
 reject nested-root "$not_listed .review.PathProbe 1 note optional string json=\"note\""
+# A root through a link to a directory whose name is not UTF-8 is read there, not at a sibling
+# its lossy text names. A filesystem that refuses the name, as macOS's does, skips it.
+raw="$desc/non-utf8/raw-"$'\377'
+if mkdir -p "$raw/ironflowx/v1" 2>/dev/null; then
+  printf '%s\n' 'syntax = "proto3";' 'package review;' 'message PathProbe {' '  string note = 1;' '}' \
+    >"$raw/ironflowx/v1/path_probe.proto"
+  mkdir "$desc/non-utf8/raw-"$'\357\277\275'
+  ln -s "raw-"$'\377' "$desc/non-utf8/link"
+  ci/must-reject.sh "$not_listed .review.PathProbe 1 note optional string" -- \
+    ci/proto-fields.sh "$desc/non-utf8/link" "$proto"
+else
+  echo "purity: this filesystem refuses a name that is not UTF-8, so that root's fixture is skipped"
+fi
 reject extension3 \
   "$not_listed .google.protobuf.FieldOptions 51111 .ironflowx.v1.note optional string json=\"note\" presence extension" \
   "$not_listed .google.protobuf.FieldOptions 51112 .ironflowx.v1.notes repeated string json=\"notes\" extension"
