@@ -6860,9 +6860,31 @@ fn woke() -> (Store, String, Timestamp) {
     (s, claim.lease.to_string(), due_at)
 }
 
+/// A `sleep_seconds` is due after the begin even where the time saturates at the last timestamp:
+/// only a `sleep_until` that has passed completes at once.
+#[test]
+fn a_relative_sleep_at_the_last_timestamp_still_sleeps() {
+    let mut s = Store {
+        time: i64::MAX - 500,
+        ..Store::default()
+    };
+    s.outcome(Command::PutFunction(definition()), &key(1))
+        .unwrap();
+    s.outcome(start(), &key(1)).unwrap();
+    let Outcome::Claimed(Some(claim)) = s.outcome(claim(&["charge@v1"]), &key(1)).unwrap() else {
+        panic!("a claim");
+    };
+    s.time = i64::MAX;
+    let slept = s.outcome(sleep(&claim.lease.to_string(), 1, "nap", 1), &key(1));
+    let due_at = Timestamp::from_millis(i64::MAX);
+    assert_eq!(slept, Ok(Outcome::StepBegun(Begun::Sleeping { due_at })));
+    assert_replays(&s);
+}
+
 /// TMR-5, T4: a begin of a step first begun as a sleep answers by the due time its first begin
 /// recorded, whatever it asks: with a longer sleep, with a `sleep_until` still ahead, or with no
-/// sleep field, it completes with null, once, and the due time does not move.
+/// sleep field, it completes with null, once, and the due time does not move. A sleep field the
+/// checks refuse is refused there too, before the sleep completes and after.
 #[test]
 fn a_second_begin_of_a_sleep_answers_by_the_recorded_due_time() {
     type Ask = fn(&str, i64) -> Command;
@@ -6905,6 +6927,55 @@ fn a_second_begin_of_a_sleep_answers_by_the_recorded_due_time() {
         );
         assert_replays(&s);
     }
+    // "Whatever its valid duration": every begin's sleep fields are checked first, before the
+    // fence and before the recorded sleep answers, so a refused field is refused on a later begin,
+    // before the sleep completes and after, and records nothing (D170).
+    let refused: [(&str, Ask); 4] = [
+        ("0 seconds", |lease, _| sleep(lease, 1, "nap", 0)),
+        ("31,622,401 seconds", |lease, _| {
+            sleep(lease, 1, "nap", 31_622_401)
+        }),
+        ("366 days and 1 ms ahead", |lease, now| {
+            sleep_until(lease, 1, "nap", now + 31_622_400_000 + 1)
+        }),
+        ("both fields", |lease, now| {
+            let mut both = sleep(lease, 1, "nap", 60);
+            if let Command::BeginStep { sleep_until, .. } = &mut both {
+                *sleep_until = Some(Timestamp::from_millis(now + 60_000));
+            }
+            both
+        }),
+    ];
+    let (mut s, lease, _) = woke();
+    let null = Outcome::StepBegun(Begun::Completed {
+        output: b"null".to_vec(),
+    });
+    let refuse_all = |s: &mut Store, when: &str| {
+        for (case, cmd) in refused {
+            let e = s.outcome(cmd(&lease, s.time), &key(1)).unwrap_err();
+            let got = (e.kind(), e.reason());
+            let want = (ErrorKind::Invalid, Some("sleep_out_of_range"));
+            assert_eq!(got, want, "{case}, {when} the sleep completes");
+        }
+    };
+    refuse_all(&mut s, "before");
+    // Nothing was recorded: the next begin is the one that completes the sleep.
+    let (outcome, entries, _) = s
+        .run_cmd(begin(&lease, 1, "nap"), &key(1))
+        .unwrap()
+        .into_parts();
+    assert_eq!(outcome, null);
+    assert!(
+        matches!(
+            entries.as_slice(),
+            [Entry::StepCompleted { .. }, Entry::LeaseRenewed { .. }]
+        ),
+        "{entries:?}"
+    );
+    refuse_all(&mut s, "after");
+    let again = s.run_cmd(begin(&lease, 1, "nap"), &key(1)).unwrap();
+    assert_eq!(again.into_parts(), (null, Vec::new(), Vec::new()));
+    assert_replays(&s);
 }
 
 /// RUN-4, T4: a sleep is checked like any step. A begin of a sleep's position under another name
@@ -6938,7 +7009,7 @@ fn a_sleep_begun_under_another_name_fails_the_run_with_step_order() {
 /// TMR-004, T4: a `sleep_until` ahead is the due time itself; one at the begin's time or before
 /// it completes the step at once with null, and the execution goes on holding the run.
 #[test]
-fn a_sleep_until_ahead_is_the_due_time_and_one_passed_completes_at_once() {
+fn a_sleep_until_ahead_is_the_due_time_even_1_ms_ahead_and_one_passed_completes_at_once() {
     let (mut s, lease) = claimed();
     let lease = lease.to_string();
     s.time += 1_000;
@@ -6952,6 +7023,29 @@ fn a_sleep_until_ahead_is_the_due_time_and_one_passed_completes_at_once() {
     let r = the_run(&s);
     assert_eq!((r.status, r.due_at), (Status::Queued, Some(due)));
     assert_eq!(s.step(r.id, 1).unwrap().sleep_until, Some(due));
+    assert_replays(&s);
+    // It has no lower bound: 1 ms ahead sleeps until then, a claim a moment early takes nothing.
+    let (mut s, lease) = claimed();
+    s.time += 1_000;
+    let due = s.time + 1;
+    let slept = s.outcome(sleep_until(&lease.to_string(), 1, "nap", due), &key(1));
+    let due = Timestamp::from_millis(due);
+    assert_eq!(
+        slept,
+        Ok(Outcome::StepBegun(Begun::Sleeping { due_at: due }))
+    );
+    let r = the_run(&s);
+    assert_eq!((r.status, r.due_at), (Status::Queued, Some(due)));
+    assert_eq!(s.step(r.id, 1).unwrap().sleep_until, Some(due));
+    assert!(matches!(
+        s.outcome(claim(&["charge@v1"]), &key(1)),
+        Ok(Outcome::Claimed(None))
+    ));
+    s.time += 1;
+    assert!(matches!(
+        s.outcome(claim(&["charge@v1"]), &key(1)),
+        Ok(Outcome::Claimed(Some(_)))
+    ));
     assert_replays(&s);
     for passed in [0, 60_000] {
         let (mut s, lease) = claimed();
@@ -6969,20 +7063,29 @@ fn a_sleep_until_ahead_is_the_due_time_and_one_passed_completes_at_once() {
             }),
             "{passed}"
         );
-        assert!(
-            matches!(
-                entries.as_slice(),
-                [
-                    Entry::StepBegan { position: 1, once: false, input: None, .. },
-                    Entry::StepCompleted { position: 1, output, .. },
-                    Entry::LeaseRenewed { .. },
-                ] if output == b"null"
-            ),
-            "{passed}: {entries:?}"
-        );
         assert!(events.is_empty());
         let r = the_run(&s);
         let lease_until = Timestamp::from_millis(s.time + 60_000);
+        let expected = vec![
+            Entry::StepBegan {
+                run: r.id,
+                position: 1,
+                name: "nap".into(),
+                once: false,
+                input: None,
+                execution: 1,
+            },
+            Entry::StepCompleted {
+                run: r.id,
+                position: 1,
+                output: b"null".to_vec(),
+            },
+            Entry::LeaseRenewed {
+                run: r.id,
+                lease_until,
+            },
+        ];
+        assert_eq!(entries, expected, "{passed}");
         assert_eq!(
             (r.status, r.execution, r.lease_until),
             (Status::Running, 1, Some(lease_until)),
@@ -7076,7 +7179,6 @@ fn a_sleep_out_of_range_or_with_step_fields_is_refused_before_the_fence() {
                 sleep_seconds,
                 sleep_until,
             };
-            let before = s.log.len();
             let e = s.outcome(cmd, &key(1)).unwrap_err();
             let message = messages.iter().find(|(r, _)| *r == reason).unwrap().1;
             assert_eq!(
@@ -7084,7 +7186,6 @@ fn a_sleep_out_of_range_or_with_step_fields_is_refused_before_the_fence() {
                 (ErrorKind::Invalid, Some(reason), message),
                 "{case}"
             );
-            assert_eq!(s.log.len(), before, "{case}");
         }
     }
     // At each limit, the sleep is taken.

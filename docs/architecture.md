@@ -600,7 +600,7 @@ A report spends one attempt of its step or body (D98). A report is retried when 
 | `FailRun`, final or out of attempts | `failed`, with the report | `ironflowx.run.failed` |
 | `FailRun` or `FailStep` scheduled for retry | `queued`, due after the delay | |
 | `ReleaseRun` | `queued`, due now | |
-| `BeginStep` of a new sleep | `queued`, due at the sleep's due time ([Sleep](#sleep)) | |
+| `BeginStep` of a new sleep whose due time is ahead | `queued`, due at the sleep's due time ([Sleep](#sleep)); a `sleep_until` that has passed completes the step, and the run stays `running` | |
 | `RelabelRun` of a `running` run | `queued`, due now, on the new label | |
 | A step-order mismatch, too many steps or the tenth lost lease | `failed`, with the engine's error | `ironflowx.run.failed` |
 
@@ -641,7 +641,7 @@ These checks run before the fence, after the step's position and name, and refus
 | At most one of `sleep_seconds` and `sleep_until`. `sleep_seconds` is 1–31,622,400 (366 days), and `sleep_until` at most 31,622,400 seconds after the begin's event time | `Invalid`, reason `sleep_out_of_range` |
 | No `once`, no `input` | `Invalid`, reason `sleep_with_step_fields` |
 
-The wire's oneof holds one of the two, so only an embedder can send both; the proto client refuses a request that holds both as the engine does, with `sleep_out_of_range`, and a JSON body that names both does not decode. A time the wire cannot hold, finer than a millisecond or outside years 0001 to 9999, is `Invalid`, as for a key's expiry. A later begin of a sleep step is checked as any begin is, so a refused sleep field is refused there too, before the recorded sleep answers.
+The wire's oneof holds one of the two, so only an embedder can send both; the proto client refuses a request that holds both as the engine does, with `sleep_out_of_range`, and a JSON body that sets both to values other than `null` does not decode. A time the wire cannot hold, finer than a millisecond or outside years 0001 to 9999, is `Invalid`, as for a key's expiry. A later begin of a sleep step is checked as any begin is, so a refused sleep field is refused there too, before the recorded sleep answers.
 
 ### Forking a run
 

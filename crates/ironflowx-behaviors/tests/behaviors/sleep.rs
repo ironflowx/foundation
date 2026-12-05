@@ -490,13 +490,15 @@ async fn goes_on_holding(w: &mut Runs) {
 }
 
 #[then(regex = r"^the (?:engine refuses it|fork is refused) as invalid with reason (\w+)$")]
-fn refused_invalid(w: &mut Runs, reason: String) {
+async fn refused_invalid(w: &mut Runs, reason: String) {
     let e = w.sleep.refused.as_ref().expect("a refusal");
     assert_eq!(
         (e.kind, e.reason.as_deref()),
         (ErrorKind::Invalid, Some(reason.as_str())),
         "{e:?}"
     );
+    // A refusal appends nothing, whether or not the scenario says so.
+    w.nothing_appended().await;
 }
 
 #[then("nothing is appended")]

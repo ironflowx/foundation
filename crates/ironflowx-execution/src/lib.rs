@@ -1910,23 +1910,36 @@ struct Begin<'a> {
     name: &'a str,
     once: bool,
     input: Option<&'a [u8]>,
-    /// A sleep's due time, checked.
-    sleep: Option<Timestamp>,
+    /// A sleep, checked.
+    sleep: Option<Sleep>,
 }
 
-/// A begin's sleep fields, checked before the fence: when the sleep is due, or `None` for a step
-/// that is not a sleep (architecture.md, "Sleep").
+/// A begin's sleep, checked.
+#[derive(Clone, Copy)]
+enum Sleep {
+    /// Due then, ahead of the begin.
+    Due(Timestamp),
+    /// A `sleep_until` at the begin's time or before it: over as it begins.
+    Passed,
+}
+
+/// A begin's sleep fields, checked before the fence: the sleep, or `None` for a step that is not
+/// a sleep (architecture.md, "Sleep").
 fn sleep_due<E>(
     seconds: Option<u32>,
     until: Option<Timestamp>,
     once: bool,
     input: bool,
     now: Timestamp,
-) -> Result<Option<Timestamp>, Error<E>> {
-    let due = match (seconds, until) {
+) -> Result<Option<Sleep>, Error<E>> {
+    let sleep = match (seconds, until) {
         (None, None) => return Ok(None),
-        (Some(seconds), None) if SLEEP_SECONDS.contains(&seconds) => after(now, seconds),
-        (None, Some(until)) if until <= after(now, *SLEEP_SECONDS.end()) => until,
+        // Only a time the request names can have passed; `after` saturates.
+        (Some(seconds), None) if SLEEP_SECONDS.contains(&seconds) => {
+            Sleep::Due(after(now, seconds))
+        }
+        (None, Some(until)) if until <= now => Sleep::Passed,
+        (None, Some(until)) if until <= after(now, *SLEEP_SECONDS.end()) => Sleep::Due(until),
         _ => {
             let (min, max) = (SLEEP_SECONDS.start(), SLEEP_SECONDS.end());
             let r = Refusal::invalid(format!(
@@ -1940,7 +1953,7 @@ fn sleep_due<E>(
         let r = Refusal::invalid("a sleep has no once and no input");
         return Err(refused(r.with_reason("sleep_with_step_fields")));
     }
-    Ok(Some(due))
+    Ok(Some(sleep))
 }
 
 /// `BeginStep` after the fence: the Steps table (architecture.md, "Steps", "Sleep").
@@ -2061,7 +2074,7 @@ fn begin_step<V: ExecutionView>(
         execution: run.execution,
     };
     // A sleep whose time has passed is over as it begins: it completes, and the execution goes on.
-    if sleep.is_some_and(|due_at| due_at <= now) {
+    if let Some(Sleep::Passed) = sleep {
         let completed = Entry::StepCompleted {
             run: run.id,
             position,
@@ -2072,7 +2085,7 @@ fn begin_step<V: ExecutionView>(
         });
         return answer(outcome, vec![entry, completed, renewal(run, now)]);
     }
-    if let Some(due_at) = sleep {
+    if let Some(Sleep::Due(due_at)) = sleep {
         // The execution ends here, as a release ends it, so no lease is renewed (T4).
         let sleep = Entry::SleepScheduled {
             run: run.id,

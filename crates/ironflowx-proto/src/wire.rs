@@ -443,14 +443,9 @@ impl TryFrom<crate::CreateKeyRequest> for CreateKeyRequest {
     type Error = OpError;
 
     fn try_from(r: crate::CreateKeyRequest) -> Result<Self, OpError> {
-        // The bound sent for a stored time is no expiry anyone asked for.
-        let sent = |at| match read_time(sent_time(at)) {
-            Ok(read) if read == at => Ok(sent_time(at)),
-            _ => Err(no_time()),
-        };
         Ok(Self {
             scopes: sent_scopes(&r.scopes),
-            expires_at: r.expires_at.map(sent).transpose()?.into(),
+            expires_at: r.expires_at.map(sent_exactly).transpose()?.into(),
             label: r.label,
             if_label_absent: r.if_label_absent,
             ..Self::default()
@@ -1828,13 +1823,7 @@ impl TryFrom<crate::BeginStepRequest> for BeginStepRequest {
             sleep: match (r.sleep_seconds, r.sleep_until) {
                 (None, None) => None,
                 (Some(seconds), None) => Some(Sleep::SleepSeconds(seconds)),
-                (None, Some(until)) => match read_time(sent_time(until)) {
-                    // A time the wire cannot hold is not clamped to one it can.
-                    Ok(read) if read == until => {
-                        Some(Sleep::SleepUntil(Box::new(sent_time(until))))
-                    }
-                    _ => return Err(no_time()),
-                },
+                (None, Some(until)) => Some(Sleep::SleepUntil(Box::new(sent_exactly(until)?))),
                 // The wire holds one: refused as the engine refuses both.
                 (Some(_), Some(_)) => {
                     return Err(OpError {
@@ -2454,6 +2443,16 @@ fn sent_time(at: Timestamp) -> WireTime {
         // Below 1e9, so it fits.
         nanos: (millis.rem_euclid(1_000) * 1_000_000) as i32,
         ..WireTime::default()
+    }
+}
+
+/// `at` to send in a request: a time the wire cannot hold is refused, not clamped to one it can,
+/// which would be a time nobody asked for.
+fn sent_exactly(at: Timestamp) -> Result<WireTime, OpError> {
+    let sent = sent_time(at);
+    match read_time(sent.clone()) {
+        Ok(read) if read == at => Ok(sent),
+        _ => Err(no_time()),
     }
 }
 

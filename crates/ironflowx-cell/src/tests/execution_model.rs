@@ -154,6 +154,8 @@ struct Model {
     functions: BTreeMap<String, Function>,
     runs: Vec<Run>,
     steps: HashMap<(RunId, u32), Step>,
+    /// Sleeps that completed as they began, which record no due time, and their forks' copies.
+    passed: std::collections::HashSet<(RunId, u32)>,
     keys: BTreeMap<String, RunId>,
     events: Vec<Event>,
     records: Vec<Recorded>,
@@ -187,6 +189,7 @@ impl Model {
             functions: BTreeMap::new(),
             runs: Vec::new(),
             steps: HashMap::new(),
+            passed: std::collections::HashSet::new(),
             keys: BTreeMap::new(),
             events: Vec::new(),
             records: Vec::new(),
@@ -509,6 +512,9 @@ impl Model {
         for position in 1..from_step {
             let original = self.steps[&(parent.id, position)].clone();
             self.steps.insert((run, position), original);
+            if self.passed.contains(&(parent.id, position)) {
+                self.passed.insert((run, position));
+            }
         }
         if let Some(key) = key {
             self.keys.insert(key.into(), run);
@@ -1422,6 +1428,7 @@ impl Model {
                 sleep_until: None,
             },
         );
+        self.passed.insert((lease.run, position));
         let run = self.run_mut(lease.run);
         run.steps = position;
         run.step = None;
@@ -1548,20 +1555,24 @@ impl Model {
         self.check_run(lease.run).await;
         let again = rebegin(&text, position, self.now(), rng);
         self.appends_nothing(who, again, Ok(null)).await;
+        // Every begin's sleep fields are checked first: refused after the sleep completes too.
+        if rng.pick(4) == 0 {
+            let (cmd, reason) = refused_sleep(&text, position, self.now(), rng);
+            self.appends_nothing(who, cmd, Err(reason)).await;
+        }
     }
 
     /// TMR-6 on `run` in the store: each of its sleeps keeps the due time its first begin set,
     /// through relabels, wakes, repeated begins and reopens, and a fork's copy keeps it too. Each
-    /// completed sleep reads null, in its run and in a fork that carries it (TMR-010). Checked
-    /// before the journal's checks, which read the same step.
+    /// completed sleep reads null, one that completed as it began too, in its run and in a fork
+    /// that carries it (TMR-010). Checked before the journal's checks, which read the same step.
     fn sleeps_kept(&self, view: &ReadStore<'_>, run: &Run) {
         let sequence = run.sequence;
         for position in 1..=run.steps {
-            let Some(model) = self
-                .steps
-                .get(&(run.id, position))
-                .filter(|step| step.sleep_until.is_some())
-            else {
+            let slept = |step: &&Step| {
+                step.sleep_until.is_some() || self.passed.contains(&(run.id, position))
+            };
+            let Some(model) = self.steps.get(&(run.id, position)).filter(slept) else {
                 continue;
             };
             let step = view.step(run.id, position).unwrap();

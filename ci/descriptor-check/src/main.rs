@@ -17,7 +17,8 @@
 //! - `execution.proto`'s file descriptor (its service, its methods and their options, its
 //!   messages, imports and file options) must be the reference's, byte for byte, but for `ADDED`
 //!   and `NEW`: the fields and messages added after `v0.5.0` that the 0.6 PRD's "Amends" table
-//!   lists, each exactly as it is encoded today, a field last in its message, any of them absent;
+//!   lists, each exactly as it is encoded today, a field last in its message, any of them absent
+//!   but a field in a oneof another addition brings, which comes only with that one;
 //! - so must every message and enum of another file that its messages reach, transitively
 //!   (`Claim.event` reaches `Event`, which reaches `Timestamp`), but for `ADDED`; and each such
 //!   type must stay in its file, whose name, package, options, syntax and edition must stand:
