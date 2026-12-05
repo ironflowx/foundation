@@ -2158,6 +2158,9 @@ mod retry_plan {
             )
             .unwrap();
         }
+        // Only a `once` step records an unknown outcome (step 5 check 1).
+        conn.execute("UPDATE steps SET once = 1 WHERE run_id = ?1", [&ids[3]])
+            .unwrap();
         let deadlines = |conn: &Connection| -> Vec<Option<i64>> {
             let mut read = conn
                 .prepare("SELECT deadline FROM steps ORDER BY run_id, position")
