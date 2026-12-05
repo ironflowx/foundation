@@ -6617,13 +6617,13 @@ async fn next_deadline_leaves_out_a_step_behind_its_runs_deadline() {
     execute(&ledger, begin).await.unwrap();
     let (step, own) = (T + 10_000, T + 30_000);
     assert_eq!(
-        ledger.next_deadline().await,
+        ledger.next_deadline().await.map(|(next, _)| next),
         Ok(Some(Timestamp::from_millis(step))),
         "the step's, first"
     );
     clock.step(30_000);
     assert_eq!(
-        ledger.next_deadline().await,
+        ledger.next_deadline().await.map(|(next, _)| next),
         Ok(Some(Timestamp::from_millis(own))),
         "at the run's deadline, the run's alone"
     );
@@ -6631,15 +6631,23 @@ async fn next_deadline_leaves_out_a_step_behind_its_runs_deadline() {
     execute(&ledger, put("other", "v1", &[])).await.unwrap();
     clock.set(Timestamp::from_millis(T + 5_000));
     assert_eq!(
-        ledger.next_deadline().await,
+        ledger.next_deadline().await.map(|(next, _)| next),
         Ok(Some(Timestamp::from_millis(own))),
         "a clock behind the last record, the run's alone"
+    );
+    assert_eq!(
+        ledger.next_deadline().await.map(|(_, at)| at),
+        Ok(Timestamp::from_millis(T + 30_000)),
+        "read at the last record's time"
     );
     // A step read that fails fails the answer, rather than leaving the step out.
     let db = rusqlite::Connection::open(dir.path().join("read.db")).unwrap();
     db.execute_batch("DROP TABLE steps").unwrap();
     drop(db);
-    assert_eq!(ledger.next_deadline().await, Err(ReadError::Unavailable));
+    assert_eq!(
+        ledger.next_deadline().await.map(|(next, _)| next),
+        Err(ReadError::Unavailable)
+    );
 }
 
 /// A run timeout that ends a run with a timed step open clears the step's stored deadline in the
@@ -6699,7 +6707,7 @@ async fn an_ended_runs_open_step_leaves_no_deadline_live_or_rebuilt() {
         std::slice::from_ref(&cleared),
         "the run's end took it"
     );
-    assert_eq!(ledger.next_deadline().await, Ok(None));
+    assert_eq!(ledger.next_deadline().await.map(|(next, _)| next), Ok(None));
     ledger.close().await;
     let db = rusqlite::Connection::open(dir.path().join("read.db")).unwrap();
     let other = uuid::Uuid::now_v7().to_string();
@@ -6741,7 +6749,10 @@ async fn a_completion_before_the_fire_counts_at_the_committed_head() {
     let deadline = Timestamp::from_millis(T + 30_000);
     let read = ledger.get_run(&run.to_string()).await.unwrap();
     assert_eq!(read.deadline, Some(deadline));
-    assert_eq!(ledger.next_deadline().await, Ok(Some(deadline)));
+    assert_eq!(
+        ledger.next_deadline().await.map(|(next, _)| next),
+        Ok(Some(deadline))
+    );
     assert_eq!(claim_of(&ledger, &["charge@v1"]).await, Some(run));
     clock.step(30_001);
     let complete = Command::Complete {
@@ -6758,7 +6769,7 @@ async fn a_completion_before_the_fire_counts_at_the_committed_head() {
         })
     );
     assert_eq!(
-        ledger.next_deadline().await,
+        ledger.next_deadline().await.map(|(next, _)| next),
         Ok(None),
         "an ended run's is none"
     );
@@ -6868,7 +6879,9 @@ async fn after_a_reopen_steps_fire_in_effective_order() {
     ledger.close().await;
     clock.step(20_000);
     let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
-    assert_eq!(ledger.next_deadline().await, Ok(at(40)), "effective");
+    // The next deadline, and the event time the read judged it at.
+    let read_at = |next: i64, now: i64| Ok((at(next), Timestamp::from_millis(T + now * 1_000)));
+    assert_eq!(ledger.next_deadline().await, read_at(40, 20), "effective");
     let fire = || Command::Fire {
         limit: FireLimit::new(1).unwrap(),
     };
@@ -6889,7 +6902,7 @@ async fn after_a_reopen_steps_fire_in_effective_order() {
     );
     let open = ledger.get_run(&slow.to_string()).await.unwrap();
     assert!(!open.timed_out, "slow is still protected");
-    assert_eq!(ledger.next_deadline().await, Ok(at(320)));
+    assert_eq!(ledger.next_deadline().await, read_at(320, 40));
     clock.set(Timestamp::from_millis(T + 320_000));
     assert_eq!(execute(&ledger, fire()).await.unwrap(), fired(at(86_400)));
     let read = ledger.get_run(&slow.to_string()).await.unwrap();
@@ -6911,7 +6924,7 @@ async fn after_a_reopen_steps_fire_in_effective_order() {
         ],
         "the step rows after both fires"
     );
-    assert_eq!(ledger.next_deadline().await, Ok(at(86_400)));
+    assert_eq!(ledger.next_deadline().await, read_at(86_400, 320));
     let read = ledger.get_run(&far.to_string()).await.unwrap();
     assert!(!read.timed_out, "far is a day ahead");
     let before = snapshot(&ledger).await;

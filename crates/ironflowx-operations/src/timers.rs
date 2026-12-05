@@ -1,12 +1,14 @@
-//! Fire: the engine commits the deadlines that have passed, as the engine (T2, T3, T8).
+//! Fire: the engine commits the deadlines that have passed, as the engine (T2, T3, T8), and its
+//! driver calls it on time (T12).
 
 use std::fmt;
+use std::time::Duration;
 
-use ironflowx_cell::{LedgerState, Submission, SubmitError};
+use ironflowx_cell::{Fault, LedgerState, Submission, SubmitError};
 use ironflowx_core::{SubmitAs, Timestamp};
 use ironflowx_execution::{Command, FireLimit, Outcome};
 
-use crate::{Engine, execution};
+use crate::{Engine, RECHECK, changed_or_slept, execution, unless_drained};
 
 /// What one [`Engine::fire_due`] committed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +82,68 @@ impl Engine {
             Err(SubmitError::Unknown) => Err(FireError::Unknown),
             Err(SubmitError::Refused(refusal)) => {
                 unreachable!("no rule refuses a fire: {refusal:?}")
+            }
+        }
+    }
+
+    /// The timer driver: fires each deadline once it has passed, with no request, until the engine
+    /// drains (T12). It reads the next deadline and calls [`Engine::fire_due`] with the most a fire
+    /// takes only when that deadline has passed at the event time the read judged it at, the
+    /// later of the engine's clock and the last record's time, so a clock set back delays nothing
+    /// already due. After a fire it reads again, and fires again if one is still due, as a full
+    /// batch may leave one. Otherwise it
+    /// sleeps until the first of that deadline, by the clock, a commit (which may set an earlier
+    /// one), 5 seconds, or [`Engine::begin_drain`], then reads again. So with nothing due it
+    /// submits nothing, and while it runs a timeout fires about as soon as it is due.
+    ///
+    /// Not an operation, and nothing starts it but its host: `ironflowx-host`'s `serve` spawns it
+    /// beside its accept loop over the engine it shares, and joins it after the drain, before it
+    /// closes the engine. An embedder that never runs it, nor calls `fire_due`, gets no timeouts;
+    /// sleeps and retry delays still work, since a claim checks a due time itself.
+    ///
+    /// # Errors
+    ///
+    /// The ledger's [`Fault`] once it fails, as [`Engine::faulted`] would resolve, whether a read
+    /// or a fire meets it, or the outcome of a fire is unknown. It ends then: the host closes the
+    /// engine and opens it again.
+    ///
+    /// # Panics
+    ///
+    /// Outside a tokio runtime with its timer enabled.
+    pub async fn drive_timers(&self) -> Result<(), Fault> {
+        let mut drain = self.drain.subscribe();
+        loop {
+            // Taken before the read, so a commit after it wakes the wait below. A drain ends the
+            // read or the wait, at once if one has begun, or a fire, which a drain refuses; a fire
+            // submitted is awaited.
+            let mut changes = self.ledger.changes();
+            let Some(read) = unless_drained(&mut drain, self.ledger.next_deadline()).await else {
+                return Ok(());
+            };
+            let (next, at) = read.map_err(|_| Fault)?;
+            let now = self.clock.now();
+            // Passed at the event time the read chose it by: grounds to fire. The writer decides,
+            // at its own time, what is still due; a fire that finds nothing appends nothing.
+            if next.is_some_and(|due| due <= at) {
+                match self.fire_due(FireLimit::MAX).await {
+                    // Read again: a full batch may leave a deadline passed.
+                    Ok(_) => continue,
+                    Err(FireError::Draining) => return Ok(()),
+                    Err(FireError::Unavailable | FireError::Unknown) => return Err(Fault),
+                }
+            }
+            // Behind the last record, event time stands still until the clock passes it, or a
+            // commit, which wakes the wait, moves it: the distance is the clock's.
+            let nap = next.map_or(RECHECK, |due| {
+                let millis = due.as_millis().saturating_sub(now.as_millis());
+                RECHECK.min(Duration::from_millis(u64::try_from(millis).unwrap_or(0)))
+            });
+            // A failed ledger wakes it too, and the next read meets the fault.
+            if unless_drained(&mut drain, changed_or_slept(&mut changes, nap))
+                .await
+                .is_none()
+            {
+                return Ok(());
             }
         }
     }

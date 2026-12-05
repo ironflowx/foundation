@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
-use ironflowx_cell::{Ledger, Outcome, Submission};
+use ironflowx_cell::{Changes, Ledger, Outcome, Submission};
 use ironflowx_core::{
     Address, Clock, Emitter, EnvRef, ErrorKind, IncarnationToken, ParseError, Scope, Secret,
     SubmitAs, Timestamp,
@@ -779,19 +779,8 @@ impl Operations for Engine {
                 }
                 continue;
             }
-            let mut woken = pin!(changes.changed());
-            let mut slept = pin!(tokio::time::sleep(nap.min(left)));
-            let either = poll_fn(|cx| {
-                let ready =
-                    woken.as_mut().poll(cx).is_ready() || slept.as_mut().poll(cx).is_ready();
-                if ready {
-                    Poll::Ready(())
-                } else {
-                    Poll::Pending
-                }
-            });
             // Read again whichever it was: a due run comes before a drain.
-            unless_drained(&mut drain, either).await;
+            unless_drained(&mut drain, changed_or_slept(&mut changes, nap.min(left))).await;
         }
     }
 
@@ -1013,6 +1002,20 @@ impl Engine {
         })
         .await
     }
+}
+
+/// Resolves at the first of a commit `changes` tells of, a ledger fault among them, and `nap`.
+async fn changed_or_slept(changes: &mut Changes, nap: Duration) {
+    let mut woken = pin!(changes.changed());
+    let mut slept = pin!(tokio::time::sleep(nap));
+    poll_fn(|cx| {
+        if woken.as_mut().poll(cx).is_ready() || slept.as_mut().poll(cx).is_ready() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
 }
 
 /// `f`'s output, or `None` once the engine drains while `f` is pending.
