@@ -1395,6 +1395,7 @@ fn execution_entries(run: ironflowx_core::RunId) -> Vec<ironflowx_execution::Sto
             max_attempts: Some(5),
             first_delay_seconds: None,
             max_delay_seconds: Some(u32::MAX),
+            run_timeout_seconds: None,
         }),
         Entry::RunCreated {
             run,
@@ -2975,6 +2976,7 @@ async fn a_runs_end_and_its_event_are_one_record() {
         max_attempts: None,
         first_delay_seconds: None,
         max_delay_seconds: None,
+        run_timeout_seconds: None,
     });
     execute(&ledger, put).await.unwrap();
     let start = start("charge");
@@ -3226,6 +3228,7 @@ async fn a_replayed_step_appends_nothing() {
         max_attempts: None,
         first_delay_seconds: None,
         max_delay_seconds: None,
+        run_timeout_seconds: None,
     });
     execute(&ledger, put).await.unwrap();
     let start = start("charge");
@@ -3281,6 +3284,7 @@ fn put(name: &str, code: &str, triggers: &[&str]) -> ironflowx_execution::Comman
         max_attempts: None,
         first_delay_seconds: None,
         max_delay_seconds: None,
+        run_timeout_seconds: None,
     })
 }
 
@@ -3734,7 +3738,7 @@ async fn the_read_store_counts_the_functions_of_an_environment() {
     let conn = rusqlite::Connection::open(dir.path().join("read.db")).unwrap();
     conn.execute_batch(
         "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 998)
-         INSERT INTO functions SELECT 'f' || i, 'v1', NULL, NULL, NULL, 0, put_by
+         INSERT INTO functions SELECT 'f' || i, 'v1', NULL, NULL, NULL, 0, put_by, NULL
              FROM n, (SELECT put_by FROM functions WHERE name = 'seed');",
     )
     .unwrap();
@@ -5121,6 +5125,8 @@ entry_kinds! {
     Entry::RunForked(_) => 21 at step 42,
     Entry::RunRelabelled { .. } => 22 at step 43,
     Entry::SleepScheduled { .. } => 26 at step 45,
+    Entry::FunctionTimeouts { .. } => 23 at step 46,
+    Entry::RunDeadline { .. } => 24 at step 47,
 }
 
 /// The kinds of the entries of the log's last record, events as 0, in order.
@@ -5213,8 +5219,9 @@ async fn a_restart_after_a_record_of_each_entry_kind_keeps_or_rebuilds_its_read_
     // A third run, from step 22, leaves a once step open, so its next execution's begin fails
     // the step (step 27) and a begin under another name fails the run, naming the step (28).
     // Step 41 starts a run with a key, step 42 forks the first run, and step 43 relabels the fork.
-    // Step 44 claims the keyed run, and its step 1 sleeps at step 45.
-    for i in 0..46 {
+    // Step 44 claims the keyed run, and its step 1 sleeps at step 45. Step 46 puts "charge" with
+    // a run timeout, step 47 starts a run of it, and step 48 fires once that run is due.
+    for i in 0..49 {
         let step = match i {
             0 => Step::Emit("a"),
             1 => Step::Execute(put("charge", "v1", &["order.placed"])),
@@ -5303,6 +5310,24 @@ async fn a_restart_after_a_record_of_each_entry_kind_keeps_or_rebuilds_its_read_
                 input: None,
                 sleep_seconds: Some(60),
             }),
+            46 => {
+                let ironflowx_execution::Command::PutFunction(d) = put("charge", "v1", &[]) else {
+                    unreachable!()
+                };
+                Step::Execute(ironflowx_execution::Command::PutFunction(
+                    ironflowx_execution::Definition {
+                        run_timeout_seconds: Some(60),
+                        ..d
+                    },
+                ))
+            }
+            47 => Step::Execute(start("charge")),
+            48 => {
+                clock.step(60_000);
+                Step::Execute(Command::Fire {
+                    limit: ironflowx_execution::FireLimit::MAX,
+                })
+            }
             _ => {
                 if i > 11 {
                     clock.step(10_000);

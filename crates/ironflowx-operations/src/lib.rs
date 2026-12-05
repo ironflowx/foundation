@@ -12,6 +12,7 @@ mod events;
 mod execution;
 mod open;
 mod recover;
+mod timers;
 
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -58,9 +59,11 @@ use admission::{Authorized, EmbedderGrant};
 pub use events::check_emit;
 pub use ironflowx_authz::SeedState;
 pub use ironflowx_cell::{Fault, HostClock, LedgerState, OpenError};
+pub use ironflowx_execution::FireLimit;
 pub use ironflowx_store::{RecoverError, StoreError};
 pub use open::{EngineError, generate_seed, is_bootstrapped, key_id};
 pub use recover::recover_admin_key;
+pub use timers::{FireError, Fired};
 
 /// An open data directory: its control plane, its environment's ledger and the root's lock.
 ///

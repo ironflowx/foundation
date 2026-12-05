@@ -36,6 +36,7 @@ where
     relabels(&mut make());
     explain_reads(&mut make());
     sleeps(&mut make());
+    deadlines(&mut make());
 }
 
 fn at(millis: i64) -> Timestamp {
@@ -73,6 +74,7 @@ fn queued(n: u32, due: i64) -> Run {
         error: None,
         ended_at: None,
         relabelled: false,
+        deadline: None,
     }
 }
 
@@ -129,6 +131,7 @@ fn functions(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: 
             max_attempts: Some(3),
             first_delay_seconds: Some(4),
             max_delay_seconds: Some(60),
+            run_timeout_seconds: Some(86_400),
         },
         put_at: at(100),
         put_by: by(1),
@@ -1822,5 +1825,108 @@ fn sleeps(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: Deb
         ),
         open,
         "nor does another step's"
+    );
+}
+
+/// A function's run timeout and a run's deadline are set by their companions; a run with a
+/// deadline is listed by it, the earliest first, then by run ID as text, until it ends; a queued
+/// run fails as a running one does. A missing function or run, a deadline set twice and one on a
+/// running run are refused, each leaving the store as it was.
+fn deadlines(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Error: Debug>)) {
+    let mut function = Function {
+        definition: Definition {
+            name: "charge".into(),
+            code: "v1".into(),
+            triggers: Vec::new(),
+            max_attempts: None,
+            first_delay_seconds: None,
+            max_delay_seconds: None,
+            run_timeout_seconds: None,
+        },
+        put_at: at(1),
+        put_by: by(1),
+    };
+    t.put_function(&function).unwrap();
+    t.set_run_timeout("charge", 31_622_400).unwrap();
+    function.definition.run_timeout_seconds = Some(31_622_400);
+    assert_eq!(t.function("charge").unwrap(), Some(function.clone()));
+    assert!(
+        t.set_run_timeout("refund", 60).is_err(),
+        "a missing function"
+    );
+    assert_eq!(t.function("refund").unwrap(), None);
+    // A put replaces the timeout with its own: none, before its companion.
+    function.definition.run_timeout_seconds = None;
+    t.put_function(&function).unwrap();
+    assert_eq!(t.function("charge").unwrap(), Some(function));
+
+    // Runs 1 to 4 queued, 5 running; 2 and 3 share a deadline, and 4 has none.
+    let ids: Vec<RunId> = (1..=4)
+        .map(|n| {
+            let run = queued(n, 100);
+            t.create_run(&run).unwrap();
+            run.id
+        })
+        .collect();
+    for (id, deadline) in [(ids[2], 3_000), (ids[0], 5_000), (ids[1], 3_000)] {
+        t.set_deadline(id, at(deadline)).unwrap();
+    }
+    let held = queued(5, 100);
+    t.create_run(&held).unwrap();
+    t.set_deadline(held.id, at(4_000)).unwrap();
+    t.claim(held.id, 1, at(10_100), 10, &by(2)).unwrap();
+    let expected = vec![
+        (ids[1], at(3_000)),
+        (ids[2], at(3_000)),
+        (held.id, at(4_000)),
+        (ids[0], at(5_000)),
+    ];
+    assert_eq!(t.deadlines(10).unwrap(), expected, "by deadline, then ID");
+    assert_eq!(t.deadlines(2).unwrap(), expected[..2], "at most the limit");
+    assert_eq!(read_run(t, ids[1]).deadline, Some(at(3_000)));
+
+    let before = read_run(t, ids[1]);
+    assert!(t.set_deadline(ids[1], at(9_000)).is_err(), "fixed once set");
+    assert_eq!(read_run(t, ids[1]), before);
+    let before = read_run(t, held.id);
+    assert!(t.set_deadline(held.id, at(9_000)).is_err(), "a running run");
+    assert_eq!(read_run(t, held.id), before);
+    let missing = queued(9, 100).id;
+    assert!(t.set_deadline(missing, at(9_000)).is_err(), "a missing run");
+    assert!(t.run(missing).unwrap().is_none());
+
+    // A queued run in a retry fails with no due time and no retry; a held one with no lease.
+    t.claim(ids[1], 1, at(10_100), 10, &by(2)).unwrap();
+    t.retry(ids[1], &body_error(), at(20_000), RetryTarget::Body)
+        .unwrap();
+    let mut run = read_run(t, ids[1]);
+    assert_eq!(
+        (run.status, run.retry),
+        (Status::Queued, Some(RetryTarget::Body))
+    );
+    let error = RunError {
+        code: Some("ironflowx.run_timed_out".into()),
+        message: "timed out".into(),
+        step: None,
+    };
+    t.fail_run(ids[1], &error, at(30_000)).unwrap();
+    run.status = Status::Failed;
+    run.error = Some(error.clone());
+    run.ended_at = Some(at(30_000));
+    (run.due_at, run.retry) = (None, None);
+    assert_eq!(read_run(t, ids[1]), run, "a queued run fails");
+    t.fail_run(held.id, &error, at(30_000)).unwrap();
+    let held = read_run(t, held.id);
+    assert_eq!((held.status, held.lease_until), (Status::Failed, None));
+    assert!(t.fail_run(held.id, &error, at(40_000)).is_err(), "ended");
+    assert_eq!(
+        read_run(t, held.id),
+        held,
+        "a refused failure changes nothing"
+    );
+    assert_eq!(
+        t.deadlines(10).unwrap(),
+        [(ids[2], at(3_000)), (ids[0], at(5_000))],
+        "an ended run is not listed"
     );
 }

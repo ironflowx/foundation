@@ -106,6 +106,7 @@ fn definition() -> Definition {
         max_attempts: None,
         first_delay_seconds: None,
         max_delay_seconds: None,
+        run_timeout_seconds: None,
     }
 }
 
@@ -2131,6 +2132,10 @@ impl ExecutionView for Failing<'_> {
         let ok = self.store.journal_before(run, through, positions);
         self.fail("journal_before", ok)
     }
+
+    fn deadlines(&self, limit: u32) -> Result<Vec<(RunId, Timestamp)>, String> {
+        self.fail("deadlines", self.store.deadlines(limit))
+    }
 }
 
 /// A read the caps or a page need that fails is the store's error, never a put that passes a cap
@@ -2320,7 +2325,7 @@ impl Store {
             run_ids: &mut ids,
             retry_jitter: &mut std::iter::repeat(32_768),
         };
-        let entries = ironflowx_execution::trigger(&self.tables, events, draws);
+        let entries = ironflowx_execution::trigger(&self.tables, events, now(self.time), draws);
         self.drawn = drawn.get();
         let entries = entries.map_err(|e| match e {
             Error::Refused(r) => r,
@@ -2454,7 +2459,7 @@ fn a_failed_read_of_triggers_or_of_a_runs_event_is_the_stores_error() {
             run_ids: &mut std::iter::once("0190b5f0-0000-7000-8000-000000000123".parse().unwrap()),
             retry_jitter: &mut std::iter::empty(),
         };
-        let made = ironflowx_execution::trigger(&view, std::slice::from_ref(&new), draws);
+        let made = ironflowx_execution::trigger(&view, std::slice::from_ref(&new), now(T), draws);
         assert_eq!(made, Err(Error::Store(format!("{read} failed"))));
     }
     s.trigger(&[new], &key(2)).unwrap();
@@ -4111,6 +4116,7 @@ fn a_journal_holds_every_change_of_a_run_in_order() {
                 function: "charge".into(),
                 code: "v1".into(),
                 origin: Origin::Input(b"null".to_vec()),
+                deadline: None,
             },
             JournalKind::Claimed {
                 execution: 1,
@@ -4337,6 +4343,7 @@ fn a_journal_read_answers_not_found_and_its_first_page() {
                 function: "charge".into(),
                 code: "v1".into(),
                 origin: Origin::Input(b"[ 7 ]".to_vec()),
+                deadline: None,
             }
         )
     );
@@ -6340,6 +6347,7 @@ fn a_journal_entry_counts_its_inputs_outputs_and_errors_in_bytes() {
         function: "charge".into(),
         code: "v1".into(),
         origin,
+        deadline: None,
     };
     let began = |input| JournalKind::StepBegan {
         execution: 1,
@@ -6848,4 +6856,447 @@ fn a_sleep_is_kind_26() {
     for cut in 0..written.len() {
         assert_eq!(decode(&mut &written[..cut]), None, "cut at {cut}");
     }
+}
+
+fn timed(seconds: u32) -> Definition {
+    Definition {
+        run_timeout_seconds: Some(seconds),
+        ..definition()
+    }
+}
+
+fn fire(s: &mut Store, limit: u16) -> Decision {
+    let limit = ironflowx_execution::FireLimit::new(limit).expect("a limit in range");
+    s.run_cmd(Command::Fire { limit }, &key(9)).unwrap()
+}
+
+/// TMR-039's run row and its edge: a run timeout is 1 to 31,622,400 seconds, or 0 for none,
+/// which stores none; a put of the same timeout again changes nothing. The timeout rides in its
+/// companion, so kind 1 is as it was.
+#[test]
+fn a_run_timeout_is_taken_to_its_edge_and_refused_past_it() {
+    let mut s = Store::default();
+    let refused = put_def(&mut s, timed(31_622_401)).unwrap_err();
+    assert_eq!(
+        kind_and_hint(&refused),
+        (ErrorKind::Invalid, None),
+        "{refused:?}"
+    );
+    assert_eq!(
+        refused.message(),
+        "run_timeout_seconds is 1 to 31622400, or 0 for none"
+    );
+    assert!(s.functions.is_empty());
+    let put = s
+        .run_cmd(Command::PutFunction(timed(31_622_400)), &key(1))
+        .unwrap();
+    let (outcome, entries, _) = put.into_parts();
+    let Outcome::FunctionPut { function, changed } = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert!(changed);
+    assert_eq!(function.definition.run_timeout_seconds, Some(31_622_400));
+    assert_eq!(
+        entries,
+        [
+            Entry::FunctionPut(definition()),
+            Entry::FunctionTimeouts {
+                function: "charge".into(),
+                step: None,
+                run: Some(31_622_400),
+            },
+        ]
+    );
+    assert_eq!(s.function("charge").unwrap(), Some(function));
+    let again = s
+        .run_cmd(Command::PutFunction(timed(31_622_400)), &key(1))
+        .unwrap();
+    assert!(again.into_parts().1.is_empty(), "unchanged");
+    // 0 is none: the put changes the function back, with no companion.
+    let none = s.run_cmd(Command::PutFunction(timed(0)), &key(1)).unwrap();
+    let (outcome, entries, _) = none.into_parts();
+    assert!(matches!(
+        outcome,
+        Outcome::FunctionPut { changed: true, .. }
+    ));
+    assert_eq!(entries, [Entry::FunctionPut(definition())]);
+    assert_eq!(
+        s.function("charge")
+            .unwrap()
+            .unwrap()
+            .definition
+            .run_timeout_seconds,
+        None
+    );
+    put_def(&mut s, timed(1)).unwrap();
+    assert_eq!(
+        s.function("charge")
+            .unwrap()
+            .unwrap()
+            .definition
+            .run_timeout_seconds,
+        Some(1)
+    );
+}
+
+/// T6: a run made by a start or an event gets its creation's time plus its function's run
+/// timeout, in a companion right after its creation; its journal's `created` entry and `get_run`
+/// read it, and the journal replays to it (OPR-1). A function with none makes a run with none.
+#[test]
+fn a_new_run_gets_its_deadline_from_its_function() {
+    let mut s = Store {
+        time: T,
+        ..Store::default()
+    };
+    put_def(&mut s, timed(60)).unwrap();
+    let started = s.run_cmd(start(), &key(1)).unwrap();
+    let run = the_run(&s).id;
+    let deadline = Timestamp::from_millis(T + 60_000);
+    assert!(
+        matches!(
+            started.into_parts().1.as_slice(),
+            [Entry::RunCreated { run: r, .. }, Entry::RunDeadline { run: d, deadline: at }]
+                if *r == run && *d == run && *at == deadline
+        ),
+        "the companion follows its creation"
+    );
+    assert_eq!(the_run(&s).deadline, Some(deadline));
+    assert!(matches!(
+        &journal(&s)[0].kind,
+        JournalKind::Created { deadline: Some(at), .. } if *at == deadline
+    ));
+    assert_replays(&s);
+
+    // By an event, at the emit's time.
+    let mut s = Store {
+        time: T + 5,
+        ..Store::default()
+    };
+    put_def(
+        &mut s,
+        Definition {
+            run_timeout_seconds: Some(1),
+            ..named_fn("charge", &["order.placed"])
+        },
+    )
+    .unwrap();
+    put_def(&mut s, named_fn("refund", &["order.placed"])).unwrap();
+    let new = stored_event(&mut s, 1, "order.placed");
+    let entries = s.trigger(&[new], &key(2)).unwrap();
+    let [
+        Entry::RunCreated { run, function, .. },
+        Entry::RunDeadline { run: d, deadline },
+        Entry::RunCreated {
+            function: other, ..
+        },
+    ] = entries.as_slice()
+    else {
+        panic!("{entries:?}");
+    };
+    assert_eq!((function.as_str(), other.as_str()), ("charge", "refund"));
+    assert_eq!((d, *deadline), (run, Timestamp::from_millis(T + 1_005)));
+    let deadlines: Vec<_> = s
+        .runs
+        .values()
+        .map(|r| (r.function.clone(), r.deadline))
+        .collect();
+    assert!(
+        deadlines.contains(&("refund".into(), None)),
+        "{deadlines:?}"
+    );
+    assert!(deadlines.contains(&("charge".into(), Some(*deadline))));
+}
+
+/// TMR-1 at its edge: a run's deadline is due at it, not a millisecond before; the batch is the
+/// earliest first, then by run ID, at most the limit, and `next_due` is the first left, passed or
+/// not. An ended run is not due.
+#[test]
+fn a_deadline_is_due_at_it_earliest_first() {
+    let mut s = Store {
+        time: T,
+        ..Store::default()
+    };
+    put_def(&mut s, timed(60)).unwrap();
+    for _ in 0..3 {
+        s.outcome(start(), &key(1)).unwrap();
+    }
+    s.time += 1_000;
+    s.outcome(start(), &key(1)).unwrap();
+    let ids: Vec<RunId> = s.runs.values().map(|r| r.id).collect();
+    let at = |ms| Timestamp::from_millis(ms);
+    let limit = |n| ironflowx_execution::FireLimit::new(n).unwrap();
+    let due =
+        |s: &Store, now, n| ironflowx_execution::due(&s.tables, at(now), at(T), limit(n)).unwrap();
+    let run = |id, ms| ironflowx_execution::Due::Run {
+        run: id,
+        deadline: at(ms),
+    };
+    assert_eq!(due(&s, T + 59_999, 500), [], "a millisecond before");
+    assert_eq!(
+        due(&s, T + 60_000, 500),
+        [
+            run(ids[0], T + 60_000),
+            run(ids[1], T + 60_000),
+            run(ids[2], T + 60_000)
+        ]
+    );
+    assert_eq!(
+        due(&s, T + 61_000, 2),
+        [run(ids[0], T + 60_000), run(ids[1], T + 60_000)]
+    );
+    s.time = T + 61_000;
+    let fired = fire(&mut s, 2);
+    assert_eq!(
+        fired.into_parts().0,
+        Outcome::Fired {
+            fired: 2,
+            next_due: Some(at(T + 60_000)),
+        },
+        "the next due has passed"
+    );
+    let fired = fire(&mut s, 500);
+    assert_eq!(
+        fired.into_parts().0,
+        Outcome::Fired {
+            fired: 2,
+            next_due: None,
+        },
+        "the third, then the fourth at its own deadline"
+    );
+    assert_eq!(due(&s, T + 99_999, 500), [], "ended runs are not due");
+    let nothing = fire(&mut s, 500);
+    assert_eq!(
+        nothing.into_parts(),
+        (
+            Outcome::Fired {
+                fired: 0,
+                next_due: None,
+            },
+            Vec::new(),
+            Vec::new()
+        )
+    );
+    assert_eq!(ironflowx_execution::FireLimit::new(0), None);
+    assert_eq!(ironflowx_execution::FireLimit::new(501), None);
+    assert_eq!(ironflowx_execution::FireLimit::MAX.get(), 500);
+}
+
+/// TMR-4 and RUN-2: a run timeout fails a queued run and a held one once, each with
+/// `ironflowx.run_timed_out` alone and its end event, counting no body failure and keeping its
+/// lost leases; the held run's execution then reads it ended, and a second fire writes nothing.
+/// The journal replays to each (OPR-1).
+#[test]
+fn a_run_timeout_fails_a_queued_run_and_a_held_one_once() {
+    for held in [false, true] {
+        let mut s = Store {
+            time: T,
+            ..Store::default()
+        };
+        put_def(&mut s, timed(60)).unwrap();
+        s.outcome(start(), &key(1)).unwrap();
+        let lease = held.then(|| claim_10(&mut s, &key(1)).expect("a due run").to_string());
+        if let Some(lease) = &lease {
+            s.outcome(begin(lease, 1, "pay"), &key(1)).unwrap();
+        }
+        s.time = T + 60_000;
+        let before = the_run(&s);
+        let (outcome, entries, events) = fire(&mut s, 500).into_parts();
+        assert_eq!(
+            outcome,
+            Outcome::Fired {
+                fired: 1,
+                next_due: None,
+            }
+        );
+        let error = RunError {
+            code: Some("ironflowx.run_timed_out".into()),
+            message: format!(
+                "the run passed its deadline, {} ms after the epoch",
+                T + 60_000
+            ),
+            step: None,
+        };
+        let [Entry::RunFailed(failed)] = entries.as_slice() else {
+            panic!("{entries:?}");
+        };
+        assert_eq!((failed.run(), failed.error()), (before.id, &error));
+        let [event] = events.as_slice() else {
+            panic!("one end event: {events:?}");
+        };
+        let (name, data) = engine_event_parts(event);
+        assert_eq!(name, "ironflowx.run.failed");
+        assert!(
+            data.contains(r#""code":"ironflowx.run_timed_out""#),
+            "{data}"
+        );
+        let after = the_run(&s);
+        assert_eq!(
+            after,
+            Run {
+                status: Status::Failed,
+                error: Some(error),
+                ended_at: Some(Timestamp::from_millis(T + 60_000)),
+                due_at: None,
+                lease_until: None,
+                ..before
+            }
+        );
+        assert_replays(&s);
+        if let Some(lease) = &lease {
+            let answer = s.outcome(begin(lease, 2, "ship"), &key(1)).unwrap();
+            assert!(
+                matches!(
+                    answer,
+                    Outcome::StepBegun(Begun::Ended(RunEnd {
+                        status: Status::Failed,
+                        ..
+                    }))
+                ),
+                "{answer:?}"
+            );
+        }
+        s.time += 60_000;
+        assert!(fire(&mut s, 500).into_parts().1.is_empty(), "once");
+    }
+}
+
+/// TMR-3 in the rules: a `CompleteRun` accepted after the deadline and before the fire counts,
+/// and the fire then finds nothing due.
+#[test]
+fn a_run_completed_before_the_fire_counts() {
+    let mut s = Store {
+        time: T,
+        ..Store::default()
+    };
+    put_def(&mut s, timed(60)).unwrap();
+    s.outcome(start(), &key(1)).unwrap();
+    let lease = claim_10(&mut s, &key(1)).unwrap().to_string();
+    s.time = T + 61_000;
+    let done = Command::Complete {
+        lease,
+        steps: 0,
+        output: None,
+    };
+    s.outcome(done, &key(1)).unwrap();
+    assert_eq!(the_run(&s).status, Status::Completed);
+    let (outcome, entries, events) = fire(&mut s, 500).into_parts();
+    assert_eq!(
+        (outcome, entries, events),
+        (
+            Outcome::Fired {
+                fired: 0,
+                next_due: None,
+            },
+            Vec::new(),
+            Vec::new()
+        )
+    );
+    assert_eq!(the_run(&s).status, Status::Completed);
+}
+
+/// Kinds 23 and 24: a function's timeouts and a run's deadline; cut anywhere, each is no entry.
+/// Kind 23 decodes only with a run timeout in range and no step timeout, which this version does
+/// not write.
+#[test]
+fn a_timeout_is_kind_23_and_a_deadline_kind_24() {
+    let run: RunId = "0190b5f0-0000-7000-8000-000000000123".parse().unwrap();
+    let timeouts = |step: Option<u32>, run: Option<u32>| Entry::FunctionTimeouts {
+        function: "charge".into(),
+        step,
+        run,
+    };
+    let opt = |out: &mut Vec<u8>, n: Option<u32>| match n {
+        None => out.push(0),
+        Some(n) => {
+            out.push(1);
+            out.extend_from_slice(&n.to_le_bytes());
+        }
+    };
+    let bytes_of = |step, run| {
+        let mut expected = vec![23];
+        field(&mut expected, b"charge");
+        opt(&mut expected, step);
+        opt(&mut expected, run);
+        expected
+    };
+    let mut deadline = vec![24];
+    field(&mut deadline, run.to_string().as_bytes());
+    deadline.extend_from_slice(&(T + 60_000).to_le_bytes());
+    for (entry, expected) in [
+        (
+            timeouts(None, Some(31_622_400)),
+            bytes_of(None, Some(31_622_400)),
+        ),
+        (
+            Entry::RunDeadline {
+                run,
+                deadline: Timestamp::from_millis(T + 60_000),
+            },
+            deadline,
+        ),
+    ] {
+        let mut written = Vec::new();
+        encode(&entry.clone().into(), &mut written);
+        assert_eq!(written, expected);
+        assert_eq!(decode(&mut written.as_slice()).expect("decodes"), entry);
+        for cut in 0..written.len() {
+            assert_eq!(decode(&mut &written[..cut]), None, "cut at {cut}");
+        }
+    }
+    for (step, run) in [
+        (Some(30), Some(60)),
+        (None, None),
+        (None, Some(0)),
+        (None, Some(31_622_401)),
+    ] {
+        let written = bytes_of(step, run);
+        assert_eq!(decode(&mut written.as_slice()), None, "{step:?} {run:?}");
+    }
+    assert!(decode(&mut bytes_of(None, Some(1)).as_slice()).is_some());
+}
+
+/// D169: a function's timeouts follow the put of that function, and a deadline the creation of
+/// that run, in the same record, or the record is not one this format writes.
+#[test]
+fn a_timeout_or_deadline_is_paired_with_what_it_adds_to() {
+    use ironflowx_execution::companions_paired;
+    let run: RunId = "0190b5f0-0000-7000-8000-000000000123".parse().unwrap();
+    let other: RunId = "0190b5f0-0000-7000-8000-000000000124".parse().unwrap();
+    let put = |name: &str| Entry::FunctionPut(named_fn(name, &[]));
+    let timeouts = |name: &str| Entry::FunctionTimeouts {
+        function: name.into(),
+        step: None,
+        run: Some(60),
+    };
+    let created = |run| Entry::RunCreated {
+        run,
+        sequence: 1,
+        function: "charge".into(),
+        code: "v1".into(),
+        origin: Origin::Input(b"null".to_vec()),
+    };
+    let deadline = |run| Entry::RunDeadline {
+        run,
+        deadline: Timestamp::from_millis(T),
+    };
+    let paired = |entries: Vec<Entry>| {
+        companions_paired(&entries.into_iter().map(Stored::from).collect::<Vec<_>>())
+    };
+    assert!(paired(vec![put("charge"), timeouts("charge")]));
+    assert!(paired(vec![created(run), deadline(run), created(other)]));
+    assert!(!paired(vec![timeouts("charge")]), "alone");
+    assert!(
+        !paired(vec![put("refund"), timeouts("charge")]),
+        "another function"
+    );
+    assert!(
+        !paired(vec![put("charge"), created(run), timeouts("charge")]),
+        "not right after"
+    );
+    assert!(!paired(vec![deadline(run)]), "alone");
+    assert!(!paired(vec![created(other), deadline(run)]), "another run");
+    assert!(
+        !paired(vec![created(run), put("charge"), deadline(run)]),
+        "not right after"
+    );
 }

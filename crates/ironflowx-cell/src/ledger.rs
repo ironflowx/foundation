@@ -586,6 +586,26 @@ impl Ledger {
         .await
     }
 
+    /// The earliest deadline of a run that has not ended, passed or not, once the read store holds
+    /// every write acknowledged before this call; `None` when no such run has one. A run's
+    /// deadline is its effective deadline (T9).
+    ///
+    /// # Errors
+    ///
+    /// `Unavailable` if the ledger failed.
+    ///
+    /// # Panics
+    ///
+    /// Outside a tokio runtime.
+    pub async fn next_deadline(&self) -> Result<Option<Timestamp>, ReadError> {
+        self.read(|v| {
+            let first =
+                ironflowx_execution::ExecutionView::deadlines(v, 1).map_err(Error::Store)?;
+            Ok(first.first().map(|&(_, deadline)| deadline))
+        })
+        .await
+    }
+
     /// How many submissions wait in the writer's queue, not yet taken: a test of an interleaving
     /// at the writer waits for its second party here.
     #[cfg(test)]
@@ -961,8 +981,9 @@ impl Writer {
                         let entries = d
                             .record
                             .map(|record| {
+                                let at = SequencedTime::from_event_clock(record.time);
                                 let runs =
-                                    ironflowx_execution::trigger(&view, &record.events, draws)?;
+                                    ironflowx_execution::trigger(&view, &record.events, at, draws)?;
                                 Ok(Entries {
                                     record,
                                     execution: runs.into_iter().map(Into::into).collect(),

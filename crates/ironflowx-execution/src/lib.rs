@@ -76,6 +76,10 @@ const STEP_ORDER: &str = "ironflowx.step_order";
 const TOO_MANY_STEPS: &str = "ironflowx.too_many_steps";
 /// The engine's error code for a `once` step an earlier execution began and left open (D93).
 const UNKNOWN_OUTCOME: &str = "ironflowx.unknown_outcome";
+/// The engine's error code for a run that outlived its run timeout (T6).
+const RUN_TIMED_OUT: &str = "ironflowx.run_timed_out";
+/// A run timeout's seconds, when one is put: 366 days at most. 0 means none, as absent does.
+const RUN_TIMEOUT_SECONDS: RangeInclusive<u32> = 1..=31_622_400;
 /// An absent run input, step output or run output: JSON `null`.
 const NULL: &[u8] = b"null";
 
@@ -90,6 +94,9 @@ pub struct Definition {
     pub max_attempts: Option<u32>,
     pub first_delay_seconds: Option<u32>,
     pub max_delay_seconds: Option<u32>,
+    /// How long a run of the function may live, from its creation: its deadline is fixed when it
+    /// is made (T6). A put of 0 stores `None`, as one without it does.
+    pub run_timeout_seconds: Option<u32>,
 }
 
 /// A stored function: its definition, with the time and attribution of the record that put it.
@@ -195,6 +202,9 @@ pub struct Run {
     /// A relabel ended the current execution: until the next claim, its `ReleaseRun` is
     /// `Conflict` (O14).
     pub relabelled: bool,
+    /// When the run fails if it has not ended: its creation's time plus its function's run
+    /// timeout then. Fixed once set (TMR-6).
+    pub deadline: Option<Timestamp>,
 }
 
 /// A run's error. A code that begins with `ironflowx.` is the engine's own (D111).
@@ -333,6 +343,40 @@ pub enum Command {
         code: String,
         if_unheld: bool,
     },
+    /// Fails, as the engine, each run whose deadline has passed by the writer's time, at most
+    /// `limit` of them, earliest first ([`due`]). Only the engine submits it (T3, T8).
+    Fire {
+        limit: FireLimit,
+    },
+}
+
+/// How many runs one fire may time out: 1 to [`FireLimit::MAX`] (T10). It holds no more, so a
+/// fire's record stays bounded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FireLimit(u16);
+
+impl FireLimit {
+    pub const MAX: Self = Self(500);
+
+    /// `None` for 0 or over [`Self::MAX`].
+    pub const fn new(limit: u16) -> Option<Self> {
+        if limit >= 1 && limit <= Self::MAX.0 {
+            Some(Self(limit))
+        } else {
+            None
+        }
+    }
+
+    pub const fn get(self) -> u16 {
+        self.0
+    }
+}
+
+/// A timeout whose effective deadline has passed, as [`due`] names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Due {
+    /// The run's deadline, its effective deadline (T9).
+    Run { run: RunId, deadline: Timestamp },
 }
 
 /// One entry of a record. It carries every value [`decide`] computed. [`fold`] derives table
@@ -426,6 +470,18 @@ pub enum Entry {
         from: String,
         to: String,
         ended: bool,
+    },
+    /// The companion of the `FunctionPut` before it in its record: the function's timeouts. Kind
+    /// 23 holds a step timeout too, which this version neither writes nor reads.
+    FunctionTimeouts {
+        function: String,
+        step: Option<u32>,
+        run: Option<u32>,
+    },
+    /// The companion of the `RunCreated` before it in its record: the run's deadline (T6).
+    RunDeadline {
+        run: RunId,
+        deadline: Timestamp,
     },
 }
 
@@ -699,11 +755,13 @@ pub enum JournalKind {
         error: Option<RunError>,
         origin: RunId,
     },
-    /// An event or a direct start created the run.
+    /// An event or a direct start created the run, with its deadline if its function had a run
+    /// timeout.
     Created {
         function: String,
         code: String,
         origin: Origin,
+        deadline: Option<Timestamp>,
     },
     /// A claim took the run; `lost_leases` when it took a running run.
     Claimed {
@@ -842,6 +900,12 @@ pub enum Outcome {
         run: Run,
         changed: bool,
     },
+    /// `Command::Fire`: how many runs it failed, and the earliest deadline still pending after
+    /// them, passed or not.
+    Fired {
+        fired: u32,
+        next_due: Option<Timestamp>,
+    },
 }
 
 /// What [`decide`] returns. Its parts come out together, so the entries and the engine events that
@@ -954,6 +1018,9 @@ pub trait ExecutionView {
         through: u32,
         positions: &[u32],
     ) -> Result<JournalBefore, Self::Error>;
+    /// Up to `limit` runs that have a deadline and have not ended, each with its deadline, the
+    /// earliest first, then by run ID as text: passed or not.
+    fn deadlines(&self, limit: u32) -> Result<Vec<(RunId, Timestamp)>, Self::Error>;
 }
 
 /// The read store, as `fold` writes it.
@@ -1025,7 +1092,8 @@ pub trait ExecutionTables {
     /// The run is completed with `output`, ended `at`.
     fn complete_run(&mut self, run: RunId, output: &[u8], at: Timestamp)
     -> Result<(), Self::Error>;
-    /// The run is failed with `error`, ended `at`.
+    /// The run, queued or running, is failed with `error`, ended `at`, with no due time, retry or
+    /// lease deadline.
     fn fail_run(&mut self, run: RunId, error: &RunError, at: Timestamp) -> Result<(), Self::Error>;
     /// The start key `key` names `run`. A key already taken is a store that has failed.
     fn start_key(&mut self, key: &str, run: RunId) -> Result<(), Self::Error>;
@@ -1038,6 +1106,10 @@ pub trait ExecutionTables {
         code: &str,
         ended: Option<Timestamp>,
     ) -> Result<(), Self::Error>;
+    /// The function, which must exist, has a run timeout of `seconds`.
+    fn set_run_timeout(&mut self, function: &str, seconds: u32) -> Result<(), Self::Error>;
+    /// The run, which must exist, be queued and have none, has the deadline `deadline` (TMR-6).
+    fn set_deadline(&mut self, run: RunId, deadline: Timestamp) -> Result<(), Self::Error>;
     /// Appends `entry` to the run's journal, numbered one past the run's last entry, from 1.
     fn journal(
         &mut self,
@@ -1066,7 +1138,7 @@ fn invalid<E>(message: impl Into<String>) -> Error<E> {
 ///
 /// # Panics
 ///
-/// If `draws` runs out.
+/// If `draws` runs out, or the view lacks a run it lists among the deadlines.
 pub fn decide<V: ExecutionView>(
     view: &V,
     cmd: &Command,
@@ -1087,6 +1159,7 @@ pub fn decide<V: ExecutionView>(
             function,
             input.as_deref(),
             idempotency_key.as_deref(),
+            now,
             draws,
         ),
         Command::Fork {
@@ -1241,7 +1314,87 @@ pub fn decide<V: ExecutionView>(
             code,
             if_unheld,
         } => relabel(view, run, code, *if_unheld, now, opened.timestamp()),
+        Command::Fire { limit } => fire(view, now, opened.timestamp(), *limit),
     }
+}
+
+/// The timeouts whose effective deadlines have passed by `now`, at most `limit`, the earliest
+/// first, then by run ID (T10). `now` and `opened` are the writer's two times, as a claim's
+/// decision takes them, so "passed" means what "due" means to a claim (TMR-1). A run's effective
+/// deadline is its deadline; `opened` is for a step's, which adds the open's protection (T9).
+///
+/// # Errors
+///
+/// The view's error.
+pub fn due<V: ExecutionView>(
+    view: &V,
+    now: Timestamp,
+    opened: Timestamp,
+    limit: FireLimit,
+) -> Result<Vec<Due>, Error<V::Error>> {
+    Ok(batch(view, now, opened, limit)?.0)
+}
+
+/// [`due`]'s batch, and the earliest deadline it leaves pending.
+fn batch<V: ExecutionView>(
+    view: &V,
+    now: Timestamp,
+    _opened: Timestamp,
+    limit: FireLimit,
+) -> Result<(Vec<Due>, Option<Timestamp>), Error<V::Error>> {
+    let limit = usize::from(limit.get());
+    // One more than the batch holds: the first one left is the next due.
+    let mut deadlines = view
+        .deadlines(u32::try_from(limit + 1).expect("a fire limit fits"))
+        .map_err(Error::Store)?
+        .into_iter();
+    let mut batch = Vec::new();
+    for (run, deadline) in deadlines.by_ref() {
+        if deadline > now || batch.len() == limit {
+            return Ok((batch, Some(deadline)));
+        }
+        batch.push(Due::Run { run, deadline });
+    }
+    Ok((batch, None))
+}
+
+/// `Command::Fire`: each due run fails with `ironflowx.run_timed_out` alone, as the engine's
+/// other failures write it, with its end event, in one record (TMR-4). The writer decides it, so
+/// a call it accepted before counts, and an ended run is not due (T7).
+fn fire<V: ExecutionView>(
+    view: &V,
+    now: Timestamp,
+    opened: Timestamp,
+    limit: FireLimit,
+) -> Result<Decision, Error<V::Error>> {
+    let (due, next_due) = batch(view, now, opened, limit)?;
+    let mut decision = Decision {
+        outcome: Outcome::Fired {
+            fired: u32::try_from(due.len()).expect("a fire limit fits"),
+            next_due,
+        },
+        entries: Vec::new(),
+        engine_events: Vec::new(),
+    };
+    for Due::Run { run, deadline } in due {
+        let run = view
+            .run(run)
+            .map_err(Error::Store)?
+            .expect("the view holds each run it lists");
+        let error = RunError {
+            code: Some(RUN_TIMED_OUT.to_owned()),
+            message: format!(
+                "the run passed its deadline, {} ms after the epoch",
+                deadline.as_millis()
+            ),
+            step: None,
+        };
+        decision.engine_events.push(failure_event(&run, &error));
+        decision
+            .entries
+            .push(Entry::RunFailed(RunFailed { run: run.id, error }));
+    }
+    Ok(decision)
 }
 
 /// `ForkRun`: its rules, then the source, then the source's recorded steps, then the key
@@ -1445,6 +1598,7 @@ fn start_run<V: ExecutionView>(
     function: &str,
     input: Option<&[u8]>,
     key: Option<&str>,
+    now: Timestamp,
     draws: Draws<'_>,
 ) -> Result<Decision, Error<V::Error>> {
     let input = input.unwrap_or(NULL);
@@ -1471,6 +1625,7 @@ fn start_run<V: ExecutionView>(
         code: function.definition.code,
         origin: Origin::Input(input.to_vec()),
     }];
+    entries.extend(deadline(run, function.definition.run_timeout_seconds, now));
     if let Some(key) = key {
         entries.push(Entry::StartKey {
             key: key.to_owned(),
@@ -1482,6 +1637,15 @@ fn start_run<V: ExecutionView>(
         duplicate: false,
     };
     answer(outcome, entries)
+}
+
+/// A new run's deadline companion, when its function has a run timeout: the creation's time plus
+/// that timeout (T6).
+fn deadline(run: RunId, run_timeout_seconds: Option<u32>, now: Timestamp) -> Option<Entry> {
+    run_timeout_seconds.map(|seconds| Entry::RunDeadline {
+        run,
+        deadline: after(now, seconds),
+    })
 }
 
 /// A claim after its request's checks: the first run it may take, in the view's order. Taking a
@@ -1642,8 +1806,19 @@ fn put_function<V: ExecutionView>(
         }
     }
     policy(definition)?;
+    if definition
+        .run_timeout_seconds
+        .is_some_and(|s| s != 0 && !RUN_TIMEOUT_SECONDS.contains(&s))
+    {
+        return Err(invalid(format!(
+            "run_timeout_seconds is {} to {}, or 0 for none",
+            RUN_TIMEOUT_SECONDS.start(),
+            RUN_TIMEOUT_SECONDS.end()
+        )));
+    }
     let definition = Definition {
         triggers: triggers.into_iter().collect(),
+        run_timeout_seconds: definition.run_timeout_seconds.filter(|&s| s != 0),
         ..definition.clone()
     };
     let current = view.function(&definition.name).map_err(Error::Store)?;
@@ -1687,7 +1862,19 @@ fn put_function<V: ExecutionView>(
         function,
         changed: true,
     };
-    answer(outcome, vec![Entry::FunctionPut(definition)])
+    // Kind 1's fields stay as they were; the timeout rides in its companion (T13).
+    let mut entries = vec![Entry::FunctionPut(Definition {
+        run_timeout_seconds: None,
+        ..definition.clone()
+    })];
+    if let Some(run) = definition.run_timeout_seconds {
+        entries.push(Entry::FunctionTimeouts {
+            function: definition.name,
+            step: None,
+            run: Some(run),
+        });
+    }
+    answer(outcome, entries)
 }
 
 /// The retry policy's ranges, each field as put; a default is never checked, as it is never
@@ -2357,7 +2544,8 @@ fn complete<V: ExecutionView>(
 /// of each function triggered by its name, in function-name order, queued and due at once. Only an
 /// emit's new events come here, so an idempotent repeat creates no run, and neither does an engine
 /// event, which no trigger can name besides (D104). Every limit on triggers is checked at put, so
-/// none refuses an emit here (RUN-12).
+/// none refuses an emit here (RUN-12). `now` is the emit's record's time, from which a run's
+/// deadline counts.
 ///
 /// # Errors
 ///
@@ -2365,10 +2553,11 @@ fn complete<V: ExecutionView>(
 ///
 /// # Panics
 ///
-/// If `draws` runs out.
+/// If `draws` runs out, or a function an event triggers is not in the view.
 pub fn trigger<V: ExecutionView>(
     view: &V,
     events: &[NewEvent],
+    now: SequencedTime,
     draws: Draws<'_>,
 ) -> Result<Vec<Entry>, Error<V::Error>> {
     let mut sequence = view.last_run_sequence().map_err(Error::Store)?;
@@ -2378,13 +2567,21 @@ pub fn trigger<V: ExecutionView>(
             sequence = sequence
                 .checked_add(1)
                 .ok_or_else(|| invalid("run sequences are used up"))?;
+            let timeout = view
+                .function(&function)
+                .map_err(Error::Store)?
+                .expect("a triggered function is in the view")
+                .definition
+                .run_timeout_seconds;
+            let run = draws.run_ids.next().expect("draws yield a run ID per run");
             entries.push(Entry::RunCreated {
-                run: draws.run_ids.next().expect("draws yield a run ID per run"),
+                run,
                 sequence,
                 function,
                 code,
                 origin: Origin::Event(event.id),
             });
+            entries.extend(deadline(run, timeout, now.timestamp()));
         }
     }
     Ok(entries)
@@ -2420,27 +2617,36 @@ pub fn fold<T: ExecutionTables>(
 }
 
 /// Whether each companion in a record's entries follows the entry it adds to, as [`decide`] writes
-/// it: a `SleepScheduled` right after the `StepBegan` of its run and position (D169). Alone, it
-/// would turn a step an earlier record began, and that begin's journal entry, into a sleep.
+/// it (D169): a `SleepScheduled` right after the `StepBegan` of its run and position, a
+/// `FunctionTimeouts` right after the `FunctionPut` of its function, and a `RunDeadline` right
+/// after the `RunCreated` of its run. Alone, a sleep would turn a step an earlier record began,
+/// and that begin's journal entry, into a sleep, and a timeout or a deadline would change a
+/// function or run an earlier record made.
 #[must_use]
 pub fn companions_paired(entries: &[Stored]) -> bool {
-    entries
-        .iter()
-        .enumerate()
-        .all(|(i, Stored(entry))| match entry {
+    entries.iter().enumerate().all(|(i, Stored(entry))| {
+        let before = i.checked_sub(1).map(|j| &entries[j].0);
+        match entry {
             Entry::SleepScheduled { run, position, .. } => matches!(
-                i.checked_sub(1).map(|j| &entries[j].0),
+                before,
                 Some(Entry::StepBegan { run: r, position: p, .. }) if r == run && p == position
             ),
+            Entry::FunctionTimeouts { function, .. } => {
+                matches!(before, Some(Entry::FunctionPut(d)) if d.name == *function)
+            }
+            Entry::RunDeadline { run, .. } => {
+                matches!(before, Some(Entry::RunCreated { run: r, .. }) if r == run)
+            }
             _ => true,
-        })
+        }
+    })
 }
 
 /// The run an entry is about, if any.
 const fn entry_run(entry: &Entry) -> Option<RunId> {
     match entry {
         Entry::RunForked(fork) => Some(fork.run),
-        Entry::FunctionPut(_) | Entry::StartKey { .. } => None,
+        Entry::FunctionPut(_) | Entry::StartKey { .. } | Entry::FunctionTimeouts { .. } => None,
         Entry::RunCreated { run, .. }
         | Entry::Claimed { run, .. }
         | Entry::LeaseRenewed { run, .. }
@@ -2452,18 +2658,22 @@ const fn entry_run(entry: &Entry) -> Option<RunId> {
         | Entry::StepFailed { run, .. }
         | Entry::RetryScheduled { run, .. }
         | Entry::TerminalFailureReported { run, .. }
-        | Entry::RunRelabelled { run, .. } => Some(*run),
+        | Entry::RunRelabelled { run, .. }
+        | Entry::RunDeadline { run, .. } => Some(*run),
         Entry::RunCompleted(c) => Some(c.run),
         Entry::RunFailed(f) => Some(f.run),
     }
 }
 
 /// The journal entry an entry makes, and its run: none for a renewal, a lost lease (its claim
-/// or failure holds it), a report's bookkeeping, a put or a start key.
+/// or failure holds it), a report's bookkeeping, a put, its timeouts, a start key or a deadline
+/// (the creation's entry reads it).
 fn journal_entry(entry: &Entry, lost_leases: Option<u32>) -> Option<(RunId, Recorded)> {
     let recorded = match entry {
         Entry::RunForked(_) => return None,
         Entry::FunctionPut(_)
+        | Entry::FunctionTimeouts { .. }
+        | Entry::RunDeadline { .. }
         | Entry::StartKey { .. }
         | Entry::LeaseRenewed { .. }
         | Entry::LeaseLost { .. }
@@ -2611,6 +2821,7 @@ fn apply<T: ExecutionTables>(
             error: None,
             ended_at: None,
             relabelled: false,
+            deadline: None,
         }),
         Entry::Claimed {
             run,
@@ -2692,6 +2903,12 @@ fn apply<T: ExecutionTables>(
         Entry::RunRelabelled { run, to, ended, .. } => {
             tables.relabel(*run, to, ended.then_some(time))
         }
+        // Only a run timeout: a step timeout is not one this version decodes.
+        Entry::FunctionTimeouts { function, run, .. } => match run {
+            Some(seconds) => tables.set_run_timeout(function, *seconds),
+            None => Ok(()),
+        },
+        Entry::RunDeadline { run, deadline } => tables.set_deadline(*run, *deadline),
     }
 }
 
@@ -2856,6 +3073,7 @@ pub fn get_run_journal<V: ExecutionView>(
                 function,
                 code,
                 origin: run.origin.clone(),
+                deadline: run.deadline,
             },
             Recorded::Claimed {
                 execution: claimed,
@@ -2972,18 +3190,19 @@ fn journal_cursor(c: &str, token: IncarnationToken, run: RunId) -> Option<u32> {
 pub fn replay(run: RunId, entries: impl IntoIterator<Item = JournalEntry>) -> Option<Run> {
     let mut entries = entries.into_iter();
     let JournalEntry { at, by, kind, .. } = entries.next()?;
-    let (function, code, origin, forked_from) = match kind {
+    let (function, code, origin, forked_from, deadline) = match kind {
         JournalKind::Created {
             function,
             code,
             origin,
-        } => (function, code, origin, None),
+            deadline,
+        } => (function, code, origin, None, deadline),
         JournalKind::ForkFrom {
             function,
             code,
             origin,
             source,
-        } => (function, code, origin, Some(source)),
+        } => (function, code, origin, Some(source), None),
         _ => return None,
     };
     let mut r = Run {
@@ -3010,6 +3229,7 @@ pub fn replay(run: RunId, entries: impl IntoIterator<Item = JournalEntry>) -> Op
         error: None,
         ended_at: None,
         relabelled: false,
+        deadline,
     };
     for JournalEntry { at, by, kind, .. } in entries {
         match kind {
@@ -3082,10 +3302,13 @@ pub fn replay(run: RunId, entries: impl IntoIterator<Item = JournalEntry>) -> Op
                 ..
             } => {
                 // An executor's report, unlike the engine's own failures, ends its losing streak.
-                // The engine fails a run itself only for its tenth lost lease, step order, or too
-                // many steps.
+                // The engine fails a run itself only for its tenth lost lease, step order, too
+                // many steps, or its run timeout.
                 let engine = lost_leases.is_some()
-                    || matches!(error.code.as_deref(), Some(STEP_ORDER | TOO_MANY_STEPS));
+                    || matches!(
+                        error.code.as_deref(),
+                        Some(STEP_ORDER | TOO_MANY_STEPS | RUN_TIMED_OUT)
+                    );
                 if let Some(lost) = lost_leases {
                     r.lost_leases = lost;
                 }
@@ -3095,6 +3318,8 @@ pub fn replay(run: RunId, entries: impl IntoIterator<Item = JournalEntry>) -> Op
                 r.body_failures = body_failures;
                 (r.status, r.error) = (Status::Failed, Some(error));
                 (r.ended_at, r.lease_until) = (Some(at), None);
+                // A run timeout fails a queued run too.
+                (r.due_at, r.retry) = (None, None);
             }
         }
     }

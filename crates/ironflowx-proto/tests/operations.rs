@@ -147,6 +147,7 @@ impl Fixed {
             error: None,
             ended_at: None,
             event_id: None,
+            deadline: None,
         }
     }
 
@@ -269,6 +270,7 @@ fn function(name: &str) -> Function {
         max_delay_seconds: None,
         put_at: Timestamp::from_millis(0),
         put_by: "embedder:test".parse().unwrap(),
+        run_timeout_seconds: None,
     }
 }
 
