@@ -64,8 +64,8 @@ impl<T: std::str::FromStr<Err = ironflowx_core::ParseError>> FromSql for Text<T>
 }
 
 /// `steps_by_deadline`: fire's and `next_deadline`'s step query reads the open steps with a
-/// deadline in its order, `once` or not, so it reads no run without one. In `SCHEMA`, and made again
-/// at open over a store whose index left out `once` steps ([`with_later_indexes`]).
+/// deadline in its order, `once` or not, so it reads no run without one. In `SCHEMA`, and made
+/// again at open over a store whose index left out `once` steps ([`with_later_indexes`]).
 macro_rules! steps_by_deadline {
     () => {
         "CREATE INDEX steps_by_deadline ON steps (deadline, run_id)
@@ -2199,6 +2199,78 @@ mod retry_plan {
         }
     }
 
+    /// An open's index work reports SQLite's error, never a store opened without it: replacing
+    /// a #361 index on a connection that may not write, once the indexes created before are
+    /// there; and an index whose recorded SQL does not read as text (review round 2 of #362).
+    #[test]
+    fn the_step_deadline_index_repair_reports_its_errors() {
+        let later = "CREATE INDEX events_by_name ON events (name, sequence);
+             CREATE INDEX runs_by_code ON runs (code, sequence);
+             CREATE INDEX runs_by_code_status ON runs (code, status, sequence);";
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.execute_batch(later).unwrap();
+        conn.execute_batch(
+            "DROP INDEX steps_by_deadline;
+             CREATE INDEX steps_by_deadline ON steps (deadline, run_id) WHERE once = 0;",
+        )
+        .unwrap();
+        conn.pragma_update(None, "query_only", true).unwrap();
+        let Err(err) = with_later_indexes(conn) else {
+            panic!("the index's replacement reported success on a query-only connection");
+        };
+        assert_eq!(err.sqlite_error_code(), Some(rusqlite::ErrorCode::ReadOnly));
+
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.execute_batch(
+            "PRAGMA writable_schema = ON;
+             UPDATE sqlite_master SET sql = CAST(sql AS BLOB) WHERE name = 'steps_by_deadline';
+             PRAGMA writable_schema = OFF;",
+        )
+        .unwrap();
+        let Err(err) = with_later_indexes(conn) else {
+            panic!("an unreadable index definition reported success");
+        };
+        assert!(
+            matches!(err, rusqlite::Error::InvalidColumnType(0, ref name, Type::Blob) if name == "sql"),
+            "{err:?}"
+        );
+    }
+
+    /// A row that fails while SQLite steps the query, here a lease whose computation overflows
+    /// through a view over `runs`, is the store's error, not an empty list (review round 2).
+    #[test]
+    fn a_step_deadline_read_that_fails_midway_is_the_stores_error() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        let id = "0190b5f0-0000-7000-8000-000000000001";
+        conn.execute(
+            "INSERT INTO runs (id, sequence, function, code, status, created_at, created_by,
+             execution, lease_seconds, lost_leases, steps)
+             VALUES (?1, 1, 'charge', 'v1', 'running', 0, 'embedder:worker', 1, 30, 0, 1)",
+            [id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO steps (run_id, position, name, once, execution, deadline)
+             VALUES (?1, 1, 'pay', 0, 1, 40000)",
+            [id],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "CREATE TEMP VIEW runs AS SELECT id, steps, status, deadline, execution,
+             abs(-9223372036854775808) AS lease_seconds FROM main.runs",
+        )
+        .unwrap();
+        let read = ReadStore(&conn).step_deadlines(
+            Timestamp::from_millis(0),
+            Timestamp::from_millis(0),
+            1,
+        );
+        assert!(format!("{read:?}").contains("integer overflow"), "{read:?}");
+    }
+
     /// `steps_by_deadline` holds an open step with a deadline, `once` or not, since a final
     /// timeout fires too (T5), and no step that lacks either: each step is inserted alone, and the
     /// index's rows, `ANALYZE`'s first figure, counted after each, so each one's membership reads.
@@ -2246,7 +2318,8 @@ mod retry_plan {
         use rusqlite::types::Value;
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(SCHEMA).unwrap();
-        // The order is the query's, not the index's by chance: an unordered read comes back reversed.
+        // The order is the query's, not the index's by chance: an unordered read comes back
+        // reversed.
         conn.pragma_update(None, "reverse_unordered_selects", true)
             .unwrap();
         let first: RunId = "0190b5f0-0000-7000-8000-000000000001".parse().unwrap();

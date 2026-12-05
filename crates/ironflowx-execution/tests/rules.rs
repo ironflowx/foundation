@@ -8682,10 +8682,10 @@ fn a_step_timeout_fires_at_its_effective_deadline_not_before() {
 /// TMR-3, the table test: each call of the execution a timeout ended, after each kind of timeout,
 /// answers as architecture.md's "After a step timeout" and "After a run timeout" say, compared
 /// whole (the ended run, the recorded error, the refusal's message and hint), and changes nothing,
-/// the read store and the log compared before and after. For a step timeout, before and after the
-/// next claim, which supersedes the execution; for a run timeout, whose run has a completed step 1
-/// and an open step 2, the ended-run answers, and no claim takes the run. None reads as accepted,
-/// and none answers `retry` or `due_at`.
+/// the read store and the log compared before and after. Each run has step 1 completed and step 2
+/// open, which a step timeout ends. For a step timeout, before and after the next claim, which
+/// supersedes the execution; for a run timeout, the ended-run answers, and no claim takes the run.
+/// None reads as accepted, and none answers `retry` or `due_at`.
 #[test]
 fn every_call_after_each_kind_of_timeout() {
     type Answer = Result<Outcome, Refusal>;
@@ -8700,8 +8700,19 @@ fn every_call_after_each_kind_of_timeout() {
         "this execution was superseded: stop working on this run",
     );
     let over = refused("the execution is over", "this execution is over");
+    // Step 2 "ship" is the one a step timeout ends, begun at `T`.
     let failed: Answer = Ok(Outcome::StepFailed {
-        error: step_timed_out_error(),
+        error: RunError {
+            code: Some(STEP_TIMED_OUT.into()),
+            message: format!(
+                "step 2 \"ship\" passed its deadline, {} ms after the epoch",
+                T + 30_000
+            ),
+            step: Some(StepRef {
+                position: 2,
+                name: "ship".into(),
+            }),
+        },
     });
     let completed: Answer = Ok(Outcome::StepCompleted {
         output: b"1".to_vec(),
@@ -8767,7 +8778,10 @@ fn every_call_after_each_kind_of_timeout() {
             s.outcome(begin(&lease, 2, "ship"), &key(1)).unwrap();
             (s, lease)
         } else {
-            timed_step(30, Some(if kind == "retried" { 3 } else { 1 }))
+            let (mut s, lease) = timed_step(30, Some(if kind == "retried" { 3 } else { 1 }));
+            s.outcome(complete_step(&lease, 1, b"1"), &key(1)).unwrap();
+            s.outcome(begin(&lease, 2, "ship"), &key(1)).unwrap();
+            (s, lease)
         };
         s.time = T + 30_000;
         assert!(!fire(&mut s, 500).into_parts().1.is_empty(), "{kind}");
@@ -8777,10 +8791,16 @@ fn every_call_after_each_kind_of_timeout() {
             claim_10(&mut s, &key(2)).expect("the next claim");
         }
         let expected = match (kind, phase) {
-            ("final", "before the claim") => {
+            (kind, "before the claim") => {
                 let mut row = all(&timed_out);
-                row[1] = failed.clone();
-                row[2] = failed.clone();
+                // Step 1, recorded earlier, answers its outcome; step 2, after a final timeout,
+                // its recorded failure.
+                row[1] = completed.clone();
+                row[2] = completed.clone();
+                if kind == "final" {
+                    row[3] = failed.clone();
+                    row[4] = failed.clone();
+                }
                 row
             }
             ("run", _) => {
@@ -8809,7 +8829,6 @@ fn every_call_after_each_kind_of_timeout() {
                     beat(&over),
                 ]
             }
-            (_, "before the claim") => all(&timed_out),
             _ => all(&superseded),
         };
         let before = seen(&s);

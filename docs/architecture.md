@@ -739,10 +739,10 @@ A journal is the entries about one run, in commit order (D140). `fold` writes ea
 | `forked` | This run was created by a fork | `from.run_id`, `from.step`, `function`, `code`, and either `event_id` or `input` |
 | `carried` | The fork inherited a recorded step before its fork point | `position`, `name`, `once`, the recording run's ID in `origin`, optional `input`, and either `output` or `error` |
 | `claimed` | A claim took the run | `execution`, `lease_until`; `lost_lease` and the new `lost_leases` when it took a `running` run |
-| `released` | The executor gave the run back, or a sleep queued it | `execution`, `due_at`: now, or the sleep's due time |
+| `released` | The executor gave the run back, a sleep queued it, or a final step timeout ended the execution, by the engine after its `step_failed` | `execution`, `due_at`: now, or the sleep's due time |
 | `step_began` | A step was begun for the first time, or again by a later execution | `execution`, `position`, `name`, `once`, `input`; `sleep_until` for a sleep, and `deadline` for a begin a step timeout applied to, from its companion |
 | `step_completed` | A step's output was recorded | `execution`, `position`, `output` |
-| `step_failed` | A failure of a step was reported, or the engine failed a `once` step whose outcome is unknown | `execution`, `position`, `error`, `attempt`, `final`, `due_at` when it is retried |
+| `step_failed` | A failure of a step was reported, the engine failed a `once` step whose outcome is unknown, or a step timeout failed an attempt, retried or for good (`ironflowx.step_timed_out`, by the engine) | `execution`, `position`, `error`, `attempt`, `final`, `due_at` when it is retried |
 | `body_failed` | A failure outside any step was reported and the run is retried | `execution`, `error`, `attempt`, `due_at` |
 | `relabelled` | The run's code label was changed | `from`, `to`, and `execution` when a relabel ended one |
 | `completed` | The run ended with its output | `execution`, `output` |
