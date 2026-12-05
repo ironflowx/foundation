@@ -255,7 +255,7 @@ The function's code outside any step. Its failures have their own count.
 A queued run due after the recorded delay, with the execution that reported the failure over. The next executor starts from the top and replays recorded step outcomes.
 
 **Due time**:
-When a queued run may be claimed: now for a new, released or relabelled run, later for a retry or a sleep. A claim checks it, and nothing fires for it.
+When a queued run may be claimed: now for a new or released run, or one a relabel took from its execution, later for a retry or a sleep; a relabel of a queued run keeps its due time. A claim checks it, and nothing fires for it.
 _Avoid_: deadline, which ends something whether or not anyone asks
 
 **Sleep**:

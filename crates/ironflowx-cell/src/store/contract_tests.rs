@@ -716,3 +716,43 @@ fn journal_all(tables: &SqlTables, run: RunId) -> Vec<JournalRow> {
     let mut budget = PageBudget::new(std::num::NonZeroU32::new(200));
     tables.journal_rows(run, None, 0, &mut budget).unwrap()
 }
+
+/// A sleep's two writes answer SQLite's own error and change nothing; its three reads, of the
+/// journal's due time, the step's and the queue's reason, fail on a damaged time instead of
+/// reading it as no sleep.
+#[test]
+fn a_sleep_answers_sqlite_errors_and_refuses_damaged_times() {
+    let mut t = SqlTables::empty();
+    let (run, step) = begin_first_step(&mut t);
+    let due = Timestamp::from_millis(70_000);
+    let before = t.run(run).unwrap();
+    for table in ["runs", "steps"] {
+        t.0.execute_batch(&format!("CREATE TRIGGER refuse BEFORE UPDATE ON {table} BEGIN SELECT RAISE(ABORT,'refused sleep write'); END")).unwrap();
+        let refused = t.sleep(run, 1, due).unwrap_err();
+        assert_eq!(refused.to_string(), "refused sleep write", "{table}");
+        t.0.execute_batch("DROP TRIGGER refuse").unwrap();
+        assert_eq!(t.run(run).unwrap(), before, "{table}: the run as it was");
+        assert_eq!(t.step(run, 1).unwrap(), step, "{table}: the step as it was");
+    }
+    t.sleep(run, 1, due).unwrap();
+    t.journal(
+        run,
+        Timestamp::from_millis(200),
+        &emitter(),
+        &Recorded::Slept { due_at: due },
+    )
+    .unwrap();
+    assert_eq!(t.queued_because(run).unwrap(), QueuedBecause::Slept);
+    let mut budget = PageBudget::new(std::num::NonZeroU32::new(200));
+    t.0.execute_batch("SAVEPOINT damage").unwrap();
+    t.0.execute_batch("UPDATE journal SET due_at = 'x' WHERE kind = 'released'")
+        .unwrap();
+    assert!(
+        t.journal_rows(run, None, 0, &mut budget).is_err(),
+        "the journal"
+    );
+    assert!(t.queued_because(run).is_err(), "the reason");
+    t.0.execute_batch("ROLLBACK TO damage; UPDATE steps SET sleep_until = 'x'")
+        .unwrap();
+    assert!(t.step(run, 1).is_err(), "the step");
+}

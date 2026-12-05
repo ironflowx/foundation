@@ -1578,7 +1578,7 @@ fn records_round_trip() {
         (vec![sleep(2)], false),
         (vec![began.clone(), sleep(3)], false),
         (vec![elsewhere, sleep(2)], false),
-        (vec![began, released, sleep(2)], false),
+        (vec![began.clone(), released, sleep(2)], false),
     ] {
         let entries = Entries {
             record: empty.clone(),
@@ -1586,6 +1586,34 @@ fn records_round_trip() {
         };
         let bytes = record::entries(env.token(), id, &emitter(), &entries);
         assert_eq!(record::decode(&bytes).is_some(), decodes, "{entries:?}");
+    }
+    // Nor with an event between them, of either kind: the encoder writes events first, so the
+    // event is moved between the pair by hand.
+    let pair: Vec<ironflowx_execution::Stored> = vec![began.into(), sleep(2).into()];
+    let (mut b1, mut b2) = (Vec::new(), Vec::new());
+    ironflowx_execution::encode(&pair[0], &mut b1);
+    ironflowx_execution::encode(&pair[1], &mut b2);
+    for content_type in [None, Some(ContentType::EventStream)] {
+        let event = ironflowx_events::NewEvent {
+            content_type,
+            ..record.events[0].clone()
+        };
+        let with = |events: Vec<ironflowx_events::NewEvent>| {
+            let entries = Entries {
+                record: ironflowx_events::Record {
+                    events,
+                    ..record.clone()
+                },
+                execution: pair.clone(),
+            };
+            record::entries(env.token(), id, &emitter(), &entries)
+        };
+        let first = with(vec![event]);
+        let head = with(vec![]).len() - b1.len() - b2.len();
+        let event_bytes = &first[head..first.len() - b1.len() - b2.len()];
+        assert!(record::decode(&first).is_some(), "the event first decodes");
+        let between = [&first[..head], &b1, event_bytes, &b2].concat();
+        assert_eq!(record::decode(&between), None, "{content_type:?} between");
     }
     // Change only the tag of the valid entry. Kind 20 is the next unassigned kind.
     for byte in [20, 0xFF] {
