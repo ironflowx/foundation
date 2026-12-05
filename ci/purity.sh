@@ -8,9 +8,8 @@
 # published build; the licence text in every published crate's package; ci/red.sh, which records
 # test checks landing red; ci/stable.sh, which runs a test many times under load; ci/app-ref.sh,
 # which reads the app branch conformance tests (D122); ci/survivors.sh, which mutates changed `?`s
-# and SQL (D129); ExecutionService's descriptor as v0.4.0's (OPR-9); and each check rejecting its
-# fixture. The clippy job enforces the call bans on
-# the real crates.
+# and SQL (D129); ExecutionService's descriptor as v0.5.0's, but for 0.6's additions (OPR-9); and
+# each check rejecting its fixture. The clippy job enforces the call bans on the real crates.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -423,7 +422,8 @@ read_ref=$(ci/app-ref.sh) || {
   exit 1
 }
 
-# OPR-9: ExecutionService's descriptor is v0.4.0's, byte for byte. Each fixture is the proto crate's
+# OPR-9: ExecutionService's descriptor is v0.5.0's, byte for byte, but for the additions 0.6 lists.
+# Each fixture is the proto crate's
 # file of today with one edit, in a root of its own searched first, so a fixture never hides a
 # legitimate change to the rest of the file; an edit that no longer applies fails here.
 proto=crates/ironflowx-proto/proto
@@ -466,12 +466,19 @@ rejects() {
   edit reached-file-option error.proto \
     's/(package ironflowx.v1;\n)/$1\noption java_package = "com.example";\n/'
   edit extension-type options.proto 's/optional string summary = 50002;/optional bytes summary = 50002;/'
-  # The two fields added after v0.4.0 are exempt as they are, where they are, and only so.
-  edit exempt-gone error.proto 's/  optional string reason = 4;\n//'
-  edit exempt-renumbered event.proto 's/content_type = 9 /content_type = 10 /'
-  edit exempt-retyped event.proto 's/optional string content_type = 9/optional bytes content_type = 9/'
-  edit exempt-moved event.proto \
-    's/(  \/\/ "key:<key ID>", or "embedder:<name>".\n  string emitted_by = 8 [^\n]*\n)(  \/\/ What the data is[^\n]*\n  optional string content_type = 9 [^\n]*\n)/$2$1/'
+  # The additions 0.6 lists pass as they are, where they are, and only so; any other fails.
+  edit unlisted-in-oneof execution.proto \
+    's/(    uint32 sleep_seconds = 6 [^\n]*\n)/$1    uint32 nap_until = 7;\n/'
+  edit unlisted-after execution.proto \
+    's/(    uint32 sleep_seconds = 6 [^\n]*\n  \}\n)/$1  string note = 7;\n/'
+  edit unlisted-answer execution.proto 's/(    Sleeping sleeping = 5;\n)/$1    StepRun again = 6;\n/'
+  edit unlisted-message execution.proto 's/\z/\nmessage Napping {\n  uint32 seconds = 1;\n}\n/'
+  edit added-renumbered execution.proto 's/sleep_seconds = 6 /sleep_seconds = 7 /'
+  edit added-retyped execution.proto 's/uint32 sleep_seconds = 6/uint64 sleep_seconds = 6/'
+  edit added-out-of-oneof execution.proto \
+    's/  oneof sleep \{\n(    \/\/[^\n]*\n)(    uint32 sleep_seconds = 6 [^\n]*\n)  \}\n/$1$2/'
+  edit new-message-changed execution.proto \
+    's/(message Sleeping \{\n(?:  \/\/[^\n]*\n)*  google.protobuf.Timestamp due_at = 1 [^\n]*\n)/$1  string why = 2;\n/'
   # What it passes: a comment and a blank line; a field no execution message reaches; a new option.
   edit comment execution.proto 's/\A/\/\/ A comment and a blank line are not the descriptor.\n\n/'
   # The highest field number there is, which no field of ours takes.
@@ -484,9 +491,12 @@ rejects() {
     >"$desc/moved-type/ironflowx/v1/step_ref.proto"
   edit new-option options.proto \
     's/\z/\nextend google.protobuf.MethodOptions {\n  optional string other = 50099;\n}\n/'
+  # 0.5's shape: every addition may be absent.
+  edit without-additions execution.proto \
+    's/(?:  \/\/[^\n]*\n)*  oneof sleep \{\n.*?\n  \}\n//s; s/(?:    \/\/[^\n]*\n)*    Sleeping sleeping = 5;\n//; s/message Sleeping \{\n.*?\n\}\n\n//s'
 }
 ci/execution-descriptor.sh
-for case in comment unreached new-option; do
+for case in comment unreached new-option without-additions; do
   ci/execution-descriptor.sh "$desc/$case" "$proto"
 done
 # Timestamp, reached through Claim.lease_until, vendored as protox has it, passes; as proto2, with
@@ -500,7 +510,7 @@ ci/must-reject.sh \
 # place, is refused there: one a build script decoded into prost-types and encoded again, which
 # has lost the custom options; one without an import's file; one with execution.proto twice; one
 # with Event declared in two files; one whose options.proto lost its import of descriptor.proto;
-# one with options on the exempt content_type's synthetic oneof (ci/descriptor-check).
+# one with options on content_type's synthetic oneof, which v0.5.0 has without (ci/descriptor-check).
 cargo run --quiet --locked --manifest-path ci/descriptor-check/Cargo.toml -- \
   --write-defective "$desc"
 exported() {
@@ -527,10 +537,14 @@ rejects step-ref ".ironflowx.v1.StepRef: differs"
 rejects reached-file-option \
   ".ironflowx.v1.ErrorInfo: its file ironflowx/v1/error.proto differs in its header"
 rejects extension-type "extension .ironflowx.v1.summary: differs"
-rejects exempt-gone ".ironflowx.v1.ErrorInfo: its field reason = 4 (D134) is gone"
-rejects exempt-renumbered ".ironflowx.v1.Event: its field content_type = 9 (D138) is gone"
-rejects exempt-retyped ".ironflowx.v1.Event: differs"
-rejects exempt-moved ".ironflowx.v1.Event: differs"
+rejects unlisted-in-oneof "execution.proto: message BeginStepRequest differs"
+rejects unlisted-after "execution.proto: message BeginStepRequest differs"
+rejects unlisted-answer "execution.proto: message BeginStepResponse differs"
+rejects unlisted-message "execution.proto: message Napping is new"
+rejects added-renumbered "execution.proto: message BeginStepRequest differs"
+rejects added-retyped "execution.proto: message BeginStepRequest differs"
+rejects added-out-of-oneof "execution.proto: message BeginStepRequest differs"
+rejects new-message-changed "execution.proto: message Sleeping is new"
 rejects moved-type ".ironflowx.v1.StepRef: moved from ironflowx/v1/run.proto to ironflowx/v1/step_ref.proto"
 rm -rf "$desc"
 

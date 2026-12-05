@@ -1,6 +1,7 @@
-//! OPR-9: the `ExecutionService` descriptor is byte for byte foundation's at `v0.4.0`.
+//! OPR-9: the `ExecutionService` descriptor is byte for byte foundation's at `v0.5.0`, but for
+//! the additions 0.6 lists.
 //!
-//! Usage: `descriptor-check <v0.4.0 proto root> (--exported | <proto root>...)`
+//! Usage: `descriptor-check <v0.5.0 proto root> (--exported | <proto root>...)`
 //!
 //! `--exported` checks `ironflowx_proto::wire::FILE_DESCRIPTOR_SET`, the set the proto crate's
 //! build script compiled and its wire code carries, or the file `DESCRIPTOR_CHECK_EXPORTED` names
@@ -14,12 +15,13 @@
 //! `execution.proto`. Then:
 //!
 //! - `execution.proto`'s file descriptor (its service, its methods and their options, its
-//!   messages, imports and file options) must be the reference's, byte for byte;
+//!   messages, imports and file options) must be the reference's, byte for byte, but for `ADDED`
+//!   and `NEW`: the fields and messages added after `v0.5.0` that the 0.6 PRD's "Amends" table
+//!   lists, each exactly as it is encoded today, a field last in its message, any of them absent;
 //! - so must every message and enum of another file that its messages reach, transitively
-//!   (`Claim.event` reaches `Event`, which reaches `Timestamp`), but for `EXEMPT`: the fields
-//!   added after `v0.4.0` by decisions that predate OPR-9, each of which must still be there,
-//!   last, as it is encoded today; and each such type must stay in its file, whose name, package,
-//!   options, syntax and edition must stand: proto2 or another file option changes a type too;
+//!   (`Claim.event` reaches `Event`, which reaches `Timestamp`), but for `ADDED`; and each such
+//!   type must stay in its file, whose name, package, options, syntax and edition must stand:
+//!   proto2 or another file option changes a type too;
 //! - every extension a file declares, the custom options among them, must stand: the descriptors
 //!   carry their values by number, so `summary` turned to `bytes` would change what they mean.
 //!   New extensions may come.
@@ -36,33 +38,53 @@ use std::process::ExitCode;
 
 const FILE: &str = "ironflowx/v1/execution.proto";
 
-/// A field added to a reached type after `v0.4.0`, by a decision that predates OPR-9.
-struct Exempt {
+/// A field added after `v0.5.0` by a decision the 0.6 PRD's "Amends" table lists, to a message
+/// of `FILE` or of a type it reaches.
+struct Added {
+    /// The message's full name.
     message: &'static str,
     number: u64,
     name: &'static str,
-    why: &'static str,
     /// Its `FieldDescriptorProto` as protox encodes it, in hex: any change to it (its type, its
-    /// label, its JSON name) is a change to the shape, and the message then differs.
+    /// label, its JSON name, its oneof) is a change to the shape, and the message then differs.
+    encoded: &'static str,
+    /// The `OneofDescriptorProto` of a oneof it brings, in hex, which no other field may share;
+    /// `None` for a field in no oneof, or in one the reference has. A proto3 `optional` field
+    /// brings its synthetic oneof (`_<name>`) either way.
+    oneof: Option<&'static str>,
+}
+
+const ADDED: [Added; 2] = [
+    // T4: `oneof sleep { uint32 sleep_seconds = 6 [json_name = "sleep_seconds"]; }`, its 1st oneof.
+    Added {
+        message: ".ironflowx.v1.BeginStepRequest",
+        number: 6,
+        name: "sleep_seconds",
+        encoded: "0a0d736c6565705f7365636f6e647318062001280d4800520d736c6565705f7365636f6e6473",
+        oneof: Some("0a05736c656570"),
+    },
+    // T4: `Sleeping sleeping = 5`, in the oneof `answer`.
+    Added {
+        message: ".ironflowx.v1.BeginStepResponse",
+        number: 5,
+        name: "sleeping",
+        encoded: "0a08736c656570696e6718052001280b32162e69726f6e666c6f77782e76312e536c656570696e6748005208736c656570696e67",
+        oneof: None,
+    },
+];
+
+/// A message added to `FILE` after `v0.5.0` that the 0.6 PRD's "Amends" table lists, with its
+/// `DescriptorProto` as protox encodes it, in hex.
+struct New {
+    name: &'static str,
     encoded: &'static str,
 }
 
-const EXEMPT: [Exempt; 2] = [
-    // `optional string content_type = 9 [json_name = "content_type"]`, the 4th oneof (synthetic).
-    Exempt {
-        message: ".ironflowx.v1.Event",
-        number: 9,
-        name: "content_type",
-        why: "D138",
-        encoded: "0a0c636f6e74656e745f747970651809200128094803520c636f6e74656e745f74797065880101",
-    },
-    // `optional string reason = 4`, the 2nd oneof (synthetic).
-    Exempt {
-        message: ".ironflowx.v1.ErrorInfo",
-        number: 4,
-        name: "reason",
-        why: "D134",
-        encoded: "0a06726561736f6e18042001280948015206726561736f6e880101",
+const NEW: [New; 1] = [
+    // T4: `message Sleeping { google.protobuf.Timestamp due_at = 1 [json_name = "due_at"]; }`
+    New {
+        name: "Sleeping",
+        encoded: "0a08536c656570696e6712320a066475655f617418012001280b321a2e676f6f676c652e70726f746f6275662e54696d657374616d7052066475655f6174",
     },
 ];
 
@@ -323,26 +345,29 @@ fn synthetic_oneof(field: &str) -> Vec<u8> {
     encoded
 }
 
-/// `message` without the field `exempt` names: `None` when it has no field of that name and number.
-/// The field must be encoded as `exempt.encoded` says; a proto3 `optional` field also brings its
-/// synthetic oneof (`_<name>`), which goes with it and must be the last oneof, so no other field's
-/// `oneof_index` changes. When either is not so, `message` is returned whole, and differs from
-/// the reference.
-fn without(message: &[u8], exempt: &Exempt) -> Result<Option<Vec<u8>>> {
-    let (number, name) = (exempt.number, exempt.name);
+fn unhex(text: &str) -> Vec<u8> {
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).expect("hex"))
+        .collect()
+}
+
+/// `message` without the field `added` names, and the oneof it brings: `None` when it has no
+/// field of that name and number. The field must be encoded as `added.encoded` says, and be the
+/// message's last field; the oneof it brings must be as pinned and hold no other field, and the
+/// oneofs after it are renumbered, as they were before it came. When any of that is not so,
+/// `message` is returned whole, and differs from the reference.
+fn without(message: &[u8], added: &Added) -> Result<Option<Vec<u8>>> {
+    let (number, name) = (added.number, added.name);
     let all = fields(message)?;
-    let mut synthetic = None;
     let mut dropped = None;
     for (i, f) in all.iter().enumerate() {
         let field = f.payload.unwrap_or_default();
         if f.number == 2 && string(field, 1)? == name && uint(field, 3)? == Some(number) {
-            if hex(field) != exempt.encoded {
+            if hex(field) != added.encoded {
                 return Ok(Some(message.to_vec()));
             }
             dropped = Some(i);
-            if uint(field, 17)? == Some(1) {
-                synthetic = uint(field, 9)?;
-            }
         }
     }
     let Some(dropped) = dropped else {
@@ -352,20 +377,31 @@ fn without(message: &[u8], exempt: &Exempt) -> Result<Option<Vec<u8>>> {
     if all.iter().skip(dropped + 1).any(|f| f.number == 2) {
         return Ok(Some(message.to_vec()));
     }
+    let field = all[dropped].payload.unwrap_or_default();
+    let brings = if uint(field, 17)? == Some(1) {
+        Some(synthetic_oneof(name))
+    } else {
+        added.oneof.map(unhex)
+    };
     let oneofs: Vec<usize> = (0..all.len()).filter(|&i| all[i].number == 8).collect();
-    let oneof = match synthetic {
+    let oneof = match brings {
         None => None,
-        Some(index) => {
-            let at = usize::try_from(index)
-                .ok()
+        Some(pinned) => {
+            let index = uint(field, 9)?;
+            let at = index
+                .and_then(|k| usize::try_from(k).ok())
                 .and_then(|k| oneofs.get(k).copied());
-            match at {
-                // Last, and nothing but its name: an option on it would change the descriptor.
-                Some(at)
-                    if Some(&at) == oneofs.last()
-                        && all[at].payload == Some(synthetic_oneof(name).as_slice()) =>
+            let shared = all.iter().enumerate().any(|(i, f)| {
+                i != dropped
+                    && f.number == 2
+                    && uint(f.payload.unwrap_or_default(), 9).ok().flatten() == index
+            });
+            match (index, at) {
+                // Nothing but its name: an option on it would change the descriptor.
+                (Some(index), Some(at))
+                    if !shared && all[at].payload == Some(pinned.as_slice()) =>
                 {
-                    Some(at)
+                    Some((index, at))
                 }
                 _ => return Ok(Some(message.to_vec())),
             }
@@ -373,11 +409,56 @@ fn without(message: &[u8], exempt: &Exempt) -> Result<Option<Vec<u8>>> {
     };
     let mut out = Vec::new();
     for (i, f) in all.iter().enumerate() {
-        if i != dropped && Some(i) != oneof {
-            out.extend_from_slice(f.raw);
+        if i == dropped || oneof.is_some_and(|(_, at)| at == i) {
+            continue;
+        }
+        let payload = f.payload.unwrap_or_default();
+        let index = if f.number == 2 {
+            uint(payload, 9)?
+        } else {
+            None
+        };
+        match (oneof, index) {
+            (Some((gone, _)), Some(k)) if k > gone => {
+                let renumbered = edited(payload, |g| {
+                    Ok(Some(if g.number == 9 {
+                        tagged_varint(9, k - 1)
+                    } else {
+                        g.raw.to_vec()
+                    }))
+                })?;
+                out.extend(delimited(2, &renumbered));
+            }
+            _ => out.extend_from_slice(f.raw),
         }
     }
     Ok(Some(out))
+}
+
+/// `FILE`'s descriptor without the additions `ADDED` and `NEW` list in its own messages.
+fn allowed(file: &[u8]) -> Result<Vec<u8>> {
+    let package = string(file, 2)?;
+    edited(file, |f| {
+        let payload = f.payload.unwrap_or_default();
+        if f.number != 4 {
+            return Ok(Some(f.raw.to_vec()));
+        }
+        let name = string(payload, 1)?;
+        if NEW
+            .iter()
+            .any(|n| n.name == name && n.encoded == hex(payload))
+        {
+            return Ok(None);
+        }
+        let full = format!(".{package}.{name}");
+        let mut message = payload.to_vec();
+        for added in ADDED.iter().filter(|a| a.message == full) {
+            if let Some(rest) = without(&message, added)? {
+                message = rest;
+            }
+        }
+        Ok(Some(delimited(4, &message)))
+    })
 }
 
 /// A message's fields keyed for a diff: entries of `named` fields by their name, the rest by
@@ -441,7 +522,8 @@ fn compare(reference: &Side, candidate: &Side) -> Result<Vec<String>> {
     let mut found = Vec::new();
     let named = [(4, "message"), (5, "enum"), (6, "service")];
     let old = keyed(&reference.file, &named)?;
-    let new = keyed(&candidate.file, &named)?;
+    let file = allowed(&candidate.file)?;
+    let new = keyed(&file, &named)?;
     for line in diff(FILE, &old, &new) {
         // A changed service names its changed methods too.
         if let Some(service) = line
@@ -460,7 +542,9 @@ fn compare(reference: &Side, candidate: &Side) -> Result<Vec<String>> {
     }
     if !found.is_empty() {
         // The file's own types differ: the reached set would repeat them.
-        found.push(format!("{FILE} is not byte for byte v0.4.0's (OPR-9)"));
+        found.push(format!(
+            "{FILE} is not byte for byte v0.5.0's, but for the additions 0.6 lists (OPR-9)"
+        ));
         return Ok(found);
     }
     let (old_reached, new_reached) = (reached(reference)?, reached(candidate)?);
@@ -476,16 +560,10 @@ fn compare(reference: &Side, candidate: &Side) -> Result<Vec<String>> {
         let mut new_bytes = new
             .filter(|_| new_reached.contains(name))
             .map(|(_, b)| b.clone());
-        if let (Some(bytes), Some(exempt)) = (&new_bytes, EXEMPT.iter().find(|e| e.message == name))
-        {
-            let (number, field, why) = (exempt.number, exempt.name, exempt.why);
-            match without(bytes, exempt)? {
-                Some(rest) => new_bytes = Some(rest),
-                None => {
-                    found.push(format!(
-                        "{name}: its field {field} = {number} ({why}) is gone"
-                    ));
-                    continue;
+        if let Some(bytes) = &mut new_bytes {
+            for added in ADDED.iter().filter(|a| a.message == name) {
+                if let Some(rest) = without(bytes, added)? {
+                    *bytes = rest;
                 }
             }
         }
@@ -524,21 +602,31 @@ fn compare(reference: &Side, candidate: &Side) -> Result<Vec<String>> {
     }
     if !found.is_empty() {
         found.push(format!(
-            "a type {FILE} reaches is not byte for byte v0.4.0's (OPR-9)"
+            "a type {FILE} reaches is not byte for byte v0.5.0's, but for the additions 0.6 lists \
+             (OPR-9)"
         ));
     }
     Ok(found)
 }
 
+fn put(out: &mut Vec<u8>, mut value: u64) {
+    while value >= 0x80 {
+        out.push(u8::try_from(value & 0x7f).expect("seven bits") | 0x80);
+        value >>= 7;
+    }
+    out.push(u8::try_from(value).expect("seven bits"));
+}
+
+/// A varint field `number` holding `value`, encoded.
+fn tagged_varint(number: u64, value: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    put(&mut out, number << 3);
+    put(&mut out, value);
+    out
+}
+
 /// A length-delimited field `number` holding `payload`, encoded.
 fn delimited(number: u64, payload: &[u8]) -> Vec<u8> {
-    fn put(out: &mut Vec<u8>, mut value: u64) {
-        while value >= 0x80 {
-            out.push(u8::try_from(value & 0x7f).expect("seven bits") | 0x80);
-            value >>= 7;
-        }
-        out.push(u8::try_from(value).expect("seven bits"));
-    }
     let mut out = Vec::new();
     put(&mut out, number << 3 | 2);
     put(&mut out, u64::try_from(payload.len()).expect("a length"));
@@ -593,7 +681,8 @@ fn edited_named(
 ///   declared twice;
 /// - `unresolved-import.binpb`: with `options.proto`'s import of `descriptor.proto` dropped, the
 ///   file still in the set, so `MethodOptions` resolves to nothing;
-/// - `oneof-options.binpb`: with options, empty, on `Event`'s synthetic `_content_type` oneof.
+/// - `oneof-options.binpb`: with options, empty, on `Event`'s synthetic `_content_type` oneof,
+///   which `v0.5.0` has without.
 fn write_defective(dir: &str) -> Result<()> {
     use prost::Message;
     let exported = ironflowx_proto::wire::FILE_DESCRIPTOR_SET;
@@ -671,7 +760,7 @@ fn main() -> ExitCode {
             }
         };
     }
-    let usage = "usage: descriptor-check <v0.4.0 proto root> (--exported | <proto root>...), or \
+    let usage = "usage: descriptor-check <v0.5.0 proto root> (--exported | <proto root>...), or \
                  descriptor-check --write-defective <dir>";
     let [reference, candidate @ ..] = args.as_slice() else {
         eprintln!("{usage}");
@@ -702,7 +791,10 @@ fn main() -> ExitCode {
     };
     match run() {
         Ok(found) if found.is_empty() => {
-            println!("execution-descriptor: {FILE} and the types it reaches are v0.4.0's");
+            println!(
+                "execution-descriptor: {FILE} and the types it reaches are v0.5.0's, but for the \
+                 additions 0.6 lists"
+            );
             ExitCode::SUCCESS
         }
         Ok(found) => {

@@ -24,8 +24,8 @@ service ExecutionService {
   rpc BeginStep(BeginStepRequest) returns (BeginStepResponse) {
     option (ironflowx.v1.cli) = "executions begin-step";
     option (ironflowx.v1.summary) =
-      "Ask about a step of a claimed run: run it, its recorded output or failure, the run has "
-      "ended, or, for a sleep, the run sleeps until its due time and this execution is over. "
+      "Ask about a step of a claimed run: run it, its recorded output or failure, or the run has "
+      "ended. "
       "Sent again with the same lease it repeats no work";
     option (ironflowx.v1.example) =
       "{\"lease\": \"0190b5f0-0000-7000-8000-000000000001.1\", \"position\": 1, "
