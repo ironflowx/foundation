@@ -8472,32 +8472,10 @@ fn the_next_claim_clears_the_timed_out_mark() {
     assert_replays(&s);
 }
 
-/// What fire does to a final step timeout until #362 builds it: nothing. A step on its last
-/// attempt, or a once step, is not due, and neither is a step of a run whose run deadline has
-/// passed: the run timeout fires alone (TMR-034).
+/// TMR-034 in the rules: a step of a run whose run deadline has passed is not due; the run timeout
+/// fires alone.
 #[test]
-fn a_final_step_timeout_or_one_behind_a_run_deadline_is_not_due() {
-    let (mut s, _) = timed_step(30, Some(1));
-    s.time = T + 60_000;
-    assert!(
-        fire(&mut s, 500).into_parts().1.is_empty(),
-        "the last attempt"
-    );
-    let mut s = Store {
-        time: T,
-        ..Store::default()
-    };
-    let d = Definition {
-        step_timeout_seconds: Some(30),
-        ..definition()
-    };
-    put_def(&mut s, d).unwrap();
-    s.outcome(start(), &key(1)).unwrap();
-    let lease = claim_10(&mut s, &key(1)).unwrap().to_string();
-    let once = begin_with(&lease, 1, "pay", true, None);
-    s.outcome(once, &key(1)).unwrap();
-    s.time = T + 60_000;
-    assert!(fire(&mut s, 500).into_parts().1.is_empty(), "a once step");
+fn a_step_behind_its_runs_deadline_is_not_due() {
     let mut s = Store {
         time: T,
         ..Store::default()
@@ -8520,4 +8498,293 @@ fn a_final_step_timeout_or_one_behind_a_run_deadline_is_not_due() {
         failed.error().code.as_deref(),
         Some("ironflowx.run_timed_out")
     );
+}
+
+/// The step timeout's error, at the deadline `T + 30 s`.
+fn step_timed_out_error() -> RunError {
+    RunError {
+        code: Some(STEP_TIMED_OUT.into()),
+        message: format!(
+            "step 1 \"pay\" passed its deadline, {} ms after the epoch",
+            T + 30_000
+        ),
+        step: Some(StepRef {
+            position: 1,
+            name: "pay".into(),
+        }),
+    }
+}
+
+/// TMR-024 and TMR-025 in the rules (T5): on the last attempt, or for a once step whatever its
+/// attempts left, a step timeout is the step's outcome: `StepFailed`, then `Released`, in one
+/// record, which counts the attempt; the run is queued, due now, timed out, with no retry and no
+/// step deadline left. The next execution's begin answers the recorded failure, writing nothing.
+#[test]
+fn a_final_step_timeout_is_the_steps_outcome() {
+    for case in ["last attempt", "once"] {
+        let mut s = if case == "once" {
+            let mut s = Store {
+                time: T,
+                ..Store::default()
+            };
+            let d = Definition {
+                step_timeout_seconds: Some(30),
+                max_attempts: Some(5),
+                ..definition()
+            };
+            put_def(&mut s, d).unwrap();
+            s.outcome(start(), &key(1)).unwrap();
+            let lease = claim_10(&mut s, &key(1)).unwrap().to_string();
+            s.outcome(begin_with(&lease, 1, "pay", true, None), &key(1))
+                .unwrap();
+            s
+        } else {
+            timed_step(30, Some(1)).0
+        };
+        s.time = T + 29_999;
+        assert!(fire(&mut s, 500).into_parts().1.is_empty(), "{case}: early");
+        s.time = T + 30_000;
+        let id = the_run(&s).id;
+        let (outcome, entries, events) = fire(&mut s, 500).into_parts();
+        assert_eq!(
+            outcome,
+            Outcome::Fired {
+                fired: 1,
+                next_due: None
+            },
+            "{case}"
+        );
+        let error = step_timed_out_error();
+        assert_eq!(
+            entries,
+            [
+                Entry::StepFailed {
+                    run: id,
+                    position: 1,
+                    error: error.clone(),
+                },
+                Entry::Released { run: id },
+            ],
+            "{case}"
+        );
+        assert!(events.is_empty(), "{case}: the run has not ended");
+        let run = the_run(&s);
+        assert_eq!(
+            (
+                run.status,
+                run.due_at,
+                run.retry,
+                run.timed_out,
+                run.error.as_ref(),
+                step_deadline(&s)
+            ),
+            (
+                Status::Queued,
+                at(T + 30_000),
+                None,
+                true,
+                Some(&error),
+                None
+            ),
+            "{case}"
+        );
+        let step = &s.tables.steps[&(id.to_string(), 1)];
+        assert_eq!(
+            (step.error.as_ref(), step.failures),
+            (Some(&error), 1),
+            "{case}"
+        );
+        let rows: Vec<_> = journal(&s)
+            .into_iter()
+            .filter_map(|e| match e.kind {
+                JournalKind::StepFailed {
+                    attempt, due_at, ..
+                } => Some(format!("step_failed {attempt} {due_at:?}")),
+                JournalKind::Released { .. } => Some("released".into()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rows, ["step_failed 1 None", "released"], "{case}: journal");
+        assert_replays(&s);
+        let next = claim_10(&mut s, &key(2)).expect("due now").to_string();
+        assert!(!the_run(&s).timed_out, "{case}: the claim clears the mark");
+        let before = s.log.len();
+        let begun = s.outcome(begin(&next, 1, "pay"), &key(2)).unwrap();
+        assert_eq!(
+            begun,
+            Outcome::StepBegun(Begun::Failed { error }),
+            "{case}: the code sees it"
+        );
+        assert_eq!(
+            s.log.len(),
+            before,
+            "{case}: a recorded step writes nothing"
+        );
+        assert!(
+            fire(&mut s, 500).into_parts().1.is_empty(),
+            "{case}: nothing left due"
+        );
+    }
+}
+
+/// TMR-1 at both edges, for a retried and a final timeout alike: a step timeout fires at its
+/// effective deadline and not one millisecond before, with the deadline later than the open time
+/// plus the lease length (the deadline, `T + 30 s`), and with it earlier (an open at `T + 90 s`
+/// with the default 60 s lease: `T + 150 s`).
+#[test]
+fn a_step_timeout_fires_at_its_effective_deadline_not_before() {
+    for (attempts, kind) in [(Some(3), "retried"), (Some(1), "final")] {
+        for (opened, effective) in [(0, T + 30_000), (T + 90_000, T + 150_000)] {
+            let case = format!("{kind}, effective at {effective}");
+            let (mut s, _) = timed_step(30, attempts);
+            s.opened = opened;
+            s.time = effective - 1;
+            let (outcome, entries, _) = fire(&mut s, 500).into_parts();
+            let waiting = Outcome::Fired {
+                fired: 0,
+                next_due: at(effective),
+            };
+            assert_eq!((outcome, entries), (waiting, Vec::new()), "{case}");
+            s.time = effective;
+            let (outcome, entries, _) = fire(&mut s, 500).into_parts();
+            let fired = Outcome::Fired {
+                fired: 1,
+                next_due: None,
+            };
+            assert_eq!(outcome, fired, "{case}");
+            assert!(
+                matches!(
+                    (kind, entries.as_slice()),
+                    ("retried", [Entry::RetryScheduled { .. }])
+                        | ("final", [Entry::StepFailed { .. }, Entry::Released { .. }])
+                ),
+                "{case}: {entries:?}"
+            );
+            assert!(the_run(&s).timed_out, "{case}");
+        }
+    }
+}
+
+/// One call's answer, as the table below reads it.
+fn said(answer: Result<Outcome, Refusal>) -> String {
+    match answer {
+        Ok(Outcome::StepFailed { error }) => format!("failed {}", error.code.unwrap_or_default()),
+        Ok(Outcome::StepBegun(Begun::Ended(_)) | Outcome::RunEnded(_)) => "ended".into(),
+        Ok(Outcome::Renewed(beats)) => match beats.as_slice() {
+            [Err(e)] => format!("{:?}: {}", e.kind(), e.message()),
+            other => format!("{other:?}"),
+        },
+        Ok(other) => format!("{other:?}"),
+        Err(e) => format!("{:?}: {}", e.kind(), e.message()),
+    }
+}
+
+/// TMR-3, the table test: each call of the execution a timeout ended, after each kind of timeout,
+/// answers as architecture.md's "After a step timeout" and "After a run timeout" say, and changes
+/// nothing, the read store and the log compared before and after. For a step timeout, before and
+/// after the next claim, which supersedes the execution; for a run timeout, the ended-run answers,
+/// and no claim takes the run. None reads as accepted, and none answers `retry` or `due_at`.
+#[test]
+fn every_call_after_each_kind_of_timeout() {
+    const TIMED_OUT: &str = "Conflict: this execution timed out";
+    const SUPERSEDED: &str = "Conflict: the lease is not the run's current execution";
+    const OVER: &str = "Conflict: the execution is over";
+    const FAILED: &str = "failed ironflowx.step_timed_out";
+    let calls = |lease: &str| {
+        [
+            ("BeginStep", begin(lease, 1, "pay")),
+            ("CompleteStep", complete_step(lease, 1, b"1")),
+            ("FailStep", fail_step(lease, 1, "declined", false)),
+            (
+                "CompleteRun",
+                Command::Complete {
+                    lease: lease.to_owned(),
+                    steps: 1,
+                    output: None,
+                },
+            ),
+            ("FailRun", fail_body(lease, false)),
+            ("ReleaseRun", release(lease)),
+            ("Heartbeat", heartbeat(&[lease])),
+        ]
+    };
+    let seen = |s: &Store| {
+        (
+            s.tables.runs.clone(),
+            s.tables.steps.clone(),
+            s.tables.journals.clone(),
+            s.log.clone(),
+        )
+    };
+    let all = |answer: &'static str| [answer; 7];
+    let table = [
+        ("retried", "before the claim", all(TIMED_OUT)),
+        ("retried", "after the claim", all(SUPERSEDED)),
+        (
+            "final",
+            "before the claim",
+            [
+                TIMED_OUT, FAILED, FAILED, TIMED_OUT, TIMED_OUT, TIMED_OUT, TIMED_OUT,
+            ],
+        ),
+        ("final", "after the claim", all(SUPERSEDED)),
+        (
+            "run",
+            "ended",
+            ["ended", OVER, OVER, "ended", "ended", OVER, OVER],
+        ),
+    ];
+    for (kind, phase, expected) in table {
+        let (mut s, lease) = if kind == "run" {
+            let mut s = Store {
+                time: T,
+                ..Store::default()
+            };
+            let d = Definition {
+                step_timeout_seconds: Some(60),
+                run_timeout_seconds: Some(30),
+                ..definition()
+            };
+            put_def(&mut s, d).unwrap();
+            s.outcome(start(), &key(1)).unwrap();
+            let lease = claim_10(&mut s, &key(1)).unwrap().to_string();
+            s.outcome(begin(&lease, 1, "pay"), &key(1)).unwrap();
+            (s, lease)
+        } else {
+            timed_step(30, Some(if kind == "retried" { 3 } else { 1 }))
+        };
+        s.time = T + 30_000;
+        assert!(!fire(&mut s, 500).into_parts().1.is_empty(), "{kind}");
+        s.time += 1_000;
+        if phase == "after the claim" {
+            s.time = s.time.max(the_run(&s).due_at.unwrap().as_millis());
+            claim_10(&mut s, &key(2)).expect("the next claim");
+        }
+        let before = seen(&s);
+        let answers: Vec<String> = calls(&lease)
+            .into_iter()
+            .map(|(_, cmd)| said(s.outcome(cmd, &key(1))))
+            .collect();
+        let names = calls(&lease).map(|(name, _)| name);
+        assert_eq!(
+            names.iter().zip(&answers).collect::<Vec<_>>(),
+            names
+                .iter()
+                .zip(&expected.map(String::from))
+                .collect::<Vec<_>>(),
+            "{kind}, {phase}"
+        );
+        assert!(
+            before == seen(&s),
+            "{kind}, {phase}: a call changed the store"
+        );
+        if kind == "run" {
+            s.time += 60_000;
+            assert_eq!(
+                claim_10(&mut s, &key(2)),
+                None,
+                "no claim takes an ended run"
+            );
+        }
+    }
 }

@@ -320,13 +320,7 @@ impl ExecutionView for MemoryTables {
             let Some(deadline) = step.deadline else {
                 continue;
             };
-            let Some(function) = self.functions.get(&r.function) else {
-                continue;
-            };
-            let max_attempts = function.definition.max_attempts;
-            let attempts_left =
-                step.failures + 1 < max_attempts.unwrap_or(crate::DEFAULT_MAX_ATTEMPTS);
-            if step.resolved() || step.execution != r.execution || step.once || !attempts_left {
+            if step.resolved() || step.execution != r.execution {
                 continue;
             }
             let effective = crate::step_due_at(deadline, r.lease_seconds, opened);

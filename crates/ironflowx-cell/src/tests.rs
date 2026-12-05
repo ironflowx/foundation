@@ -6801,3 +6801,110 @@ async fn a_completion_before_the_fire_counts_at_the_committed_head() {
     ledger.close().await;
     assert_eq!(log_records(dir.path()).1, head, "the fire appends nothing");
 }
+
+/// After a reopen, two open steps whose stored order and effective order differ fire in effective
+/// order, and `next_deadline` and `next_due` name the earlier effective one. "slow" has the
+/// earlier stored deadline but a 300 s lease, which the open at `T + 20 s` protects until
+/// `T + 320 s`; "quick" has the later one, `T + 40 s`, and a 10 s lease. A third step, a day
+/// ahead, is past the cutoff of the open plus the longest lease, so it is read in stored order,
+/// last. "quick" is on its last attempt, so its timeout is final; a rebuild of `read.db` from the
+/// log then reads every run and step the same.
+#[tokio::test]
+async fn after_a_reopen_steps_fire_in_effective_order() {
+    use ironflowx_execution::{Command, FireLimit, Outcome as Answer};
+    let dir = tempfile::tempdir().unwrap();
+    let env = new_env_ref();
+    let clock = clock();
+    let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    let mut runs = Vec::new();
+    for (name, timeout, lease, attempts) in [
+        ("slow", 30, 300, None),
+        ("quick", 40, 10, Some(1)),
+        ("far", 86_400, 10, None),
+    ] {
+        let Command::PutFunction(def) = put(name, "v1", &[]) else {
+            unreachable!()
+        };
+        let timed = ironflowx_execution::Definition {
+            step_timeout_seconds: Some(timeout),
+            max_attempts: attempts,
+            ..def
+        };
+        execute(&ledger, Command::PutFunction(timed)).await.unwrap();
+        let run = started(&ledger, name).await;
+        let claim = Command::Claim {
+            functions: vec![format!("{name}@v1")],
+            lease_seconds: Some(lease),
+            wait_seconds: None,
+        };
+        let Answer::Claimed(Some(_)) = execute(&ledger, claim).await.unwrap() else {
+            panic!("a claim");
+        };
+        let begin = Command::BeginStep {
+            lease: format!("{run}.1"),
+            position: 1,
+            name: "pay".into(),
+            once: false,
+            input: None,
+            sleep_seconds: None,
+            sleep_until: None,
+            timeout_seconds: None,
+        };
+        execute(&ledger, begin).await.unwrap();
+        runs.push(run);
+    }
+    let [slow, quick, far] = runs.as_slice() else {
+        unreachable!()
+    };
+    let at = |seconds: i64| Some(Timestamp::from_millis(T + seconds * 1_000));
+    // Stored, "slow" is first.
+    ledger.get_run(&far.to_string()).await.unwrap();
+    let mut stored = step_rows(&ledger);
+    stored.sort_by_key(|&(.., deadline)| deadline);
+    let ids = [slow, quick, far].map(ToString::to_string);
+    let millis = |seconds: i64| Some(T + seconds * 1_000);
+    let expected = [(30, 0), (40, 1), (86_400, 2)].map(|(s, i)| (ids[i].clone(), 1, millis(s)));
+    assert_eq!(stored, expected, "the stored order");
+    ledger.close().await;
+    clock.step(20_000);
+    let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    assert_eq!(ledger.next_deadline().await, Ok(at(40)), "effective");
+    let fire = || Command::Fire {
+        limit: FireLimit::new(1).unwrap(),
+    };
+    clock.set(Timestamp::from_millis(T + 39_999));
+    let nothing = Answer::Fired {
+        fired: 0,
+        next_due: at(40),
+    };
+    assert_eq!(execute(&ledger, fire()).await.unwrap(), nothing);
+    clock.set(Timestamp::from_millis(T + 40_000));
+    let fired = |next_due| Answer::Fired { fired: 1, next_due };
+    assert_eq!(execute(&ledger, fire()).await.unwrap(), fired(at(320)));
+    let read = ledger.get_run(&quick.to_string()).await.unwrap();
+    assert_eq!(
+        (read.status, read.timed_out, read.due_at, read.retry),
+        (ironflowx_execution::Status::Queued, true, at(40), None),
+        "quick timed out for good"
+    );
+    let open = ledger.get_run(&slow.to_string()).await.unwrap();
+    assert!(!open.timed_out, "slow is still protected");
+    assert_eq!(ledger.next_deadline().await, Ok(at(320)));
+    clock.set(Timestamp::from_millis(T + 320_000));
+    assert_eq!(execute(&ledger, fire()).await.unwrap(), fired(at(86_400)));
+    let read = ledger.get_run(&slow.to_string()).await.unwrap();
+    assert!(read.timed_out && read.retry.is_some(), "slow retried");
+    assert_eq!(ledger.next_deadline().await, Ok(at(86_400)));
+    let read = ledger.get_run(&far.to_string()).await.unwrap();
+    assert!(!read.timed_out, "far is a day ahead");
+    let before = snapshot(&ledger).await;
+    ledger.close().await;
+    let db = rusqlite::Connection::open(dir.path().join("read.db")).unwrap();
+    let other = uuid::Uuid::now_v7().to_string();
+    db.execute("UPDATE meta SET record_id = ?1", [other])
+        .unwrap();
+    drop(db);
+    let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    assert_eq!(snapshot(&ledger).await, before, "rebuilt from the log");
+    ledger.close().await;
+}

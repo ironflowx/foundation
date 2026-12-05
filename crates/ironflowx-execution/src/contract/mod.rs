@@ -2218,9 +2218,14 @@ fn counting_step_deadlines(
     let default_policy = timed_step(t, 15, "refund", None, 10, 8, 30_000);
     let tie = timed_step(t, 16, "charge", None, 10, 0, 3_000);
     let run_ahead = timed_step(t, 17, "charge", Some(50_001), 10, 0, 40_000);
+    // A final timeout fires too (T5): the last attempt, of a policy and of the default one, and a
+    // once step.
+    let last = timed_step(t, 21, "charge", None, 10, 2, 1_000);
+    let default_last = timed_step(t, 22, "refund", None, 10, 9, 1_000);
+    let once = running(t, 28);
+    t.begin_step(once, &step(1)).unwrap();
+    t.set_step_deadline(once, 1, at(1_000)).unwrap();
     // Not counted, each for one reason.
-    timed_step(t, 21, "charge", None, 10, 2, 1_000);
-    timed_step(t, 22, "refund", None, 10, 9, 1_000);
     timed_step(t, 23, "charge", Some(50_000), 10, 0, 1_000);
     let released = timed_step(t, 24, "charge", None, 10, 0, 1_000);
     t.release(released, at(300)).unwrap();
@@ -2240,9 +2245,6 @@ fn counting_step_deadlines(
         },
     )
     .unwrap();
-    let once = running(t, 28);
-    t.begin_step(once, &step(1)).unwrap();
-    t.set_step_deadline(once, 1, at(1_000)).unwrap();
     // Made last, with the lowest ID: a tie is ordered by ID, not by when it was written.
     let first_by_id = timed_step(t, 10, "charge", None, 10, 0, 3_000);
 
@@ -2250,6 +2252,9 @@ fn counting_step_deadlines(
         (first_by_id, 1, at(10_000)),
         (protected, 1, at(10_000)),
         (tie, 1, at(10_000)),
+        (last, 1, at(10_000)),
+        (default_last, 1, at(10_000)),
+        (once, 1, at(10_000)),
         (retried, 1, at(12_000)),
         (late, 1, at(20_000)),
         (default_policy, 1, at(30_000)),
@@ -2284,6 +2289,9 @@ fn counting_step_deadlines(
     );
     // Opened long before, no lease protects them: each at its stored deadline.
     let stored = vec![
+        (last, 1, at(1_000)),
+        (default_last, 1, at(1_000)),
+        (once, 1, at(1_000)),
         (first_by_id, 1, at(3_000)),
         (protected, 1, at(3_000)),
         (tie, 1, at(3_000)),

@@ -60,11 +60,11 @@ pub const EXPLAIN_PENDING: (usize, usize) = (0, 0);
 /// `sleep.feature`.
 pub const SLEEP_RUNS: (usize, usize) = (17, 16);
 pub const SLEEP_PENDING: (usize, usize) = (0, 0);
-/// `timeouts.feature`: the step timeouts with attempts left (TMR-020 to 023, 026 to 029, 034 and
-/// XPL-023), TMR-030, TMR-031, TMR-033 and both rows of TMR-039 are built; TMR-028, TMR-033 and
+/// `timeouts.feature`: the step timeouts, retried and final (TMR-020 to 029, 034 and XPL-023),
+/// TMR-030, TMR-031, TMR-033 and both rows of TMR-039 are built; TMR-028, TMR-033 and
 /// TMR-037 are `@local`, and TMR-038 runs only through the door.
-pub const TIMEOUT_RUNS: (usize, usize) = (18, 16);
-pub const TIMEOUT_PENDING: (usize, usize) = (9, 8);
+pub const TIMEOUT_RUNS: (usize, usize) = (20, 18);
+pub const TIMEOUT_PENDING: (usize, usize) = (7, 6);
 
 const T: i64 = 1_800_000_000_000;
 
