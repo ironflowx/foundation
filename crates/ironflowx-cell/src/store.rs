@@ -2144,6 +2144,61 @@ mod retry_plan {
         }
     }
 
+    /// A step row whose run ID, position or lease length does not read as one is the store's
+    /// error, naming the column, not a default that would list it. A blob, since a text column
+    /// stores a number as text.
+    #[test]
+    fn an_unreadable_step_deadline_row_is_the_stores_error() {
+        use rusqlite::types::Value;
+        let id = "0190b5f0-0000-7000-8000-000000000001";
+        for (column, run, position, lease) in [
+            (
+                "id",
+                Value::Blob(vec![7]),
+                Value::Integer(1),
+                Value::Integer(30),
+            ),
+            (
+                "position",
+                Value::Text(id.into()),
+                Value::Text("one".into()),
+                Value::Integer(30),
+            ),
+            (
+                "lease_seconds",
+                Value::Text(id.into()),
+                Value::Integer(1),
+                Value::Text("long".into()),
+            ),
+        ] {
+            let conn = Connection::open_in_memory().unwrap();
+            conn.execute_batch(SCHEMA).unwrap();
+            conn.execute(
+                "INSERT INTO runs (id, sequence, function, code, status, created_at, created_by,
+                 execution, lease_seconds, lost_leases, steps)
+                 VALUES (?1, 1, 'charge', 'v1', 'running', 0, 'embedder:worker', 1, ?3, 0, ?2)",
+                params![run, position, lease],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO steps (run_id, position, name, once, execution, deadline)
+                 VALUES (?1, ?2, 'pay', 0, 1, 40000)",
+                params![run, position],
+            )
+            .unwrap();
+            let read = ReadStore(&conn).step_deadlines(
+                Timestamp::from_millis(0),
+                Timestamp::from_millis(0),
+                1,
+            );
+            let err = format!("{read:?}");
+            assert!(
+                err.contains("InvalidColumnType(") && err.contains(&format!("{column:?}")),
+                "{column}: {err}"
+            );
+        }
+    }
+
     /// `steps_by_deadline` holds an open step with a deadline, `once` or not, since a final
     /// timeout fires too (T5), and no step that lacks either: each step is inserted alone, and the
     /// index's rows, `ANALYZE`'s first figure, counted after each, so each one's membership reads.
@@ -2191,6 +2246,9 @@ mod retry_plan {
         use rusqlite::types::Value;
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(SCHEMA).unwrap();
+        // The order is the query's, not the index's by chance: an unordered read comes back reversed.
+        conn.pragma_update(None, "reverse_unordered_selects", true)
+            .unwrap();
         let first: RunId = "0190b5f0-0000-7000-8000-000000000001".parse().unwrap();
         for (sequence, id, deadline) in [
             (1, first.to_string(), Value::Integer(40_000)),
