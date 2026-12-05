@@ -1697,6 +1697,75 @@ impl Model {
         }
     }
 
+    /// TMR-2 on a fire of `limit` at `now`, read from the store: `live` holds the runs the model
+    /// had live with a deadline before the fire, by deadline, then ID as text. The fire failed at
+    /// most `limit` of them, wrote their failures and their end events earliest first, then by ID,
+    /// and left none due that sorts before one it failed; after a batch that is not full, it left
+    /// none due.
+    fn batch_holds(&self, limit: FireLimit, now: Timestamp, live: &[(Timestamp, String, RunId)]) {
+        let conn = self.ledger.store.lock().unwrap();
+        let view = ReadStore(&conn);
+        let mut batch = Vec::new();
+        let mut left = Vec::new();
+        for (deadline, text, id) in live {
+            let key = (*deadline, text.clone());
+            if ironflowx_execution::get_run(&view, text)
+                .unwrap()
+                .ended_at
+                .is_none()
+            {
+                if *deadline <= now {
+                    left.push(key);
+                }
+                continue;
+            }
+            let sequence: u64 = conn
+                .query_row(
+                    "SELECT sequence FROM events WHERE name = 'ironflowx.run.failed' \
+                     AND instr(data, ?1) > 0",
+                    [format!(r#""run_id":"{id}""#).into_bytes()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            // The fold adds a journal row for each entry in the record's order, and the journal
+            // deletes none, so its rowid is the order of the fire's entries.
+            let entry: i64 = conn
+                .query_row(
+                    "SELECT rowid FROM journal WHERE run_id = ?1 AND kind = 'failed'",
+                    [text],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            batch.push((sequence, entry, key));
+        }
+        batch.sort_unstable_by_key(|&(_, entry, _)| entry);
+        let entries: Vec<_> = batch.iter().map(|(_, _, key)| key.clone()).collect();
+        batch.sort_unstable_by_key(|&(sequence, ..)| sequence);
+        let written: Vec<_> = batch.into_iter().map(|(_, _, key)| key).collect();
+        assert_eq!(
+            entries, written,
+            "TMR-2 a fire's failures and end events are in one order"
+        );
+        let limit = usize::from(limit.get());
+        assert!(
+            written.len() <= limit,
+            "TMR-2 a fire of limit {limit} failed {} runs",
+            written.len()
+        );
+        assert!(
+            written.is_sorted()
+                && written
+                    .last()
+                    .is_none_or(|last| left.first().is_none_or(|first| last < first)),
+            "TMR-2 a fire wrote {written:?}, not the earliest first, then by ID, before {left:?}"
+        );
+        assert!(
+            written.len() == limit || left.is_empty(),
+            "TMR-2 a batch of {} under its limit {limit} left {left:?} due",
+            written.len()
+        );
+    }
+
     /// `Fire` by `who`, an embedder here: the engine's own attribution is the engine's tests'.
     /// Each queued or running run due at its deadline, earliest first then by ID as text, up to
     /// `limit`, fails with `ironflowx.run_timed_out`, in one record with one end event each; the
@@ -1724,6 +1793,7 @@ impl Model {
             self.ledger.get_run(&run.id.to_string()).await.unwrap();
         }
         self.timeouts_hold();
+        self.batch_holds(limit, now, &live);
         let count = u32::try_from(fired.len()).unwrap();
         assert_eq!(
             result,

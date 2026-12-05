@@ -4094,6 +4094,84 @@ async fn a_full_batch_triggering_twenty_functions_each_is_one_record_under_the_c
     assert_eq!(last.payload.len(), 5_056_720);
 }
 
+/// RUN-12, T10: a full fire, 500 runs of functions with the longest names and labels failed by
+/// their run timeouts, is one record of 500 `RunFailed` entries and their end events, under the
+/// 8 MiB append cap. Its maker is the longest embedder name, since only the engine crate can
+/// submit as the engine.
+#[tokio::test]
+async fn a_full_fire_is_one_record_under_the_cap() {
+    use ironflowx_core::limits::{
+        MAX_EMBEDDER_NAME_BYTES, MAX_EVENT_NAME_BYTES, MAX_FUNCTION_NAME_BYTES,
+    };
+    use ironflowx_execution::{Command, FireLimit, Outcome as Answer};
+    let dir = tempfile::tempdir().unwrap();
+    let clock = clock();
+    let ledger = Ledger::open(dir.path(), new_env_ref(), clock.clone())
+        .await
+        .unwrap();
+    let event = "e".repeat(MAX_EVENT_NAME_BYTES);
+    let longest = |i: usize, c: char| {
+        format!(
+            "{i:02}{}",
+            c.to_string().repeat(MAX_FUNCTION_NAME_BYTES - 2)
+        )
+    };
+    for i in 0..20 {
+        let Command::PutFunction(mut timed) = put(&longest(i, 'f'), &longest(i, 'v'), &[&event])
+        else {
+            unreachable!()
+        };
+        timed.run_timeout_seconds = Some(1);
+        execute(&ledger, Command::PutFunction(timed)).await.unwrap();
+    }
+    let batch = vec![named(&event); 25];
+    ledger
+        .submit(Submission::Events(Events::Batch(batch)), embedder())
+        .await
+        .unwrap();
+    clock.step(1_000);
+    let longest_maker = SubmitAs::embedder(&"m".repeat(MAX_EMBEDDER_NAME_BYTES)).unwrap();
+    let fire = Submission::Execution(Command::Fire {
+        limit: FireLimit::MAX,
+    });
+    let committed = ledger.submit(fire, longest_maker).await.unwrap();
+    let Outcome::Execution(fired) = committed.outcome else {
+        panic!("{:?}", committed.outcome);
+    };
+    assert_eq!(
+        fired,
+        Answer::Fired {
+            fired: 500,
+            next_due: None
+        },
+        "the fire's answer"
+    );
+    ledger.close().await;
+    let log = SegmentLog::open(dir.path().join("log"), Options::default()).unwrap();
+    let records = log.read(0, usize::MAX).unwrap();
+    let decoded: Vec<_> = records
+        .iter()
+        .map(|r| (r.payload.len(), record::decode(&r.payload).unwrap()))
+        .collect();
+    // What follows the emit's record, whose 25 events made the runs, is the fire's.
+    let emit = decoded.iter().position(|(_, d)| {
+        matches!(d, record::Decoded::Entries { entries, .. } if entries.record.events.len() == 25)
+    });
+    let fires = &decoded[emit.expect("the emit's record") + 1..];
+    assert_eq!(fires.len(), 1, "the fire is one record");
+    let (bytes, record::Decoded::Entries { entries, .. }) = &fires[0] else {
+        panic!("a record of entries");
+    };
+    assert_eq!(
+        (entries.record.events.len(), entries.execution.len()),
+        (500, 500),
+        "each run's failure and its end event"
+    );
+    // Every field here has a fixed length, so the record's is exact for this fixture, whose times
+    // have 13 digits: architecture.md quotes it. The append took it, so it is under the cap.
+    assert_eq!(*bytes, 333_232, "the fire's record");
+}
+
 /// The event a run names, lost from the read store, fails a claim of the run and the ledger, as any
 /// store failure does.
 #[tokio::test]
