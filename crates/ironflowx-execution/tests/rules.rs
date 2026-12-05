@@ -8145,10 +8145,10 @@ fn a_step_timeouts_entry_at_its_largest() {
     assert_eq!(bytes.len(), 1_306, "the entry, before the record's framing");
 }
 
-/// A run that ends with a timed step open takes the step's stored deadline with it, by each end
-/// that can leave one open: a body's final failure, the tenth lost lease and the run timeout
-/// (`CompleteRun` refuses an open step). The journal keeps the begin's deadline, and no step
-/// deadline is left to fire.
+/// A run that ends with a timed step open takes the step's stored deadline with it. Every failing
+/// end folds through `RunFailed`; three are tried here: a body's final failure, the tenth lost
+/// lease and the run timeout (a successful `CompleteRun` refuses an open step). The journal keeps
+/// the begin's deadline, and no step deadline is left to fire.
 #[test]
 fn a_run_that_ends_takes_its_open_steps_deadline() {
     for end in ["body", "lost leases", "run timeout"] {

@@ -1091,6 +1091,11 @@ impl Model {
         run.error = error.clone();
         run.lease_until = None;
         run.ended_at = Some(now);
+        // An open step's deadline leaves with its run (T5).
+        let last = (id, run.steps);
+        if let Some(open) = self.steps.get_mut(&last).filter(|step| !step.resolved()) {
+            open.deadline = None;
+        }
         RunEnd {
             run: id,
             status,

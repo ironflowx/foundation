@@ -1371,6 +1371,25 @@ async fn execution_model_step_limit() {
     m.verify().await;
 }
 
+/// T5: a run timeout that ends a run with a timed step open takes the step's deadline with it,
+/// in the model as in the store.
+#[tokio::test]
+async fn execution_model_run_end_clears_step_deadline() {
+    let mut m = Model::new().await;
+    m.put(Definition {
+        run_timeout_seconds: Some(10),
+        step_timeout_seconds: Some(30),
+        ..def("ends", "v1", &[])
+    })
+    .await;
+    m.start("ends", b"null", None).await;
+    let lease = m.claim(0, &["ends@v1"]).await.unwrap();
+    m.open_step(0, &lease, 1, false, b"null").await;
+    m.clock.step(10_000);
+    m.fire(0, FireLimit::new(1).unwrap()).await;
+    m.verify().await;
+}
+
 /// RUN-1: request-only Invalid precedes every fence and the execution-over table.
 #[tokio::test]
 async fn execution_model_zero_failed_step() {

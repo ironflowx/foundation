@@ -6643,8 +6643,9 @@ async fn next_deadline_leaves_out_a_step_behind_its_runs_deadline() {
 }
 
 /// A run timeout that ends a run with a timed step open clears the step's stored deadline in the
-/// live store, so neither fire's index nor `next_deadline` holds it, and a rebuild of `read.db`
-/// from the log folds the same rows.
+/// live store, which `steps_by_deadline` then leaves out (its membership is
+/// `the_step_deadline_index_holds_only_open_timed_steps`'s), and `next_deadline` names none; a
+/// rebuild of `read.db` from the log folds the same rows.
 #[tokio::test]
 async fn an_ended_runs_open_step_leaves_no_deadline_live_or_rebuilt() {
     use ironflowx_execution::{Command, FireLimit, Outcome as Answer};
@@ -6681,6 +6682,9 @@ async fn an_ended_runs_open_step_leaves_no_deadline_live_or_rebuilt() {
         timeout_seconds: None,
     };
     execute(&ledger, begin).await.unwrap();
+    // A read waits for the record's fold, which the raw rows below do not (the writer answers
+    // first).
+    ledger.get_run(&run.to_string()).await.unwrap();
     let open = (run.to_string(), 1, Some(T + 60_000));
     assert_eq!(step_rows(&ledger), [open], "timed");
     clock.step(30_000);
@@ -6688,19 +6692,13 @@ async fn an_ended_runs_open_step_leaves_no_deadline_live_or_rebuilt() {
         limit: FireLimit::MAX,
     };
     execute(&ledger, fire).await.unwrap();
+    ledger.get_run(&run.to_string()).await.unwrap();
     let cleared = (run.to_string(), 1, None);
     assert_eq!(
         step_rows(&ledger),
         std::slice::from_ref(&cleared),
         "the run's end took it"
     );
-    let indexed = "SELECT count(*) FROM steps WHERE deadline IS NOT NULL AND output IS NULL
-                   AND error_message IS NULL AND once = 0";
-    let held: u64 = {
-        let conn = ledger.store.lock().unwrap();
-        conn.query_row(indexed, [], |r| r.get(0)).unwrap()
-    };
-    assert_eq!(held, 0, "fire's index holds no ended run");
     assert_eq!(ledger.next_deadline().await, Ok(None));
     ledger.close().await;
     let db = rusqlite::Connection::open(dir.path().join("read.db")).unwrap();
