@@ -21,7 +21,7 @@ a doc comment or a Markdown file the check scans. Ignored examples and hidden se
 count too. Explanatory prose, ordinary comments, and string literals may name the function.
 Rust examples written in a literal `#[doc = "..."]` attribute follow the same rule as `///` examples.
 The event-clock, key-attribution, and digest-codec checks skip documentation, including examples.
-The engine-attribution check scans Rust and Markdown examples as the engine-event check does, the docs included, reads a Rust example's hidden lines as rustdoc does, refuses a `doc =` value other than one string literal (a `concat!`, an `include_str!`, a macro parameter), which it cannot read, with its own message, matches `::engine` only where the path ends, so `base64::engine::general_purpose` passes, and allows core's `who.rs` one use in its doc examples and none in code.
+The engine-attribution check scans Rust and Markdown examples as the engine-event check does, the docs included, and every code block whatever its fence, as tokens and as raw text, reads a Rust example's hidden lines as rustdoc does, refuses a `doc =` value other than one string literal (a `concat!`, an `include_str!`, a macro parameter), which it cannot read, with its own message, matches `::engine` only where the path ends, so `base64::engine::general_purpose` passes, and allows core's `who.rs` one use in its doc examples and none in code.
 
 A required Clippy path must appear as a ban in the TOML `disallowed-methods` array. Field order
 and formatting may vary. A matching path under another key or inside a multiline string

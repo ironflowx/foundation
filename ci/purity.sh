@@ -227,6 +227,11 @@ done
     "engine-attribution-outside-engine/escaped/doc_example.rs:3:" \
     "engine-attribution-outside-engine/escaped/hidden_split.rs:4:" \
     "engine-attribution-outside-engine/escaped/hidden_blank.rs:5:" \
+    "engine-attribution-outside-engine/escaped/raw_name.rs:2:" \
+    "engine-attribution-outside-engine/escaped/indented_raw.rs:6:" \
+    "engine-attribution-outside-engine/escaped/exclusive_cfg.rs:5:" \
+    "engine-attribution-outside-engine/escaped/fence_tags.rs:4:" \
+    "engine-attribution-outside-engine/escaped/fence_tags.rs:8:" \
     "engine-attribution-outside-engine/escaped/README.md:4:" \
     "engine-attribution-outside-engine/README.md:4:" \
     "engine-attribution-outside-engine/src/lib.rs:7:" -- \
@@ -243,6 +248,8 @@ done
     "engine-attribution-unreadable/lib.rs:21: a doc value this check cannot read" \
     "engine-attribution-unreadable/lib.rs:25: a doc value this check cannot read" \
     "engine-attribution-unreadable/lib.rs:27: a doc value this check cannot read" \
+    "engine-attribution-unreadable/lib.rs:29: a doc value this check cannot read" \
+    "engine-attribution-unreadable/lib.rs:31: a doc value this check cannot read" \
     -- ci/no-engine-attribution.sh ci/fixtures/engine-attribution-unreadable
   ci/must-reject.sh "docs/guide.md:4:" -- \
     sh -c 'cd ci/fixtures/engine-attribution-in-docs && ../../no-engine-attribution.sh .'

@@ -26,3 +26,7 @@ macro_rules! documented {
 pub fn behind_a_feature() {}
 #[doc = 7]
 pub fn a_number() {}
+#[r#doc = concat!("```\n", "let by = ironflowx_core::SubmitAs::engine();\n", "```")]
+pub fn raw_name() {}
+#[r#cfg_attr(all(), doc = concat!("```\n", "let by = ironflowx_core::SubmitAs::engine();\n", "```"))]
+pub fn raw_cfg_attr() {}

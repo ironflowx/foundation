@@ -115,6 +115,25 @@ fn rust_block(kind: &CodeBlockKind<'_>) -> bool {
     explicit || !other_language
 }
 
+/// Each `::engine` that ends a path in `code`'s raw text, strings and prose included, by line, so
+/// no reading of a block's indent, fence or quotes can hide a call from the maker rule.
+fn raw_paths(code: &str, mut found: impl FnMut(usize)) {
+    for (n, line) in code.lines().enumerate() {
+        let mut rest = line;
+        while let Some(i) = rest.find("::") {
+            let after = rest[i + 2..].trim_start();
+            let tail = after.strip_prefix("engine").filter(|t| {
+                !t.starts_with(|c: char| c.is_alphanumeric() || c == '_')
+                    && !t.trim_start().starts_with("::")
+            });
+            if tail.is_some() {
+                found(n);
+            }
+            rest = &rest[i + 2..];
+        }
+    }
+}
+
 /// A line of a Rust example as rustdoc compiles it: a hidden line (`# `, or `#` and whitespace)
 /// without its marker, and `##` as `#`, so a path split across hidden lines still reads as one.
 fn unhide(line: &str) -> &str {
@@ -136,7 +155,8 @@ fn markdown(rule: Rule, source: &str, mut found: impl FnMut(usize)) {
     let mut active = false;
     for (event, range) in Parser::new(source).into_offset_iter() {
         match event {
-            Event::Start(Tag::CodeBlock(kind)) => active = rust_block(&kind),
+            // For the maker, every block: its fence may name another language and still be Rust.
+            Event::Start(Tag::CodeBlock(kind)) => active = rule == Rule::Maker || rust_block(&kind),
             Event::Text(text) if active => {
                 let first = newlines.partition_point(|i| *i < range.start);
                 locations.extend((first..).take(text.lines().count()));
@@ -147,7 +167,17 @@ fn markdown(rule: Rule, source: &str, mut found: impl FnMut(usize)) {
                 }
             }
             Event::End(TagEnd::CodeBlock) if active => {
-                identifiers(rule, &code, |n| found(locations[n]));
+                // Per line, the more of the two readings' counts, so one use is never two.
+                let mut counts = std::collections::BTreeMap::<usize, (usize, usize)>::new();
+                identifiers(rule, &code, |n| counts.entry(n).or_default().0 += 1);
+                if rule == Rule::Maker {
+                    raw_paths(&code, |n| counts.entry(n).or_default().1 += 1);
+                }
+                for (n, (tokens, raw)) in counts {
+                    for _ in 0..tokens.max(raw) {
+                        found(locations[n]);
+                    }
+                }
                 active = false;
                 code.clear();
                 locations.clear();
@@ -184,8 +214,10 @@ impl Docs {
 // A `doc =` value other than one string literal (a macro, a parameter, another literal) is not
 // read: its line goes to `unreadable`, which a rule may refuse.
 fn attribute(docs: &mut Docs, attr: &[Token<'_>]) -> Result<()> {
+    // `r#doc` and `r#cfg_attr` name the same attributes.
+    let bare = |t: &Token<'_>| t.text.strip_prefix("r#").unwrap_or(t.text) == "doc";
     if let [name, eq, value @ ..] = attr
-        && name.text == "doc"
+        && bare(name)
         && eq.kind == TokenKind::Eq
     {
         let text = match value {
@@ -202,7 +234,7 @@ fn attribute(docs: &mut Docs, attr: &[Token<'_>]) -> Result<()> {
         }
     }
     if let [name, open, args @ .., close] = attr
-        && name.text == "cfg_attr"
+        && name.text.strip_prefix("r#").unwrap_or(name.text) == "cfg_attr"
         && open.kind == TokenKind::OpenParen
         && close.kind == TokenKind::CloseParen
     {
