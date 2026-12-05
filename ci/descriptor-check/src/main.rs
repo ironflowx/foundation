@@ -55,9 +55,18 @@ struct Added {
     oneof: Option<&'static str>,
 }
 
-const ADDED: [Added; 3] = [
+const ADDED: [Added; 5] = [
+    // T9: `optional uint32 timeout_seconds = 8 [json_name = "timeout_seconds"]`, last, with its
+    // synthetic oneof after `sleep` and `_input`; it comes off before the sleep fields.
+    Added {
+        message: ".ironflowx.v1.BeginStepRequest",
+        number: 8,
+        name: "timeout_seconds",
+        encoded: "0a0f74696d656f75745f7365636f6e647318082001280d4802520f74696d656f75745f7365636f6e6473880101",
+        oneof: Some("0a105f74696d656f75745f7365636f6e6473"),
+    },
     // T4: `google.protobuf.Timestamp sleep_until = 7 [json_name = "sleep_until"]`, in the oneof
-    // `sleep` that `sleep_seconds` brings, so it comes off first.
+    // `sleep` that `sleep_seconds` brings, so it comes off before that one.
     Added {
         message: ".ironflowx.v1.BeginStepRequest",
         number: 7,
@@ -80,6 +89,14 @@ const ADDED: [Added; 3] = [
         name: "sleeping",
         encoded: "0a08736c656570696e6718052001280b32162e69726f6e666c6f77782e76312e536c656570696e6748005208736c656570696e67",
         oneof: None,
+    },
+    // T9: `optional google.protobuf.Timestamp timeout_at = 2 [json_name = "timeout_at"]`.
+    Added {
+        message: ".ironflowx.v1.StepRun",
+        number: 2,
+        name: "timeout_at",
+        encoded: "0a0a74696d656f75745f617418022001280b321a2e676f6f676c652e70726f746f6275662e54696d657374616d704800520a74696d656f75745f6174880101",
+        oneof: Some("0a0b5f74696d656f75745f6174"),
     },
 ];
 

@@ -138,6 +138,7 @@ pub fn function() -> wire::Function {
         max_delay_seconds: Some(91),
         put_by: "embedder:a b".into(),
         run_timeout_seconds: Some(31_622_400),
+        step_timeout_seconds: Some(86_400),
         ..Default::default()
     }; put_at = 2)
 }
@@ -158,6 +159,7 @@ pub fn functions() -> wire::ListFunctionsResponse {
         first_delay_seconds: None,
         max_delay_seconds: None,
         run_timeout_seconds: None,
+        step_timeout_seconds: None,
         ..function()
     };
     wire::ListFunctionsResponse {
@@ -207,7 +209,7 @@ pub fn explained() -> wire::Explanation {
             },
         ],
         ..Default::default()
-    }; since = 11, due_at = 12, lease_until = 13, claimable_at = 14, ended_at = 15)
+    }; since = 11, due_at = 12, lease_until = 13, claimable_at = 14, ended_at = 15, step_deadline = 16)
 }
 
 pub fn relabelled() -> wire::RelabelRunResponse {
@@ -260,7 +262,7 @@ pub fn run(triggered: bool) -> wire::Run {
         body_failures: 2,
         error: Some(error(!triggered)).into(),
         ..Default::default()
-    }; created_at = 3, due_at = 4, lease_until = 5, ended_at = 6, deadline = 7)
+    }; created_at = 3, due_at = 4, lease_until = 5, ended_at = 6, deadline = 7, step_deadline = 17)
 }
 
 /// A journal page's next cursor: an incarnation token, a run and the page's last number.
@@ -302,14 +304,14 @@ pub fn journal() -> wire::GetRunJournalResponse {
             ..Default::default()
         }; due_at = 5)
         .into(),
-        wire::JournalStepBegan {
+        times!(wire::JournalStepBegan {
             execution: 4,
             position: u32::MAX - 3,
             name: "réserve\u{1}".into(),
             once: true,
             input: Some(METADATA.into()),
             ..Default::default()
-        }
+        }; deadline = 90)
         .into(),
         wire::JournalStepBegan {
             execution: 5,

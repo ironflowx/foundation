@@ -194,7 +194,7 @@ async fn an_operation_is_served_at_its_rpc() {
         "CreateKeyRequest { scopes: {}, expires_at: None, label: None, if_label_absent: false }".to_owned(),
         "ListKeysRequest { limit: None, cursor: None, label: None }".to_owned(),
         r#"RevokeKeyRequest { key_id: "" }"#.to_owned(),
-        r#"PutFunctionRequest { name: "", code: "", triggers: [], max_attempts: None, first_delay_seconds: None, max_delay_seconds: None, run_timeout_seconds: None }"#.to_owned(),
+        r#"PutFunctionRequest { name: "", code: "", triggers: [], max_attempts: None, first_delay_seconds: None, max_delay_seconds: None, run_timeout_seconds: None, step_timeout_seconds: None }"#.to_owned(),
         r#"GetFunctionRequest { name: "" }"#.to_owned(),
         "ListFunctionsRequest { limit: None, cursor: None }".to_owned(),
         r#"ForkRunRequest { run_id: "", from_step: 0, code: None, idempotency_key: None }"#.to_owned(),
@@ -207,7 +207,7 @@ async fn an_operation_is_served_at_its_rpc() {
         r#"ExplainRunRequest { run_id: "" }"#.to_owned(),
         r#"RelabelRunRequest { run_id: "", code: "", if_unheld: false }"#.to_owned(),
         "ClaimRunRequest { functions: [], lease_seconds: None, wait_seconds: None }".to_owned(),
-        r#"BeginStepRequest { lease: "", position: 0, name: "", once: false, input: None, sleep_seconds: None, sleep_until: None }"#
+        r#"BeginStepRequest { lease: "", position: 0, name: "", once: false, input: None, sleep_seconds: None, sleep_until: None, timeout_seconds: None }"#
             .to_owned(),
         r#"CompleteStepRequest { lease: "", position: 0, output: None }"#.to_owned(),
         r#"FailStepRequest { lease: "", position: 0, code: None, message: "", final_failure: false, retry_after_seconds: None }"#.to_owned(),

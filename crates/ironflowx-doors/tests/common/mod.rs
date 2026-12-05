@@ -183,6 +183,7 @@ pub fn function_page() -> FunctionPage {
         first_delay_seconds: None,
         max_delay_seconds: None,
         run_timeout_seconds: None,
+        step_timeout_seconds: None,
         ..function()
     };
     FunctionPage {
@@ -307,7 +308,7 @@ pub fn journal() -> RunJournal {
             once: true,
             input: Some(METADATA.into()),
             sleep_until: None,
-            deadline: None,
+            deadline: Some(Timestamp::from_millis(1_700_000_000_090)),
         },
         JournalKind::StepBegan {
             execution: 5,
