@@ -22,7 +22,7 @@ const OUTPUT: &[u8] = br#"{"loaded":true}"#;
 pub struct State {
     /// When the sleep began, and when it is due.
     pub(super) began: Option<Timestamp>,
-    due: Option<Timestamp>,
+    pub(super) due: Option<Timestamp>,
     /// What each begin of the scenario answered, in order.
     answers: Vec<BeginStepResponse>,
     /// The ledger's log, and the run and its journal, before a call that must append nothing.
@@ -119,7 +119,13 @@ impl Runs {
             self.complete_load().await;
         }
         self.begin_sleep(position, "nap", Some(seconds)).await;
-        self.slept();
+        let due = self.slept();
+        let asked = self.clock.now().as_millis() + i64::from(seconds) * 1_000;
+        assert_eq!(
+            due,
+            Timestamp::from_millis(asked),
+            "the begin answers the wake asked for"
+        );
     }
 
     /// Steps the clock to the sleep's due time.

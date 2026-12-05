@@ -210,8 +210,15 @@ async fn moves_and_fires(w: &mut Runs, seconds: i64) {
     w.clock.step(seconds * 1_000);
     // TMR-032: the run is still asleep when the fire comes, so its deadline, not its wake, ends it.
     if w.sleep.began.is_some() {
-        let due = w.run().await.due_at.expect("a sleeping run has a due time");
-        assert!(due > w.clock.now(), "the run still sleeps at the fire");
+        let due = w.run().await.due_at;
+        assert_eq!(
+            due, w.sleep.due,
+            "the run keeps the wake its begin answered"
+        );
+        assert!(
+            due > Some(w.clock.now()),
+            "the run still sleeps at the fire"
+        );
     }
     w.fire_timers().await;
 }
