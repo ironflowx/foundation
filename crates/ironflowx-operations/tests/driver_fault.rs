@@ -123,10 +123,9 @@ async fn a_fire_a_failed_ledger_refuses_ends_the_driver_with_the_fault() {
         .unwrap();
     ARMED.store(true, Ordering::SeqCst);
     engine.emit(&admin, emit()).await.unwrap();
-    assert!(
-        !ARMED.load(Ordering::SeqCst),
-        "the emit's commit lost the writer"
-    );
+    // The writer is lost after it answers: wait until the ledger has failed.
+    let failed = timeout(Duration::from_secs(10), engine.faulted()).await;
+    failed.expect("the emit's commit lost the writer");
     release.send(()).unwrap();
     let ended = timeout(Duration::from_secs(10), driver).await;
     assert_eq!(ended.expect("the driver ended").unwrap(), Err(Fault));

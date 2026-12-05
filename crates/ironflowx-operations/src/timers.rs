@@ -87,9 +87,10 @@ impl Engine {
 
     /// The timer driver: fires each deadline once it has passed, with no request, until the engine
     /// drains (T12). It reads the next deadline and calls [`Engine::fire_due`] with the most a fire
-    /// takes only when that deadline has passed by the writer's lower bound, the later of the
-    /// engine's clock and the last record's time, so a clock set back delays nothing already due.
-    /// A full batch leaves the next deadline passed, so it fires again at once. Otherwise it
+    /// takes only when that deadline has passed at the event time the read judged it at, the
+    /// later of the engine's clock and the last record's time, so a clock set back delays nothing
+    /// already due. After a fire it reads again, and fires again if one is still due, as a full
+    /// batch may leave one. Otherwise it
     /// sleeps until the first of that deadline, by the clock, a commit (which may set an earlier
     /// one), 5 seconds, or [`Engine::begin_drain`], then reads again. So with nothing due it
     /// submits nothing, and while it runs a timeout fires about as soon as it is due.
@@ -110,30 +111,24 @@ impl Engine {
     /// Outside a tokio runtime with its timer enabled.
     pub async fn drive_timers(&self) -> Result<(), Fault> {
         let mut drain = self.drain.subscribe();
-        let mut fire = false;
         loop {
-            // Taken before the read or the fire, so a commit after it wakes the wait below. A drain
-            // ends a read or the wait, at once if one has begun, or a fire, which a drain refuses;
-            // a fire submitted is awaited.
+            // Taken before the read, so a commit after it wakes the wait below. A drain ends the
+            // read or the wait, at once if one has begun, or a fire, which a drain refuses; a fire
+            // submitted is awaited.
             let mut changes = self.ledger.changes();
-            let next = if fire {
+            let Some(read) = unless_drained(&mut drain, self.ledger.next_deadline()).await else {
+                return Ok(());
+            };
+            let (next, at) = read.map_err(|_| Fault)?;
+            let now = self.clock.now();
+            // Due at the event time the read chose it by, as the writer will find something due.
+            if next.is_some_and(|due| due <= at) {
                 match self.fire_due(FireLimit::MAX).await {
-                    Ok(Fired { next_due, .. }) => next_due,
+                    // Read again: a full batch may leave a deadline passed.
+                    Ok(_) => continue,
                     Err(FireError::Draining) => return Ok(()),
                     Err(FireError::Unavailable | FireError::Unknown) => return Err(Fault),
                 }
-            } else {
-                let Some(next) = unless_drained(&mut drain, self.ledger.next_deadline()).await
-                else {
-                    return Ok(());
-                };
-                next.map_err(|_| Fault)?
-            };
-            let now = self.clock.now();
-            let at = self.ledger.event_time().map_or(now, |last| last.max(now));
-            fire = next.is_some_and(|due| due <= at);
-            if fire {
-                continue;
             }
             // Behind the last record, event time stands still until the clock passes it, or a
             // commit, which wakes the wait, moves it: the distance is the clock's.

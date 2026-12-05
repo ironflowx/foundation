@@ -153,7 +153,6 @@ pub async fn ironflowx_cell::Ledger::claimable(&self, &ironflowx_execution::Comm
 pub async fn ironflowx_cell::Ledger::close(self)
 pub async fn ironflowx_cell::Ledger::close_with_state(self) -> ironflowx_cell::LedgerState
 pub const fn ironflowx_cell::Ledger::env(&self) -> ironflowx_core::id::EnvRef
-pub fn ironflowx_cell::Ledger::event_time(&self) -> core::option::Option<ironflowx_core::time::Timestamp>
 pub async fn ironflowx_cell::Ledger::explain(&self, &str) -> core::result::Result<(ironflowx_execution::explain::Explanation, ironflowx_core::time::Timestamp), ironflowx_cell::ReadError>
 pub fn ironflowx_cell::Ledger::faulted(&self) -> impl core::future::future::Future<Output = ironflowx_cell::Fault> + core::marker::Send + 'static + use<>
 pub async fn ironflowx_cell::Ledger::get_event(&self, &str) -> core::result::Result<ironflowx_events::Event, ironflowx_cell::ReadError>
@@ -164,7 +163,7 @@ pub async fn ironflowx_cell::Ledger::get_run_journal(&self, &str, core::option::
 pub async fn ironflowx_cell::Ledger::list_events(&self, core::option::Option<core::num::nonzero::NonZeroU32>, core::option::Option<&str>, core::option::Option<&str>) -> core::result::Result<ironflowx_events::EventPage, ironflowx_cell::ReadError>
 pub async fn ironflowx_cell::Ledger::list_functions(&self, core::option::Option<core::num::nonzero::NonZeroU32>, core::option::Option<&str>) -> core::result::Result<ironflowx_execution::FunctionPage, ironflowx_cell::ReadError>
 pub async fn ironflowx_cell::Ledger::list_runs(&self, ironflowx_execution::RunFilter, core::option::Option<core::num::nonzero::NonZeroU32>, core::option::Option<&str>) -> core::result::Result<ironflowx_execution::RunPage, ironflowx_cell::ReadError>
-pub async fn ironflowx_cell::Ledger::next_deadline(&self) -> core::result::Result<core::option::Option<ironflowx_core::time::Timestamp>, ironflowx_cell::ReadError>
+pub async fn ironflowx_cell::Ledger::next_deadline(&self) -> core::result::Result<(core::option::Option<ironflowx_core::time::Timestamp>, ironflowx_core::time::Timestamp), ironflowx_cell::ReadError>
 pub async fn ironflowx_cell::Ledger::open(&std::path::Path, ironflowx_core::id::EnvRef, impl ironflowx_core::time::Clock + core::marker::Send + 'static) -> core::result::Result<Self, ironflowx_cell::OpenError>
 pub fn ironflowx_cell::Ledger::open_blocking(&std::path::Path, ironflowx_core::id::EnvRef, impl ironflowx_core::time::Clock + core::marker::Send + 'static) -> core::result::Result<Self, ironflowx_cell::OpenError>
 pub fn ironflowx_cell::Ledger::open_existing_blocking(&std::path::Path, ironflowx_core::id::EnvRef, impl ironflowx_core::time::Clock + core::marker::Send + 'static) -> core::result::Result<Self, ironflowx_cell::OpenError>

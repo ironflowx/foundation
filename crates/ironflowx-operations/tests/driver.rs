@@ -11,15 +11,15 @@ mod clock;
 
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clock::Counted;
 use ironflowx_cell::ManualClock;
 use ironflowx_core::{Clock, Timestamp};
 use ironflowx_operations::{Engine, HostClock};
 use ironflowx_proto::{
-    Call, EmitBatchRequest, EmitRequest, GetRunRequest, Operations, PutFunctionRequest, Run,
-    RunStatus, StartRunRequest,
+    BeginStepRequest, Call, ClaimRunRequest, EmitBatchRequest, EmitRequest, GetRunRequest,
+    Operations, PutFunctionRequest, Run, RunStatus, StartRunRequest,
 };
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -187,10 +187,10 @@ async fn with_nothing_due_the_driver_submits_nothing_across_its_wake_ups() {
 }
 
 /// 500 runs due at `T + 1 s` and one at `T + 3 s`; the event clock stands at `T + 5 s` and the
-/// engine's clock at `T + 2 s`. The first fire takes the 500, a full batch, and leaves `next_due`
-/// at `T + 3 s`, ahead of the engine's clock but passed by the event clock: the driver fires
-/// again at once, and the last run fails. Sleeping to `next_due` by the clock, it would wait for
-/// good.
+/// engine's clock at `T + 2 s`. The first fire takes the 500, a full batch, and leaves the run at
+/// `T + 3 s`, ahead of the engine's clock but passed at the event time the next read judges at:
+/// the driver fires again at once, within 4 s of its start, and the last run fails. Waiting for
+/// its next wake-up, it would take 5 s; sleeping to that deadline by the clock, for good.
 #[tokio::test]
 async fn after_a_full_batch_the_driver_fires_again_at_once() {
     let clock = ManualClock::new(Timestamp::from_millis(T));
@@ -206,6 +206,7 @@ async fn after_a_full_batch_the_driver_fires_again_at_once() {
     o.emit("order.noted", 1).await;
     clock.set(Timestamp::from_millis(T + 2_000));
     let submitted = o.clock.on_writer();
+    let started = Instant::now();
     let driver = o.drive();
     let fired = timeout(WATCHDOG, async {
         while !timed_out(&o.run(&late).await) {
@@ -215,7 +216,45 @@ async fn after_a_full_batch_the_driver_fires_again_at_once() {
     fired
         .await
         .expect("the driver fired the run after the full batch");
+    let took = started.elapsed();
+    assert!(
+        took < Duration::from_secs(4),
+        "fired again {took:?} after it started"
+    );
     assert_eq!(o.clock.on_writer(), submitted + 2, "two fires");
+    o.close(driver).await;
+}
+
+/// Exactly 500 runs due, and one a minute ahead: the fire takes the 500, a full batch, and leaves
+/// nothing due, so the driver reads again and waits: one submission. A driver that fired again
+/// after any full batch would submit twice.
+#[tokio::test]
+async fn a_full_batch_that_leaves_nothing_due_is_not_followed_by_a_fire() {
+    let clock = ManualClock::new(Timestamp::from_millis(T));
+    let o = open(clock.clone()).await;
+    for i in 0..5 {
+        o.put_triggered(&format!("f{i}"), 1, vec!["order.placed".into()])
+            .await;
+    }
+    o.emit("order.placed", 100).await;
+    o.put("later", 60).await;
+    let later = o.start("later").await;
+    clock.set(Timestamp::from_millis(T + 2_000));
+    let submitted = o.clock.on_writer();
+    // Its first wake-up reads it twice and fires; its second reads it twice and waits.
+    let read = o.clock.off_writer() + 2 * 2;
+    let driver = o.drive();
+    o.clock.read_off_writer(read).await;
+    assert_eq!(
+        o.clock.on_writer(),
+        submitted + 1,
+        "one fire for the batch of 500"
+    );
+    assert_eq!(
+        o.run(&later).await.status,
+        RunStatus::Queued,
+        "nothing else fired"
+    );
     o.close(driver).await;
 }
 
@@ -243,8 +282,65 @@ async fn a_deadline_passed_by_the_event_clock_fires_with_the_clock_set_back() {
     o.close(driver).await;
 }
 
+/// A run due at `T + 120 s` holds a step due at `T + 30 s`; the last record is at `T + 40 s`. The
+/// driver's read samples the clock at `T + 130 s`, past the run's deadline, so it names the run's;
+/// held before it decides, the clock steps back to `T + 40 s`. Judged at the read's own event
+/// time, the run's deadline has passed: it fires, and the writer, at `T + 40 s`, times the step
+/// out, within 2.5 s. Judged by the clock read after, it would wait 5 s for its next wake-up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_clock_set_back_between_the_read_and_the_decision_delays_nothing_due() {
+    let clock = ManualClock::new(Timestamp::from_millis(T));
+    let o = open(clock.clone()).await;
+    o.put("charge", 120).await;
+    let run_id = o.start("charge").await;
+    let claim = ClaimRunRequest {
+        functions: vec!["charge@v1".into()],
+        lease_seconds: Some(30),
+        wait_seconds: Some(0),
+    };
+    let claimed = o.engine.claim_run(&o.admin, claim).await.unwrap().unwrap();
+    let begin = BeginStepRequest {
+        lease: claimed.lease.to_string(),
+        position: 1,
+        name: "pay".into(),
+        timeout_seconds: Some(30),
+        ..BeginStepRequest::default()
+    };
+    o.engine.begin_step(&o.admin, begin).await.unwrap();
+    clock.set(Timestamp::from_millis(T + 40_000));
+    o.emit("order.noted", 1).await;
+    // Read back, so the emit is folded before the driver's readings are counted.
+    o.run(&run_id).await;
+    clock.set(Timestamp::from_millis(T + 130_000));
+    let (held, release) = o.clock.hold(o.clock.off_writer() + 2);
+    let driver = o.drive();
+    timeout(WATCHDOG, held).await.expect("held").unwrap();
+    clock.set(Timestamp::from_millis(T + 40_000));
+    let released = Instant::now();
+    release.send(()).unwrap();
+    let fired = timeout(WATCHDOG, async {
+        loop {
+            let run = o.run(&run_id).await;
+            if run.error.as_ref().and_then(|e| e.code.as_deref())
+                == Some("ironflowx.step_timed_out")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    fired.await.expect("the driver fired the step");
+    let took = released.elapsed();
+    assert!(
+        took < Duration::from_millis(2_500),
+        "the step due waited {took:?}"
+    );
+    o.close(driver).await;
+}
+
 /// A deadline a minute ahead: the driver sleeps on it for at most 5 s. The clock is moved past
-/// it with no commit, and the driver's next wake-up fires it, well within the minute.
+/// it with no commit, and the driver's next wake-up fires it, within 7 s of the move: a wait cut
+/// to 8 s would miss that.
 #[tokio::test]
 async fn a_far_deadlines_wait_is_cut_to_five_seconds() {
     let clock = ManualClock::new(Timestamp::from_millis(T));
@@ -255,18 +351,25 @@ async fn a_far_deadlines_wait_is_cut_to_five_seconds() {
     let driver = o.drive();
     // It has read the deadline and compared it: it waits now.
     o.clock.read_off_writer(read).await;
+    let moved = Instant::now();
     clock.set(Timestamp::from_millis(T + 60_000));
     let fired = timeout(WATCHDOG, async {
         while !timed_out(&o.run(&run_id).await) {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     });
-    fired.await.expect("the driver woke within 5 s and fired");
+    fired.await.expect("the driver woke and fired");
+    let took = moved.elapsed();
+    assert!(
+        took < Duration::from_secs(7),
+        "fired {took:?} after the clock passed it"
+    );
     o.close(driver).await;
 }
 
-/// The driver reads a passed deadline and is held at its comparison; a drain begins; let go, it
-/// decides to fire, the fire is refused, and the driver ends with no fault, the run not failed.
+/// The driver reads a passed deadline and is held at its reading of the clock, before it decides;
+/// a drain begins; let go, it decides to fire, the fire is refused, and the driver ends with no
+/// fault, the run not failed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_drain_between_the_drivers_read_and_its_fire_ends_it_with_no_fault() {
     let clock = ManualClock::new(Timestamp::from_millis(T));

@@ -346,13 +346,6 @@ impl Ledger {
         }
     }
 
-    /// The event time of the last record folded, or `None` before the first. The writer's next
-    /// time is at least this and its clock's (D7), so a deadline at or before the later of the two
-    /// is due at the next fire.
-    pub fn event_time(&self) -> Option<Timestamp> {
-        self.progress.borrow().time
-    }
-
     /// Resolves once, when the ledger fails, with a call in flight or none; at once if it has
     /// failed already.
     ///
@@ -595,7 +588,10 @@ impl Ledger {
 
     /// The earliest effective deadline still pending, passed or not, once the read store holds
     /// every write acknowledged before this call: of a run that has not ended, or of a step
-    /// deadline that counts, for this open (T9); `None` when there is neither.
+    /// deadline that counts, for this open (T9); `None` when there is neither. With it, the event
+    /// time it read at, the later of the clock and the last record's (D7), as a fire takes it: a
+    /// deadline at or before it is due at the next fire, so the timer driver judges by it and not
+    /// by a later reading of a clock that may have gone back.
     ///
     /// # Errors
     ///
@@ -604,7 +600,7 @@ impl Ledger {
     /// # Panics
     ///
     /// Outside a tokio runtime.
-    pub async fn next_deadline(&self) -> Result<Option<Timestamp>, ReadError> {
+    pub async fn next_deadline(&self) -> Result<(Option<Timestamp>, Timestamp), ReadError> {
         let (opened, progress, clock) = (self.opened, self.progress.clone(), self.clock.clone());
         let next = self
             .read(move |v| {
@@ -619,7 +615,8 @@ impl Ledger {
                 let run = v.deadlines(1).map_err(Error::Store)?;
                 let step = v.step_deadlines(now, opened, 1).map_err(Error::Store)?;
                 let run = run.first().map(|&(_, deadline)| deadline);
-                Ok(Some(run.into_iter().chain(step.first().map(|s| s.2)).min()))
+                let next = run.into_iter().chain(step.first().map(|s| s.2)).min();
+                Ok(Some((next, now)))
             })
             .await;
         next.and_then(|n| n.ok_or(ReadError::Unavailable))
