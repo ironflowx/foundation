@@ -2285,6 +2285,45 @@ mod retry_plan {
         assert!(format!("{read:?}").contains("integer overflow"), "{read:?}");
     }
 
+    /// A store a #361 build wrote can hold an open step's deadline after its execution ended,
+    /// which a fold now clears: the query lists neither a queued run's step nor one an earlier
+    /// execution began, only the running run's own (D178).
+    #[test]
+    fn a_step_deadline_left_by_an_earlier_build_is_not_listed() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        let ids = [1, 2, 3].map(|n| format!("0190b5f0-0000-7000-8000-00000000000{n}"));
+        for (sequence, (id, status, execution)) in [
+            (&ids[0], "queued", 1),
+            (&ids[1], "running", 2),
+            (&ids[2], "running", 1),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            conn.execute(
+                "INSERT INTO runs (id, sequence, function, code, status, created_at, created_by,
+                 execution, lease_seconds, lost_leases, steps)
+                 VALUES (?1, ?2, 'charge', 'v1', ?3, 0, 'embedder:worker', ?4, 30, 0, 1)",
+                params![id, sequence, status, execution],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO steps (run_id, position, name, once, execution, deadline)
+                 VALUES (?1, 1, 'pay', 0, 1, 40000)",
+                [id],
+            )
+            .unwrap();
+        }
+        let listed = ReadStore(&conn)
+            .step_deadlines(Timestamp::from_millis(0), Timestamp::from_millis(0), 10)
+            .unwrap();
+        assert_eq!(
+            listed,
+            [(ids[2].parse().unwrap(), 1, Timestamp::from_millis(40_000))]
+        );
+    }
+
     /// `steps_by_deadline` holds an open step with a deadline, `once` or not, since a final
     /// timeout fires too (T5), and no step that lacks either: each step is inserted alone, and the
     /// index's rows, `ANALYZE`'s first figure, counted after each, so each one's membership reads.
