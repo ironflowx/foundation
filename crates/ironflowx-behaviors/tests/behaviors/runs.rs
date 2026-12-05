@@ -56,8 +56,8 @@ pub const RELABEL_PENDING: (usize, usize) = (0, 0);
 pub const EXPLAIN_RUNS: (usize, usize) = (34, 27);
 pub const EXPLAIN_PENDING: (usize, usize) = (0, 0);
 /// `sleep.feature`.
-pub const SLEEP_RUNS: (usize, usize) = (6, 6);
-pub const SLEEP_PENDING: (usize, usize) = (11, 10);
+pub const SLEEP_RUNS: (usize, usize) = (8, 8);
+pub const SLEEP_PENDING: (usize, usize) = (9, 8);
 
 const T: i64 = 1_800_000_000_000;
 

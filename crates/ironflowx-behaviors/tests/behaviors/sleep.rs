@@ -7,8 +7,9 @@ use std::time::Duration;
 use cucumber::{given, then, when};
 use ironflowx_core::{Clock, ErrorKind, Timestamp};
 use ironflowx_proto::{
-    BeginStepRequest, BeginStepResponse, ClaimRunRequest, CompleteStepRequest, FailStepRequest,
-    FailStepResponse, JournalKind, Operations, RunStatus, StartRunRequest, StepRef,
+    BeginStepRequest, BeginStepResponse, ClaimRunRequest, CompleteStepRequest, FailRunRequest,
+    FailStepRequest, FailStepResponse, ForkRunRequest, JournalKind, Operations, RunStatus,
+    StartRunRequest, StepRef,
 };
 
 use super::Runs;
@@ -41,7 +42,9 @@ impl Runs {
 
     /// The executor claims the run, due now: the claim's execution.
     async fn claim_remind(&mut self) -> u32 {
-        let claim = self.claim(&self.executor(), &[PAIR]).await.unwrap();
+        let code = self.run().await.code;
+        let pair = format!("remind@{code}");
+        let claim = self.claim(&self.executor(), &[&pair]).await.unwrap();
         let claim = claim.expect("a due run");
         assert_eq!(Some(claim.lease.run.to_string()), self.run_id);
         self.lease = Some(claim.lease.to_string());
@@ -171,7 +174,60 @@ async fn retried_load(w: &mut Runs) {
     w.complete_load().await;
 }
 
+#[given(regex = r#"^the operator relabelled it to "v2"$"#)]
+async fn relabelled(w: &mut Runs) {
+    let run_id = w.run_id();
+    w.relabel(run_id, "v2", false).await;
+    assert!(w.relabelled().changed);
+}
+
+#[given(regex = r#"^the run woke, completed step 2 and failed for good in step 3$"#)]
+async fn woke_and_failed(w: &mut Runs) {
+    w.reach_due();
+    assert_eq!(w.claim_remind().await, 2);
+    w.begin_sleep(1, "load", None).await;
+    w.begin_sleep(2, "nap", Some(3600)).await;
+    w.begin_sleep(3, "send", None).await;
+    assert_eq!(w.answer(0), &BeginStepResponse::Run { attempt: 1 });
+    w.tick();
+    let req = FailStepRequest {
+        lease: w.lease(),
+        position: 3,
+        message: "bounced".into(),
+        final_failure: true,
+        ..FailStepRequest::default()
+    };
+    w.ops().fail_step(&w.executor(), req).await.unwrap();
+    w.tick();
+    let req = FailRunRequest {
+        lease: w.lease(),
+        failed_step: Some(3),
+        ..FailRunRequest::default()
+    };
+    w.ops().fail_run(&w.executor(), req).await.unwrap();
+    assert_eq!(w.run().await.status, RunStatus::Failed);
+}
+
 // ---- Whens ----
+
+#[when(regex = r#"^the operator relabels it to "v2"$"#)]
+async fn relabels(w: &mut Runs) {
+    relabelled(w).await;
+}
+
+#[when("the operator forks it from step 3")]
+async fn forks(w: &mut Runs) {
+    w.tick();
+    let operator = w.builder().await;
+    let req = ForkRunRequest {
+        run_id: w.run_id(),
+        from_step: 3,
+        code: None,
+        idempotency_key: None,
+    };
+    let fork = w.ops().fork_run(&operator, req).await.unwrap();
+    w.run_id = Some(fork.run_id.to_string());
+}
 
 #[when(regex = r#"^it begins step 2 "nap" with sleep_seconds 3600$"#)]
 async fn begins_sleep(w: &mut Runs) {
@@ -370,6 +426,43 @@ fn sleep_journal(w: &mut Runs) {
     assert!(
         matches!(completed, JournalKind::StepCompleted { execution: 2, position: 1, output } if output == b"null"),
         "{completed:?}"
+    );
+}
+
+#[then(regex = r#"^it reads queued with code "v2", due at the same time$"#)]
+async fn relabelled_reads(w: &mut Runs) {
+    let run = w.run().await;
+    assert_eq!(
+        (run.status, run.code.as_str(), run.due_at, run.lease_until),
+        (RunStatus::Queued, "v2", w.sleep.due, None)
+    );
+}
+
+#[then(regex = r#"^the fork carries step 2 "nap" with output null, and does not sleep again$"#)]
+async fn fork_carries_sleep(w: &mut Runs) {
+    assert_eq!(w.claim_remind().await, 1);
+    w.begin_sleep(1, "load", None).await;
+    w.begin_sleep(2, "nap", Some(3600)).await;
+    let recorded = BeginStepResponse::Completed {
+        output: OUTPUT.to_vec(),
+    };
+    let null = BeginStepResponse::Completed {
+        output: b"null".to_vec(),
+    };
+    assert_eq!((w.answer(1), w.answer(0)), (&recorded, &null));
+    let run = w.run().await;
+    assert_eq!(
+        (run.status, run.lease_until.is_some()),
+        (RunStatus::Running, true)
+    );
+}
+
+#[then("the reason is sleeping, with the same due_at")]
+fn reason_sleeping_still(w: &mut Runs) {
+    let e = w.explained();
+    assert_eq!(
+        (e.reason.as_str(), e.status, e.due_at),
+        ("sleeping", RunStatus::Queued, w.sleep.due)
     );
 }
 

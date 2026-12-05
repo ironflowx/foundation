@@ -805,6 +805,10 @@ async fn a_read_store_without_an_execution_table_is_rebuilt() {
         "ALTER TABLE runs DROP COLUMN relabelled",
         "ALTER TABLE journal DROP COLUMN from_code",
         "ALTER TABLE journal DROP COLUMN ended",
+        // A store made before the sleep: its steps lack the due time, and its journal's links
+        // table has 0.5's name.
+        "ALTER TABLE steps DROP COLUMN sleep_until",
+        "ALTER TABLE journal_related RENAME TO journal_links",
         // One a writer before the relabel made, with `idempotency`.
         "ALTER TABLE event_idempotency RENAME TO idempotency",
         // A column a lookup reads but does not return.
@@ -6195,4 +6199,91 @@ async fn a_codeless_failure_is_listed_as_an_error_across_a_rebuild() {
         .unwrap();
     assert_eq!(rebuilt, all, "rebuilt alike");
     ledger.close().await;
+}
+
+/// TMR-5 at the committed head, and OPR-4 on the read store: a sleeping run holds no lease, so no
+/// claim takes it before its due time, and explain agrees with a claim a millisecond before it
+/// and at it; the execution that claims it then completes the sleep once, and a second begin of
+/// the completed sleep appends nothing. A read store rebuilt from the log reads it the same.
+#[tokio::test]
+async fn a_sleep_holds_no_lease_and_completes_once_at_the_committed_head() {
+    use crate::Reason;
+    use ironflowx_core::Clock;
+    use ironflowx_execution::{Begun, Command, Outcome as Answer};
+    let dir = tempfile::tempdir().unwrap();
+    let env = new_env_ref();
+    let clock = clock();
+    let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    execute(&ledger, put("charge", "v1", &[])).await.unwrap();
+    let run = started(&ledger, "charge").await;
+    assert_eq!(claim_of(&ledger, &["charge@v1"]).await, Some(run));
+    let nap = |execution: u32, sleep_seconds| Command::BeginStep {
+        lease: format!("{run}.{execution}"),
+        position: 1,
+        name: "nap".into(),
+        once: false,
+        input: None,
+        sleep_seconds,
+    };
+    let due = Timestamp::from_millis(T + 60_000);
+    assert_eq!(
+        execute(&ledger, nap(1, Some(60))).await.unwrap(),
+        Answer::StepBegun(Begun::Sleeping { due_at: due })
+    );
+    let read = ledger.get_run(&run.to_string()).await.unwrap();
+    assert_eq!(
+        (read.status, read.due_at, read.lease_until, read.lost_leases),
+        (ironflowx_execution::Status::Queued, Some(due), None, 0)
+    );
+    ledger.close().await;
+    // The sleep is one record: the step's begin and its companion.
+    let (records, _) = log_records(dir.path());
+    let Some(record::Decoded::Entries { entries, .. }) = records.last() else {
+        panic!("a record of entries");
+    };
+    let kinds: Vec<u8> = entries
+        .execution
+        .iter()
+        .map(|e| {
+            let mut bytes = Vec::new();
+            ironflowx_execution::encode(e, &mut bytes);
+            bytes[0]
+        })
+        .collect();
+    assert_eq!(kinds, [4, 26]);
+    std::fs::remove_file(dir.path().join("read.db")).unwrap();
+    let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    assert_eq!(
+        ledger.get_run(&run.to_string()).await.unwrap(),
+        read,
+        "rebuilt"
+    );
+    clock.step(due.as_millis() - clock.now().as_millis() - 1);
+    let (before, _) = ledger.explain(&run.to_string()).await.unwrap();
+    assert!(
+        matches!(before.reason, Reason::Sleeping { due_at, .. } if due_at == due),
+        "{before:?}"
+    );
+    assert_eq!(claim_of(&ledger, &["charge@v1"]).await, None);
+    clock.step(1);
+    let (at, _) = ledger.explain(&run.to_string()).await.unwrap();
+    assert!(
+        matches!(at.reason, Reason::WaitingForClaim { since, .. } if since == due),
+        "{at:?}"
+    );
+    assert_eq!(claim_of(&ledger, &["charge@v1"]).await, Some(run));
+    let null = Answer::StepBegun(Begun::Completed {
+        output: b"null".to_vec(),
+    });
+    assert_eq!(execute(&ledger, nap(2, None)).await.unwrap(), null);
+    ledger.close().await;
+    let (_, completed) = log_records(dir.path());
+    let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    assert_eq!(execute(&ledger, nap(2, Some(60))).await.unwrap(), null);
+    ledger.close().await;
+    assert_eq!(
+        log_records(dir.path()).1,
+        completed,
+        "a second begin of the completed sleep appends nothing"
+    );
 }

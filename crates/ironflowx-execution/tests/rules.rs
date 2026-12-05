@@ -6696,3 +6696,153 @@ fn a_journal_page_takes_execution_and_attempt_from_the_rows_before_it() {
     assert_eq!(read, Err(Error::Store("journal_before failed".into())));
     assert!(journal_page(&failing, &run, None, None, None).is_ok());
 }
+
+// ---- Sleep ----
+
+fn sleep(lease: &str, position: u32, name: &str, seconds: u32) -> Command {
+    Command::BeginStep {
+        lease: lease.to_owned(),
+        position,
+        name: name.to_owned(),
+        once: false,
+        input: None,
+        sleep_seconds: Some(seconds),
+    }
+}
+
+/// TMR-001, TMR-003, TMR-5, OPR-1 and OPR-4: a sleep queues the run until its due time with no
+/// lease and ends the execution, counting nothing; no claim takes it before then, and explain says
+/// sleeping until the same instant a claim takes it; the execution that claims it then completes
+/// the sleep with output null, once. The journal replays to the run at each point.
+#[test]
+fn a_sleep_queues_the_run_until_its_due_time_and_completes_once() {
+    let (mut s, lease) = claimed();
+    let lease = lease.to_string();
+    s.outcome(begin(&lease, 1, "load"), &key(1)).unwrap();
+    s.outcome(complete_step(&lease, 1, b"7"), &key(1)).unwrap();
+    s.time += 1_000;
+    let due = Timestamp::from_millis(s.time + 3_600_000);
+    let slept = s.run_cmd(sleep(&lease, 2, "nap", 3600), &key(1)).unwrap();
+    let (outcome, entries, events) = slept.into_parts();
+    assert_eq!(outcome, Outcome::StepBegun(Begun::Sleeping { due_at: due }));
+    let run = the_run(&s).id;
+    assert!(
+        matches!(
+            entries.as_slice(),
+            [
+                Entry::StepBegan { position: 2, .. },
+                Entry::SleepScheduled { run: r, position: 2, due_at },
+            ] if *r == run && *due_at == due
+        ),
+        "{entries:?}"
+    );
+    assert!(events.is_empty());
+    let r = the_run(&s);
+    assert_eq!(
+        (r.status, r.due_at, r.lease_until, r.lost_leases, r.retry),
+        (Status::Queued, Some(due), None, 0, None)
+    );
+    assert_eq!(s.step(r.id, 2).unwrap().sleep_until, Some(due));
+    assert_replays(&s);
+    // The execution is over: a begin is a conflict, and a release answers the due time and
+    // appends nothing.
+    let refused = s.outcome(begin(&lease, 3, "send"), &key(1)).unwrap_err();
+    assert_eq!(
+        kind_and_hint(&refused),
+        (ErrorKind::Conflict, Some("this execution is over"))
+    );
+    let released = s.run_cmd(release(&lease), &key(1)).unwrap().into_parts();
+    assert_eq!(released.0, Outcome::Released { due_at: due });
+    assert!(released.1.is_empty(), "{:?}", released.1);
+    // A millisecond before the due time: sleeping, and no claim; at it: waiting, and a claim.
+    s.time = due.as_millis() - 1;
+    assert_eq!(
+        explained(&s).reason,
+        Reason::Sleeping {
+            due_at: due,
+            step: step_ref(2, "nap").unwrap(),
+        }
+    );
+    assert_eq!(explained(&s).next, []);
+    assert_eq!(
+        s.outcome(claim(&["charge@v1"]), &key(1)),
+        Ok(Outcome::Claimed(None))
+    );
+    s.time = due.as_millis();
+    assert!(
+        matches!(
+            explained(&s).reason,
+            Reason::WaitingForClaim {
+                since,
+                queued_because: QueuedBecause::Slept,
+                ..
+            } if since == due
+        ),
+        "{:?}",
+        explained(&s).reason
+    );
+    let Outcome::Claimed(Some(claim)) = s.outcome(claim(&["charge@v1"]), &key(1)).unwrap() else {
+        panic!("a claim at the due time");
+    };
+    assert_eq!(claim.lease.execution, 2);
+    let lease = claim.lease.to_string();
+    assert_eq!(
+        s.outcome(begin(&lease, 1, "load"), &key(1)),
+        Ok(Outcome::StepBegun(Begun::Completed {
+            output: b"7".to_vec()
+        }))
+    );
+    // Whatever the begin asks, the recorded sleep answers: completed, null, written once.
+    let null = Outcome::StepBegun(Begun::Completed {
+        output: b"null".to_vec(),
+    });
+    let woke = s.run_cmd(begin(&lease, 2, "nap"), &key(1)).unwrap().into_parts();
+    assert_eq!(woke.0, null);
+    assert!(
+        matches!(
+            woke.1.as_slice(),
+            [Entry::StepCompleted { position: 2, output, .. }, Entry::LeaseRenewed { .. }]
+                if output == b"null"
+        ),
+        "{:?}",
+        woke.1
+    );
+    assert_replays(&s);
+    let again = s
+        .run_cmd(sleep(&lease, 2, "nap", 60), &key(1))
+        .unwrap()
+        .into_parts();
+    assert_eq!((again.0, again.1), (null, Vec::new()));
+    let r = the_run(&s);
+    assert_eq!(
+        (r.status, r.execution, r.lost_leases),
+        (Status::Running, 2, 0)
+    );
+    assert_eq!(
+        s.outcome(begin(&lease, 3, "send"), &key(1)),
+        Ok(Outcome::StepBegun(Begun::Run { attempt: 1 }))
+    );
+    assert_replays(&s);
+}
+
+/// Kind 26: the run, the sleep's position and its due time; cut anywhere, it is no entry.
+#[test]
+fn a_sleep_is_kind_26() {
+    let run: RunId = "0190b5f0-0000-7000-8000-000000000123".parse().unwrap();
+    let entry = Entry::SleepScheduled {
+        run,
+        position: 2,
+        due_at: Timestamp::from_millis(T + 3_600_000),
+    };
+    let mut expected = vec![26];
+    field(&mut expected, run.to_string().as_bytes());
+    expected.extend_from_slice(&2u32.to_le_bytes());
+    expected.extend_from_slice(&(T + 3_600_000).to_le_bytes());
+    let mut written = Vec::new();
+    encode(&entry.clone().into(), &mut written);
+    assert_eq!(written, expected);
+    assert_eq!(decode(&mut written.as_slice()).expect("kind 26"), entry);
+    for cut in 0..written.len() {
+        assert_eq!(decode(&mut &written[..cut]), None, "cut at {cut}");
+    }
+}

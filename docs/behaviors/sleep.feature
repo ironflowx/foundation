@@ -86,7 +86,7 @@ Feature: A run sleeps
     When the operator reads the run's journal
     Then it holds created, claimed, step_began with sleep_until, released with that due time, claimed, step_completed with output null
 
-  @TMR-010 @release-0.6 @pending
+  @TMR-010 @release-0.6
   Scenario: A relabel during a sleep keeps the due time, and a fork carries a completed sleep
     Given a run of "remind" sleeps in step 2 "nap" for 3600 seconds
     When the operator relabels it to "v2"
@@ -106,7 +106,7 @@ Feature: A run sleeps
     When the clock reaches the due time and the operator asks again
     Then the reason is waiting_for_claim, and queued_because is slept
 
-  @XPL-026 @release-0.6 @pending
+  @XPL-026 @release-0.6
   Scenario: A relabelled sleeping run is still sleeping until its due time
     Given a run of "remind" sleeps in step 2 "nap" for 3600 seconds
     And the operator relabelled it to "v2"
