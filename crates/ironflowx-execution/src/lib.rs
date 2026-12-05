@@ -2560,7 +2560,7 @@ fn complete<V: ExecutionView>(
 ///
 /// # Panics
 ///
-/// If `draws` runs out, or a function an event triggers is not in the view.
+/// If `draws` runs out.
 pub fn trigger<V: ExecutionView>(
     view: &V,
     events: &[NewEvent],

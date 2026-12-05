@@ -847,7 +847,11 @@ async fn a_read_store_without_an_execution_table_is_rebuilt() {
         };
         let function = ledger.get_function("charge").await.unwrap();
         let read = ledger.get_run(&run.to_string()).await.unwrap();
-        assert!(read.deadline.is_some(), "{read:?}");
+        assert_eq!(
+            read.deadline,
+            Some(Timestamp::from_millis(T + 60_000)),
+            "{read:?}"
+        );
         ledger.close().await;
         let conn = rusqlite::Connection::open(dir.path().join("read.db")).unwrap();
         conn.execute_batch(damage).unwrap();
