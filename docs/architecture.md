@@ -641,7 +641,7 @@ These checks run before the fence, after the step's position and name, and refus
 | At most one of `sleep_seconds` and `sleep_until`. `sleep_seconds` is 1–31,622,400 (366 days), and `sleep_until` at most 31,622,400 seconds after the begin's event time | `Invalid`, reason `sleep_out_of_range` |
 | No `once`, no `input` | `Invalid`, reason `sleep_with_step_fields` |
 
-A decoded request holds one of the two: a binary message that sends both reads as the last one sent, and a JSON body that sets both to values other than `null` does not decode. So only an embedder can send both; the proto client refuses a request that holds both as the engine does, with `sleep_out_of_range`. A time the wire cannot hold, finer than a millisecond or outside years 0001 to 9999, is `Invalid`, as for a key's expiry. A later begin of a sleep step is checked as any begin is, so a refused sleep field is refused there too, before the recorded sleep answers.
+A decoded request holds at most one of the two: a binary message that sends both reads as the last one sent, and a JSON body that sets both to values other than `null` does not decode. So only an embedder can send both; the proto client refuses a request that holds both as the engine does, with `sleep_out_of_range`. A time the wire cannot hold, finer than a millisecond or outside years 0001 to 9999, is `Invalid`, as for a key's expiry. A later begin of a sleep step is checked as any begin is, so a refused sleep field is refused there too, before the recorded sleep answers.
 
 ### Forking a run
 
