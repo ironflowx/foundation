@@ -7214,7 +7214,7 @@ fn a_sleep_out_of_range_or_with_step_fields_is_refused_before_the_fence() {
         Some(Timestamp::from_millis(s.time + seconds * 1_000))
     }
     type Fields = fn(&Store) -> (Option<u32>, Option<Timestamp>, bool, Option<Vec<u8>>);
-    let refused: [(&str, Fields, &str); 8] = [
+    let refused: [(&str, Fields, &str); 10] = [
         (
             "0 seconds",
             |_| (Some(0), None, false, None),
@@ -7257,8 +7257,19 @@ fn a_sleep_out_of_range_or_with_step_fields_is_refused_before_the_fence() {
             |_| (Some(60), None, false, Some(b"1".to_vec())),
             "sleep_with_step_fields",
         ),
+        // A timeout sent at all: none (0), one in range and one past it.
         (
-            "a timeout",
+            "a timeout of 0",
+            |_| (Some(60), None, false, None),
+            "sleep_with_step_fields",
+        ),
+        (
+            "a timeout of 30",
+            |_| (Some(60), None, false, None),
+            "sleep_with_step_fields",
+        ),
+        (
+            "a timeout of 86401",
             |_| (Some(60), None, false, None),
             "sleep_with_step_fields",
         ),
@@ -7288,7 +7299,9 @@ fn a_sleep_out_of_range_or_with_step_fields_is_refused_before_the_fence() {
                 input: input.clone(),
                 sleep_seconds,
                 sleep_until,
-                timeout_seconds: (case == "a timeout").then_some(30),
+                timeout_seconds: case
+                    .strip_prefix("a timeout of ")
+                    .map(|n| n.parse().unwrap()),
             };
             let e = s.outcome(cmd, &key(1)).unwrap_err();
             let message = messages.iter().find(|(r, _)| *r == reason).unwrap().1;
@@ -7842,6 +7855,29 @@ fn a_timeout_or_deadline_is_paired_with_what_it_adds_to() {
         !paired(vec![created(run), put("charge"), deadline(run)]),
         "not right after"
     );
+    let began = |run, position| Entry::StepBegan {
+        run,
+        position,
+        name: "pay".into(),
+        once: false,
+        input: None,
+        execution: 1,
+    };
+    let step_deadline = |run, position| Entry::StepDeadline {
+        run,
+        position,
+        deadline: Timestamp::from_millis(T),
+    };
+    assert!(paired(vec![began(run, 1), step_deadline(run, 1)]));
+    assert!(!paired(vec![step_deadline(run, 1)]), "alone");
+    assert!(
+        !paired(vec![began(run, 1), step_deadline(run, 2)]),
+        "another position"
+    );
+    assert!(
+        !paired(vec![began(other, 1), step_deadline(run, 1)]),
+        "another run"
+    );
 }
 
 // ---- Step timeouts (#361) ----
@@ -7973,6 +8009,11 @@ fn a_begin_takes_the_lower_timeout_and_writes_its_deadline() {
             _ => None,
         });
         assert_eq!(began, Some(deadline), "{case}");
+        let Reason::Leased { step_deadline, .. } = explain_at(&s, &id.to_string(), s.time).reason
+        else {
+            panic!("{case}: leased");
+        };
+        assert_eq!(step_deadline, deadline, "{case}: explained");
         assert_replays(&s);
         s.time += 1_000;
         let (again, entries, _) = s
@@ -8004,6 +8045,35 @@ fn a_begin_takes_the_lower_timeout_and_writes_its_deadline() {
             "timeout_seconds is 1 to 86400, or 0 for none"
         )
     );
+}
+
+/// RUN-12: a step timeout's entry at its largest, a 256-byte name that escapes to twice its
+/// length in the message and is held again in the step: architecture.md quotes the size, which
+/// bounds a fire of 500 of them.
+#[test]
+fn a_step_timeouts_entry_at_its_largest() {
+    let mut s = Store {
+        time: T,
+        ..Store::default()
+    };
+    let d = Definition {
+        step_timeout_seconds: Some(30),
+        max_attempts: Some(3),
+        ..definition()
+    };
+    put_def(&mut s, d).unwrap();
+    s.outcome(start(), &key(1)).unwrap();
+    let lease = claim_10(&mut s, &key(1)).unwrap().to_string();
+    let name = "\"".repeat(256);
+    s.outcome(begin(&lease, 1, &name), &key(1)).unwrap();
+    s.time = T + 30_000;
+    let (_, entries, _) = fire(&mut s, 500).into_parts();
+    let [entry @ Entry::RetryScheduled { .. }] = entries.as_slice() else {
+        panic!("{entries:?}");
+    };
+    let mut bytes = Vec::new();
+    encode(&entry.clone().into(), &mut bytes);
+    assert_eq!(bytes.len(), 922, "the entry, before the record's framing");
 }
 
 /// T9, RUN-9, TMR-020: a step past its effective deadline, and not before, fails that attempt

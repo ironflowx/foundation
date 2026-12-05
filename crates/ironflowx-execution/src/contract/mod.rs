@@ -2186,8 +2186,11 @@ fn counting_step_deadlines(
     let once = running(t, 28);
     t.begin_step(once, &step(1)).unwrap();
     t.set_step_deadline(once, 1, at(1_000)).unwrap();
+    // Made last, with the lowest ID: a tie is ordered by ID, not by when it was written.
+    let first_by_id = timed_step(t, 10, "charge", None, 10, 0, 3_000);
 
     let expected = vec![
+        (first_by_id, 1, at(10_000)),
         (protected, 1, at(10_000)),
         (tie, 1, at(10_000)),
         (retried, 1, at(12_000)),
@@ -2206,8 +2209,25 @@ fn counting_step_deadlines(
         expected[..2],
         "at most the limit"
     );
+    assert_eq!(
+        t.step_deadlines(now, opened, 1).unwrap(),
+        expected[..1],
+        "a tie's lowest ID first"
+    );
+    // An open at the end of time: the open plus the lease saturates, so each is due then, by ID.
+    let mut ends = expected.clone();
+    ends.sort_by_key(|&(id, ..)| id.to_string());
+    for due in &mut ends {
+        due.2 = at(i64::MAX);
+    }
+    assert_eq!(
+        t.step_deadlines(now, at(i64::MAX - 1), 20).unwrap(),
+        ends,
+        "the open plus the lease saturates"
+    );
     // Opened long before, no lease protects them: each at its stored deadline.
     let stored = vec![
+        (first_by_id, 1, at(3_000)),
         (protected, 1, at(3_000)),
         (tie, 1, at(3_000)),
         (retried, 1, at(12_000)),

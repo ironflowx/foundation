@@ -598,20 +598,24 @@ impl Ledger {
     ///
     /// Outside a tokio runtime.
     pub async fn next_deadline(&self) -> Result<Option<Timestamp>, ReadError> {
-        let opened = self.opened;
-        self.read(move |v| {
-            use ironflowx_execution::ExecutionView as _;
-            let run = v.deadlines(1).map_err(Error::Store)?;
-            // No run is left out for its own deadline: a step whose run's has passed reads in the
-            // past either way.
-            let earliest = Timestamp::from_millis(i64::MIN);
-            let step = v
-                .step_deadlines(earliest, opened, 1)
-                .map_err(Error::Store)?;
-            let run = run.first().map(|&(_, deadline)| deadline);
-            Ok(run.into_iter().chain(step.first().map(|s| s.2)).min())
-        })
-        .await
+        let (opened, progress, clock) = (self.opened, self.progress.clone(), self.clock.clone());
+        let next = self
+            .read(move |v| {
+                use ironflowx_execution::ExecutionView as _;
+                // The event time, as a fire takes it, so a step whose run's own deadline has
+                // passed is left out as fire leaves it out.
+                let last = progress.borrow().time;
+                let Some(now) = read_clock(&clock) else {
+                    return Ok(None);
+                };
+                let now = last.map_or(now, |t| t.max(now));
+                let run = v.deadlines(1).map_err(Error::Store)?;
+                let step = v.step_deadlines(now, opened, 1).map_err(Error::Store)?;
+                let run = run.first().map(|&(_, deadline)| deadline);
+                Ok(Some(run.into_iter().chain(step.first().map(|s| s.2)).min()))
+            })
+            .await;
+        next.and_then(|n| n.ok_or(ReadError::Unavailable))
     }
 
     /// How many submissions wait in the writer's queue, not yet taken: a test of an interleaving

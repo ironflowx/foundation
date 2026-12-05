@@ -18,7 +18,10 @@
 //!   messages, imports and file options) must be the reference's, byte for byte, but for `ADDED`
 //!   and `NEW`: the fields and messages added after `v0.5.0` that the 0.6 PRD's "Amends" table
 //!   lists, each exactly as it is encoded today, a field last in its message, any of them absent
-//!   but a field in a oneof another addition brings, which comes only with that one;
+//!   but a field in a oneof another addition brings, which comes only with that one, and a field
+//!   whose encoding names a oneof's index after one another addition brings (`timeout_seconds`'s
+//!   synthetic oneof follows `sleep`), which also comes only with that one: without it the index
+//!   shifts, and the message differs;
 //! - so must every message and enum of another file that its messages reach, transitively
 //!   (`Claim.event` reaches `Event`, which reaches `Timestamp`), but for `ADDED`; and each such
 //!   type must stay in its file, whose name, package, options, syntax and edition must stand:
@@ -56,7 +59,7 @@ struct Added {
 }
 
 const ADDED: [Added; 5] = [
-    // T9: `optional uint32 timeout_seconds = 8 [json_name = "timeout_seconds"]`, last, with its
+    // T5: `optional uint32 timeout_seconds = 8 [json_name = "timeout_seconds"]`, last, with its
     // synthetic oneof after `sleep` and `_input`; it comes off before the sleep fields.
     Added {
         message: ".ironflowx.v1.BeginStepRequest",

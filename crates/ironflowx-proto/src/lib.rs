@@ -1227,8 +1227,9 @@ pub struct BeginStepRequest {
 /// What a step call answers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BeginStepResponse {
-    /// Do the work; by `timeout_at`, when this begin has a deadline, after which the engine fails
-    /// the attempt and a report of it is `Conflict`.
+    /// Do the work; by `timeout_at`, when this begin set a deadline. Once it has passed, and the
+    /// engine's open plus the lease's length too, a fire may fail the attempt; a report the engine
+    /// takes before that fire counts, and after it is `Conflict`.
     Run {
         attempt: u32,
         timeout_at: Option<Timestamp>,

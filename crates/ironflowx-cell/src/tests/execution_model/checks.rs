@@ -185,7 +185,6 @@ impl Model {
 
     pub(super) async fn reopen(mut self, rebuild: bool) -> Self {
         self.opened = self.now();
-        self.opens.push(self.opened);
         self.journals.get_mut().clear();
         self.ledger.close().await;
         if rebuild {
@@ -194,6 +193,17 @@ impl Model {
         self.ledger = Ledger::open(self.dir.path(), self.env, self.clock.clone())
             .await
             .unwrap();
+        // The open folds every record before it, so its journal's last row is the last before it.
+        let last: i64 = self
+            .ledger
+            .store
+            .lock()
+            .unwrap()
+            .query_row("SELECT COALESCE(MAX(rowid), 0) FROM journal", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        self.opens.push((self.opened, last));
         self
     }
 

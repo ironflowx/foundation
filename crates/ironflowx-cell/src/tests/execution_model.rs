@@ -156,8 +156,9 @@ struct Model {
     clock: ManualClock,
     last: Timestamp,
     opened: Timestamp,
-    /// Every open's time, the first included, for TMR-1's effective step deadlines.
-    opens: Vec<Timestamp>,
+    /// Every open's time, the first included, for TMR-1's effective step deadlines, each with the
+    /// last journal rowid before it: two in one millisecond are told apart by what they follow.
+    opens: Vec<(Timestamp, i64)>,
     /// The runs a begin gave a step deadline, which TMR-1 and TMR-3 check in the store.
     timed: std::collections::HashSet<RunId>,
     functions: BTreeMap<String, Function>,
@@ -195,7 +196,7 @@ impl Model {
             clock,
             last: time(T),
             opened: time(T),
-            opens: vec![time(T)],
+            opens: vec![(time(T), 0)],
             timed: std::collections::HashSet::new(),
             functions: BTreeMap::new(),
             runs: Vec::new(),
@@ -821,6 +822,8 @@ impl Model {
             return;
         }
         let view = ReadStore(&conn);
+        // After every command, before what compares with the model (TMR-1, TMR-3).
+        self.steps_time_out_in_time(&view);
         let now = self.now();
         let (at, open) = (
             SequencedTime::from_event_clock(now),
@@ -1288,7 +1291,7 @@ fn refused_sleep(
     };
     let out = "sleep_out_of_range";
     let fields = "sleep_with_step_fields";
-    match rng.pick(6) {
+    match rng.pick(7) {
         0 => (sleep(lease, position, 0), out),
         1 => {
             let over = MAX_SLEEP_SECONDS + 1 + u32::try_from(rng.pick(1_000)).unwrap();
@@ -1306,6 +1309,18 @@ fn refused_sleep(
             let mut cmd = a_sleep(rng);
             if let Command::BeginStep { once, .. } = &mut cmd {
                 *once = true;
+            }
+            (cmd, fields)
+        }
+        // A timeout sent at all: none (0), one in range, or one past it.
+        5 => {
+            let mut cmd = a_sleep(rng);
+            let seconds = [0, 1 + u32::try_from(rng.pick(86_400)).unwrap(), 86_401];
+            if let Command::BeginStep {
+                timeout_seconds, ..
+            } = &mut cmd
+            {
+                *timeout_seconds = Some(seconds[usize::try_from(rng.pick(3)).unwrap()]);
             }
             (cmd, fields)
         }
@@ -1496,12 +1511,35 @@ impl Model {
         once: bool,
         input: &[u8],
     ) {
-        let cmd = begin(&lease.to_string(), position, once, input);
-        // A begin's deadline is its time plus its function's step timeout (T9).
+        self.open_step_timed(who, lease, position, once, input, None)
+            .await;
+    }
+
+    /// As [`Self::open_step`], the begin sending `timeout`.
+    async fn open_step_timed(
+        &mut self,
+        who: usize,
+        lease: &Lease,
+        position: u32,
+        once: bool,
+        input: &[u8],
+        timeout: Option<u32>,
+    ) {
+        let mut cmd = begin(&lease.to_string(), position, once, input);
+        if let Command::BeginStep {
+            timeout_seconds, ..
+        } = &mut cmd
+        {
+            *timeout_seconds = timeout;
+        }
+        // A begin's deadline is its time plus the lower of its function's step timeout and its
+        // own, 0 being none (T5, T9).
         let function = &self.run(lease.run).function;
-        let deadline = self.functions[function]
-            .definition
-            .step_timeout_seconds
+        let default = self.functions[function].definition.step_timeout_seconds;
+        let deadline = [default, timeout.filter(|&s| s != 0)]
+            .into_iter()
+            .flatten()
+            .min()
             .map(|seconds| plus(self.now(), i64::from(seconds) * 1_000));
         let step = self
             .steps
@@ -1807,8 +1845,17 @@ impl Model {
                         position, error, ..
                     } if error.code.as_deref() == Some(STEP_TIMED_OUT) => {
                         let deadline = began.get(position).copied().flatten();
-                        let open = self.opens.iter().filter(|&&o| o <= e.at).max().unwrap();
-                        let effective = deadline.map(|d| d.max(plus(*open, lease_ms)));
+                        // The open in force: the last whose journal ends before this row.
+                        let row: i64 = view
+                            .0
+                            .query_row(
+                                "SELECT rowid FROM journal WHERE run_id = ?1 AND number = ?2",
+                                rusqlite::params![id.to_string(), e.number],
+                                |r| r.get(0),
+                            )
+                            .unwrap();
+                        let open = self.opens.iter().rfind(|&&(_, last)| last < row).unwrap().0;
+                        let effective = deadline.map(|d| d.max(plus(open, lease_ms)));
                         assert!(
                             effective.is_some_and(|effective| e.at >= effective),
                             "TMR-1 sequence {sequence}: step {position} timed out at {:?}, before \

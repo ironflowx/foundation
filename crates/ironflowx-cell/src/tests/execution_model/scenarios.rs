@@ -814,13 +814,24 @@ async fn walk(m: &mut Model, rng: &mut Seed) {
 /// execution is over: every call it makes answers `Conflict`, "this execution timed out", and
 /// appends nothing, until the next claim takes the run. Owner 2 only fires, so the store check
 /// can tell its entries from an execution's. #362 times out a step on its last attempt.
-async fn step_timeouts(m: &mut Model, rng: &mut Seed) {
-    let tick = |seconds: u64| Definition {
-        step_timeout_seconds: Some(1 + u32::try_from(seconds).unwrap()),
+async fn step_timeouts(mut m: Model, rng: &mut Seed) -> Model {
+    // A default of 1 to 20 seconds, or none; a begin's own of 1 to 40, 0 (none) or absent, so
+    // either may be the lower, or the only one.
+    let tick = |rng: &mut Seed| Definition {
+        step_timeout_seconds: (rng.pick(4) != 0).then(|| 1 + u32::try_from(rng.pick(20)).unwrap()),
         max_attempts: Some(3),
         ..def("tick", "v1", &[])
     };
-    m.put(tick(rng.pick(20))).await;
+    let own = |rng: &mut Seed| match rng.pick(4) {
+        0 => None,
+        1 => Some(0),
+        _ => Some(1 + u32::try_from(rng.pick(40)).unwrap()),
+    };
+    let first = Definition {
+        step_timeout_seconds: Some(1 + u32::try_from(rng.pick(20)).unwrap()),
+        ..tick(rng)
+    };
+    m.put(first).await;
     let mut leases: Vec<(usize, Lease)> = Vec::new();
     for _ in 0..60 {
         m.clock.step(i64::try_from(rng.pick(4_001)).unwrap());
@@ -834,7 +845,7 @@ async fn step_timeouts(m: &mut Model, rng: &mut Seed) {
                     leases.push((who, lease));
                 }
             }
-            3 => m.put(tick(rng.pick(20))).await,
+            3 => m.put(tick(rng)).await,
             4 | 5 => {
                 let now = m.now();
                 let next = m
@@ -852,6 +863,10 @@ async fn step_timeouts(m: &mut Model, rng: &mut Seed) {
                 m.clock.step(to.as_millis() - m.clock.now().as_millis());
                 let limit = 1 + u16::try_from(rng.pick(3)).unwrap();
                 m.fire(2, FireLimit::new(limit).unwrap()).await;
+                // A reopen in the fire's millisecond, which must not move what it fired.
+                if rng.pick(4) == 0 {
+                    m = m.reopen(false).await;
+                }
             }
             _ if leases.is_empty() => {}
             _ => {
@@ -893,7 +908,8 @@ async fn step_timeouts(m: &mut Model, rng: &mut Seed) {
                 } else if run.status == Status::Running {
                     let open = run.step.is_some();
                     if open && m.steps[&(lease.run, position)].execution != lease.execution {
-                        m.open_step(owner, &lease, position, false, &rng.bytes())
+                        let timeout = own(rng);
+                        m.open_step_timed(owner, &lease, position, false, &rng.bytes(), timeout)
                             .await;
                         continue;
                     }
@@ -908,7 +924,8 @@ async fn step_timeouts(m: &mut Model, rng: &mut Seed) {
                             m.finished(owner, &lease, &rng.bytes()).await;
                         }
                         (false, _) => {
-                            m.open_step(owner, &lease, position + 1, false, &rng.bytes())
+                            let (next, timeout) = (position + 1, own(rng));
+                            m.open_step_timed(owner, &lease, next, false, &rng.bytes(), timeout)
                                 .await;
                         }
                     }
@@ -916,6 +933,7 @@ async fn step_timeouts(m: &mut Model, rng: &mut Seed) {
             }
         }
     }
+    m
 }
 
 /// OPR-13 and OPR-8: an explanation suggests a relabel of a run on an old label, waiting or with
@@ -1337,7 +1355,7 @@ async fn seeded_execution_model() {
                 _ => unreachable!(),
             }
         }
-        step_timeouts(&mut m, &mut rng).await;
+        m = step_timeouts(m, &mut rng).await;
         jitter_and_attempts(&mut m, &mut rng).await;
         let mut m = clock_and_losses(m, &mut rng).await;
         every_state(&mut m, &mut rng).await;

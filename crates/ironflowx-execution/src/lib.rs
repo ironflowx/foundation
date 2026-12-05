@@ -1302,13 +1302,14 @@ pub fn decide<V: ExecutionView>(
                     "a step name is 1 to {MAX_STEP_NAME_BYTES} bytes with no control character"
                 )));
             }
-            let timeout_seconds = step_timeout("timeout_seconds", *timeout_seconds)?;
+            // A sleep refuses a timeout sent at all, 0 or out of range too, before its range.
             let fields = StepFields {
                 once: *once,
                 input: input.is_some(),
                 timeout: timeout_seconds.is_some(),
             };
             let sleep = sleep_due(*sleep_seconds, *sleep_until, fields, now)?;
+            let timeout_seconds = step_timeout("timeout_seconds", *timeout_seconds)?;
             if let Some(input) = input {
                 check_value("step input", input, MAX_STEP_INPUT_BYTES).map_err(refused)?;
             }

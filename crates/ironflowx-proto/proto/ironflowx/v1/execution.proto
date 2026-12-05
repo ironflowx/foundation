@@ -168,8 +168,9 @@ message Sleeping {
 message StepRun {
   // The failures reported for the step, plus one.
   uint32 attempt = 1;
-  // When the engine fails this attempt with ironflowx.step_timed_out, and a report of it is
-  // Conflict. Absent: no deadline.
+  // The deadline this begin set: stop the work by then. Once it has passed, and the engine's
+  // open plus the lease's length too, a fire may fail the attempt with ironflowx.step_timed_out;
+  // a report the engine takes before that fire counts, and after it is Conflict. Absent: none.
   optional google.protobuf.Timestamp timeout_at = 2 [json_name = "timeout_at"];
 }
 

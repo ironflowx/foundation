@@ -6561,6 +6561,59 @@ async fn a_sleep_holds_no_lease_and_completes_once_at_the_committed_head() {
     );
 }
 
+/// `next_deadline` leaves out a step whose run's own deadline has passed, as fire does: once the
+/// run's deadline passes, the earliest left is the run's, not its step's earlier one.
+#[tokio::test]
+async fn next_deadline_leaves_out_a_step_behind_its_runs_deadline() {
+    use ironflowx_execution::{Command, Outcome as Answer};
+    let dir = tempfile::tempdir().unwrap();
+    let clock = clock();
+    let ledger = Ledger::open(dir.path(), new_env_ref(), clock.clone())
+        .await
+        .unwrap();
+    let Command::PutFunction(def) = put("charge", "v1", &[]) else {
+        unreachable!()
+    };
+    let timed = ironflowx_execution::Definition {
+        run_timeout_seconds: Some(30),
+        step_timeout_seconds: Some(10),
+        ..def
+    };
+    execute(&ledger, Command::PutFunction(timed)).await.unwrap();
+    let run = started(&ledger, "charge").await;
+    let claim = Command::Claim {
+        functions: vec!["charge@v1".into()],
+        lease_seconds: Some(10),
+        wait_seconds: None,
+    };
+    let Answer::Claimed(Some(_)) = execute(&ledger, claim).await.unwrap() else {
+        panic!("a claim");
+    };
+    let begin = Command::BeginStep {
+        lease: format!("{run}.1"),
+        position: 1,
+        name: "pay".into(),
+        once: false,
+        input: None,
+        sleep_seconds: None,
+        sleep_until: None,
+        timeout_seconds: None,
+    };
+    execute(&ledger, begin).await.unwrap();
+    let (step, own) = (T + 10_000, T + 30_000);
+    assert_eq!(
+        ledger.next_deadline().await,
+        Ok(Some(Timestamp::from_millis(step))),
+        "the step's, first"
+    );
+    clock.step(30_000);
+    assert_eq!(
+        ledger.next_deadline().await,
+        Ok(Some(Timestamp::from_millis(own))),
+        "at the run's deadline, the run's alone"
+    );
+}
+
 /// TMR-3 at the committed head: a timeout is a lower bound. A `Complete` the ledger accepts after
 /// the run's deadline and before any fire counts, and the fire then finds nothing due and appends
 /// nothing. The deadline is the run's creation time plus the run timeout, written beside the

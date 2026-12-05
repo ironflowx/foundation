@@ -81,12 +81,13 @@ impl Runs {
         self.begin_timed(None).await;
     }
 
-    /// Moves the clock to the begin's deadline, the effective one with a lease no longer than the
-    /// timeout, and fires: the step is retried.
+    /// Moves the clock a millisecond past the begin's deadline, the effective one with a lease no
+    /// longer than the timeout, begun after the open, and fires: the step is retried, which a
+    /// deadline the lease still protects would fail.
     async fn times_out(&mut self) {
         let deadline = self.timeouts.timeout_at.expect("a deadline");
         self.clock
-            .step(deadline.as_millis() - self.clock.now().as_millis());
+            .step(deadline.as_millis() + 1 - self.clock.now().as_millis());
         self.fire_timers().await;
         let run = self.run().await;
         let code = run.error.as_ref().and_then(|e| e.code.as_deref());
@@ -208,6 +209,13 @@ async fn began_released(w: &mut Runs) {
 )]
 async fn began_at_start(w: &mut Runs) {
     w.began_pay(LEASE).await;
+    // TMR-034's premise: both deadlines are set, at the same time, so both are due together.
+    let run = w.run().await;
+    assert!(run.deadline.is_some(), "a run deadline: {run:?}");
+    assert_eq!(
+        w.timeouts.timeout_at, run.deadline,
+        "a step deadline with it"
+    );
 }
 
 #[when(regex = r#"^an execution begins step 1 "pay" with timeout_seconds (\d+|absent)$"#)]
@@ -320,10 +328,17 @@ fn refused_timed_out(w: &mut Runs) {
 #[then("step 1 has no outcome")]
 async fn no_outcome(w: &mut Runs) {
     let journal = w.read_journal().await;
+    // A retried failure, which has a due time, is no outcome; a final one would be.
     let outcomes = journal.entries.iter().filter(|e| {
         matches!(&e.kind, JournalKind::StepCompleted { position: 1, .. })
-            || matches!(&e.kind, JournalKind::StepFailed { error, .. }
-                if error.code.as_deref() != Some(STEP_TIMED_OUT))
+            || matches!(
+                &e.kind,
+                JournalKind::StepFailed {
+                    position: 1,
+                    due_at: None,
+                    ..
+                }
+            )
     });
     assert_eq!(outcomes.count(), 0, "{journal:?}");
 }

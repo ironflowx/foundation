@@ -546,6 +546,9 @@ rejects() {
   edit timeout-renumbered execution.proto 's/timeout_seconds = 8 /timeout_seconds = 9 /'
   edit timeout-retyped execution.proto 's/optional uint32 timeout_seconds = 8/optional uint64 timeout_seconds = 8/'
   edit timeout-at-renumbered execution.proto 's/timeout_at = 2 /timeout_at = 3 /'
+  # `timeout_seconds` without `sleep`: its synthetic oneof's index shifts, so it comes only with it.
+  edit timeout-without-sleep execution.proto \
+    's/(?:  \/\/[^\n]*\n)*  oneof sleep \{\n.*?\n  \}\n//s; s/(?:    \/\/[^\n]*\n)*    Sleeping sleeping = 5;\n//; s/message Sleeping \{\n.*?\n\}\n\n//s'
   # Each addition out of its oneof: both, and `sleep_until` alone after it.
   edit added-out-of-oneof execution.proto \
     's/  oneof sleep \{\n(.*?\n)  \}\n/$1/s'
@@ -625,6 +628,7 @@ rejects until-renumbered "execution.proto: message BeginStepRequest differs"
 rejects timeout-renumbered "execution.proto: message BeginStepRequest differs"
 rejects timeout-retyped "execution.proto: message BeginStepRequest differs"
 rejects timeout-at-renumbered "execution.proto: message StepRun differs"
+rejects timeout-without-sleep "execution.proto: message BeginStepRequest differs"
 rejects until-retyped "execution.proto: message BeginStepRequest differs"
 rejects until-out-of-oneof "execution.proto: message BeginStepRequest differs"
 rejects new-message-changed "execution.proto: message Sleeping is new"
