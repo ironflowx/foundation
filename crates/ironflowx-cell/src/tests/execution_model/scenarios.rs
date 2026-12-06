@@ -1270,6 +1270,7 @@ async fn sleep_and_wake(m: &mut Model, rng: &mut Seed) {
                     _ => 1 + i64::try_from(rng.pick(u64::try_from(left).unwrap() * 2)).unwrap(),
                 };
                 m.clock.step(jump);
+                m.settle().await;
             }
             if let Some(taken) = m.claim(2, &pairs).await {
                 break taken;

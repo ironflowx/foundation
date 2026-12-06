@@ -868,7 +868,9 @@ impl Model {
                 journal.reread(&view, run.id, true, sequence);
             }
             let replayed = replay(run.id, journal.entries.iter().cloned()).unwrap();
-            completes_once(&journal.entries, sequence);
+            completes_once(&journal.entries, sequence, |at| {
+                self.passed.contains(&(run.id, at))
+            });
             // OPR-1: each begin carries the due time the model holds for its step, none but a
             // sleep's, and a sleep's begin no deadline; replay alone would take a sleep's due time
             // from the release that follows.
@@ -883,9 +885,11 @@ impl Model {
                     continue;
                 };
                 let expected = self.steps[&(run.id, *position)].sleep_until;
-                let slept = expected.is_some() || self.passed.contains(&(run.id, *position));
                 assert_eq!(
-                    (*sleep_until, deadline.filter(|_| slept)),
+                    (
+                        *sleep_until,
+                        deadline.filter(|_| self.is_sleep((run.id, *position)))
+                    ),
                     (expected, None),
                     "OPR-1 the journal of sequence {sequence} begins step {position} as the model \
                      holds it: its due time, and no deadline on a sleep",
@@ -1222,15 +1226,16 @@ fn holds_no_sleep(view: &ReadStore<'_>, run: &Run, sequence: u64) {
 }
 
 /// TMR-5: a sleep completes once. Each position a run's journal began as a sleep was begun once,
-/// as a sleep, and completed at most once, with output null.
-fn completes_once(entries: &[JournalEntry], sequence: u64) {
+/// as a sleep, and completed at most once, with output null; one `passed`, whose due time had
+/// passed as it began, completed exactly once.
+fn completes_once(entries: &[JournalEntry], sequence: u64, passed: impl Fn(u32) -> bool) {
     let slept = entries.iter().filter_map(|e| match &e.kind {
         JournalKind::StepBegan {
             position,
-            sleep_until: Some(_),
-            deadline: None,
+            sleep_until,
+            deadline,
             ..
-        } => Some(*position),
+        } if (sleep_until.is_some() && deadline.is_none()) || passed(*position) => Some(*position),
         _ => None,
     });
     for at in slept {
@@ -1248,7 +1253,8 @@ fn completes_once(entries: &[JournalEntry], sequence: u64) {
             })
             .collect();
         assert!(
-            began == 1 && (completed.is_empty() || completed == [b"null".as_slice()]),
+            began == 1
+                && (completed == [b"null".as_slice()] || completed.is_empty() && !passed(at)),
             "TMR-5 the sleep at step {at} of sequence {sequence} completes once: \
              {began} begun, completed {completed:?}",
         );
@@ -1824,6 +1830,12 @@ impl Model {
         }
     }
 
+    /// Whether the step at `at` is a sleep: one still due, or one whose due time had passed as it
+    /// began, which completed then.
+    fn is_sleep(&self, at: (RunId, u32)) -> bool {
+        self.steps.get(&at).is_some_and(|s| s.sleep_until.is_some()) || self.passed.contains(&at)
+    }
+
     /// TMR-6 on `run` in the store: each of its sleeps keeps the due time its first begin set,
     /// through relabels, wakes, repeated begins and reopens, and a fork's copy keeps it too. Each
     /// pending sleep reads no output, and each completed one null, one that completed as it began
@@ -1832,10 +1844,11 @@ impl Model {
     fn sleeps_kept(&self, view: &ReadStore<'_>, run: &Run) {
         let sequence = run.sequence;
         for position in 1..=run.steps {
-            let slept = |step: &&Step| {
-                step.sleep_until.is_some() || self.passed.contains(&(run.id, position))
-            };
-            let Some(model) = self.steps.get(&(run.id, position)).filter(slept) else {
+            let Some(model) = self
+                .steps
+                .get(&(run.id, position))
+                .filter(|_| self.is_sleep((run.id, position)))
+            else {
                 continue;
             };
             let step = view.step(run.id, position).unwrap();
@@ -1861,13 +1874,10 @@ impl Model {
         let run = self.run(id);
         self.sleeps_kept(&view, run);
         holds_no_sleep(&view, run, run.sequence);
-        let slept = (1..=run.steps).any(|position| {
-            self.steps
-                .get(&(id, position))
-                .is_some_and(|step| step.sleep_until.is_some())
-        });
-        if slept {
-            completes_once(&journal(&view, id), run.sequence);
+        if (1..=run.steps).any(|position| self.is_sleep((id, position))) {
+            completes_once(&journal(&view, id), run.sequence, |at| {
+                self.passed.contains(&(id, at))
+            });
         }
     }
 

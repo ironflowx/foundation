@@ -190,6 +190,7 @@ impl Model {
         }
         // A reopen at the last sweep's times and count is still swept whole after it.
         self.swept.set(None);
+        let before = self.journals();
         self.ledger.close().await;
         if rebuild {
             std::fs::remove_file(self.dir.path().join("read.db")).unwrap();
@@ -208,7 +209,22 @@ impl Model {
             })
             .unwrap();
         self.opens.push((self.opened, last));
+        assert_eq!(
+            self.journals(),
+            before,
+            "OPR-2 a reopen (rebuild: {rebuild}) keeps every journal exactly"
+        );
         self
+    }
+
+    /// Every run's journal, rows and entries, read whole.
+    fn journals(&self) -> Vec<(Vec<ironflowx_execution::JournalRow>, Vec<JournalEntry>)> {
+        let conn = self.ledger.store.lock().unwrap();
+        let view = ReadStore(&conn);
+        self.runs
+            .iter()
+            .map(|run| view_journal(&view, run.id))
+            .collect()
     }
 
     /// Moves the clock past the protection the last open gives a lease of `LEASE_MS`, from its
@@ -281,15 +297,6 @@ impl Model {
         let (opened, now) = (self.opened, self.now());
         self.claim_queries(opened, now);
         // Compare every stored entry, including both sides of a fork beyond the first page.
-        let journals = |model: &Self| {
-            let conn = model.ledger.store.lock().unwrap();
-            let view = ReadStore(&conn);
-            model
-                .runs
-                .iter()
-                .map(|run| view_journal(&view, run.id))
-                .collect::<Vec<_>>()
-        };
         // Runs' failures across runs, in the order the fold added them: live, from each decision,
         // then after the rebuild, from the log. A fire's run order must survive the record.
         let failures = |model: &Self| {
@@ -302,10 +309,8 @@ impl Model {
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap()
         };
-        let before = journals(&self);
         let failed = failures(&self);
         let rebuilt = self.reopen(true).await;
-        assert_eq!(journals(&rebuilt), before, "OPR-2 journals after rebuild");
         assert_eq!(
             failures(&rebuilt),
             failed,
@@ -369,10 +374,7 @@ impl Model {
 fn view_journal(
     view: &ReadStore<'_>,
     run: RunId,
-) -> (
-    Vec<ironflowx_execution::JournalRow>,
-    Vec<ironflowx_execution::JournalEntry>,
-) {
+) -> (Vec<ironflowx_execution::JournalRow>, Vec<JournalEntry>) {
     let all = std::num::NonZeroU32::new(u32::MAX);
     let mut budget = ironflowx_execution::PageBudget::new(all);
     let rows = view.journal_rows(run, None, 0, &mut budget).unwrap();
