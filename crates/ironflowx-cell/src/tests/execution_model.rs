@@ -35,6 +35,10 @@
 //!   store's reads: no run's deadline moved, and a run new since the last check, a fork among
 //!   them, has its creation's time plus its function's run timeout then.
 //!   A refused sleep and a repeated begin of a sleep append nothing.
+//! - Every timer together (0.6, #364): `timers` meets sleeps, run and step timeouts, fires with a
+//!   random limit and reopens, half rebuilding read.db; the walk reopens too. After every command,
+//!   each run's last step, its deadline included, as the model holds it, and after a fire whose
+//!   batch is not full, no step timeout left due (TMR-2).
 //!
 //! After each command the model checks every run, not only the one the command touched: `GetRun`,
 //! its journal replayed (OPR-1), two explanations at one time (OPR-4), and each `next` the model
@@ -176,7 +180,8 @@ struct Model {
     /// Each run's journal as the last sweep read it, with the cursor `GetRunJournal` gave after
     /// each full page. A sweep rereads a journal from the start of its last full page, and the
     /// whole of it from page one when the run has ended or the journal reaches a new page, so the
-    /// step limit's 1,000 steps are not each read whole. A reopen forgets them.
+    /// step limit's 1,000 steps are not each read whole. A reopen forgets the cursors and keeps
+    /// the entries, so the first read after it, from page one, must find each entry it had.
     journals: std::cell::RefCell<HashMap<RunId, Journal>>,
     /// Each run's deadline as the store held it when a check first read the run (TMR-6). A
     /// reopen keeps them.
@@ -843,6 +848,16 @@ impl Model {
             let (id, sequence) = (run.id.to_string(), run.sequence);
             self.sleeps_kept(&view, run);
             self.deadline_kept(&view, run.id, sequence);
+            // Each run's last step as the model holds it, after every command, before any claim:
+            // so an execution's end, whichever way, clears its open step's deadline (D175, D178).
+            if run.steps > 0 {
+                let position = run.steps;
+                assert_eq!(
+                    Some(&view.step(run.id, position).unwrap()),
+                    self.steps.get(&(run.id, position)),
+                    "D175/D178 step {position} of sequence {sequence}, its last, as the model holds it",
+                );
+            }
             times_out_once(&conn, &view, run.id, sequence);
             let found = get_run(&view, &id).ok();
             assert_eq!(found.as_ref(), Some(run), "GetRun of sequence {sequence}");
@@ -853,7 +868,33 @@ impl Model {
                 journal.reread(&view, run.id, true, sequence);
             }
             let replayed = replay(run.id, journal.entries.iter().cloned()).unwrap();
-            completes_once(&journal.entries, sequence);
+            completes_once(&journal.entries, sequence, |at| {
+                self.passed.contains(&(run.id, at))
+            });
+            // OPR-1: each begin carries the due time the model holds for its step, none but a
+            // sleep's, and a sleep's begin no deadline; replay alone would take a sleep's due time
+            // from the release that follows.
+            for e in &journal.entries {
+                let JournalKind::StepBegan {
+                    position,
+                    sleep_until,
+                    deadline,
+                    ..
+                } = &e.kind
+                else {
+                    continue;
+                };
+                let expected = self.steps[&(run.id, *position)].sleep_until;
+                assert_eq!(
+                    (
+                        *sleep_until,
+                        deadline.filter(|_| self.is_sleep((run.id, *position)))
+                    ),
+                    (expected, None),
+                    "OPR-1 the journal of sequence {sequence} begins step {position} as the model \
+                     holds it: its due time, and no deadline on a sleep",
+                );
+            }
             drop(journals);
             holds_no_sleep(&view, run, sequence);
             // No entry holds the sequence, which replay leaves 0, or a renewed deadline.
@@ -1185,15 +1226,16 @@ fn holds_no_sleep(view: &ReadStore<'_>, run: &Run, sequence: u64) {
 }
 
 /// TMR-5: a sleep completes once. Each position a run's journal began as a sleep was begun once,
-/// as a sleep, and completed at most once, with output null.
-fn completes_once(entries: &[JournalEntry], sequence: u64) {
+/// as a sleep, and completed at most once, with output null; one `passed`, whose due time had
+/// passed as it began, completed exactly once.
+fn completes_once(entries: &[JournalEntry], sequence: u64, passed: impl Fn(u32) -> bool) {
     let slept = entries.iter().filter_map(|e| match &e.kind {
         JournalKind::StepBegan {
             position,
-            sleep_until: Some(_),
-            deadline: None,
+            sleep_until,
+            deadline,
             ..
-        } => Some(*position),
+        } if (sleep_until.is_some() && deadline.is_none()) || passed(*position) => Some(*position),
         _ => None,
     });
     for at in slept {
@@ -1211,7 +1253,8 @@ fn completes_once(entries: &[JournalEntry], sequence: u64) {
             })
             .collect();
         assert!(
-            began == 1 && (completed.is_empty() || completed == [b"null".as_slice()]),
+            began == 1
+                && (completed == [b"null".as_slice()] || completed.is_empty() && !passed(at)),
             "TMR-5 the sleep at step {at} of sequence {sequence} completes once: \
              {began} begun, completed {completed:?}",
         );
@@ -1787,6 +1830,12 @@ impl Model {
         }
     }
 
+    /// Whether the step at `at` is a sleep: one that recorded a due time, woken or not, or one
+    /// whose due time had passed as it began, which completed then.
+    fn is_sleep(&self, at: (RunId, u32)) -> bool {
+        self.steps.get(&at).is_some_and(|s| s.sleep_until.is_some()) || self.passed.contains(&at)
+    }
+
     /// TMR-6 on `run` in the store: each of its sleeps keeps the due time its first begin set,
     /// through relabels, wakes, repeated begins and reopens, and a fork's copy keeps it too. Each
     /// pending sleep reads no output, and each completed one null, one that completed as it began
@@ -1795,10 +1844,11 @@ impl Model {
     fn sleeps_kept(&self, view: &ReadStore<'_>, run: &Run) {
         let sequence = run.sequence;
         for position in 1..=run.steps {
-            let slept = |step: &&Step| {
-                step.sleep_until.is_some() || self.passed.contains(&(run.id, position))
-            };
-            let Some(model) = self.steps.get(&(run.id, position)).filter(slept) else {
+            let Some(model) = self
+                .steps
+                .get(&(run.id, position))
+                .filter(|_| self.is_sleep((run.id, position)))
+            else {
                 continue;
             };
             let step = view.step(run.id, position).unwrap();
@@ -1824,13 +1874,10 @@ impl Model {
         let run = self.run(id);
         self.sleeps_kept(&view, run);
         holds_no_sleep(&view, run, run.sequence);
-        let slept = (1..=run.steps).any(|position| {
-            self.steps
-                .get(&(id, position))
-                .is_some_and(|step| step.sleep_until.is_some())
-        });
-        if slept {
-            completes_once(&journal(&view, id), run.sequence);
+        if (1..=run.steps).any(|position| self.is_sleep((id, position))) {
+            completes_once(&journal(&view, id), run.sequence, |at| {
+                self.passed.contains(&(id, at))
+            });
         }
     }
 
@@ -1957,18 +2004,30 @@ impl Model {
     /// step timeouts the model has it take, which share the batch. The fire failed at most
     /// `limit` less those, wrote their failures and their end events earliest first, then by ID,
     /// and left none due that sorts before one it failed; after a batch that is not full, it left
-    /// none due. TMR-2 for a step deadline left due is not checked here.
+    /// none due. And after the fire answered `fired` under its limit, by its own count, it left no
+    /// timeout due, a step's included: an open step, begun with a deadline by the execution that
+    /// holds a run whose deadline has not passed, past its effective deadline.
     fn batch_holds(
         &self,
         limit: FireLimit,
         now: Timestamp,
         live: &[(Timestamp, String, RunId)],
-        steps: usize,
+        (steps, fired): (usize, Option<u32>),
     ) {
         let conn = self.ledger.store.lock().unwrap();
         let view = ReadStore(&conn);
         let mut batch = Vec::new();
         let mut left = Vec::new();
+        let mut steps_left = Vec::new();
+        for run in &self.runs {
+            let found = ironflowx_execution::get_run(&view, &run.id.to_string()).unwrap();
+            let lease = plus(self.opened, i64::from(found.lease_seconds) * 1_000);
+            let effective = found.step_deadline.map(|deadline| deadline.max(lease));
+            let passed = found.deadline.is_some_and(|deadline| deadline <= now);
+            if found.status == Status::Running && !passed && effective.is_some_and(|e| e <= now) {
+                steps_left.push((effective, found.steps, found.sequence));
+            }
+        }
         for (deadline, text, id) in live {
             let key = (*deadline, text.clone());
             if ironflowx_execution::get_run(&view, text)
@@ -2008,7 +2067,8 @@ impl Model {
             entries, written,
             "TMR-2 a fire's failures and end events are in one order"
         );
-        let limit = usize::from(limit.get()) - steps;
+        let full_limit = limit.get();
+        let limit = usize::from(full_limit) - steps;
         assert!(
             written.len() <= limit,
             "TMR-2 a fire of limit {limit} failed {} runs",
@@ -2025,6 +2085,12 @@ impl Model {
             written.len() == limit || left.is_empty(),
             "TMR-2 a batch of {} under its limit {limit} left {left:?} due",
             written.len()
+        );
+        let full = fired.is_none_or(|fired| fired == u32::from(full_limit));
+        assert!(
+            full || (left.is_empty() && steps_left.is_empty()),
+            "TMR-2 a fire that answered {fired:?} of its limit {full_limit} left the runs {left:?} \
+             and the steps (effective deadline, step, sequence) {steps_left:?} due",
         );
     }
 
@@ -2068,7 +2134,11 @@ impl Model {
             .map(|(deadline, text, id, _)| (*deadline, text.clone(), *id))
             .collect();
         let steps = fired.iter().filter(|(.., step)| step.is_some()).count();
-        self.batch_holds(limit, now, &runs, steps);
+        let answered = match &result {
+            Ok(Answer::Fired { fired, .. }) => Some(*fired),
+            _ => None,
+        };
+        self.batch_holds(limit, now, &runs, (steps, answered));
         let count = u32::try_from(fired.len()).unwrap();
         assert_eq!(
             result,

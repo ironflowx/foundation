@@ -359,9 +359,10 @@ An answer the caller does not receive after the engine has answered. In RUN-13's
 proxy receives the original answer and drops it, so a replay can be compared with that answer.
 
 **Execution model**:
-A test's reference state for a seeded history of execution commands, forks and relabels among them.
-It predicts replies, recorded changes and each run's explanation, and checks every run after each
-command, then the run queries and journals again after the read store is rebuilt (D123, D162).
+A test's reference state for a seeded history of execution commands, forks and relabels among them,
+and from 0.6 sleeps, run and step timeouts, fires and reopens. It predicts replies, recorded changes
+and each run's explanation, and checks every run after each command, then the run queries and
+journals again after the read store is rebuilt (D123, D162, D181).
 
 **Fault point**:
 A named place in the commit, recovery, bootstrap, seed or key-change path, such as after fsync and before the acknowledgment, where the crash test stops the process, or another test fails the writer (`__fault-points`).
