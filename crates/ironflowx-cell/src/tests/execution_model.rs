@@ -35,6 +35,10 @@
 //!   store's reads: no run's deadline moved, and a run new since the last check, a fork among
 //!   them, has its creation's time plus its function's run timeout then.
 //!   A refused sleep and a repeated begin of a sleep append nothing.
+//! - Every timer together (0.6, #364): `timers` meets sleeps, run and step timeouts, fires with a
+//!   random limit and reopens, half rebuilding read.db; the walk reopens too. After every command,
+//!   each run's last step, its deadline included, as the model holds it, and after a fire whose
+//!   batch is not full, no step timeout left due (TMR-2).
 //!
 //! After each command the model checks every run, not only the one the command touched: `GetRun`,
 //! its journal replayed (OPR-1), two explanations at one time (OPR-4), and each `next` the model
@@ -843,6 +847,16 @@ impl Model {
             let (id, sequence) = (run.id.to_string(), run.sequence);
             self.sleeps_kept(&view, run);
             self.deadline_kept(&view, run.id, sequence);
+            // Each run's last step as the model holds it, after every command, before any claim:
+            // so an execution's end, whichever way, clears its open step's deadline (D175, D178).
+            if run.steps > 0 {
+                let position = run.steps;
+                assert_eq!(
+                    Some(&view.step(run.id, position).unwrap()),
+                    self.steps.get(&(run.id, position)),
+                    "D175/D178 step {position} of sequence {sequence}, its last, as the model holds it",
+                );
+            }
             times_out_once(&conn, &view, run.id, sequence);
             let found = get_run(&view, &id).ok();
             assert_eq!(found.as_ref(), Some(run), "GetRun of sequence {sequence}");
@@ -1957,18 +1971,30 @@ impl Model {
     /// step timeouts the model has it take, which share the batch. The fire failed at most
     /// `limit` less those, wrote their failures and their end events earliest first, then by ID,
     /// and left none due that sorts before one it failed; after a batch that is not full, it left
-    /// none due. TMR-2 for a step deadline left due is not checked here.
+    /// none due. And after the fire answered `fired` under its limit, by its own count, it left no
+    /// timeout due, a step's included: an open step, begun with a deadline by the execution that
+    /// holds a run whose deadline has not passed, past its effective deadline.
     fn batch_holds(
         &self,
         limit: FireLimit,
         now: Timestamp,
         live: &[(Timestamp, String, RunId)],
-        steps: usize,
+        (steps, fired): (usize, Option<u32>),
     ) {
         let conn = self.ledger.store.lock().unwrap();
         let view = ReadStore(&conn);
         let mut batch = Vec::new();
         let mut left = Vec::new();
+        let mut steps_left = Vec::new();
+        for run in &self.runs {
+            let found = ironflowx_execution::get_run(&view, &run.id.to_string()).unwrap();
+            let lease = plus(self.opened, i64::from(found.lease_seconds) * 1_000);
+            let effective = found.step_deadline.map(|deadline| deadline.max(lease));
+            let passed = found.deadline.is_some_and(|deadline| deadline <= now);
+            if found.status == Status::Running && !passed && effective.is_some_and(|e| e <= now) {
+                steps_left.push((effective, found.steps, found.sequence));
+            }
+        }
         for (deadline, text, id) in live {
             let key = (*deadline, text.clone());
             if ironflowx_execution::get_run(&view, text)
@@ -2008,7 +2034,8 @@ impl Model {
             entries, written,
             "TMR-2 a fire's failures and end events are in one order"
         );
-        let limit = usize::from(limit.get()) - steps;
+        let full_limit = limit.get();
+        let limit = usize::from(full_limit) - steps;
         assert!(
             written.len() <= limit,
             "TMR-2 a fire of limit {limit} failed {} runs",
@@ -2025,6 +2052,12 @@ impl Model {
             written.len() == limit || left.is_empty(),
             "TMR-2 a batch of {} under its limit {limit} left {left:?} due",
             written.len()
+        );
+        let full = fired.is_none_or(|fired| fired == u32::from(full_limit));
+        assert!(
+            full || (left.is_empty() && steps_left.is_empty()),
+            "TMR-2 a fire that answered {fired:?} of its limit {full_limit} left the runs {left:?} \
+             and the steps (effective deadline, step, sequence) {steps_left:?} due",
         );
     }
 
@@ -2068,7 +2101,11 @@ impl Model {
             .map(|(deadline, text, id, _)| (*deadline, text.clone(), *id))
             .collect();
         let steps = fired.iter().filter(|(.., step)| step.is_some()).count();
-        self.batch_holds(limit, now, &runs, steps);
+        let answered = match &result {
+            Ok(Answer::Fired { fired, .. }) => Some(*fired),
+            _ => None,
+        };
+        self.batch_holds(limit, now, &runs, (steps, answered));
         let count = u32::try_from(fired.len()).unwrap();
         assert_eq!(
             result,

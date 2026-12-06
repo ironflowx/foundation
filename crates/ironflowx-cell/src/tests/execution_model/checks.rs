@@ -207,6 +207,13 @@ impl Model {
         self
     }
 
+    /// Moves the clock past the protection the last open gives every lease, one lease length
+    /// from its time (RUN-18), for the scripted cases after a generated one, which lapse a lease by
+    /// its own deadline alone.
+    pub(super) fn past_reopen(&self) {
+        self.clock.set(self.now().max(plus(self.opened, LEASE_MS)));
+    }
+
     /// Run the same claim queries with explicit clocks on both stores. Opening the rebuilt
     /// ledger would otherwise protect leases for a new interval.
     fn claim_queries(&self, opened: Timestamp, now: Timestamp) {

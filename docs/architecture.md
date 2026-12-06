@@ -622,7 +622,9 @@ rebuilding `read.db`. An operations test exercises the fence with admitted execu
 accepted or refused, it checks every run: its journal replayed against `GetRun`, two
 explanations at one time, and the `next`s it predicts, each decided without committing; it sends
 them through the ledger where no scripted step depends on the run staying put, and compares journals entry for entry after the
-rebuild (D162).
+rebuild (D162). From 0.6 its commands include sleeps, run and step timeouts, clock steps, fires
+with a random limit and reopens, all meeting in one case, `timers`, and after each command it
+checks TMR-1 to TMR-6 on every run and each run's last step, its deadline included (D181).
 
 <a id="sleep"></a>
 
