@@ -273,8 +273,8 @@ pub(crate) fn open(
 /// one also clears each open step deadline whose execution ended, which #361 kept, so the store
 /// matches a rebuild's: a step's still open, and a `once` step's a later begin failed with
 /// `ironflowx.unknown_outcome`, open when its execution ended. Before the index, so an open that
-/// fails between them clears again. Since D182, open rebuilds every store an earlier build wrote
-/// before this runs, so on the stores it keeps these change nothing.
+/// fails between them clears again. Since D182, open rebuilds every store an earlier build from
+/// v0.5.0 on wrote before this runs, so these meet only stores this version made.
 fn with_later_indexes(conn: Connection) -> rusqlite::Result<Connection> {
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS events_by_name ON events (name, sequence);

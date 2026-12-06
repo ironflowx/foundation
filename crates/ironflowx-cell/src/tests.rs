@@ -7011,18 +7011,12 @@ async fn a_store_an_earlier_0_6_build_reads_is_rebuilt_both_ways() {
         panic!("the fire's record");
     };
     let path = dir.path().join("read.db");
-    // None after a retry, which leaves the step open: the comparison below then names it.
-    let message: Option<String> = rusqlite::Connection::open(&path)
-        .unwrap()
-        .query_row(
-            "SELECT error_message FROM steps WHERE run_id = ?1",
-            [timed_out.to_string()],
-            |r| r.get(0),
-        )
-        .unwrap();
     let error = ironflowx_execution::RunError {
         code: Some("ironflowx.step_timed_out".into()),
-        message: message.unwrap_or_default(),
+        message: format!(
+            "step 1 \"pay\" passed its deadline, {} ms after the epoch",
+            T + 30_000
+        ),
         step: Some(ironflowx_execution::StepRef {
             position: 1,
             name: "pay".into(),
@@ -7036,6 +7030,12 @@ async fn a_store_an_earlier_0_6_build_reads_is_rebuilt_both_ways() {
         },
         Entry::Released { run: *timed_out },
     ];
+    // The whole record: no event, as only a run's end writes one.
+    let events = ironflowx_events::Record {
+        time: Timestamp::from_millis(T + 30_000),
+        events: Vec::new(),
+    };
+    assert_eq!(entries.record, events);
     assert!(
         entries.execution.len() == 2
             && entries.execution.iter().zip(&expected).all(|(s, e)| s == e),
@@ -7084,7 +7084,7 @@ async fn a_store_an_earlier_0_6_build_reads_is_rebuilt_both_ways() {
         assert_eq!(stale(), Some(T + 30_000));
     };
     // The hazard the rename fences: the records alone do not show an earlier build's fold, so a
-    // store that kept this version's table names is reused and misreads both runs.
+    // store that kept this version's table names is reused, the mark lost and the deadline kept.
     folded_earlier("");
     let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
     assert_eq!(sentinel(&ledger), 1, "reused without the rename");
