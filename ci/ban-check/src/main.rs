@@ -47,6 +47,11 @@ impl Rule {
         }
     }
 
+    /// Whether the rule reads doc examples, which clippy does not lint.
+    fn reads_docs(self) -> bool {
+        matches!(self, Self::Key | Self::Engine | Self::Maker)
+    }
+
     fn scans(self, path: &Path) -> bool {
         let ext = path.extension().and_then(|s| s.to_str());
         // For the maker rule a Markdown file is an example only where a doc attribute includes
@@ -76,9 +81,7 @@ fn scan(rule: Rule, roots: &[PathBuf], output: &mut impl Write) -> Result<bool> 
                 !(rule.exempt(path)
                     || e.file_name() == ".git"
                     || e.file_name() == "target"
-                    || (matches!(rule, Rule::Engine | Rule::Maker)
-                        && e.depth() > 0
-                        && path == Path::new("ci/fixtures")))
+                    || (rule.reads_docs() && e.depth() > 0 && path == Path::new("ci/fixtures")))
             });
         for entry in entries {
             let entry = entry?;
@@ -88,13 +91,28 @@ fn scan(rule: Rule, roots: &[PathBuf], output: &mut impl Write) -> Result<bool> 
             }
             let source = read(path)?;
             let (mut lines, unreadable) = rust::matches(rule, path, &source)?;
-            // Fail closed: a doc value the check cannot read may hold an example of the maker.
-            if rule == Rule::Maker {
-                for line in unreadable {
+            // Fail closed: what the check cannot read, a doc value, an attribute a macro fills in
+            // or an included file the walk does not read, may hold the banned call.
+            let rust_file = path.extension().is_some_and(|e| e == "rs");
+            let refusals = [
+                (
+                    matches!(rule, Rule::Key | Rule::Maker),
+                    unreadable,
+                    "a doc value",
+                ),
+                (
+                    rule.reads_docs() && rust_file,
+                    rust::macro_attributes(&source),
+                    "an attribute a macro fills in, which",
+                ),
+                (rust_file, rust::unreadable_includes(&source), "an include!"),
+            ];
+            for (applies, refused, what) in refusals {
+                for line in refused.into_iter().filter(|_| applies) {
                     let text = source.lines().nth(line - 1).unwrap_or_default();
                     writeln!(
                         output,
-                        "{}:{line}: a doc value this check cannot read, so it refuses it: {text}",
+                        "{}:{line}: {what} this check cannot read, so it refuses it: {text}",
                         path.display()
                     )?;
                     failed = true;

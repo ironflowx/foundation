@@ -165,14 +165,14 @@ fn dangling_config_fails_even_when_root_is_valid() {
 }
 
 #[test]
-fn key_check_matches_tokens_across_comments_and_skips_docs() {
+fn key_check_matches_tokens_across_comments_and_doc_examples() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("who.rs"), "/// ```\n/// Self::key()\n/// ```\nSelf:: /* nested /* : */ */ r#key();\nSelf::keyhole();\nlet _ = r##\"Self::key\"##;").unwrap();
     let out = check(dir.path(), &["key-attribution", "who.rs"]);
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(
         String::from_utf8(out.stdout).unwrap(),
-        "who.rs:4: Self:: /* nested /* : */ */ r#key();\n"
+        "who.rs:2: /// Self::key()\nwho.rs:4: Self:: /* nested /* : */ */ r#key();\n"
     );
 }
 
@@ -254,4 +254,106 @@ fn clippy_copies_preserve_all_settings_and_ban_multiplicities() {
             );
         }
     }
+}
+
+#[test]
+fn key_check_refuses_a_doc_value_it_cannot_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = "/// Keys are attributed with [`SubmitAs::key`].\n#[doc = include_str!(\"guide.md\")]\nfn a() {}\n#[cfg_attr(docsrs, doc = concat!(\"x\"))]\nfn b() {}\n#[doc = \"read\"]\nfn c() {}";
+    fs::write(dir.path().join("lib.rs"), source).unwrap();
+    let out = check(dir.path(), &["key-attribution", "lib.rs"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "lib.rs:2: a doc value this check cannot read, so it refuses it: #[doc = include_str!(\"guide.md\")]\n\
+         lib.rs:4: a doc value this check cannot read, so it refuses it: #[cfg_attr(docsrs, doc = concat!(\"x\"))]\n"
+    );
+}
+
+#[test]
+fn every_rule_refuses_an_include_it_cannot_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = r#"#[cfg(feature = "optional")]
+include!("cases.inc");
+include!("cases.rs.in");
+include!("cases.rs");
+include!(concat!(env!("OUT_DIR"), "/wire.rs"));
+include!(concat!(env!("OUT_DIR"), "/wire.inc"));
+std::include! { "nested/cases.rs" }
+core::include!["cases.txt"];
+macro_rules! cases { ($file:expr) => { include!($file); }; }
+let _ = "include!(\"cases.inc\")"; // include!("cases.inc")
+include!(concat!(env!("HOME"), "/wire.rs"));
+fn include() {}
+r#include!("cases.inc");
+macro_rules! tokens { ($($t:tt)*) => { include! $($t)* }; }
+include!(concat!(env!("OUT_DIR"), "/wire.rs"]);
+"#;
+    fs::write(dir.path().join("lib.rs"), source).unwrap();
+    let refused = [2, 3, 6, 8, 9, 11, 13, 14, 15];
+    for rule in [
+        "event-clock",
+        "key-attribution",
+        "digest-codec",
+        "engine-event",
+        "engine-attribution",
+    ] {
+        let out = check(dir.path(), &[rule, "lib.rs"]);
+        assert_eq!(out.status.code(), Some(1), "{rule}: {out:?}");
+        let expected: String = refused
+            .iter()
+            .map(|n| {
+                format!(
+                    "lib.rs:{n}: an include! this check cannot read, so it refuses it: {}\n",
+                    source.lines().nth(n - 1).unwrap()
+                )
+            })
+            .collect();
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), expected, "{rule}");
+    }
+}
+
+#[test]
+fn doc_reading_rules_refuse_an_attribute_a_macro_fills_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = r#"macro_rules! documented { ($meta:meta) => { #[$meta] pub fn guided() {} }; }
+documented!(doc = include_str!("../guide.md"));
+macro_rules! inner { ($m:meta) => { mod m { #![ $m ] } }; }
+macro_rules! forwarded { ($(#[$attr:meta])*) => { $(#[cfg_attr(all(), $attr)])* fn f() {} }; }
+#[cfg(test)]
+#[then(regex = r"^it has version (\d+)$")]
+fn plain() {}
+macro_rules! nested { ($m:meta) => { #[cfg_attr(all(), x = [0], $m)] fn n() {} }; }
+macro_rules! supplied { ($attr:tt) => { # $attr fn s() {} }; }
+macro_rules! lone { ($n:ident) => { # (); let $n = [0]; }; }
+"#;
+    fs::write(dir.path().join("lib.rs"), source).unwrap();
+    let message = |n: usize| {
+        format!(
+            "lib.rs:{n}: an attribute a macro fills in, which this check cannot read, so it refuses it: {}\n",
+            source.lines().nth(n - 1).unwrap()
+        )
+    };
+    for rule in ["key-attribution", "engine-event", "engine-attribution"] {
+        let out = check(dir.path(), &[rule, "lib.rs"]);
+        assert_eq!(out.status.code(), Some(1), "{rule}: {out:?}");
+        let expected = [1, 3, 4, 8, 9].map(message).concat();
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), expected, "{rule}");
+    }
+    for rule in ["event-clock", "digest-codec"] {
+        let out = check(dir.path(), &[rule, "lib.rs"]);
+        assert_eq!(out.status.code(), Some(0), "{rule}: {out:?}");
+    }
+}
+
+#[test]
+fn markdown_prose_may_name_an_include_or_a_forwarded_attribute() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("guide.md"),
+        "A macro may write `#[$meta]`, and a test file `include!(\"cases.inc\")`.\n",
+    )
+    .unwrap();
+    let out = check(dir.path(), &["engine-event", "guide.md"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
 }

@@ -22,7 +22,7 @@ ci/check-deps.sh crates/ironflowx-authz/Cargo.toml ci/purity/ironflowx-authz.all
 ci/check-deps.sh crates/ironflowx-execution/Cargo.toml ci/purity/ironflowx-execution.allow
 cargo test --locked --manifest-path ci/ban-check/Cargo.toml
 ci/no-event-clock-outside-ledger.sh crates
-ci/no-key-attribution.sh crates
+ci/no-key-attribution.sh .
 ci/no-engine-attribution.sh .
 # A path that goes on after `::engine`, a field, a comment, a literal and doc values it reads in
 # full pass, and so does the doors' doc, a raw string inside cfg_attr.
@@ -31,7 +31,8 @@ ci/no-engine-attribution.sh crates/ironflowx-doors
 ci/clippy-bans.sh .
 ci/no-digest-codec.sh crates
 ci/no-engine-event.sh .
-# Comments may name the constructor.
+# Comments and doc prose may name the constructor, a doc example may call another, and an
+# `include!` of a `.rs` file or of OUT_DIR's generated code passes.
 ci/no-key-attribution.sh ci/fixtures/key-attribution-in-comment
 ci/no-engine-deps.sh crates/ironflowx-doors/Cargo.toml crates/ironflowx-proto/Cargo.toml
 # A dev-dependency does not ship.
@@ -225,6 +226,27 @@ done
     "ci/fixtures/key-attribution-outside-authz/escaped/aliased.rs" \
     "ci/fixtures/key-attribution-outside-authz/escaped/self_key.rs" -- \
     ci/no-key-attribution.sh ci/fixtures/key-attribution-outside-authz
+  ci/must-reject.sh \
+    "key-attribution-in-docs/lib.rs:5: //!" \
+    "key-attribution-in-docs/lib.rs:9: ///" \
+    "key-attribution-in-docs/lib.rs:14:  *" \
+    "key-attribution-in-docs/lib.rs:20: /// #" \
+    "key-attribution-in-docs/lib.rs:24: #[cfg_attr" -- \
+    ci/no-key-attribution.sh ci/fixtures/key-attribution-in-docs
+  ci/must-reject.sh \
+    "key-attribution-unreadable/lib.rs:3: a doc value this check cannot read" \
+    "key-attribution-unreadable/lib.rs:4: a doc value this check cannot read" \
+    "key-attribution-unreadable/lib.rs:6: a doc value this check cannot read" -- \
+    ci/no-key-attribution.sh ci/fixtures/key-attribution-unreadable
+  for check in no-key-attribution no-engine-attribution no-engine-event; do
+    ci/must-reject.sh "attribution-forwarded-meta/lib.rs:6: an attribute a macro fills in" -- \
+      "ci/$check.sh" ci/fixtures/attribution-forwarded-meta
+  done
+  for check in no-key-attribution no-engine-attribution no-engine-event \
+    no-event-clock-outside-ledger no-digest-codec; do
+    ci/must-reject.sh "attribution-included-file/lib.rs:5: an include! this check cannot read" -- \
+      "ci/$check.sh" ci/fixtures/attribution-included-file
+  done
   ci/must-reject.sh \
     "engine-attribution-outside-engine/escaped/in_core.rs:5:" \
     "engine-attribution-outside-engine/escaped/in_core.rs:14:" \

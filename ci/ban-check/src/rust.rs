@@ -443,10 +443,130 @@ pub(super) fn matches(rule: Rule, path: &Path, source: &str) -> Result<(Vec<usiz
         markdown(rule, source, |line| lines.push(line + 1));
     } else {
         identifiers(rule, source, |line| lines.push(line + 1));
-        if matches!(rule, Rule::Engine | Rule::Maker) {
+        if rule.reads_docs() {
             unreadable = doc_examples(rule, source, &mut lines)?;
             lines.sort_unstable();
         }
     }
     Ok((lines, unreadable))
+}
+
+/// A file's tokens without whitespace and comments, docs included.
+fn code_tokens(source: &str) -> impl Iterator<Item = Token<'_>> {
+    tokens(source).filter(|t| {
+        !matches!(
+            t.kind,
+            TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. }
+        )
+    })
+}
+
+/// A string literal's value, if `token` is one.
+fn string_value(token: &Token<'_>) -> Option<String> {
+    matches!(token.kind, TokenKind::Literal { .. })
+        .then(|| syn::parse_str::<syn::LitStr>(token.text).ok())
+        .flatten()
+        .map(|s| s.value())
+}
+
+/// The lines of each `include!` whose file the walk may not read: any but one of a string literal
+/// naming a `.rs` file, which the walk reads where it lies under a root, and exactly
+/// `concat!(env!("OUT_DIR"), "<…>.rs")`, a build script's generated code. An off feature hides
+/// an included file from clippy, and the walk reads only `.rs` files.
+pub(super) fn unreadable_includes(source: &str) -> Vec<usize> {
+    let names_rust_file = |t: &Token<'_>| string_value(t).is_some_and(|s| s.ends_with(".rs"));
+    let mut tokens = code_tokens(source).peekable();
+    let mut lines = Vec::new();
+    while let Some(token) = tokens.next() {
+        if !(matches!(token.kind, TokenKind::Ident | TokenKind::RawIdent)
+            && token.text.strip_prefix("r#").unwrap_or(token.text) == "include"
+            && tokens.next_if(|t| t.kind == TokenKind::Bang).is_some())
+        {
+            continue;
+        }
+        let open = tokens.next_if(|t| {
+            matches!(
+                t.kind,
+                TokenKind::OpenParen | TokenKind::OpenBrace | TokenKind::OpenBracket
+            )
+        });
+        if open.is_none() {
+            lines.push(token.line);
+            continue;
+        }
+        let mut args = Vec::new();
+        let mut depth = 1;
+        for t in tokens.by_ref() {
+            match t.kind {
+                TokenKind::OpenParen | TokenKind::OpenBrace | TokenKind::OpenBracket => depth += 1,
+                TokenKind::CloseParen | TokenKind::CloseBrace | TokenKind::CloseBracket => {
+                    depth -= 1
+                }
+                _ => {}
+            }
+            if depth == 0 {
+                break;
+            }
+            args.push(t);
+        }
+        let generated = |args: &[Token<'_>]| {
+            let [head @ .., file, close] = args else {
+                return false;
+            };
+            head.iter().map(|t| t.text).collect::<String>() == r#"concat!(env!("OUT_DIR"),"#
+                && names_rust_file(file)
+                && close.text == ")"
+        };
+        let allowed = match args.as_slice() {
+            [file] => names_rust_file(file),
+            args => generated(args),
+        };
+        if !allowed {
+            lines.push(token.line);
+        }
+    }
+    lines
+}
+
+/// The lines of each attribute that holds a macro variable (`#[$meta]`, `#![$m]`,
+/// `#[cfg_attr(x, $m)]`), or whose brackets one supplies (`# $attr`): a macro may forward a doc
+/// value through it, which no `doc =` here shows.
+pub(super) fn macro_attributes(source: &str) -> Vec<usize> {
+    let mut tokens = code_tokens(source).peekable();
+    let mut lines = Vec::new();
+    while let Some(token) = tokens.next() {
+        if token.kind != TokenKind::Pound {
+            continue;
+        }
+        tokens.next_if(|t| t.kind == TokenKind::Bang);
+        if tokens.next_if(|t| t.kind == TokenKind::Dollar).is_some() {
+            if lines.last() != Some(&token.line) {
+                lines.push(token.line);
+            }
+            continue;
+        }
+        if tokens
+            .next_if(|t| t.kind == TokenKind::OpenBracket)
+            .is_none()
+        {
+            continue;
+        }
+        let mut depth = 1;
+        let mut forwarded = false;
+        for t in tokens.by_ref() {
+            match t.kind {
+                TokenKind::OpenBracket => depth += 1,
+                TokenKind::CloseBracket => depth -= 1,
+                TokenKind::Dollar => forwarded = true,
+                _ => {}
+            }
+            if depth == 0 {
+                break;
+            }
+        }
+        if forwarded && lines.last() != Some(&token.line) {
+            lines.push(token.line);
+        }
+    }
+    lines
 }
