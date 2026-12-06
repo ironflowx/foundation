@@ -3,8 +3,9 @@
 [package]
 name = "embed"
 publish = false
+default-run = "embed"
 edition = "2024"
 
 [dependencies]
 ironflowx = "0.6.0"
-tokio = { version = "1", default-features = false, features = ["rt"] }
+tokio = { version = "1", default-features = false, features = ["macros", "rt", "time"] }

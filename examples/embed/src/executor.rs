@@ -1,0 +1,441 @@
+//! A reference executor loop for an app that runs its functions' code in its own process (#385,
+//! D185). Copy this file: it is an example, not a library, and it uses only the `ironflowx`
+//! facade and `tokio`. It is written against [`Operations`], so the same loop runs on an
+//! in-process `Engine` with the app's own call, or on the proto client with a key that holds
+//! `execute`.
+//!
+//! One [`Executor::serve`] holds one run at a time; an app that wants several at once runs
+//! `serve` from several tasks. Each task sends only its own lease: every task of one app may share
+//! one `embedder:<name>` call, and then only the execution number tells them apart.
+//!
+//! What the loop owns, so a body does not:
+//!
+//! - a waiting claim for the `name@code` pairs it serves;
+//! - every `BeginStep` answer: run the work, replay a recorded output or failure, stop on an
+//!   ended run or a sleep;
+//! - renewing the lease every `renew_after_seconds` while a step's work runs;
+//! - reporting each step and the run;
+//! - stopping work on a run at the first `Conflict`: superseded, relabelled or timed out;
+//! - ending when a claim is refused, which is how a drain shows: the run in hand is finished
+//!   first, since a drain ends only claims.
+//!
+//! A step's work that shows a reader pieces of its output checks [`Attempt::holds`] before it
+//! forwards each piece or batch (D184).
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+
+use ironflowx::core::{ErrorKind, Timestamp};
+use ironflowx::proto::{
+    BeginStepRequest, BeginStepResponse, Call, Claim, ClaimRunRequest, CompleteRunRequest,
+    CompleteStepRequest, CompleteStepResponse, FailRunRequest, FailStepRequest, FailStepResponse,
+    GetRunRequest, HeartbeatRequest, OpError, Operations, RunEnd, RunError, RunStatus,
+};
+
+/// The code `sleep` fails a step with when the engine answers a sleep with `run`: an engine
+/// before 0.6 ignores the sleep fields, and the wait must not pass as done (T14).
+pub const SLEEP_UNSUPPORTED: &str = "sleep_unsupported";
+
+/// A failure the app reports, of a step's work or of the body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    /// At most `limits::MAX_ERROR_CODE_BYTES`, not starting with `ironflowx.`; `None`: none.
+    pub code: Option<String>,
+    /// At most `limits::MAX_ERROR_MESSAGE_BYTES`, and not empty.
+    pub message: String,
+    /// No retry, whatever attempts the policy leaves.
+    pub final_failure: bool,
+}
+
+impl Failure {
+    /// A failure the policy may retry.
+    pub fn retryable(message: impl Into<String>) -> Self {
+        Self {
+            code: None,
+            message: message.into(),
+            final_failure: false,
+        }
+    }
+
+    /// A failure never retried.
+    pub fn final_failure(message: impl Into<String>) -> Self {
+        Self {
+            code: None,
+            message: message.into(),
+            final_failure: true,
+        }
+    }
+}
+
+/// Why this execution has nothing more to report. The loop claims again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Over {
+    /// A call answered `Conflict`: a later claim took the run, a relabel or a step timeout ended
+    /// this execution, or it was over already.
+    Conflict(OpError),
+    /// A sleep queued the run until then.
+    Slept(Timestamp),
+    /// A failure was retried: the run is queued until then.
+    Retry(Timestamp),
+    /// The run has ended, whoever ended it.
+    Ended(RunEnd),
+}
+
+/// What stops a body. A body passes every [`Stop`] a step answers on with `?`, and may catch a
+/// [`Stop::StepFailed`] to go on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stop {
+    /// A step's final failure, recorded: returned from the body, it ends the run with that error.
+    StepFailed { position: u32, error: RunError },
+    /// The body fails: reported as a body failure, retried under the policy.
+    Failed(Failure),
+    /// This execution is over.
+    Over(Over),
+    /// A call failed for another reason: reported as a body failure, so the run is retried.
+    Error(OpError),
+}
+
+impl From<OpError> for Stop {
+    fn from(error: OpError) -> Self {
+        if error.kind == ErrorKind::Conflict {
+            Self::Over(Over::Conflict(error))
+        } else {
+            Self::Error(error)
+        }
+    }
+}
+
+type BodyFuture = Pin<Box<dyn Future<Output = Result<Vec<u8>, Stop>> + Send>>;
+type Body<O> = Box<dyn Fn(Execution<O>) -> BodyFuture + Send + Sync>;
+
+/// Claims runs of the functions it serves and runs their bodies.
+pub struct Executor<O> {
+    ops: Arc<O>,
+    call: Arc<Call>,
+    lease_seconds: Option<u32>,
+    wait_seconds: Option<u32>,
+    bodies: HashMap<String, Body<O>>,
+}
+
+impl<O: Operations + 'static> Executor<O> {
+    /// An executor that calls `ops` as `call`, which must hold `execute`, and `read` for
+    /// [`Attempt::holds`]. It serves nothing until [`Executor::function`] adds a body.
+    pub fn new(ops: Arc<O>, call: Call) -> Self {
+        Self {
+            ops,
+            call: Arc::new(call),
+            lease_seconds: None,
+            wait_seconds: None,
+            bodies: HashMap::new(),
+        }
+    }
+
+    /// The body that runs the code labelled `code` of the function `name`. The function itself is
+    /// put apart: an executor only claims (D87).
+    #[must_use]
+    pub fn function<F, Fut>(mut self, name: &str, code: &str, body: F) -> Self
+    where
+        F: Fn(Execution<O>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Vec<u8>, Stop>> + Send + 'static,
+    {
+        let body: Body<O> = Box::new(move |execution| Box::pin(body(execution)));
+        self.bodies.insert(format!("{name}@{code}"), body);
+        self
+    }
+
+    /// The lease each claim asks for, in seconds, within a claim's range; unset, the engine's
+    /// default.
+    #[must_use]
+    pub fn lease_seconds(mut self, seconds: u32) -> Self {
+        self.lease_seconds = Some(seconds);
+        self
+    }
+
+    /// How long each claim waits for a due run, in seconds, within a claim's range; unset, the
+    /// engine's default. A due time reached by a clock that was set, not by a commit, may be seen
+    /// only at the next claim.
+    #[must_use]
+    pub fn wait_seconds(mut self, seconds: u32) -> Self {
+        self.wait_seconds = Some(seconds);
+        self
+    }
+
+    /// Claims and runs one run at a time until a claim is refused, and answers that refusal:
+    /// `Unavailable` once the engine drains. A run in hand is finished before the next claim.
+    /// Through the proto client a lost connection answers `Unavailable` too, and ends it: an app
+    /// that wants to ride one out calls `serve` again.
+    pub async fn serve(&self) -> OpError {
+        let functions: Vec<String> = self.bodies.keys().cloned().collect();
+        loop {
+            let request = ClaimRunRequest {
+                functions: functions.clone(),
+                lease_seconds: self.lease_seconds,
+                wait_seconds: self.wait_seconds,
+            };
+            match self.ops.claim_run(&self.call, request).await {
+                Ok(Some(claim)) => self.execute(claim).await,
+                Ok(None) => {}
+                Err(refused) => return refused,
+            }
+        }
+    }
+
+    /// Runs one claimed run's body and reports how it stopped.
+    async fn execute(&self, claim: Claim) {
+        let body = &self.bodies[&format!("{}@{}", claim.function, claim.code)];
+        let steps = Arc::new(AtomicU32::new(0));
+        let lease = claim.lease.to_string();
+        let execution = Execution {
+            ops: Arc::clone(&self.ops),
+            call: Arc::clone(&self.call),
+            lease: lease.clone(),
+            renew_after: Duration::from_secs(claim.renew_after_seconds.into()),
+            claim,
+            steps: Arc::clone(&steps),
+        };
+        let stopped = body(execution).await;
+        let call = &self.call;
+        // What these answer needs no action: the run ended, was retried, or this execution is
+        // over. A refusal for any other reason leaves the run to its lease.
+        let _ = match stopped {
+            Ok(output) => {
+                let request = CompleteRunRequest {
+                    lease,
+                    steps: steps.load(Ordering::SeqCst),
+                    output: Some(output),
+                };
+                self.ops.complete_run(call, request).await.map(|_| ())
+            }
+            Err(Stop::StepFailed { position, .. }) => {
+                let request = FailRunRequest {
+                    lease,
+                    failed_step: Some(position),
+                    ..FailRunRequest::default()
+                };
+                self.ops.fail_run(call, request).await.map(|_| ())
+            }
+            Err(Stop::Failed(failure)) => self.fail_body(lease, failure).await,
+            Err(Stop::Error(error)) => {
+                let failure = Failure::retryable(format!("a call failed: {error}"));
+                self.fail_body(lease, failure).await
+            }
+            Err(Stop::Over(_)) => Ok(()),
+        };
+    }
+
+    async fn fail_body(&self, lease: String, failure: Failure) -> Result<(), OpError> {
+        let request = FailRunRequest {
+            lease,
+            failed_step: None,
+            code: failure.code,
+            message: Some(failure.message),
+            final_failure: Some(failure.final_failure),
+            retry_after_seconds: None,
+        };
+        self.ops.fail_run(&self.call, request).await.map(|_| ())
+    }
+}
+
+/// One execution of a claimed run, as its body sees it: the claim, and its steps in order.
+pub struct Execution<O> {
+    ops: Arc<O>,
+    call: Arc<Call>,
+    lease: String,
+    renew_after: Duration,
+    claim: Claim,
+    /// The positions this execution reached, which `CompleteRun` reports.
+    steps: Arc<AtomicU32>,
+}
+
+impl<O: Operations + 'static> Execution<O> {
+    /// What was claimed: the run's input or event, its function and code label, its lease.
+    pub fn claim(&self) -> &Claim {
+        &self.claim
+    }
+
+    /// The next step, named `name`. Its work runs only when the engine answers `run`, with the
+    /// lease renewed while it does; a recorded output or failure is replayed without it. Answers
+    /// the step's recorded output.
+    ///
+    /// # Errors
+    ///
+    /// [`Stop::StepFailed`] for the step's final failure, recorded now or before; any other
+    /// [`Stop`] ends the execution, and the body passes it on.
+    pub async fn step<W, Fut>(
+        &mut self,
+        name: &str,
+        input: Option<Vec<u8>>,
+        work: W,
+    ) -> Result<Vec<u8>, Stop>
+    where
+        W: FnOnce(Attempt<O>) -> Fut,
+        Fut: Future<Output = Result<Vec<u8>, Failure>> + Send,
+    {
+        let request = BeginStepRequest {
+            name: name.to_owned(),
+            input,
+            ..BeginStepRequest::default()
+        };
+        let (position, attempt) = match self.begin(request).await? {
+            Begun::Run { position, attempt } => (position, attempt),
+            Begun::Recorded(recorded) => return recorded,
+        };
+        let worked = self.renewing(work(attempt)).await?;
+        let lease = self.lease.clone();
+        match worked {
+            Ok(output) => {
+                let request = CompleteStepRequest {
+                    lease,
+                    position,
+                    output: Some(output),
+                };
+                match self.ops.complete_step(&self.call, request).await? {
+                    CompleteStepResponse::Completed { output } => Ok(output),
+                    CompleteStepResponse::Failed { error } => {
+                        Err(Stop::StepFailed { position, error })
+                    }
+                }
+            }
+            Err(failure) => self.fail_step(position, failure).await,
+        }
+    }
+
+    /// The next step, a sleep of `seconds`, within a sleep's range. The first time, the engine queues
+    /// the run until the sleep is due and this execution is over; the execution that claims it
+    /// then finds the sleep completed.
+    ///
+    /// # Errors
+    ///
+    /// [`Stop::Over`] with [`Over::Slept`] while the sleep is ahead; any other [`Stop`] as for
+    /// [`Execution::step`].
+    pub async fn sleep(&mut self, name: &str, seconds: u32) -> Result<(), Stop> {
+        let request = BeginStepRequest {
+            name: name.to_owned(),
+            sleep_seconds: Some(seconds),
+            ..BeginStepRequest::default()
+        };
+        match self.begin(request).await? {
+            Begun::Recorded(recorded) => recorded.map(|_| ()),
+            // An engine before 0.6 ignored the sleep and asks for work: fail the step for good, so
+            // the run stops visibly instead of skipping its wait.
+            Begun::Run { position, .. } => {
+                let failure = Failure {
+                    code: Some(SLEEP_UNSUPPORTED.to_owned()),
+                    message: "the engine does not support sleeps".to_owned(),
+                    final_failure: true,
+                };
+                self.fail_step(position, failure).await.map(|_| ())
+            }
+        }
+    }
+
+    /// Begins the next position and sorts the answer.
+    async fn begin(&mut self, mut request: BeginStepRequest) -> Result<Begun<O>, Stop> {
+        let position = self.steps.load(Ordering::SeqCst) + 1;
+        request.lease.clone_from(&self.lease);
+        request.position = position;
+        let begun = match self.ops.begin_step(&self.call, request).await? {
+            BeginStepResponse::Ended(end) => return Err(Stop::Over(Over::Ended(end))),
+            BeginStepResponse::Sleeping { due_at } => return Err(Stop::Over(Over::Slept(due_at))),
+            BeginStepResponse::Run {
+                attempt,
+                timeout_at,
+            } => Begun::Run {
+                position,
+                attempt: Attempt {
+                    number: attempt,
+                    timeout_at,
+                    ops: Arc::clone(&self.ops),
+                    call: Arc::clone(&self.call),
+                    run_id: self.claim.lease.run.to_string(),
+                    execution: self.claim.lease.execution,
+                },
+            },
+            BeginStepResponse::Completed { output } => Begun::Recorded(Ok(output)),
+            BeginStepResponse::Failed { error } => {
+                Begun::Recorded(Err(Stop::StepFailed { position, error }))
+            }
+        };
+        self.steps.store(position, Ordering::SeqCst);
+        Ok(begun)
+    }
+
+    /// Runs `work`, renewing the lease every `renew_after`. A renewal refused `Conflict` drops
+    /// the work: the execution is over, and nothing it reports would count. Any other refusal,
+    /// such as a lost connection through the proto client, leaves the lease to the next renewal.
+    async fn renewing<T>(&self, work: impl Future<Output = T>) -> Result<T, Stop> {
+        let mut work = std::pin::pin!(work);
+        loop {
+            tokio::select! {
+                done = &mut work => return Ok(done),
+                () = tokio::time::sleep(self.renew_after) => {
+                    let request = HeartbeatRequest { leases: vec![self.lease.clone()] };
+                    let refused = match self.ops.heartbeat(&self.call, request).await {
+                        Ok(mut answer) => answer.results.pop().and_then(Result::err),
+                        Err(error) => Some(error),
+                    };
+                    if let Some(over) = refused.filter(|e| e.kind == ErrorKind::Conflict) {
+                        return Err(Stop::Over(Over::Conflict(over)));
+                    }
+                }
+            }
+        }
+    }
+
+    async fn fail_step(&self, position: u32, failure: Failure) -> Result<Vec<u8>, Stop> {
+        let request = FailStepRequest {
+            lease: self.lease.clone(),
+            position,
+            code: failure.code,
+            message: failure.message,
+            final_failure: failure.final_failure,
+            retry_after_seconds: None,
+        };
+        match self.ops.fail_step(&self.call, request).await? {
+            FailStepResponse::Retry { due_at } => Err(Stop::Over(Over::Retry(due_at))),
+            FailStepResponse::Failed { error } => Err(Stop::StepFailed { position, error }),
+            FailStepResponse::Completed { output } => Ok(output),
+        }
+    }
+}
+
+/// What a begin left to do.
+enum Begun<O> {
+    /// Do the work.
+    Run { position: u32, attempt: Attempt<O> },
+    /// The step's recorded outcome, replayed.
+    Recorded(Result<Vec<u8>, Stop>),
+}
+
+/// One attempt at a step's work, as the work sees it.
+pub struct Attempt<O> {
+    /// From 1: one plus the failures recorded for the step.
+    pub number: u32,
+    /// The step's deadline, when a timeout applies. Work past it may be failed by the engine.
+    pub timeout_at: Option<Timestamp>,
+    ops: Arc<O>,
+    call: Arc<Call>,
+    run_id: String,
+    execution: u32,
+}
+
+impl<O: Operations> Attempt<O> {
+    /// Whether this execution still holds the run: `running`, at its own execution. Read before
+    /// forwarding each piece of partial output, or each batch; forward only while it is true
+    /// (D184). A read: it appends nothing and needs `read`.
+    ///
+    /// # Errors
+    ///
+    /// The read's own refusal.
+    pub async fn holds(&self) -> Result<bool, OpError> {
+        let request = GetRunRequest {
+            run_id: self.run_id.clone(),
+        };
+        let run = self.ops.get_run(&self.call, request).await?;
+        Ok(run.status == RunStatus::Running && run.execution == self.execution)
+    }
+}
