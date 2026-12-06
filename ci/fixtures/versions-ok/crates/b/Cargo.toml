@@ -11,4 +11,3 @@ a = { path = "../a", version = "0.6.0" }
 
 [dev-dependencies]
 b = { path = "." }
-a-old = { package = "a", git = "https://example.invalid/a", tag = "v0.5.0", version = "=0.5.0" }

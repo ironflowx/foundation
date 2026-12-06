@@ -1,7 +1,7 @@
-# Fixture for ci/check-versions.sh, which it must pass: requirements as `0.6.0` and `=0.6.0`, an
-# indented unused entry with a quoted key, a path-only self dev-dependency, a git dev-dependency on
-# an older release, an unpublished crate at its own version requiring a by path alone, an example
-# by registry, and an Unreleased section above the newest release.
+# Fixture for ci/check-versions.sh, which it must pass: requirements as `0.6.0`, `=0.6.0` and
+# `= 0.6.0+build`, an indented unused entry with a quoted key, a path-only self dev-dependency, an
+# unpublished crate at its own version requiring a by path alone and an older release from git
+# as a dev-dependency, an example by registry, and an Unreleased section above the newest release.
 [workspace]
 resolver = "3"
 members = ["crates/*"]
@@ -14,3 +14,4 @@ edition = "2024"
 [workspace.dependencies]
 a = { path = "crates/a", version = "=0.6.0" }
   "a-too" = { path = "crates/a", package = "a", version = "0.6.0" }
+a-spaced = { path = "crates/a", package = "a", version = "= 0.6.0+build" }

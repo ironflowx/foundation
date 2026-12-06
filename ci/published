@@ -1,0 +1,14 @@
+# The published crates, one name per line: ci/public-api.sh snapshots each, and
+# ci/check-versions.sh fails unless they are exactly the workspace's published crates (D183).
+ironflowx-core
+ironflowx-events
+ironflowx-execution
+ironflowx-proto
+ironflowx-cell
+ironflowx-authz
+ironflowx-store
+ironflowx-operations
+ironflowx
+ironflowx-doors
+ironflowx-codegen
+ironflowx-host

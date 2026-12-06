@@ -1,0 +1,4 @@
+# The published list ci/check-versions.sh compares, as ci/published holds it.
+a
+z
+y z
