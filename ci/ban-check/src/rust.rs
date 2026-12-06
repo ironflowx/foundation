@@ -469,14 +469,13 @@ fn string_value(token: &Token<'_>) -> Option<String> {
         .map(|s| s.value())
 }
 
-/// The lines of each `include!` whose file the walk may not read: any but one of a string literal
-/// naming a `.rs` file, which the walk reads where it lies under a root, and exactly
-/// `concat!(env!("OUT_DIR"), "<…>.rs")`, a build script's generated code. An off feature hides
-/// an included file from clippy, and the walk reads only `.rs` files.
-pub(super) fn unreadable_includes(source: &str) -> Vec<usize> {
-    let names_rust_file = |t: &Token<'_>| string_value(t).is_some_and(|s| s.ends_with(".rs"));
+/// Each `include!` with what it loads: the path of one string literal, which the caller checks
+/// against the files its walk reads, or `None` for anything else, which it cannot read, but
+/// exactly `concat!(env!("OUT_DIR"), "<...>.rs")`, a build script's generated code, which is
+/// left out. An off feature hides an included file from clippy.
+pub(super) fn includes(source: &str) -> Vec<(usize, Option<String>)> {
     let mut tokens = code_tokens(source).peekable();
-    let mut lines = Vec::new();
+    let mut found = Vec::new();
     while let Some(token) = tokens.next() {
         if !(matches!(token.kind, TokenKind::Ident | TokenKind::RawIdent)
             && token.text.strip_prefix("r#").unwrap_or(token.text) == "include"
@@ -491,7 +490,7 @@ pub(super) fn unreadable_includes(source: &str) -> Vec<usize> {
             )
         });
         if open.is_none() {
-            lines.push(token.line);
+            found.push((token.line, None));
             continue;
         }
         let mut args = Vec::new();
@@ -514,18 +513,17 @@ pub(super) fn unreadable_includes(source: &str) -> Vec<usize> {
                 return false;
             };
             head.iter().map(|t| t.text).collect::<String>() == r#"concat!(env!("OUT_DIR"),"#
-                && names_rust_file(file)
+                && string_value(file)
+                    .is_some_and(|s| Path::new(&s).extension() == Some("rs".as_ref()))
                 && close.text == ")"
         };
-        let allowed = match args.as_slice() {
-            [file] => names_rust_file(file),
-            args => generated(args),
-        };
-        if !allowed {
-            lines.push(token.line);
+        match args.as_slice() {
+            [file] => found.push((token.line, string_value(file))),
+            args if generated(args) => {}
+            _ => found.push((token.line, None)),
         }
     }
-    lines
+    found
 }
 
 /// The lines of each attribute that holds a macro variable (`#[$meta]`, `#![$m]`,

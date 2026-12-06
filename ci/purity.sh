@@ -244,7 +244,9 @@ done
   done
   for check in no-key-attribution no-engine-attribution no-engine-event \
     no-event-clock-outside-ledger no-digest-codec; do
-    ci/must-reject.sh "attribution-included-file/lib.rs:5: an include! this check cannot read" -- \
+    ci/must-reject.sh \
+      "attribution-included-file/lib.rs:5: an include! this check cannot read" \
+      "attribution-included-file/lib.rs:7: an include! this check cannot read" -- \
       "ci/$check.sh" ci/fixtures/attribution-included-file
   done
   ci/must-reject.sh \

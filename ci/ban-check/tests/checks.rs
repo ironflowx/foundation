@@ -257,17 +257,20 @@ fn clippy_copies_preserve_all_settings_and_ban_multiplicities() {
 }
 
 #[test]
-fn key_check_refuses_a_doc_value_it_cannot_read() {
+fn doc_reading_rules_refuse_a_doc_value_they_cannot_read() {
     let dir = tempfile::tempdir().unwrap();
     let source = "/// Keys are attributed with [`SubmitAs::key`].\n#[doc = include_str!(\"guide.md\")]\nfn a() {}\n#[cfg_attr(docsrs, doc = concat!(\"x\"))]\nfn b() {}\n#[doc = \"read\"]\nfn c() {}";
     fs::write(dir.path().join("lib.rs"), source).unwrap();
-    let out = check(dir.path(), &["key-attribution", "lib.rs"]);
-    assert_eq!(out.status.code(), Some(1), "{out:?}");
-    assert_eq!(
-        String::from_utf8(out.stdout).unwrap(),
-        "lib.rs:2: a doc value this check cannot read, so it refuses it: #[doc = include_str!(\"guide.md\")]\n\
-         lib.rs:4: a doc value this check cannot read, so it refuses it: #[cfg_attr(docsrs, doc = concat!(\"x\"))]\n"
-    );
+    for rule in ["key-attribution", "engine-event", "engine-attribution"] {
+        let out = check(dir.path(), &[rule, "lib.rs"]);
+        assert_eq!(out.status.code(), Some(1), "{rule}: {out:?}");
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            "lib.rs:2: a doc value this check cannot read, so it refuses it: #[doc = include_str!(\"guide.md\")]\n\
+             lib.rs:4: a doc value this check cannot read, so it refuses it: #[cfg_attr(docsrs, doc = concat!(\"x\"))]\n",
+            "{rule}"
+        );
+    }
 }
 
 #[test]
@@ -288,9 +291,17 @@ fn include() {}
 r#include!("cases.inc");
 macro_rules! tokens { ($($t:tt)*) => { include! $($t)* }; }
 include!(concat!(env!("OUT_DIR"), "/wire.rs"]);
+include!("hidden/.rs");
+include!("missing.rs");
 "#;
     fs::write(dir.path().join("lib.rs"), source).unwrap();
-    let refused = [2, 3, 6, 8, 9, 11, 13, 14, 15];
+    // The walk reads `cases.rs` and `nested/cases.rs`, not `hidden/.rs`, which has no extension.
+    for file in ["cases.rs", "nested/cases.rs", "hidden/.rs"] {
+        let file = dir.path().join(file);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, "fn included() {}\n").unwrap();
+    }
+    let refused = [2, 3, 6, 8, 9, 11, 13, 14, 15, 16, 17];
     for rule in [
         "event-clock",
         "key-attribution",
@@ -298,13 +309,13 @@ include!(concat!(env!("OUT_DIR"), "/wire.rs"]);
         "engine-event",
         "engine-attribution",
     ] {
-        let out = check(dir.path(), &[rule, "lib.rs"]);
+        let out = check(dir.path(), &[rule, "."]);
         assert_eq!(out.status.code(), Some(1), "{rule}: {out:?}");
         let expected: String = refused
             .iter()
             .map(|n| {
                 format!(
-                    "lib.rs:{n}: an include! this check cannot read, so it refuses it: {}\n",
+                    "./lib.rs:{n}: an include! this check cannot read, so it refuses it: {}\n",
                     source.lines().nth(n - 1).unwrap()
                 )
             })
@@ -356,4 +367,49 @@ fn markdown_prose_may_name_an_include_or_a_forwarded_attribute() {
     .unwrap();
     let out = check(dir.path(), &["engine-event", "guide.md"]);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
+}
+
+#[test]
+fn an_include_of_a_file_the_walk_skips_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let doors = dir.path().join("crates/ironflowx-doors");
+    for (file, source) in [
+        (
+            "crates/ironflowx-authz/src/helpers.rs",
+            "fn h(id: KeyId) { SubmitAs::key(id); }\n",
+        ),
+        (
+            "crates/ironflowx-doors/target/gen.rs",
+            "fn g(id: KeyId) { SubmitAs::key(id); }\n",
+        ),
+        ("crates/ironflowx-doors/src/sibling.rs", "fn s() {}\n"),
+    ] {
+        let file = dir.path().join(file);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, source).unwrap();
+    }
+    let source = "#[cfg(feature = \"off\")]\ninclude!(\"../../ironflowx-authz/src/helpers.rs\");\ninclude!(\"../target/gen.rs\");\ninclude!(\"sibling.rs\");\n";
+    fs::write(doors.join("src/lib.rs"), source).unwrap();
+    let out = check(dir.path(), &["key-attribution", "crates"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "crates/ironflowx-doors/src/lib.rs:2: an include! this check cannot read, so it refuses it: include!(\"../../ironflowx-authz/src/helpers.rs\");\n\
+         crates/ironflowx-doors/src/lib.rs:3: an include! this check cannot read, so it refuses it: include!(\"../target/gen.rs\");\n"
+    );
+}
+
+#[test]
+fn findings_print_in_line_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = "fn a() {}\ninclude!(\"a.inc\");\nfn b() {}\nfn c() {}\nfn d() { Self::key(); }\nfn e() {}\nfn f() {}\nfn g() {}\n#[doc = concat!(\"x\")]\nfn h() {}\n";
+    fs::write(dir.path().join("lib.rs"), source).unwrap();
+    let out = check(dir.path(), &["key-attribution", "lib.rs"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "lib.rs:2: an include! this check cannot read, so it refuses it: include!(\"a.inc\");\n\
+         lib.rs:5: fn d() { Self::key(); }\n\
+         lib.rs:9: a doc value this check cannot read, so it refuses it: #[doc = concat!(\"x\")]\n"
+    );
 }

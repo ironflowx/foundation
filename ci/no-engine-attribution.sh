@@ -28,12 +28,12 @@
 # D184: it refuses an attribute that holds a macro variable (`#[$meta]`, `#![$m]`,
 # `#[cfg_attr(x, $m)]`) or whose brackets one supplies (`# $attr`), through which a macro may
 # forward a `doc = include_str!(..)` no `#[..]` here shows, and an `include!` of anything but one
-# `.rs` string literal or exactly `concat!(env!("OUT_DIR"), "<...>.rs")`, since behind an off
-# feature clippy does not lint the file and the walk reads only `.rs` (ci/ban-check refuses both
-# for every rule that reads docs, and the second for every rule). Not seen: an `include!` inside
-# a doc example, nor a `.rs` file an `include!` or `#[path]` loads from outside the roots, nor a
-# `#[path]` naming another extension; every `#[path]` here names a `.rs` file under its crate,
-# and the one `include!`, ironflowx-proto's wire.rs, takes the OUT_DIR form.
+# string literal naming a file this walk reads or exactly `concat!(env!("OUT_DIR"), "<...>.rs")`,
+# since behind an off feature clippy does not lint it (ci/ban-check refuses both for every rule
+# that reads docs, and the second for every rule). Not seen: an `include!` inside a doc example,
+# nor a file a `#[path]` loads from outside the roots or with another extension; every `#[path]`
+# here names a `.rs` file under its crate, and the one `include!`, ironflowx-proto's wire.rs,
+# takes the OUT_DIR form.
 # It refuses as well a harmless attribute that holds a macro variable (`$(#[$m:meta])*`,
 # `#[cfg(feature = $f)]`, `#[doc = concat!("A ", stringify!($n))]`); none is here outside the
 # fixtures. Nor does it see an include under another name (`use std::include as inc;`,
