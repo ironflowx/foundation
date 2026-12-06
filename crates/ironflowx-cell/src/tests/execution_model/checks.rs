@@ -185,7 +185,9 @@ impl Model {
 
     pub(super) async fn reopen(mut self, rebuild: bool) -> Self {
         self.opened = self.now();
-        self.journals.get_mut().clear();
+        for journal in self.journals.get_mut().values_mut() {
+            journal.pages.clear();
+        }
         // A reopen at the last sweep's times and count is still swept whole after it.
         self.swept.set(None);
         self.ledger.close().await;

@@ -657,6 +657,8 @@ async fn fire_near(m: &mut Model, who: usize, next: Option<Timestamp>, rng: &mut
         _ => plus(now, i64::try_from(rng.pick(15_001)).unwrap()),
     };
     m.clock.step(to.as_millis() - m.clock.now().as_millis());
+    // Every run at the fire's time first, so what the fire takes was read as due.
+    m.settle().await;
     let limit = 1 + u16::try_from(rng.pick(3)).unwrap();
     m.fire(who, FireLimit::new(limit).unwrap()).await;
 }
@@ -683,6 +685,7 @@ async fn walk(mut m: Model, rng: &mut Seed) -> Model {
         m.send_nexts().await;
         m.clock
             .step(i64::try_from(rng.pick(22_001)).unwrap() - 11_000);
+        m.settle().await;
         let who = usize::try_from(rng.pick(3)).unwrap();
         let label = LABELS[usize::try_from(rng.pick(2)).unwrap()];
         match rng.pick(11) {
@@ -1493,11 +1496,9 @@ async fn execution_model_each_end_clears_step_deadline() {
         ..def("ends", "v1", &[])
     })
     .await;
-    for _ in 0..3 {
-        m.start("ends", b"null", None).await;
-    }
     let mut leases = Vec::new();
     for _ in 0..3 {
+        m.start("ends", b"null", None).await;
         let lease = m.claim(0, &["ends@v1"]).await.unwrap();
         m.open_step(0, &lease, 1, false, b"null").await;
         leases.push(lease);
@@ -1511,8 +1512,9 @@ async fn execution_model_each_end_clears_step_deadline() {
     m.verify().await;
 }
 
-/// TMR-3: after a step timeout, the execution it ended still has a step recorded earlier answered
-/// by its outcome, `CompleteStep` and `FailStep` alike, and appends nothing (#364).
+/// TMR-3: after a step timeout and a rebuild of read.db, the execution it ended still has a step
+/// recorded earlier answered by its outcome, `CompleteStep` and `FailStep` alike, and appends
+/// nothing (#364).
 #[tokio::test]
 async fn execution_model_timed_out_execution_reports_an_earlier_step() {
     let mut m = Model::new().await;
@@ -1526,8 +1528,11 @@ async fn execution_model_timed_out_execution_reports_an_earlier_step() {
     m.open_step(0, &lease, 1, false, b"null").await;
     m.record_output(0, &lease, 1, b"1").await;
     m.open_step(0, &lease, 2, false, b"null").await;
-    m.clock.step(30_000);
+    m.clock.set(m.steps[&(lease.run, 2)].deadline.unwrap());
     m.fire(2, FireLimit::new(1).unwrap()).await;
+    // A rebuild keeps the timed-out mark, and each journal as it was read (OPR-2).
+    m = m.reopen(true).await;
+    m.settle().await;
     assert!(m.run(lease.run).timed_out);
     let (text, recorded) = (
         lease.to_string(),

@@ -180,7 +180,8 @@ struct Model {
     /// Each run's journal as the last sweep read it, with the cursor `GetRunJournal` gave after
     /// each full page. A sweep rereads a journal from the start of its last full page, and the
     /// whole of it from page one when the run has ended or the journal reaches a new page, so the
-    /// step limit's 1,000 steps are not each read whole. A reopen forgets them.
+    /// step limit's 1,000 steps are not each read whole. A reopen forgets the cursors and keeps
+    /// the entries, so the first read after it, from page one, must find each entry it had.
     journals: std::cell::RefCell<HashMap<RunId, Journal>>,
     /// Each run's deadline as the store held it when a check first read the run (TMR-6). A
     /// reopen keeps them.
@@ -882,8 +883,9 @@ impl Model {
                     continue;
                 };
                 let expected = self.steps[&(run.id, *position)].sleep_until;
+                let slept = expected.is_some() || self.passed.contains(&(run.id, *position));
                 assert_eq!(
-                    (*sleep_until, expected.and(*deadline)),
+                    (*sleep_until, deadline.filter(|_| slept)),
                     (expected, None),
                     "OPR-1 the journal of sequence {sequence} begins step {position} as the model \
                      holds it: its due time, and no deadline on a sleep",
