@@ -793,6 +793,22 @@ Every entry has `at`, the event-clock time of its record, and `by`, who made it,
 | Cursor | `<incarnation token>.<run ID>.<last number>`, the run ID as `GetRun` prints it and the number with no sign or leading zero. One that does not decode, names another incarnation, or is another run's, is `Invalid` with no reason, as every list's cursor is. A caller repeats the same `position` with `next` to go on with the same step |
 | Checks | The run ID's form, then the cursor, then the position, then whether the run exists |
 
+### Partial output
+
+The engine records a step's output once, from `CompleteStep`, and carries nothing before it (D184). An executor that shows a reader pieces of a step's output as they arrive, such as a language model's reply, sends them itself, beside the engine.
+
+What a reader may take from a piece:
+
+- It is provisional and never an outcome. The recorded outcome, once the step has one, replaces whatever was shown.
+- It may come from an execution that a later claim, a relabel or a fire has since ended. The engine cannot take back a piece a reader has seen.
+- A crash loses it. The next execution begins the step again, and its reader starts from nothing.
+
+A reader that needs any guarantee waits for the outcome.
+
+**Checking the fence before forwarding.** Before it forwards a piece, or a batch of pieces, the executor reads `GetRun` and forwards only while the run is `running` and its `execution` is the executor's own. Those are the fence's own conditions, less the key, which is the executor's. A run whose lease has lapsed but that no claim has taken still passes, as its calls do. A piece sent within one check of the execution's end may still reach the reader. The check is a read: it appends nothing and needs `read`, which an embedder's call holds. Comparing the lease deadline the executor holds with its clock is not a check: a relabel or a fired timeout ends the execution before its deadline.
+
+Partial output that readers in other processes can follow is [#393](https://github.com/ironflowx/foundation/issues/393).
+
 <a id="explain"></a>
 
 ### Explain
