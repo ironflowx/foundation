@@ -1,0 +1,13 @@
+[package]
+name = "b"
+version = "0.5.0"
+edition.workspace = true
+
+[dependencies]
+a.workspace = true
+c = { path = "../c" }
+a-git = { package = "a", git = "https://example.invalid/a", tag = "v0.5.0", version = "=0.5.0" }
+
+[dev-dependencies]
+b = { path = "." }
+b-x = { package = "b", path = ".", version = "x" }

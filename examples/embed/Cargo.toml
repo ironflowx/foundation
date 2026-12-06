@@ -6,5 +6,5 @@ publish = false
 edition = "2024"
 
 [dependencies]
-ironflowx = "0.5.0"
+ironflowx = "0.6.0"
 tokio = { version = "1", default-features = false, features = ["rt"] }

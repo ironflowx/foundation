@@ -1,0 +1,11 @@
+[package]
+name = "c"
+version = "0.1.0"
+publish = false
+edition.workspace = true
+
+[dependencies]
+a = { path = "../a" }
+
+[dev-dependencies]
+a-old = { package = "a", git = "https://example.invalid/a", tag = "v0.5.0", version = "=0.5.0" }

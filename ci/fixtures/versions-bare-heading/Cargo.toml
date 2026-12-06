@@ -1,0 +1,8 @@
+# Fixture for ci/check-versions.sh: CHANGELOG.md's newest release is the workspace version with no
+# title, which ci/release.sh's `^## <version> ` does not find; ci/published lists nothing, as no
+# crate is.
+[workspace]
+members = []
+
+[workspace.package]
+version = "0.6.0"

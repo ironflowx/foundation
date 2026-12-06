@@ -1,8 +1,8 @@
 # ironflowx-execution
 
 The pure execution rules for Ironflow X. This crate decides how function definitions, triggers,
-runs, leases, steps, retries, forks and relabels change in response to commands, replays a run's
-journal, and explains why a run is where it is. The ledger applies those changes and handles
+runs, leases, steps, sleeps, retries, timeouts, forks and relabels change in response to commands,
+which timeouts are due at a time, replays a run's journal, and explains why a run is where it is. The ledger applies those changes and handles
 storage. Embedders use the [`ironflowx` facade](https://crates.io/crates/ironflowx)
 to run the engine.
 

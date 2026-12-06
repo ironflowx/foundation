@@ -1,0 +1,9 @@
+[package]
+name = "g"
+publish = false
+edition = "2024"
+
+[dependencies]
+a = "0.4"
+
+[workspace]

@@ -1225,28 +1225,28 @@ dependencies = [
 
 [[package]]
 name = "ironflowx"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ironflowx-cell",
- "ironflowx-core 0.5.0",
+ "ironflowx-core 0.6.0",
  "ironflowx-operations",
- "ironflowx-proto 0.5.0",
+ "ironflowx-proto 0.6.0",
  "tokio",
 ]
 
 [[package]]
 name = "ironflowx-authz"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "base64 0.23.1",
- "ironflowx-core 0.5.0",
+ "ironflowx-core 0.6.0",
  "sha2",
  "subtle",
 ]
 
 [[package]]
 name = "ironflowx-behaviors"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "axum",
  "connectrpc",
@@ -1254,14 +1254,14 @@ dependencies = [
  "futures",
  "ironflowx-cell",
  "ironflowx-core 0.5.0",
- "ironflowx-core 0.5.0 (git+https://github.com/ironflowx/foundation?tag=v0.5.0)",
+ "ironflowx-core 0.6.0",
  "ironflowx-doors",
  "ironflowx-events",
  "ironflowx-execution",
  "ironflowx-host",
  "ironflowx-operations",
  "ironflowx-proto 0.5.0",
- "ironflowx-proto 0.5.0 (git+https://github.com/ironflowx/foundation?tag=v0.5.0)",
+ "ironflowx-proto 0.6.0",
  "serde_json",
  "tempfile",
  "tokio",
@@ -1269,10 +1269,10 @@ dependencies = [
 
 [[package]]
 name = "ironflowx-cell"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "getrandom 0.4.3",
- "ironflowx-core 0.5.0",
+ "ironflowx-core 0.6.0",
  "ironflowx-events",
  "ironflowx-execution",
  "rusqlite",
@@ -1284,7 +1284,7 @@ dependencies = [
 
 [[package]]
 name = "ironflowx-codegen"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "jsonschema",
  "prost-reflect",
@@ -1296,15 +1296,6 @@ dependencies = [
 [[package]]
 name = "ironflowx-core"
 version = "0.5.0"
-dependencies = [
- "serde_core",
- "uuid",
- "zeroize",
-]
-
-[[package]]
-name = "ironflowx-core"
-version = "0.5.0"
 source = "git+https://github.com/ironflowx/foundation?tag=v0.5.0#a3a8c934da744ee48c12e4e2f949d54d8d6beb4a"
 dependencies = [
  "uuid",
@@ -1312,14 +1303,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironflowx-core"
+version = "0.6.0"
+dependencies = [
+ "serde_core",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "ironflowx-crash-test"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ironflowx-authz",
  "ironflowx-cell",
- "ironflowx-core 0.5.0",
+ "ironflowx-core 0.6.0",
  "ironflowx-operations",
- "ironflowx-proto 0.5.0",
+ "ironflowx-proto 0.6.0",
  "ironflowx-store",
  "rusqlite",
  "tempfile",
@@ -1328,48 +1328,48 @@ dependencies = [
 
 [[package]]
 name = "ironflowx-doors"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "axum",
  "buffa",
  "connectrpc",
  "http",
- "ironflowx-core 0.5.0",
+ "ironflowx-core 0.6.0",
  "ironflowx-doors",
- "ironflowx-proto 0.5.0",
+ "ironflowx-proto 0.6.0",
  "tokio",
  "tracing",
 ]
 
 [[package]]
 name = "ironflowx-events"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
- "ironflowx-core 0.5.0",
+ "ironflowx-core 0.6.0",
  "serde_core",
  "serde_json",
 ]
 
 [[package]]
 name = "ironflowx-execution"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
- "ironflowx-core 0.5.0",
+ "ironflowx-core 0.6.0",
  "ironflowx-events",
  "ironflowx-execution",
 ]
 
 [[package]]
 name = "ironflowx-host"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "axum",
  "hyper",
  "hyper-util",
- "ironflowx-core 0.5.0",
+ "ironflowx-core 0.6.0",
  "ironflowx-doors",
  "ironflowx-operations",
- "ironflowx-proto 0.5.0",
+ "ironflowx-proto 0.6.0",
  "rusqlite",
  "tempfile",
  "tokio",
@@ -1380,42 +1380,21 @@ dependencies = [
 
 [[package]]
 name = "ironflowx-operations"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "getrandom 0.4.3",
  "ironflowx-authz",
  "ironflowx-cell",
- "ironflowx-core 0.5.0",
+ "ironflowx-core 0.6.0",
  "ironflowx-events",
  "ironflowx-execution",
  "ironflowx-operations",
- "ironflowx-proto 0.5.0",
+ "ironflowx-proto 0.6.0",
  "ironflowx-store",
  "rusqlite",
  "tempfile",
  "tokio",
  "uuid",
-]
-
-[[package]]
-name = "ironflowx-proto"
-version = "0.5.0"
-dependencies = [
- "base64 0.22.1",
- "buffa",
- "buffa-types",
- "connectrpc",
- "connectrpc-build",
- "http",
- "hyper-util",
- "ironflowx-core 0.5.0",
- "ironflowx-proto 0.5.0",
- "prost-reflect",
- "protox",
- "rustls",
- "rustls-native-certs",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -1430,18 +1409,39 @@ dependencies = [
  "connectrpc-build",
  "http",
  "hyper-util",
- "ironflowx-core 0.5.0 (git+https://github.com/ironflowx/foundation?tag=v0.5.0)",
+ "ironflowx-core 0.5.0",
  "protox",
  "serde",
  "serde_json",
 ]
 
 [[package]]
+name = "ironflowx-proto"
+version = "0.6.0"
+dependencies = [
+ "base64 0.22.1",
+ "buffa",
+ "buffa-types",
+ "connectrpc",
+ "connectrpc-build",
+ "http",
+ "hyper-util",
+ "ironflowx-core 0.6.0",
+ "ironflowx-proto 0.6.0",
+ "prost-reflect",
+ "protox",
+ "rustls",
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ironflowx-store"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ironflowx-authz",
- "ironflowx-core 0.5.0",
+ "ironflowx-core 0.6.0",
  "rusqlite",
  "tempfile",
 ]
