@@ -19,7 +19,7 @@ pub fn read(cursor: &str, token: IncarnationToken) -> Option<&str> {
 }
 
 /// The last sequence a cursor names, if it is [`read`]'s and its last item is a sequence as
-/// [`write`] prints one: no sign, no leading zeros.
+/// [`write()`] prints one: no sign, no leading zeros.
 pub fn read_sequence(cursor: &str, token: IncarnationToken) -> Option<u64> {
     let last = read(cursor, token)?;
     let sequence: u64 = last.parse().ok()?;

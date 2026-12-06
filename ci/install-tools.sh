@@ -11,7 +11,7 @@ rustup toolchain install "$NIGHTLY" --profile minimal --no-self-update
 for spec in "cargo-public-api@$CARGO_PUBLIC_API" "cargo-deny@$CARGO_DENY"; do
   name=${spec%@*}
   version=${spec#*@}
-  if "$name" --version 2>/dev/null | grep -qxF "$name $version"; then
+  if grep -qxF "$name $version" < <("$name" --version 2>/dev/null); then
     continue
   fi
   if command -v cargo-binstall >/dev/null; then

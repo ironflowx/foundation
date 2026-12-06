@@ -319,7 +319,7 @@ fi
 # ci/clippy-bans.sh counts a ban written path="..." whose reason holds a #: the operations fixture
 # carries every other ban so.
 bans=$(ci/clippy-bans.sh ci/fixtures/missing-ban || true)
-if grep -F "ironflowx-operations/clippy.toml: missing" <<<"$bans" | grep -vqF "ironflowx_events::engine_event"; then
+if grep -vqF "ironflowx_events::engine_event" < <(grep -F "ironflowx-operations/clippy.toml: missing" <<<"$bans"); then
   echo "$bans"
   echo "purity: ci/clippy-bans.sh misses a ban in ci/fixtures/missing-ban/crates/ironflowx-operations"
   exit 1

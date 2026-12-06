@@ -62,3 +62,14 @@ Judgement rules for review. Anything a tool can check belongs in CI instead (`ci
   fails when the two differ; a test that only repeats the text's literal does not. A PR that
   changes the value or list greps `docs/`, `GLOSSARY.md`, the READMEs, the comments, the messages
   and the `.proto` files for text that states it, and updates each.
+- **A rollback claim names its builds.** A line of a PR or of `docs/` that says an older or a newer
+  build opens, refuses or survives what this change writes names each build (version or SHA) it
+  was run against. A build it was not run against is listed as not checked.
+- **A platform's fixture is red on that platform.** A fixture or check that can fail on one
+  platform only (Linux, say) is built and shown red there, in a container if need be, before the
+  last review round. CI is not the first place it runs.
+- **Docs state the condition.** A doc line that says when something holds states the condition
+  itself, not a list of the cases outside it: the list is wrong at the next case added.
+- **Normalizers are compared old against new.** A fix that normalizes input before it compares or
+  matches is run, old code and new, over inputs made to differ (tabs, non-breaking spaces,
+  metadata, mixed case), and the PR lists each input whose outcome changed.
