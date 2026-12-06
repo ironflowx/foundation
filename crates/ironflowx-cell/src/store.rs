@@ -107,13 +107,16 @@ CREATE TABLE functions (
     run_timeout_seconds INTEGER,
     step_timeout_seconds INTEGER
 );
-CREATE TABLE triggers (
+-- Named `triggers` before 0.6.0: every writer from v0.5.0 until this rename probes that name at
+-- open, so it rebuilds a store this version wrote rather than reuse one whose 0.6 records it
+-- would misread, and this version rebuilds a store such a writer made or folded into (D182).
+CREATE TABLE function_triggers (
     function TEXT NOT NULL,
     event_name TEXT NOT NULL,
     PRIMARY KEY (function, event_name)
 );
 -- What an emit reads: the functions an event name triggers.
-CREATE INDEX triggers_by_event ON triggers (event_name, function);
+CREATE INDEX triggers_by_event ON function_triggers (event_name, function);
 CREATE TABLE runs (
     id TEXT PRIMARY KEY,
     sequence INTEGER NOT NULL UNIQUE,
@@ -248,7 +251,7 @@ pub(crate) fn open(
     rebuild: bool,
 ) -> std::io::Result<Connection> {
     let path = dir.join("read.db");
-    if !rebuild && let Some(conn) = existing(&path, env, watermark) {
+    if !rebuild && let Some(conn) = existing(&path, env, watermark, TRIGGERS) {
         return with_later_indexes(conn).map_err(std::io::Error::other);
     }
     for suffix in ["", "-wal", "-shm"] {
@@ -270,7 +273,8 @@ pub(crate) fn open(
 /// one also clears each open step deadline whose execution ended, which #361 kept, so the store
 /// matches a rebuild's: a step's still open, and a `once` step's a later begin failed with
 /// `ironflowx.unknown_outcome`, open when its execution ended. Before the index, so an open that
-/// fails between them clears again.
+/// fails between them clears again. Since D182, open rebuilds every store an earlier build from
+/// v0.5.0 on wrote before this runs, so these meet only stores this version made.
 fn with_later_indexes(conn: Connection) -> rusqlite::Result<Connection> {
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS events_by_name ON events (name, sequence);
@@ -338,7 +342,19 @@ fn ours(conn: &Connection, env: EnvRef) -> Option<u64> {
     ours.then_some(applied)
 }
 
-fn existing(path: &Path, env: EnvRef, watermark: u64) -> Option<Connection> {
+/// The table of each function's triggers, which `existing` probes by this name. Every writer from
+/// v0.5.0 to the one before this rename called it `triggers` and probed that; the newest of them
+/// opens as this one does otherwise, so `existing` with `"triggers"` is its decision (D182).
+pub(crate) const TRIGGERS: &str = "function_triggers";
+
+/// The store at `path`, if `meta` agrees and every table this version reads prepares, the
+/// triggers' as the table `triggers` names; none, to be rebuilt, otherwise.
+pub(crate) fn existing(
+    path: &Path,
+    env: EnvRef,
+    watermark: u64,
+    triggers: &str,
+) -> Option<Connection> {
     if !path.exists() {
         return None;
     }
@@ -349,7 +365,9 @@ fn existing(path: &Path, env: EnvRef, watermark: u64) -> Option<Connection> {
         conn.prepare(&format!("SELECT {EVENT_COLUMNS} LIMIT 0"))?;
         conn.prepare("SELECT key, event_id FROM event_idempotency LIMIT 0")?;
         conn.prepare(&format!("SELECT {FUNCTION_COLUMNS} LIMIT 0"))?;
-        conn.prepare("SELECT function, event_name FROM triggers LIMIT 0")?;
+        conn.prepare(&format!(
+            "SELECT function, event_name FROM {triggers} LIMIT 0"
+        ))?;
         conn.prepare(&format!("SELECT {RUN_COLUMNS} LIMIT 0"))?;
         // `run_id` too, which the step lookup reads beside the columns it returns.
         conn.prepare(&format!("SELECT run_id, {STEP_COLUMNS} LIMIT 0"))?;
@@ -563,11 +581,13 @@ impl ExecutionTables for Tables<'_> {
                 d.step_timeout_seconds
             ],
         )?;
-        self.0
-            .execute("DELETE FROM triggers WHERE function = ?1", [&d.name])?;
+        self.0.execute(
+            "DELETE FROM function_triggers WHERE function = ?1",
+            [&d.name],
+        )?;
         for trigger in &d.triggers {
             self.0.execute(
-                "INSERT INTO triggers VALUES (?1, ?2)",
+                "INSERT INTO function_triggers VALUES (?1, ?2)",
                 params![d.name, trigger],
             )?;
         }
@@ -1612,9 +1632,9 @@ impl ReadStore<'_> {
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut triggers = self
-            .0
-            .prepare("SELECT event_name FROM triggers WHERE function = ?1 ORDER BY event_name")?;
+        let mut triggers = self.0.prepare(
+            "SELECT event_name FROM function_triggers WHERE function = ?1 ORDER BY event_name",
+        )?;
         rows.into_iter()
             .map(
                 |(name, code, attempts, first, max, put_at, put_by, run_timeout, step_timeout)| {
@@ -1650,7 +1670,7 @@ impl ExecutionView for ReadStore<'_> {
     }
 
     fn triggered_by(&self, event: &str, other_than: &str) -> Result<u64, StoreError> {
-        let sql = "SELECT COUNT(*) FROM triggers WHERE event_name = ?1 AND function <> ?2";
+        let sql = "SELECT COUNT(*) FROM function_triggers WHERE event_name = ?1 AND function <> ?2";
         store_err(self.0.query_row(sql, [event, other_than], |r| r.get(0)))
     }
 
@@ -1952,7 +1972,7 @@ impl ExecutionView for ReadStore<'_> {
     fn triggered(&self, event: &str) -> Result<Vec<ironflowx_execution::Triggered>, StoreError> {
         store_err((|| {
             let mut rows = self.0.prepare(
-                "SELECT f.name, f.code, f.run_timeout_seconds FROM triggers t
+                "SELECT f.name, f.code, f.run_timeout_seconds FROM function_triggers t
                  JOIN functions f ON f.name = t.function WHERE t.event_name = ?1 ORDER BY f.name",
             )?;
             rows.query_map([event], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
