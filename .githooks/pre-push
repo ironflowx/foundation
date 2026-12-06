@@ -15,7 +15,7 @@ fi
 if [ -n "$host" ]; then
   ssh_command=${GIT_SSH_COMMAND:-$(git config core.sshCommand || true)}
   if [[ $ssh_command != *ServerAliveInterval* ]] &&
-    grep -qx 'serveraliveinterval 0' < <(ssh -G "$host" 2>/dev/null); then
+    ssh -G "$host" 2>/dev/null | grep -x 'serveraliveinterval 0' >/dev/null; then
     echo "pre-push: an SSH push needs keepalives to outlast ci/check.sh. Once per clone:" >&2
     echo "  git config core.sshCommand 'ssh -o ServerAliveInterval=30'" >&2
     exit 1
