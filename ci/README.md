@@ -125,14 +125,15 @@ when:
 - it removes or moves a vendored helper file (`vendor/foundation` there), or changes a helper so
   that a name or value the app's tests use is removed, renamed or changed, or so that the helper
   needs a dependency the app's tests lack, or a file the app does not vendor (a module a helper
-  declares with `#[path]`, as `runs.rs` does `sleep.rs` from 0.6);
-- it bumps the version and the app's lockfile keeps the old git package versions, so Cargo reports
-  the local patches unused.
+  declares with `#[path]`, as `runs.rs` does `sleep.rs` from 0.6).
+
+A version bump is not one: the app's `ci/conformance.sh` takes the checkout's version into its
+lock and refuses a run that would test the pin (D183).
 
 A field added to a type only the vendored helpers build is not one: `conformance` compiles the
 helpers from this checkout (D128).
 
-When one of the four triggers above applies, the change lands as a pair (D122):
+When one of the three triggers above applies, the change lands as a pair (D122):
 
 1. The app's change goes on a branch of `ironflowx/ironflow`, pinned to the foundation PR's head
    commit.
