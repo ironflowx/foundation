@@ -10,3 +10,4 @@ a-git = { package = "a", git = "https://example.invalid/a", tag = "v0.5.0", vers
 
 [dev-dependencies]
 b = { path = "." }
+b-x = { package = "b", path = ".", version = "x" }

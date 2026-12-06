@@ -1,5 +1,5 @@
 # Fixture for ci/check-versions.sh: CHANGELOG.md's newest release is the workspace version with
-# no title, which the release's notes cannot read; ci/published lists nothing, as no crate is.
+# blanks for a title, which the release's notes cannot read; ci/published lists nothing, as no crate is.
 [workspace]
 members = []
 

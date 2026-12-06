@@ -9,16 +9,17 @@ ci/check-pins.sh crates/ironflowx-cell/Cargo.toml docs crates README.md GLOSSARY
 ci/must-reject.sh "ci/fixtures/stale-pin/doc.md:3:" "ci/fixtures/stale-pin/doc.md:5:" -- \
   ci/check-pins.sh ci/fixtures/stale-pin/Cargo.toml ci/fixtures/stale-pin/doc.md
 ci/check-versions.sh .
-ci/must-reject.sh "release.sh reads version 0.5.0," "b is at 0.5.0," "z is listed as published," \
+ci/must-reject.sh "release.sh reads version 0.5.0," "b is at 0.5.0," "is listed as published, but no published crate is" \
   "b is published, but" "[workspace.dependencies] requires a 0.5.0," \
   "[workspace.dependencies] requires c 0.5.0," "[workspace.dependencies] requires c 0.4.0," \
   "b requires a ^0.5.0," "b requires a from git," "a requires b from git," \
   "a requires c by path alone," "b requires c by path alone," "e requires a ^0.5," \
   "g requires a ^0.4," "f requires a from git," "'y z' is not one crate name" \
   "a is listed more than once" "requires a 0.6.0,<0.6.4," "a requires a *," "c requires a *," \
+  "requires a 0.6.0+," "b requires b *," "examples/h/Cargo.toml: [workspace.dependencies] requires a *," \
   "newest release section is '## 0.5.0'," -- \
   ci/check-versions.sh ci/fixtures/stale-version
 ci/must-reject.sh "no [workspace.package] version" -- ci/check-versions.sh ci/fixtures/versions-unset
-ci/must-reject.sh "newest release section is '## 0.6.0'," -- \
+ci/must-reject.sh "newest release section is '## 0.6.0   '," -- \
   ci/check-versions.sh ci/fixtures/versions-bare-heading
 ci/check-versions.sh ci/fixtures/versions-ok

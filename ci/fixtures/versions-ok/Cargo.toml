@@ -1,7 +1,8 @@
 # Fixture for ci/check-versions.sh, which it must pass: requirements as `0.6.0`, `=0.6.0` and
-# `= 0.6.0+build`, an indented unused entry with a quoted key, a path-only self dev-dependency, an
-# unpublished crate at its own version requiring a by path alone and an older release from git
-# as a dev-dependency, an example by registry, and an Unreleased section above the newest release.
+# `= 0.6.0+build`, a published crate named Up_d, an indented unused entry with a quoted key, a
+# path-only self dev-dependency, an unpublished crate at its own version requiring a by path alone
+# and an older release from git as a dev-dependency, an example by registry, and an Unreleased
+# section above the newest release.
 [workspace]
 resolver = "3"
 members = ["crates/*"]

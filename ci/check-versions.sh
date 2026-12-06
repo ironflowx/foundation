@@ -13,9 +13,10 @@
 # package, or a published crate's on itself as a dev-dependency, which Cargo strips when it
 # packages; and a git requirement of an unpublished package's dev-dependency (the behaviors'
 # v0.5.0 client, TMR-9).
-# A path dependency that writes `version = "*"` is not path-only: Cargo reports both as `*`, so
-# the manifests are read for it. A `[workspace.dependencies]` requirement is compared as Cargo
-# reads it: spaces and each comparator's build metadata (`+...`) dropped.
+# A path dependency that writes a wildcard (`*`, `x`, `X`) is not path-only: Cargo reports both as
+# `*`, so the manifests are read for it. A `[workspace.dependencies]` requirement, the root's and
+# each example workspace's, is compared as Cargo reads it: spaces after an operator and each
+# comparator's build metadata (`+...`) dropped.
 # shortcut: tomllib reads TOML 1.0, so a manifest only TOML 1.1 allows (a multi-line inline table)
 # is refused although Cargo takes it; none here is. Upgrade when tomllib reads 1.1.
 # Needs `jq`, and Python 3.11 or later for `tomllib`: Cargo reports neither the workspace's own
@@ -25,19 +26,33 @@ root=$1
 python3 -c 'import tomllib' 2>/dev/null ||
   { echo "check-versions: needs python3 3.11 or later (tomllib)"; exit 2; }
 
-# The workspace version and every [workspace.dependencies] entry, as Cargo's TOML reads them.
-manifest=$(python3 -c '
+# A workspace's version and every [workspace.dependencies] entry, as Cargo's TOML reads them; a
+# requirement loses the spaces after each comparator's operator and its well-formed build metadata,
+# so any other space or `+` is left to differ.
+workspace_toml() {
+  python3 -c '
 import json, re, sys, tomllib
+def norm(req):
+    parts = [re.sub(r"^([=^~<>]*)\s*", r"\1", p.strip()) for p in req.split(",")]
+    return ",".join(re.sub(r"\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*$", "", p) for p in parts)
 ws = tomllib.load(open(sys.argv[1], "rb")).get("workspace", {})
 deps = []
 for key, d in ws.get("dependencies", {}).items():
     d = {"version": d} if isinstance(d, str) else d
     req = d.get("version")
-    req = re.sub(r"\+[0-9A-Za-z.-]*", "", req.replace(" ", "")) if isinstance(req, str) else req
-    deps.append({"name": d.get("package", key), "req": req,
-                 "path": "path" in d, "git": "git" in d})
+    deps.append({"name": d.get("package", key), "req": norm(req) if isinstance(req, str) else req})
 print(json.dumps({"version": ws.get("package", {}).get("version"), "deps": deps}))
-' "$root/Cargo.toml")
+' "$1"
+}
+# Each [workspace.dependencies] entry on a member of <root>'s workspace that is not exact.
+workspace_reqs() {
+  jq -r --arg v "$version" --argjson m "$members" --arg at "$1" '.deps[]
+    | select(.name as $n | $m | index($n))
+    | select(.req != $v and .req != "^\($v)" and .req != "=\($v)")
+    | "\($at): [workspace.dependencies] requires \(.name) \(.req // "with no version"), not \($v)"' \
+    <<<"$2"
+}
+manifest=$(workspace_toml "$root/Cargo.toml")
 version=$(jq -r '.version // empty' <<<"$manifest")
 [ -n "$version" ] || { echo "$root/Cargo.toml: no [workspace.package] version"; exit 1; }
 found=""
@@ -73,11 +88,8 @@ for name in $only_published; do
   found+=$'\n'"$root/Cargo.toml: $name is published, but ci/published does not list it"
 done
 
-found+=$'\n'$(jq -r --arg v "$version" --argjson m "$members" --arg at "$root/Cargo.toml" '.deps[]
-  | select(.name as $n | $m | index($n))
-  | select(.req != $v and .req != "^\($v)" and .req != "=\($v)")
-  | "\($at): [workspace.dependencies] requires \(.name) \(.req // "with no version"), not \($v)"' \
-  <<<"$manifest")
+out=$(workspace_reqs "$root/Cargo.toml" "$manifest")
+found+=$'\n'$out
 
 # Every package of the workspace and under examples/, each once; each run assigned first, so a
 # manifest Cargo cannot read stops the check.
@@ -91,11 +103,20 @@ if [ -d "$root/examples" ]; then
     out=$(meta "$root/examples/${example#./}")
     json+=$'\n'$out
   done <<<"$examples"
+  # An example's own workspace is held to the same rule, as its members inherit from it.
+  list=$(jq -s -r --arg r "$(jq -r .workspace_root <<<"$workspace")" \
+    'map(.workspace_root) | unique | .[] | select(. != $r)' <<<"$json")
+  while IFS= read -r at; do
+    [ -n "$at" ] || continue
+    toml=$(workspace_toml "$at/Cargo.toml")
+    out=$(workspace_reqs "$at/Cargo.toml" "$toml")
+    found+=$'\n'$out
+  done <<<"$list"
 fi
 list=$(jq -s -r 'map(.packages[].manifest_path) | unique | .[]' <<<"$json")
 paths=()
 while IFS= read -r path; do [ -z "$path" ] || paths+=("$path"); done <<<"$list"
-# Each manifest's dependency keys that write `version = "*"`, in any table, as Cargo's TOML reads.
+# Each manifest's dependency keys that write a wildcard, `*`, `x` or `X`, in any table.
 starred=$(python3 -c '
 import json, sys, tomllib
 out = {}
@@ -105,7 +126,7 @@ for path in sys.argv[1:]:
     out[path] = sorted({key for t in tables for s in ("dependencies", "dev-dependencies",
         "build-dependencies", "dev_dependencies", "build_dependencies")
         for key, d in t.get(s, {}).items()
-        if isinstance(d, dict) and str(d.get("version", "")).replace(" ", "") == "*"})
+        if isinstance(d, dict) and str(d.get("version", "")).strip() in ("*", "x", "X")})
 print(json.dumps(out))
 ' "${paths[@]}")
 deps=$(jq -s -c --argjson m "$members" --argjson s "$starred" 'map(.packages[]) | unique_by(.id)
@@ -127,7 +148,7 @@ reqs=$(jq --arg v "$version" 'map(select(.req == "^\($v)" or .req == "=\($v)")) 
 # `|| [ $? -eq 1 ]`: no heading is a finding below, a grep that fails stops the check. A `## x.y.z`
 # line inside a code fence counts as a heading, as it does for release.yml's awk; none is there.
 heading=$(grep -m 1 -E '^## [0-9]' "$root/CHANGELOG.md" || [ $? -eq 1 ])
-[[ $heading == "## $version "* ]] ||
+[[ $heading == "## $version "[![:space:]]* ]] ||
   found+=$'\n'"$root/CHANGELOG.md: newest release section is '${heading:-none}', not '## $version ...'"
 
 found=$(sed '/^$/d' <<<"$found")
