@@ -191,6 +191,10 @@ _Avoid_: due time, which only makes a queued run claimable
 `Engine::fire_due`: one submission, as the engine, that fails the runs whose deadline has passed, and the attempts of the steps whose effective deadline has, at most its limit of runs (1 to 500), earliest effective deadline first, then run ID, and answers how many and the next effective deadline left. A batch that is not full leaves none due; after a full one, the next fire takes the next batch. Not an operation.
 _Avoid_: timer, tick
 
+**Timer driver**:
+`Engine::drive_timers`: the engine's one background task, which fires each deadline once it has passed, waking at the next deadline, at a commit and at least every 5 seconds, and submitting only when one has passed. `ironflowx-host`'s `serve` runs it and a drain ends it; an engine nobody drives gets no timeouts, while sleeps and retry delays still work.
+_Avoid_: scheduler, sweeper
+
 **Run**:
 One durable invocation of a function, created by an event, started directly, or forked from another run. Its status is `queued`, `running`, `completed` or `failed`, and changes only when a record commits.
 

@@ -169,7 +169,7 @@ Feature: Nothing waits for ever
     When the engine is reopened in place, with read.db deleted
     Then the run's deadline is unchanged
 
-  @TMR-038 @release-0.6 @pending
+  @TMR-038 @release-0.6
   @door:http
   Scenario: A served engine fires a run timeout with no request
     Given the engine is served with a host clock
