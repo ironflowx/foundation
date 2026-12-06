@@ -801,7 +801,7 @@ async fn a_read_store_without_an_execution_table_is_rebuilt() {
     use ironflowx_execution::{Begun, Command, Outcome as Answer};
     for damage in [
         "DROP TABLE functions",
-        "DROP TABLE triggers",
+        "DROP TABLE function_triggers",
         "DROP TABLE runs",
         "DROP TABLE steps",
         "DROP TABLE carried_step_origins",
@@ -820,6 +820,8 @@ async fn a_read_store_without_an_execution_table_is_rebuilt() {
         "ALTER TABLE functions DROP COLUMN run_timeout_seconds",
         "DROP INDEX runs_by_deadline; ALTER TABLE runs DROP COLUMN deadline",
         "ALTER TABLE run_start_keys RENAME TO start_keys",
+        // One a writer before 0.6.0 made, with `triggers` (D182).
+        "ALTER TABLE function_triggers RENAME TO triggers",
         // One a writer before the relabel made, with `idempotency`.
         "ALTER TABLE event_idempotency RENAME TO idempotency",
         // A column a lookup reads but does not return.
@@ -4004,7 +4006,7 @@ async fn an_engine_event_creates_no_run() {
         .lock()
         .unwrap()
         .execute(
-            "INSERT INTO triggers VALUES ('charge', 'ironflowx.run.completed')",
+            "INSERT INTO function_triggers VALUES ('charge', 'ironflowx.run.completed')",
             [],
         )
         .unwrap();
@@ -4364,7 +4366,7 @@ async fn a_run_failed_by_lost_leases_creates_no_run() {
         .lock()
         .unwrap()
         .execute(
-            "INSERT INTO triggers VALUES ('charge', 'ironflowx.run.failed')",
+            "INSERT INTO function_triggers VALUES ('charge', 'ironflowx.run.failed')",
             [],
         )
         .unwrap();
@@ -6936,5 +6938,122 @@ async fn after_a_reopen_steps_fire_in_effective_order() {
     drop(db);
     let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
     assert_eq!(snapshot(&ledger).await, before, "rebuilt from the log");
+    ledger.close().await;
+}
+
+/// D182: a store this version wrote is never reused by an earlier 0.6 build, and a store such a
+/// build made or folded into is never reused by this one. Every writer from v0.5.0 until the
+/// rename probes `triggers` at open, as this version probes `function_triggers`, and probes
+/// nothing else this version lacks; so the newest of them rebuilds this store. The emulated
+/// rollback leaves what an earlier build's fold leaves: `triggers`, a final step timeout folded
+/// without its run's `timed_out` mark (before #362), and the deadline of a released execution's
+/// open step kept (#361, or a round trip through it). Opened again here, the store is rebuilt,
+/// and the timed-out execution's release answers `Conflict` rather than `Released`.
+#[tokio::test]
+async fn a_store_an_earlier_0_6_build_reads_is_rebuilt_both_ways() {
+    use ironflowx_execution::{Command, FireLimit, Outcome as Answer};
+    let dir = tempfile::tempdir().unwrap();
+    let env = new_env_ref();
+    let clock = clock();
+    let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    let mut runs = Vec::new();
+    for (name, attempts) in [("final", Some(1)), ("released", None)] {
+        let Command::PutFunction(def) = put(name, "v1", &[]) else {
+            unreachable!()
+        };
+        let timed = ironflowx_execution::Definition {
+            step_timeout_seconds: Some(30),
+            max_attempts: attempts,
+            ..def
+        };
+        execute(&ledger, Command::PutFunction(timed)).await.unwrap();
+        let run = started(&ledger, name).await;
+        let claim = Command::Claim {
+            functions: vec![format!("{name}@v1")],
+            lease_seconds: Some(10),
+            wait_seconds: None,
+        };
+        let Answer::Claimed(Some(_)) = execute(&ledger, claim).await.unwrap() else {
+            panic!("a claim");
+        };
+        let begin = Command::BeginStep {
+            lease: format!("{run}.1"),
+            position: 1,
+            name: "pay".into(),
+            once: false,
+            input: None,
+            sleep_seconds: None,
+            sleep_until: None,
+            timeout_seconds: None,
+        };
+        execute(&ledger, begin).await.unwrap();
+        runs.push(run);
+    }
+    let [timed_out, released] = runs.as_slice() else {
+        unreachable!()
+    };
+    let release = |run| Command::Release {
+        lease: format!("{run}.1"),
+    };
+    execute(&ledger, release(released)).await.unwrap();
+    clock.step(30_000);
+    let fire = Command::Fire {
+        limit: FireLimit::MAX,
+    };
+    let fired = execute(&ledger, fire).await.unwrap();
+    assert!(matches!(fired, Answer::Fired { fired: 1, .. }), "{fired:?}");
+    let read = ledger.get_run(&timed_out.to_string()).await.unwrap();
+    assert!(read.timed_out, "a final step timeout: {read:?}");
+    ledger.close().await;
+    let path = dir.path().join("read.db");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let probe = |table: &str| {
+        conn.prepare(&format!("SELECT function, event_name FROM {table} LIMIT 0"))
+            .is_ok()
+    };
+    assert!(!probe("triggers"), "an earlier build's probe fails here");
+    assert!(probe("function_triggers"), "this version's probe prepares");
+    conn.execute_batch("CREATE TABLE sentinel (x)").unwrap();
+    drop(conn);
+    let sentinel = |ledger: &Ledger| -> u64 {
+        let conn = ledger.store.lock().unwrap();
+        let sql = "SELECT count(*) FROM sqlite_master WHERE name = 'sentinel'";
+        conn.query_row(sql, [], |r| r.get(0)).unwrap()
+    };
+    let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    let before = snapshot(&ledger).await;
+    assert_eq!(sentinel(&ledger), 1, "this version reuses its own store");
+    let open_step = (released.to_string(), 1, None);
+    assert!(before.4.contains(&open_step), "{:?}", before.4);
+    ledger.close().await;
+    // What an earlier build's fold leaves, with or without its table's name.
+    let folded_earlier = |rename: &str| {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(rename).unwrap();
+        conn.execute("UPDATE runs SET timed_out = 0", []).unwrap();
+        conn.execute(
+            "UPDATE steps SET deadline = ?1 WHERE run_id = ?2",
+            rusqlite::params![T + 30_000, released.to_string()],
+        )
+        .unwrap();
+    };
+    // The hazard the rename fences: the records alone do not show an earlier build's fold, so a
+    // store that kept this version's table names is reused and misreads the timed-out run.
+    folded_earlier("");
+    let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    assert_eq!(sentinel(&ledger), 1, "reused without the rename");
+    let read = ledger.get_run(&timed_out.to_string()).await.unwrap();
+    assert!(!read.timed_out, "the mark an earlier build's fold left out");
+    ledger.close().await;
+    folded_earlier("ALTER TABLE function_triggers RENAME TO triggers");
+    let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
+    assert_eq!(sentinel(&ledger), 0, "a rebuild");
+    assert_eq!(snapshot(&ledger).await, before, "rebuilt from the log");
+    let refused = execute(&ledger, release(timed_out)).await;
+    let Err(SubmitError::Refused(r)) = refused else {
+        panic!("{refused:?}");
+    };
+    let conflict = (ErrorKind::Conflict, "this execution timed out");
+    assert_eq!((r.kind(), r.message()), conflict);
     ledger.close().await;
 }
