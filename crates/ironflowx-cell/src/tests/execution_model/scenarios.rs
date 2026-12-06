@@ -1513,6 +1513,20 @@ async fn execution_model_each_end_clears_step_deadline() {
     m.verify().await;
 }
 
+/// OPR-2: a reopen compares a journal's stored rows past their first page of 200: 101 claims and
+/// releases give one run 203 rows, the last releases among them, before the rebuild (#364).
+#[tokio::test]
+async fn execution_model_reopen_compares_every_journal_row() {
+    let mut m = Model::new().await;
+    m.put(def("long", "v1", &[])).await;
+    m.start("long", b"null", None).await;
+    for _ in 0..101 {
+        let lease = m.claim(0, &["long@v1"]).await.unwrap();
+        m.released(0, &lease).await;
+    }
+    m.verify().await;
+}
+
 /// TMR-3: after a step timeout and a rebuild of read.db, the execution it ended still has a step
 /// recorded earlier answered by its outcome, `CompleteStep` and `FailStep` alike, and appends
 /// nothing (#364).

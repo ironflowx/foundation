@@ -375,8 +375,15 @@ fn view_journal(
     view: &ReadStore<'_>,
     run: RunId,
 ) -> (Vec<ironflowx_execution::JournalRow>, Vec<JournalEntry>) {
-    let all = std::num::NonZeroU32::new(u32::MAX);
-    let mut budget = ironflowx_execution::PageBudget::new(all);
-    let rows = view.journal_rows(run, None, 0, &mut budget).unwrap();
-    (rows, journal(view, run))
+    // A budget caps each read at one page, so the rows are read page after page.
+    let mut rows: Vec<ironflowx_execution::JournalRow> = Vec::new();
+    loop {
+        let mut budget = ironflowx_execution::PageBudget::new(std::num::NonZeroU32::new(u32::MAX));
+        let after = rows.last().map_or(0, |row| row.number);
+        let page = view.journal_rows(run, None, after, &mut budget).unwrap();
+        if page.is_empty() {
+            break (rows, journal(view, run));
+        }
+        rows.extend(page);
+    }
 }

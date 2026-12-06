@@ -1830,8 +1830,8 @@ impl Model {
         }
     }
 
-    /// Whether the step at `at` is a sleep: one still due, or one whose due time had passed as it
-    /// began, which completed then.
+    /// Whether the step at `at` is a sleep: one that recorded a due time, woken or not, or one
+    /// whose due time had passed as it began, which completed then.
     fn is_sleep(&self, at: (RunId, u32)) -> bool {
         self.steps.get(&at).is_some_and(|s| s.sleep_until.is_some()) || self.passed.contains(&at)
     }
