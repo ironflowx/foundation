@@ -269,6 +269,10 @@ A named unit of work inside a run whose outcome is recorded once. Its place in t
 **Recorded outcome**:
 A step's output, or its final failure, which never changes; asking about the step again returns it, an output byte for byte. The first outcome stands.
 
+**Partial output**, **piece**:
+What an execution shows of a step's output before it reports the outcome, piece by piece. The engine neither records nor carries it, and it is never an outcome: the recorded outcome replaces whatever was shown, a reader may have seen pieces from an execution later superseded, and a crash loses them.
+_Avoid_: Stream, progress
+
 **Once** (step):
 A step no second execution of its run begins. One an earlier execution began and left open fails with `ironflowx.unknown_outcome` instead of running again.
 
