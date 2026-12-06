@@ -1,0 +1,344 @@
+# TMR-11: every field and extension of every message of the published proto set
+# (crates/ironflowx-proto/proto), one per line: message, number, name, label, type (`map` for a
+# map's entry), JSON name, its oneof, whether it is a proto3 `optional`, whether it has presence,
+# whether it is an extension. ci/proto-fields.sh, in purity, fails when the proto's fields are not
+# these, and when a field of v0.5.0 is not here as it was. A field added is added here in the same
+# change: run ci/proto-fields.sh --write, which only adds. A field listed here stays as it is:
+# changing or dropping a line is a change by hand, with the maintainer's word.
+.google.protobuf.FieldOptions 50001 .ironflowx.v1.json_text optional bool json="jsonText" proto3_optional presence extension
+.google.protobuf.MethodOptions 50001 .ironflowx.v1.cli optional string json="cli" proto3_optional presence extension
+.google.protobuf.MethodOptions 50002 .ironflowx.v1.summary optional string json="summary" proto3_optional presence extension
+.google.protobuf.MethodOptions 50003 .ironflowx.v1.example optional string json="example" proto3_optional presence extension
+.ironflowx.v1.BeginStepRequest 1 lease optional string json="lease"
+.ironflowx.v1.BeginStepRequest 2 position optional uint32 json="position"
+.ironflowx.v1.BeginStepRequest 3 name optional string json="name"
+.ironflowx.v1.BeginStepRequest 4 once optional bool json="once"
+.ironflowx.v1.BeginStepRequest 5 input optional string json="input" oneof=_input proto3_optional presence
+.ironflowx.v1.BeginStepRequest 6 sleep_seconds optional uint32 json="sleep_seconds" oneof=sleep presence
+.ironflowx.v1.BeginStepRequest 7 sleep_until optional message .google.protobuf.Timestamp json="sleep_until" oneof=sleep presence
+.ironflowx.v1.BeginStepRequest 8 timeout_seconds optional uint32 json="timeout_seconds" oneof=_timeout_seconds proto3_optional presence
+.ironflowx.v1.BeginStepResponse 1 run optional message .ironflowx.v1.StepRun json="run" oneof=answer presence
+.ironflowx.v1.BeginStepResponse 2 completed optional message .ironflowx.v1.StepCompleted json="completed" oneof=answer presence
+.ironflowx.v1.BeginStepResponse 3 ended optional message .ironflowx.v1.Ended json="ended" oneof=answer presence
+.ironflowx.v1.BeginStepResponse 4 failed optional message .ironflowx.v1.StepFailed json="failed" oneof=answer presence
+.ironflowx.v1.BeginStepResponse 5 sleeping optional message .ironflowx.v1.Sleeping json="sleeping" oneof=answer presence
+.ironflowx.v1.Claim 1 lease optional string json="lease"
+.ironflowx.v1.Claim 2 run_id optional string json="run_id"
+.ironflowx.v1.Claim 3 function optional string json="function"
+.ironflowx.v1.Claim 4 code optional string json="code"
+.ironflowx.v1.Claim 5 execution optional uint32 json="execution"
+.ironflowx.v1.Claim 6 input optional string json="input" oneof=_input proto3_optional presence
+.ironflowx.v1.Claim 7 lease_until optional message .google.protobuf.Timestamp json="lease_until" presence
+.ironflowx.v1.Claim 8 renew_after_seconds optional uint32 json="renew_after_seconds"
+.ironflowx.v1.Claim 9 event optional message .ironflowx.v1.Event json="event" presence
+.ironflowx.v1.ClaimRunRequest 1 functions repeated string json="functions"
+.ironflowx.v1.ClaimRunRequest 2 lease_seconds optional uint32 json="lease_seconds" oneof=_lease_seconds proto3_optional presence
+.ironflowx.v1.ClaimRunRequest 3 wait_seconds optional uint32 json="wait_seconds" oneof=_wait_seconds proto3_optional presence
+.ironflowx.v1.ClaimRunResponse 1 claim optional message .ironflowx.v1.Claim json="claim" presence
+.ironflowx.v1.CompleteRunRequest 1 lease optional string json="lease"
+.ironflowx.v1.CompleteRunRequest 2 steps optional uint32 json="steps"
+.ironflowx.v1.CompleteRunRequest 3 output optional string json="output" oneof=_output proto3_optional presence
+.ironflowx.v1.CompleteRunResponse 1 ended optional message .ironflowx.v1.Ended json="ended" presence
+.ironflowx.v1.CompleteStepRequest 1 lease optional string json="lease"
+.ironflowx.v1.CompleteStepRequest 2 position optional uint32 json="position"
+.ironflowx.v1.CompleteStepRequest 3 output optional string json="output" oneof=_output proto3_optional presence
+.ironflowx.v1.CompleteStepResponse 1 completed optional message .ironflowx.v1.StepCompleted json="completed" oneof=answer presence
+.ironflowx.v1.CompleteStepResponse 2 failed optional message .ironflowx.v1.StepFailed json="failed" oneof=answer presence
+.ironflowx.v1.CreateKeyRequest 1 scopes repeated string json="scopes"
+.ironflowx.v1.CreateKeyRequest 2 expires_at optional message .google.protobuf.Timestamp json="expires_at" oneof=_expires_at proto3_optional presence
+.ironflowx.v1.CreateKeyRequest 3 label optional string json="label" oneof=_label proto3_optional presence
+.ironflowx.v1.CreateKeyRequest 4 if_label_absent optional bool json="if_label_absent"
+.ironflowx.v1.CreateKeyResponse 1 key optional string json="key"
+.ironflowx.v1.CreateKeyResponse 2 info optional message .ironflowx.v1.KeyInfo json="info" presence
+.ironflowx.v1.EmitBatchItem 1 ok optional message .ironflowx.v1.EmitResponse json="ok" oneof=result presence
+.ironflowx.v1.EmitBatchItem 2 error optional message .ironflowx.v1.ErrorInfo json="error" oneof=result presence
+.ironflowx.v1.EmitBatchRequest 1 items repeated message .ironflowx.v1.EmitRequest json="items"
+.ironflowx.v1.EmitBatchResponse 1 items repeated message .ironflowx.v1.EmitBatchItem json="items"
+.ironflowx.v1.EmitRequest 1 name optional string json="name"
+.ironflowx.v1.EmitRequest 2 data optional string json="data" oneof=_data proto3_optional presence
+.ironflowx.v1.EmitRequest 3 metadata optional string json="metadata" oneof=_metadata proto3_optional presence
+.ironflowx.v1.EmitRequest 4 version optional int64 json="version" oneof=_version proto3_optional presence
+.ironflowx.v1.EmitRequest 5 idempotency_key optional string json="idempotency_key" oneof=_idempotency_key proto3_optional presence
+.ironflowx.v1.EmitRequest 6 content_type optional string json="content_type" oneof=_content_type proto3_optional presence
+.ironflowx.v1.EmitResponse 1 event_id optional string json="event_id"
+.ironflowx.v1.EmitResponse 2 duplicate optional bool json="duplicate"
+.ironflowx.v1.Ended 1 run optional message .ironflowx.v1.RunEnd json="run" presence
+.ironflowx.v1.Environment 1 env optional string json="env"
+.ironflowx.v1.Environment 2 name optional string json="name"
+.ironflowx.v1.Environment 3 address optional string json="address"
+.ironflowx.v1.Environment 4 project_id optional string json="project_id"
+.ironflowx.v1.Environment 5 created_at optional message .google.protobuf.Timestamp json="created_at" presence
+.ironflowx.v1.ErrorInfo 1 kind optional string json="kind"
+.ironflowx.v1.ErrorInfo 2 message optional string json="message"
+.ironflowx.v1.ErrorInfo 3 hint optional string json="hint" oneof=_hint proto3_optional presence
+.ironflowx.v1.ErrorInfo 4 reason optional string json="reason" oneof=_reason proto3_optional presence
+.ironflowx.v1.Event 1 event_id optional string json="event_id"
+.ironflowx.v1.Event 2 name optional string json="name"
+.ironflowx.v1.Event 3 data optional string json="data" oneof=_data proto3_optional presence
+.ironflowx.v1.Event 4 metadata optional string json="metadata" oneof=_metadata proto3_optional presence
+.ironflowx.v1.Event 5 version optional int64 json="version"
+.ironflowx.v1.Event 6 idempotency_key optional string json="idempotency_key" oneof=_idempotency_key proto3_optional presence
+.ironflowx.v1.Event 7 time optional message .google.protobuf.Timestamp json="time" presence
+.ironflowx.v1.Event 8 emitted_by optional string json="emitted_by"
+.ironflowx.v1.Event 9 content_type optional string json="content_type" oneof=_content_type proto3_optional presence
+.ironflowx.v1.ExplainRunRequest 1 run_id optional string json="run_id"
+.ironflowx.v1.Explanation 1 run_id optional string json="run_id"
+.ironflowx.v1.Explanation 2 status optional string json="status"
+.ironflowx.v1.Explanation 3 reason optional string json="reason"
+.ironflowx.v1.Explanation 4 code optional string json="code"
+.ironflowx.v1.Explanation 5 since optional message .google.protobuf.Timestamp json="since" oneof=_since proto3_optional presence
+.ironflowx.v1.Explanation 6 queued_because optional string json="queued_because" oneof=_queued_because proto3_optional presence
+.ironflowx.v1.Explanation 7 function_code optional string json="function_code" oneof=_function_code proto3_optional presence
+.ironflowx.v1.Explanation 8 leased_on_label optional uint64 json="leased_on_label" oneof=_leased_on_label proto3_optional presence
+.ironflowx.v1.Explanation 9 due_at optional message .google.protobuf.Timestamp json="due_at" oneof=_due_at proto3_optional presence
+.ironflowx.v1.Explanation 10 step optional message .ironflowx.v1.StepRef json="step" presence
+.ironflowx.v1.Explanation 11 attempt optional uint32 json="attempt" oneof=_attempt proto3_optional presence
+.ironflowx.v1.Explanation 12 max_attempts optional uint32 json="max_attempts" oneof=_max_attempts proto3_optional presence
+.ironflowx.v1.Explanation 13 error optional message .ironflowx.v1.RunError json="error" presence
+.ironflowx.v1.Explanation 14 execution optional uint32 json="execution" oneof=_execution proto3_optional presence
+.ironflowx.v1.Explanation 15 held_by optional string json="held_by" oneof=_held_by proto3_optional presence
+.ironflowx.v1.Explanation 16 lease_until optional message .google.protobuf.Timestamp json="lease_until" oneof=_lease_until proto3_optional presence
+.ironflowx.v1.Explanation 17 claimable_at optional message .google.protobuf.Timestamp json="claimable_at" oneof=_claimable_at proto3_optional presence
+.ironflowx.v1.Explanation 18 lost_leases optional uint32 json="lost_leases" oneof=_lost_leases proto3_optional presence
+.ironflowx.v1.Explanation 19 max_lost_leases optional uint32 json="max_lost_leases" oneof=_max_lost_leases proto3_optional presence
+.ironflowx.v1.Explanation 20 ended_at optional message .google.protobuf.Timestamp json="ended_at" oneof=_ended_at proto3_optional presence
+.ironflowx.v1.Explanation 21 next repeated message .ironflowx.v1.Next json="next"
+.ironflowx.v1.Explanation 22 forked_from optional message .ironflowx.v1.ForkSource json="forked_from" presence
+.ironflowx.v1.Explanation 23 step_deadline optional message .google.protobuf.Timestamp json="step_deadline" oneof=_step_deadline proto3_optional presence
+.ironflowx.v1.Explanation 24 deadline optional message .google.protobuf.Timestamp json="deadline" oneof=_deadline proto3_optional presence
+.ironflowx.v1.FailRunRequest 1 lease optional string json="lease"
+.ironflowx.v1.FailRunRequest 2 failed_step optional uint32 json="failed_step" oneof=_failed_step proto3_optional presence
+.ironflowx.v1.FailRunRequest 3 code optional string json="code" oneof=_code proto3_optional presence
+.ironflowx.v1.FailRunRequest 4 message optional string json="message" oneof=_message proto3_optional presence
+.ironflowx.v1.FailRunRequest 5 final optional bool json="final" oneof=_final proto3_optional presence
+.ironflowx.v1.FailRunRequest 6 retry_after_seconds optional uint32 json="retry_after_seconds" oneof=_retry_after_seconds proto3_optional presence
+.ironflowx.v1.FailRunResponse 1 retry optional message .ironflowx.v1.Retry json="retry" oneof=answer presence
+.ironflowx.v1.FailRunResponse 2 ended optional message .ironflowx.v1.Ended json="ended" oneof=answer presence
+.ironflowx.v1.FailStepRequest 1 lease optional string json="lease"
+.ironflowx.v1.FailStepRequest 2 position optional uint32 json="position"
+.ironflowx.v1.FailStepRequest 3 code optional string json="code" oneof=_code proto3_optional presence
+.ironflowx.v1.FailStepRequest 4 message optional string json="message"
+.ironflowx.v1.FailStepRequest 5 final optional bool json="final"
+.ironflowx.v1.FailStepRequest 6 retry_after_seconds optional uint32 json="retry_after_seconds" oneof=_retry_after_seconds proto3_optional presence
+.ironflowx.v1.FailStepResponse 1 retry optional message .ironflowx.v1.Retry json="retry" oneof=answer presence
+.ironflowx.v1.FailStepResponse 2 failed optional message .ironflowx.v1.StepFailed json="failed" oneof=answer presence
+.ironflowx.v1.FailStepResponse 3 completed optional message .ironflowx.v1.StepCompleted json="completed" oneof=answer presence
+.ironflowx.v1.ForkRunRequest 1 run_id optional string json="run_id"
+.ironflowx.v1.ForkRunRequest 2 from_step optional uint32 json="from_step"
+.ironflowx.v1.ForkRunRequest 3 code optional string json="code" oneof=_code proto3_optional presence
+.ironflowx.v1.ForkRunRequest 4 idempotency_key optional string json="idempotency_key" oneof=_idempotency_key proto3_optional presence
+.ironflowx.v1.ForkRunResponse 1 run_id optional string json="run_id"
+.ironflowx.v1.ForkRunResponse 2 duplicate optional bool json="duplicate"
+.ironflowx.v1.ForkSource 1 run_id optional string json="run_id"
+.ironflowx.v1.ForkSource 2 step optional uint32 json="step"
+.ironflowx.v1.ForkTarget 1 run_id optional string json="run_id"
+.ironflowx.v1.Function 1 name optional string json="name"
+.ironflowx.v1.Function 2 code optional string json="code"
+.ironflowx.v1.Function 3 triggers repeated string json="triggers"
+.ironflowx.v1.Function 4 max_attempts optional uint32 json="max_attempts" oneof=_max_attempts proto3_optional presence
+.ironflowx.v1.Function 5 first_delay_seconds optional uint32 json="first_delay_seconds" oneof=_first_delay_seconds proto3_optional presence
+.ironflowx.v1.Function 6 max_delay_seconds optional uint32 json="max_delay_seconds" oneof=_max_delay_seconds proto3_optional presence
+.ironflowx.v1.Function 7 put_at optional message .google.protobuf.Timestamp json="put_at" presence
+.ironflowx.v1.Function 8 put_by optional string json="put_by"
+.ironflowx.v1.Function 9 run_timeout_seconds optional uint32 json="run_timeout_seconds" oneof=_run_timeout_seconds proto3_optional presence
+.ironflowx.v1.Function 10 step_timeout_seconds optional uint32 json="step_timeout_seconds" oneof=_step_timeout_seconds proto3_optional presence
+.ironflowx.v1.GetEventRequest 1 event_id optional string json="event_id" oneof=_event_id proto3_optional presence
+.ironflowx.v1.GetEventRequest 2 idempotency_key optional string json="idempotency_key" oneof=_idempotency_key proto3_optional presence
+.ironflowx.v1.GetFunctionRequest 1 name optional string json="name"
+.ironflowx.v1.GetRunJournalRequest 1 run_id optional string json="run_id"
+.ironflowx.v1.GetRunJournalRequest 2 position optional uint32 json="position" oneof=_position proto3_optional presence
+.ironflowx.v1.GetRunJournalRequest 3 limit optional uint32 json="limit" oneof=_limit proto3_optional presence
+.ironflowx.v1.GetRunJournalRequest 4 cursor optional string json="cursor" oneof=_cursor proto3_optional presence
+.ironflowx.v1.GetRunJournalResponse 1 entries repeated message .ironflowx.v1.JournalEntry json="entries"
+.ironflowx.v1.GetRunJournalResponse 2 next optional string json="next" oneof=_next proto3_optional presence
+.ironflowx.v1.GetRunRequest 1 run_id optional string json="run_id"
+.ironflowx.v1.HeartbeatRequest 1 leases repeated string json="leases"
+.ironflowx.v1.HeartbeatResponse 1 results repeated message .ironflowx.v1.HeartbeatResult json="results"
+.ironflowx.v1.HeartbeatResult 1 renewed optional message .ironflowx.v1.Renewed json="renewed" oneof=result presence
+.ironflowx.v1.HeartbeatResult 2 error optional message .ironflowx.v1.ErrorInfo json="error" oneof=result presence
+.ironflowx.v1.JournalBodyFailed 1 execution optional uint32 json="execution"
+.ironflowx.v1.JournalBodyFailed 2 error optional message .ironflowx.v1.RunError json="error" presence
+.ironflowx.v1.JournalBodyFailed 3 attempt optional uint32 json="attempt"
+.ironflowx.v1.JournalBodyFailed 4 due_at optional message .google.protobuf.Timestamp json="due_at" presence
+.ironflowx.v1.JournalCarried 1 position optional uint32 json="position"
+.ironflowx.v1.JournalCarried 2 name optional string json="name"
+.ironflowx.v1.JournalCarried 3 once optional bool json="once"
+.ironflowx.v1.JournalCarried 4 origin optional string json="origin"
+.ironflowx.v1.JournalCarried 5 input optional string json="input" oneof=_input proto3_optional presence
+.ironflowx.v1.JournalCarried 6 output optional string json="output" oneof=_output proto3_optional presence
+.ironflowx.v1.JournalCarried 7 error optional message .ironflowx.v1.RunError json="error" presence
+.ironflowx.v1.JournalClaimed 1 execution optional uint32 json="execution"
+.ironflowx.v1.JournalClaimed 2 lease_until optional message .google.protobuf.Timestamp json="lease_until" presence
+.ironflowx.v1.JournalClaimed 3 lost_lease optional bool json="lost_lease"
+.ironflowx.v1.JournalClaimed 4 lost_leases optional uint32 json="lost_leases" oneof=_lost_leases proto3_optional presence
+.ironflowx.v1.JournalCompleted 1 execution optional uint32 json="execution"
+.ironflowx.v1.JournalCompleted 2 output optional string json="output" oneof=_output proto3_optional presence
+.ironflowx.v1.JournalCreated 1 function optional string json="function"
+.ironflowx.v1.JournalCreated 2 code optional string json="code"
+.ironflowx.v1.JournalCreated 3 input optional string json="input" oneof=_input proto3_optional presence
+.ironflowx.v1.JournalCreated 4 event_id optional string json="event_id" oneof=_event_id proto3_optional presence
+.ironflowx.v1.JournalCreated 5 deadline optional message .google.protobuf.Timestamp json="deadline" oneof=_deadline proto3_optional presence
+.ironflowx.v1.JournalEntry 1 number optional uint32 json="number"
+.ironflowx.v1.JournalEntry 2 at optional message .google.protobuf.Timestamp json="at" presence
+.ironflowx.v1.JournalEntry 3 by optional string json="by"
+.ironflowx.v1.JournalEntry 4 created optional message .ironflowx.v1.JournalCreated json="created" oneof=kind presence
+.ironflowx.v1.JournalEntry 5 claimed optional message .ironflowx.v1.JournalClaimed json="claimed" oneof=kind presence
+.ironflowx.v1.JournalEntry 6 released optional message .ironflowx.v1.JournalReleased json="released" oneof=kind presence
+.ironflowx.v1.JournalEntry 7 step_began optional message .ironflowx.v1.JournalStepBegan json="step_began" oneof=kind presence
+.ironflowx.v1.JournalEntry 8 step_completed optional message .ironflowx.v1.JournalStepCompleted json="step_completed" oneof=kind presence
+.ironflowx.v1.JournalEntry 9 step_failed optional message .ironflowx.v1.JournalStepFailed json="step_failed" oneof=kind presence
+.ironflowx.v1.JournalEntry 10 body_failed optional message .ironflowx.v1.JournalBodyFailed json="body_failed" oneof=kind presence
+.ironflowx.v1.JournalEntry 11 completed optional message .ironflowx.v1.JournalCompleted json="completed" oneof=kind presence
+.ironflowx.v1.JournalEntry 12 failed optional message .ironflowx.v1.JournalFailed json="failed" oneof=kind presence
+.ironflowx.v1.JournalEntry 13 forked optional message .ironflowx.v1.JournalForked json="forked" oneof=kind presence
+.ironflowx.v1.JournalEntry 14 carried optional message .ironflowx.v1.JournalCarried json="carried" oneof=kind presence
+.ironflowx.v1.JournalEntry 15 relabelled optional message .ironflowx.v1.JournalRelabelled json="relabelled" oneof=kind presence
+.ironflowx.v1.JournalFailed 1 execution optional uint32 json="execution"
+.ironflowx.v1.JournalFailed 2 error optional message .ironflowx.v1.RunError json="error" presence
+.ironflowx.v1.JournalFailed 3 lost_leases optional uint32 json="lost_leases" oneof=_lost_leases proto3_optional presence
+.ironflowx.v1.JournalFailed 4 body_failures optional uint32 json="body_failures" oneof=_body_failures proto3_optional presence
+.ironflowx.v1.JournalForked 1 from optional message .ironflowx.v1.ForkSource json="from" presence
+.ironflowx.v1.JournalForked 2 to optional message .ironflowx.v1.ForkTarget json="to" presence
+.ironflowx.v1.JournalForked 3 step optional uint32 json="step" oneof=_step proto3_optional presence
+.ironflowx.v1.JournalForked 4 function optional string json="function" oneof=_function proto3_optional presence
+.ironflowx.v1.JournalForked 5 code optional string json="code" oneof=_code proto3_optional presence
+.ironflowx.v1.JournalForked 6 input optional string json="input" oneof=_input proto3_optional presence
+.ironflowx.v1.JournalForked 7 event_id optional string json="event_id" oneof=_event_id proto3_optional presence
+.ironflowx.v1.JournalForked 8 deadline optional message .google.protobuf.Timestamp json="deadline" oneof=_deadline proto3_optional presence
+.ironflowx.v1.JournalRelabelled 1 from optional string json="from"
+.ironflowx.v1.JournalRelabelled 2 to optional string json="to"
+.ironflowx.v1.JournalRelabelled 3 execution optional uint32 json="execution" oneof=_execution proto3_optional presence
+.ironflowx.v1.JournalReleased 1 execution optional uint32 json="execution"
+.ironflowx.v1.JournalReleased 2 due_at optional message .google.protobuf.Timestamp json="due_at" presence
+.ironflowx.v1.JournalStepBegan 1 execution optional uint32 json="execution"
+.ironflowx.v1.JournalStepBegan 2 position optional uint32 json="position"
+.ironflowx.v1.JournalStepBegan 3 name optional string json="name"
+.ironflowx.v1.JournalStepBegan 4 once optional bool json="once"
+.ironflowx.v1.JournalStepBegan 5 input optional string json="input" oneof=_input proto3_optional presence
+.ironflowx.v1.JournalStepBegan 6 sleep_until optional message .google.protobuf.Timestamp json="sleep_until" oneof=_sleep_until proto3_optional presence
+.ironflowx.v1.JournalStepBegan 7 deadline optional message .google.protobuf.Timestamp json="deadline" oneof=_deadline proto3_optional presence
+.ironflowx.v1.JournalStepCompleted 1 execution optional uint32 json="execution"
+.ironflowx.v1.JournalStepCompleted 2 position optional uint32 json="position"
+.ironflowx.v1.JournalStepCompleted 3 output optional string json="output" oneof=_output proto3_optional presence
+.ironflowx.v1.JournalStepFailed 1 execution optional uint32 json="execution"
+.ironflowx.v1.JournalStepFailed 2 position optional uint32 json="position"
+.ironflowx.v1.JournalStepFailed 3 error optional message .ironflowx.v1.RunError json="error" presence
+.ironflowx.v1.JournalStepFailed 4 attempt optional uint32 json="attempt"
+.ironflowx.v1.JournalStepFailed 5 final optional bool json="final"
+.ironflowx.v1.JournalStepFailed 6 due_at optional message .google.protobuf.Timestamp json="due_at" oneof=_due_at proto3_optional presence
+.ironflowx.v1.KeyInfo 1 key_id optional string json="key_id"
+.ironflowx.v1.KeyInfo 2 label optional string json="label" oneof=_label proto3_optional presence
+.ironflowx.v1.KeyInfo 3 scopes repeated string json="scopes"
+.ironflowx.v1.KeyInfo 4 origin optional string json="origin"
+.ironflowx.v1.KeyInfo 5 created_by optional string json="created_by" oneof=_created_by proto3_optional presence
+.ironflowx.v1.KeyInfo 6 created_at optional message .google.protobuf.Timestamp json="created_at" presence
+.ironflowx.v1.KeyInfo 7 expires_at optional message .google.protobuf.Timestamp json="expires_at" oneof=_expires_at proto3_optional presence
+.ironflowx.v1.KeyInfo 8 status optional string json="status"
+.ironflowx.v1.ListEnvironmentsResponse 1 environments repeated message .ironflowx.v1.Environment json="environments"
+.ironflowx.v1.ListEventsRequest 1 limit optional uint32 json="limit" oneof=_limit proto3_optional presence
+.ironflowx.v1.ListEventsRequest 2 cursor optional string json="cursor" oneof=_cursor proto3_optional presence
+.ironflowx.v1.ListEventsRequest 3 name optional string json="name" oneof=_name proto3_optional presence
+.ironflowx.v1.ListEventsResponse 1 events repeated message .ironflowx.v1.Event json="events"
+.ironflowx.v1.ListEventsResponse 2 next optional string json="next" oneof=_next proto3_optional presence
+.ironflowx.v1.ListFunctionsRequest 1 limit optional uint32 json="limit" oneof=_limit proto3_optional presence
+.ironflowx.v1.ListFunctionsRequest 2 cursor optional string json="cursor" oneof=_cursor proto3_optional presence
+.ironflowx.v1.ListFunctionsResponse 1 functions repeated message .ironflowx.v1.Function json="functions"
+.ironflowx.v1.ListFunctionsResponse 2 next optional string json="next" oneof=_next proto3_optional presence
+.ironflowx.v1.ListKeysRequest 1 limit optional uint32 json="limit" oneof=_limit proto3_optional presence
+.ironflowx.v1.ListKeysRequest 2 cursor optional string json="cursor" oneof=_cursor proto3_optional presence
+.ironflowx.v1.ListKeysRequest 3 label optional string json="label" oneof=_label proto3_optional presence
+.ironflowx.v1.ListKeysResponse 1 keys repeated message .ironflowx.v1.KeyInfo json="keys"
+.ironflowx.v1.ListKeysResponse 2 next optional string json="next" oneof=_next proto3_optional presence
+.ironflowx.v1.ListRunsRequest 1 function optional string json="function" oneof=_function proto3_optional presence
+.ironflowx.v1.ListRunsRequest 2 status optional string json="status" oneof=_status proto3_optional presence
+.ironflowx.v1.ListRunsRequest 3 event_id optional string json="event_id" oneof=_event_id proto3_optional presence
+.ironflowx.v1.ListRunsRequest 4 limit optional uint32 json="limit" oneof=_limit proto3_optional presence
+.ironflowx.v1.ListRunsRequest 5 cursor optional string json="cursor" oneof=_cursor proto3_optional presence
+.ironflowx.v1.ListRunsRequest 6 code optional string json="code" oneof=_code proto3_optional presence
+.ironflowx.v1.ListRunsResponse 1 runs repeated message .ironflowx.v1.RunSummary json="runs"
+.ironflowx.v1.ListRunsResponse 2 next optional string json="next" oneof=_next proto3_optional presence
+.ironflowx.v1.ListedError 1 code optional string json="code" oneof=_code proto3_optional presence
+.ironflowx.v1.ListedError 2 step optional message .ironflowx.v1.StepRef json="step" presence
+.ironflowx.v1.Next 1 operation optional string json="operation"
+.ironflowx.v1.Next 2 request optional string json="request" oneof=_request proto3_optional presence
+.ironflowx.v1.Next 3 scope optional string json="scope"
+.ironflowx.v1.Next 4 effect optional string json="effect"
+.ironflowx.v1.PutFunctionRequest 1 name optional string json="name"
+.ironflowx.v1.PutFunctionRequest 2 code optional string json="code"
+.ironflowx.v1.PutFunctionRequest 3 triggers repeated string json="triggers"
+.ironflowx.v1.PutFunctionRequest 4 max_attempts optional uint32 json="max_attempts" oneof=_max_attempts proto3_optional presence
+.ironflowx.v1.PutFunctionRequest 5 first_delay_seconds optional uint32 json="first_delay_seconds" oneof=_first_delay_seconds proto3_optional presence
+.ironflowx.v1.PutFunctionRequest 6 max_delay_seconds optional uint32 json="max_delay_seconds" oneof=_max_delay_seconds proto3_optional presence
+.ironflowx.v1.PutFunctionRequest 7 run_timeout_seconds optional uint32 json="run_timeout_seconds" oneof=_run_timeout_seconds proto3_optional presence
+.ironflowx.v1.PutFunctionRequest 8 step_timeout_seconds optional uint32 json="step_timeout_seconds" oneof=_step_timeout_seconds proto3_optional presence
+.ironflowx.v1.PutFunctionResponse 1 function optional message .ironflowx.v1.Function json="function" presence
+.ironflowx.v1.PutFunctionResponse 2 changed optional bool json="changed"
+.ironflowx.v1.RelabelRunRequest 1 run_id optional string json="run_id"
+.ironflowx.v1.RelabelRunRequest 2 code optional string json="code"
+.ironflowx.v1.RelabelRunRequest 3 if_unheld optional bool json="if_unheld"
+.ironflowx.v1.RelabelRunResponse 1 run optional message .ironflowx.v1.Run json="run" presence
+.ironflowx.v1.RelabelRunResponse 2 changed optional bool json="changed"
+.ironflowx.v1.ReleaseRunRequest 1 lease optional string json="lease"
+.ironflowx.v1.ReleaseRunResponse 1 due_at optional message .google.protobuf.Timestamp json="due_at" presence
+.ironflowx.v1.Renewed 1 lease_until optional message .google.protobuf.Timestamp json="lease_until" presence
+.ironflowx.v1.Retry 1 due_at optional message .google.protobuf.Timestamp json="due_at" presence
+.ironflowx.v1.RevokeKeyRequest 1 key_id optional string json="key_id"
+.ironflowx.v1.Run 1 run_id optional string json="run_id"
+.ironflowx.v1.Run 2 function optional string json="function"
+.ironflowx.v1.Run 3 code optional string json="code"
+.ironflowx.v1.Run 4 status optional string json="status"
+.ironflowx.v1.Run 5 input optional string json="input" oneof=_input proto3_optional presence
+.ironflowx.v1.Run 6 created_at optional message .google.protobuf.Timestamp json="created_at" presence
+.ironflowx.v1.Run 7 created_by optional string json="created_by"
+.ironflowx.v1.Run 8 due_at optional message .google.protobuf.Timestamp json="due_at" oneof=_due_at proto3_optional presence
+.ironflowx.v1.Run 9 execution optional uint32 json="execution"
+.ironflowx.v1.Run 10 lease_until optional message .google.protobuf.Timestamp json="lease_until" oneof=_lease_until proto3_optional presence
+.ironflowx.v1.Run 11 steps optional uint32 json="steps"
+.ironflowx.v1.Run 12 step optional string json="step" oneof=_step proto3_optional presence
+.ironflowx.v1.Run 13 output optional string json="output" oneof=_output proto3_optional presence
+.ironflowx.v1.Run 14 ended_at optional message .google.protobuf.Timestamp json="ended_at" oneof=_ended_at proto3_optional presence
+.ironflowx.v1.Run 15 lost_leases optional uint32 json="lost_leases"
+.ironflowx.v1.Run 16 error optional message .ironflowx.v1.RunError json="error" presence
+.ironflowx.v1.Run 17 event_id optional string json="event_id" oneof=_event_id proto3_optional presence
+.ironflowx.v1.Run 18 body_failures optional uint32 json="body_failures"
+.ironflowx.v1.Run 19 forked_from optional message .ironflowx.v1.ForkSource json="forked_from" presence
+.ironflowx.v1.Run 20 deadline optional message .google.protobuf.Timestamp json="deadline" oneof=_deadline proto3_optional presence
+.ironflowx.v1.Run 21 step_deadline optional message .google.protobuf.Timestamp json="step_deadline" oneof=_step_deadline proto3_optional presence
+.ironflowx.v1.RunEnd 1 run_id optional string json="run_id"
+.ironflowx.v1.RunEnd 2 status optional string json="status"
+.ironflowx.v1.RunEnd 3 error optional message .ironflowx.v1.RunError json="error" presence
+.ironflowx.v1.RunError 1 code optional string json="code" oneof=_code proto3_optional presence
+.ironflowx.v1.RunError 2 message optional string json="message"
+.ironflowx.v1.RunError 3 step optional message .ironflowx.v1.StepRef json="step" presence
+.ironflowx.v1.RunSummary 1 run_id optional string json="run_id"
+.ironflowx.v1.RunSummary 2 function optional string json="function"
+.ironflowx.v1.RunSummary 3 code optional string json="code"
+.ironflowx.v1.RunSummary 4 status optional string json="status"
+.ironflowx.v1.RunSummary 5 event_id optional string json="event_id" oneof=_event_id proto3_optional presence
+.ironflowx.v1.RunSummary 6 created_at optional message .google.protobuf.Timestamp json="created_at" presence
+.ironflowx.v1.RunSummary 7 created_by optional string json="created_by"
+.ironflowx.v1.RunSummary 8 due_at optional message .google.protobuf.Timestamp json="due_at" oneof=_due_at proto3_optional presence
+.ironflowx.v1.RunSummary 9 execution optional uint32 json="execution"
+.ironflowx.v1.RunSummary 10 lease_until optional message .google.protobuf.Timestamp json="lease_until" oneof=_lease_until proto3_optional presence
+.ironflowx.v1.RunSummary 11 steps optional uint32 json="steps"
+.ironflowx.v1.RunSummary 12 step optional string json="step" oneof=_step proto3_optional presence
+.ironflowx.v1.RunSummary 13 lost_leases optional uint32 json="lost_leases"
+.ironflowx.v1.RunSummary 14 error optional message .ironflowx.v1.ListedError json="error" presence
+.ironflowx.v1.RunSummary 15 ended_at optional message .google.protobuf.Timestamp json="ended_at" oneof=_ended_at proto3_optional presence
+.ironflowx.v1.RunSummary 16 body_failures optional uint32 json="body_failures"
+.ironflowx.v1.Sleeping 1 due_at optional message .google.protobuf.Timestamp json="due_at" presence
+.ironflowx.v1.StartRunRequest 1 function optional string json="function"
+.ironflowx.v1.StartRunRequest 2 input optional string json="input" oneof=_input proto3_optional presence
+.ironflowx.v1.StartRunRequest 3 idempotency_key optional string json="idempotency_key" oneof=_idempotency_key proto3_optional presence
+.ironflowx.v1.StartRunResponse 1 run_id optional string json="run_id"
+.ironflowx.v1.StartRunResponse 2 duplicate optional bool json="duplicate"
+.ironflowx.v1.StepCompleted 1 output optional string json="output" oneof=_output proto3_optional presence
+.ironflowx.v1.StepFailed 1 error optional message .ironflowx.v1.RunError json="error" presence
+.ironflowx.v1.StepRef 1 position optional uint32 json="position"
+.ironflowx.v1.StepRef 2 name optional string json="name"
+.ironflowx.v1.StepRun 1 attempt optional uint32 json="attempt"
+.ironflowx.v1.StepRun 2 timeout_at optional message .google.protobuf.Timestamp json="timeout_at" oneof=_timeout_at proto3_optional presence
+.ironflowx.v1.WhoamiResponse 1 key_id optional string json="key_id" oneof=_key_id proto3_optional presence
+.ironflowx.v1.WhoamiResponse 2 scopes repeated string json="scopes"
+.ironflowx.v1.WhoamiResponse 3 environment optional string json="environment"
+.ironflowx.v1.WhoamiResponse 4 expires_at optional message .google.protobuf.Timestamp json="expires_at" oneof=_expires_at proto3_optional presence

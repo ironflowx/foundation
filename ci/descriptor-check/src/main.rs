@@ -9,6 +9,12 @@
 //! refuse (a file twice, an import missing, a symbol twice, a name unresolved) is refused.
 //! `--write-defective <dir>` writes the defective exports `purity` serves in its place.
 //!
+//! TMR-11, for every message of the published set, not only what `ExecutionService` reaches:
+//! `--fields <v0.5.0 proto root> <committed> <proto root>...` lists every field and extension of
+//! every `.proto` file under the roots (`field_lines`) and fails unless the list is `committed`'s
+//! and holds every one of `v0.5.0`'s; `--write-fields <committed> <proto root>...` writes it, and
+//! refuses when a line already there is gone (`ci/proto-fields.sh`).
+//!
 //! Compiles `ironflowx/v1/execution.proto` from each side with protox, the compiler
 //! `ironflowx-proto`'s build script uses, without source info, so comments and positions do not
 //! count. The candidate's include roots are searched in order, so a fixture can hold only its own
@@ -777,8 +783,321 @@ fn write_defective(dir: &str) -> Result<()> {
     write_bytes("oneof-options.binpb", &oneof)
 }
 
+/// Every `.proto` file under `roots`, by its path from its root, each once.
+fn proto_files(roots: &[std::path::PathBuf]) -> Result<BTreeSet<String>> {
+    fn walk(
+        root: &std::path::Path,
+        dir: &std::path::Path,
+        out: &mut BTreeSet<String>,
+    ) -> Result<()> {
+        for entry in std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            if path.is_dir() {
+                walk(root, &path, out)?;
+            } else if path.extension().is_some_and(|x| x == "proto") {
+                let relative = path.strip_prefix(root).map_err(|e| e.to_string())?;
+                // A proto file's name is text: one not UTF-8 is refused, not read as another.
+                let name = relative
+                    .to_str()
+                    .ok_or_else(|| format!("{}: not a UTF-8 name", path.display()))?;
+                out.insert(name.to_owned());
+            }
+        }
+        Ok(())
+    }
+    let mut out = BTreeSet::new();
+    for root in roots {
+        walk(root, root, &mut out)?;
+    }
+    Ok(out)
+}
+
+/// TMR-11: one line for each field of each message (nested ones included) and each extension
+/// declared in a file of `owned`: its message (an extension's, the one it extends), number, name
+/// (an extension's, in full), label, type (a named type with its kind, `map` for a map's entry, so
+/// a message turned enum or a map turned list differs), JSON name quoted, the oneof it is in,
+/// whether it is a proto3 `optional`, whether it has presence (proto2 or proto3 alike; a singular
+/// extension always has), and whether it is an extension, ordered by message and number. Field
+/// options do not count: OPR-9 compares them for what executors read. Imports from outside the
+/// roots, the well-known types, do not count either. A file of editions, whose presence its
+/// features set, is refused.
+fn field_lines(set: &[u8], owned: &BTreeSet<String>) -> Result<Vec<String>> {
+    use prost::Message;
+    use prost_types::field_descriptor_proto::{Label, Type};
+    use prost_types::{DescriptorProto, FieldDescriptorProto, OneofDescriptorProto};
+    type Lines = Vec<(String, i32, String)>;
+    /// What of a field's file and set its line reads: its map entries, and whether it is proto2.
+    struct Context<'a> {
+        maps: &'a BTreeSet<String>,
+        proto2: bool,
+    }
+    fn line(
+        owner: &str,
+        name: &str,
+        f: &FieldDescriptorProto,
+        oneofs: &[OneofDescriptorProto],
+        context: &Context<'_>,
+    ) -> String {
+        let label = f.label().as_str_name().trim_start_matches("LABEL_");
+        let kind = match f.r#type() {
+            Type::Message if context.maps.contains(f.type_name()) => "map".to_owned(),
+            other => other
+                .as_str_name()
+                .trim_start_matches("TYPE_")
+                .to_lowercase(),
+        };
+        let r#type = match f.type_name() {
+            "" => kind,
+            named => format!("{kind} {named}"),
+        };
+        let mut line = format!(
+            "{owner} {} {name} {} {type} json={:?}",
+            f.number(),
+            label.to_lowercase(),
+            f.json_name()
+        );
+        if let Some(oneof) = f
+            .oneof_index
+            .and_then(|i| oneofs.get(usize::try_from(i).ok()?))
+        {
+            line.push_str(&format!(" oneof={}", oneof.name()));
+        }
+        if f.proto3_optional() {
+            line.push_str(" proto3_optional");
+        }
+        let presence = f.label() != Label::Repeated
+            && (context.proto2
+                || f.proto3_optional()
+                || f.oneof_index.is_some()
+                || f.extendee.is_some()
+                || matches!(f.r#type(), Type::Message | Type::Group));
+        if presence {
+            line.push_str(" presence");
+        }
+        line
+    }
+    fn extensions(
+        scope: &str,
+        declared: &[FieldDescriptorProto],
+        context: &Context<'_>,
+        out: &mut Lines,
+    ) {
+        for f in declared {
+            let name = format!("{scope}.{}", f.name());
+            let line = line(f.extendee(), &name, f, &[], context) + " extension";
+            out.push((f.extendee().to_owned(), f.number(), line));
+        }
+    }
+    fn add(prefix: &str, message: &DescriptorProto, context: &Context<'_>, out: &mut Lines) {
+        let full = format!("{prefix}.{}", message.name());
+        for nested in &message.nested_type {
+            add(&full, nested, context, out);
+        }
+        extensions(&full, &message.extension, context, out);
+        for f in &message.field {
+            let line = line(&full, f.name(), f, &message.oneof_decl, context);
+            out.push((full.clone(), f.number(), line));
+        }
+    }
+    fn map_entries(prefix: &str, message: &DescriptorProto, maps: &mut BTreeSet<String>) {
+        let full = format!("{prefix}.{}", message.name());
+        for nested in &message.nested_type {
+            map_entries(&full, nested, maps);
+        }
+        if message.options.as_ref().is_some_and(|o| o.map_entry()) {
+            maps.insert(full);
+        }
+    }
+    let prefix = |package: &str| match package {
+        "" => String::new(),
+        package => format!(".{package}"),
+    };
+    let set = prost_types::FileDescriptorSet::decode(set).map_err(|e| e.to_string())?;
+    let mut maps = BTreeSet::new();
+    for file in &set.file {
+        for message in &file.message_type {
+            map_entries(&prefix(file.package()), message, &mut maps);
+        }
+    }
+    let mut out = Vec::new();
+    for file in set.file.iter().filter(|f| owned.contains(f.name())) {
+        let proto2 = match file.syntax() {
+            "" | "proto2" => true,
+            "proto3" => false,
+            other => return Err(format!("{}: syntax {other} is not read", file.name())),
+        };
+        let context = Context {
+            maps: &maps,
+            proto2,
+        };
+        let prefix = prefix(file.package());
+        extensions(&prefix, &file.extension, &context, &mut out);
+        for message in &file.message_type {
+            add(&prefix, message, &context, &mut out);
+        }
+    }
+    out.sort();
+    Ok(out.into_iter().map(|(_, _, line)| line).collect())
+}
+
+/// The field lines of every `.proto` file under the roots, each root searched in order.
+fn fields_of(roots: &[String]) -> Result<Vec<String>> {
+    // Absolute, in order: protox opens a name that is also a path under a relative root as that
+    // root's file, so a fixture's `crates/ironflowx-proto/proto/...` would stand for another.
+    // Kept as paths: a root that is not UTF-8 read as text would name another directory.
+    let roots = roots
+        .iter()
+        .map(|root| std::fs::canonicalize(root).map_err(|e| format!("{root}: {e}")))
+        .collect::<Result<Vec<_>>>()?;
+    let roots = roots.as_slice();
+    let owned = proto_files(roots)?;
+    let set = protox::Compiler::new(roots)
+        .map_err(|e| format!("{roots:?}: {e}"))?
+        .include_imports(true)
+        .include_source_info(false)
+        .open_files(&owned)
+        .map_err(|e| format!("{roots:?}: {e:?}"))?
+        .encode_file_descriptor_set();
+    field_lines(&set, &owned).map_err(|e| format!("{roots:?}: {e}"))
+}
+
+const FIELDS_HEADER: &str = "\
+# TMR-11: every field and extension of every message of the published proto set
+# (crates/ironflowx-proto/proto), one per line: message, number, name, label, type (`map` for a
+# map's entry), JSON name, its oneof, whether it is a proto3 `optional`, whether it has presence,
+# whether it is an extension. ci/proto-fields.sh, in purity, fails when the proto's fields are not
+# these, and when a field of v0.5.0 is not here as it was. A field added is added here in the same
+# change: run ci/proto-fields.sh --write, which only adds. A field listed here stays as it is:
+# changing or dropping a line is a change by hand, with the maintainer's word.
+";
+
+/// The lines of `committed` but its comments, in order, or none when it does not exist.
+fn committed_lines(committed: &str) -> Result<Vec<String>> {
+    match std::fs::read_to_string(committed) {
+        Ok(text) => Ok(text
+            .lines()
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(str::to_owned)
+            .collect()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(format!("{committed}: {e}")),
+    }
+}
+
+/// `--write-fields`: writes the candidate's lines to `committed`, refusing when a line already
+/// there is not among them: a listed field is pinned, and only a hand edit changes it.
+fn write_fields(committed: &str, candidate: &[String]) -> Result<()> {
+    let lines = fields_of(candidate)?;
+    let new: BTreeSet<&String> = lines.iter().collect();
+    let gone: Vec<String> = committed_lines(committed)?
+        .into_iter()
+        .filter(|l| !new.contains(l))
+        .collect();
+    if !gone.is_empty() {
+        return Err(format!(
+            "it only adds, and these listed fields are gone or changed in the proto:\n{}\nput each \
+             back as it was: a published client decodes by number; drop or change a line by hand \
+             only with the maintainer's word",
+            gone.join("\n")
+        ));
+    }
+    let text = format!("{FIELDS_HEADER}{}\n", lines.join("\n"));
+    // Written whole beside it, then renamed over it: a write that fails leaves the file as it was.
+    // The temporary is removed on an error returned; a process killed mid-write leaves it behind.
+    let temporary = format!("{committed}.{}.tmp", std::process::id());
+    std::fs::write(&temporary, text)
+        .and_then(|()| std::fs::rename(&temporary, committed))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&temporary);
+            format!("{committed}: {e}")
+        })
+}
+
+/// `--fields`: the lines of `v0.5.0` missing from the candidate's, and the lines in one of the
+/// candidate and `committed` but not the other.
+fn check_fields(reference: &str, committed: &str, candidate: &[String]) -> Result<Vec<String>> {
+    let old: BTreeSet<String> = fields_of(&[reference.to_owned()])?.into_iter().collect();
+    let lines = fields_of(candidate)?;
+    let new: BTreeSet<&String> = lines.iter().collect();
+    let listed = committed_lines(committed)?;
+    let pinned: BTreeSet<&String> = listed.iter().collect();
+    let mut found = Vec::new();
+    let gone: Vec<&&String> = pinned.difference(&new).collect();
+    let added: Vec<&&String> = new.difference(&pinned).collect();
+    for line in &gone {
+        found.push(format!("not in the proto: {line}"));
+    }
+    for line in &added {
+        found.push(format!("not in {committed}: {line}"));
+    }
+    if !gone.is_empty() {
+        found.push(format!(
+            "a field {committed} lists keeps its number, name, label and type: put it back as it \
+             was; drop or change its line by hand only with the maintainer's word"
+        ));
+    } else if !added.is_empty() {
+        found.push(format!(
+            "a field is new: if it is meant, run ci/proto-fields.sh --write and commit {committed} \
+             with it"
+        ));
+    } else if listed != lines {
+        found.push(format!(
+            "{committed} is not as ci/proto-fields.sh --write writes it: run it"
+        ));
+    }
+    let gone: Vec<String> = old
+        .iter()
+        .filter(|l| !new.contains(l))
+        .map(|line| format!("v0.5.0's field is gone or changed: {line}"))
+        .collect();
+    if !gone.is_empty() {
+        found.extend(gone);
+        found.push(
+            "a field of v0.5.0 keeps its number, name, label and type: a published client decodes \
+             by number, so put it back as it was"
+                .into(),
+        );
+    }
+    Ok(found)
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let [flag, committed, roots @ ..] = args.as_slice()
+        && flag == "--write-fields"
+        && !roots.is_empty()
+    {
+        return match write_fields(committed, roots) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("proto-fields: cannot write {committed}: {e}");
+                ExitCode::from(2)
+            }
+        };
+    }
+    if let [flag, reference, committed, candidate @ ..] = args.as_slice()
+        && flag == "--fields"
+        && !candidate.is_empty()
+    {
+        return match check_fields(reference, committed, candidate) {
+            Ok(found) if found.is_empty() => {
+                println!(
+                    "proto-fields: the proto's fields are {committed}'s, and v0.5.0's are among them"
+                );
+                ExitCode::SUCCESS
+            }
+            Ok(found) => {
+                for line in found {
+                    println!("proto-fields: {line}");
+                }
+                ExitCode::from(1)
+            }
+            Err(e) => {
+                eprintln!("proto-fields: cannot compare: {e}");
+                ExitCode::from(2)
+            }
+        };
+    }
     if let [flag, path] = args.as_slice()
         && flag == "--write-defective"
     {
@@ -790,7 +1109,9 @@ fn main() -> ExitCode {
             }
         };
     }
-    let usage = "usage: descriptor-check <v0.5.0 proto root> (--exported | <proto root>...), or \
+    let usage = "usage: descriptor-check <v0.5.0 proto root> (--exported | <proto root>...), \
+                 descriptor-check --fields <v0.5.0 proto root> <committed> <proto root>..., \
+                 descriptor-check --write-fields <committed> <proto root>..., or \
                  descriptor-check --write-defective <dir>";
     let [reference, candidate @ ..] = args.as_slice() else {
         eprintln!("{usage}");
