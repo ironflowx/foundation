@@ -99,8 +99,8 @@ impl Runs {
     /// Moves the clock a millisecond past the begin's deadline, the effective one with a lease no
     /// longer than the timeout, begun after the open, and fires: the attempt fails with
     /// `ironflowx.step_timed_out` and the run is queued, retried while attempts remain, or due now
-    /// with the failure recorded for a final timeout (a `once` step); a deadline the lease still
-    /// protects would leave the run running.
+    /// with the failure recorded for a final timeout (a `once` step, or one on its last attempt);
+    /// a deadline the lease still protects would leave the run running.
     async fn times_out(&mut self) {
         let deadline = self.timeouts.timeout_at.expect("a deadline");
         self.clock

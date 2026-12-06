@@ -103,7 +103,7 @@ _Avoid_: Log record (that is the segment log's own type)
 The head of every record after the genesis record: format version, incarnation token, record ID, attribution and event-clock time.
 
 **Entry**:
-One change inside a record, of one kind: an event, or one of execution rules' (a function put, a run created, a claim, a lease renewed or lost, a run released, a step begun, completed or failed, a run completed or failed, and from 0.6 the companions of a put, a creation or a fork, and a begin: a function's timeouts, a run's deadline, a step's deadline and a scheduled sleep). A record's entries are ordered.
+One change inside a record, of one kind: an event, or one of execution rules' (among them a function put, a run created, a claim, a lease renewed or lost, a run released, a step begun, completed or failed, a run completed or failed, and from 0.6 the companions of a put, a creation or a fork, and a begin: a function's timeouts, a run's deadline, a step's deadline and a scheduled sleep). A record's entries are ordered.
 
 **Record ID**:
 A record's own UUIDv7, drawn by the writer at the append and copied by replay. A copy of a directory keeps the IDs of the records it copied, and what each copy appends next has its own. `read.db` keeps the last applied record's, and open compares it with the log's record at that position.

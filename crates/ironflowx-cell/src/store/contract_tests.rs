@@ -916,3 +916,46 @@ fn a_run_end_that_cannot_clear_its_steps_deadline_answers_the_error() {
     let after = (t.run(run).unwrap(), t.step(run, 1).unwrap());
     assert_eq!(after, before, "the run and {step:?} as they were");
 }
+
+/// A put that cannot clear the triggers of the function it replaces answers SQLite's error and
+/// changes nothing, rather than commit the new definition beside the old triggers.
+#[test]
+fn a_put_that_cannot_clear_its_old_triggers_answers_the_error() {
+    let mut t = SqlTables::empty();
+    let old = Function {
+        definition: Definition {
+            name: "charge".into(),
+            code: "v1".into(),
+            triggers: vec!["order.placed".into()],
+            max_attempts: None,
+            first_delay_seconds: None,
+            max_delay_seconds: None,
+            run_timeout_seconds: None,
+            step_timeout_seconds: None,
+        },
+        put_at: Timestamp::from_millis(100),
+        put_by: emitter(),
+    };
+    t.put_function(&old).unwrap();
+    t.0.execute_batch(
+        "CREATE TRIGGER refuse BEFORE DELETE ON function_triggers
+         BEGIN SELECT RAISE(ABORT, 'refused trigger delete'); END",
+    )
+    .unwrap();
+    let new = Function {
+        definition: Definition {
+            code: "v2".into(),
+            triggers: Vec::new(),
+            ..old.definition.clone()
+        },
+        put_at: Timestamp::from_millis(200),
+        ..old.clone()
+    };
+    let refused = t.put_function(&new).unwrap_err();
+    assert_eq!(refused.to_string(), "refused trigger delete");
+    assert_eq!(
+        t.function("charge").unwrap(),
+        Some(old),
+        "the old function, triggers and all"
+    );
+}

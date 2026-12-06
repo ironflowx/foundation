@@ -978,8 +978,9 @@ pub enum Outcome {
         run: Run,
         changed: bool,
     },
-    /// `Command::Fire`: how many runs it failed, and the earliest deadline still pending after
-    /// them, passed or not.
+    /// `Command::Fire`: how many timeouts it fired, a run's failure by its run timeout or a step's
+    /// attempt failed by its step timeout, and the earliest deadline still pending after them,
+    /// passed or not.
     Fired {
         fired: u32,
         next_due: Option<Timestamp>,
