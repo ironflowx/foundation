@@ -1,0 +1,9 @@
+[package]
+name = "f"
+publish = false
+edition = "2024"
+
+[dependencies]
+a = { git = "https://example.invalid/a", tag = "v0.5.0" }
+
+[workspace]
