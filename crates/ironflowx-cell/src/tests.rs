@@ -6653,8 +6653,8 @@ async fn next_deadline_leaves_out_a_step_behind_its_runs_deadline() {
 }
 
 /// A run timeout that ends a run with a timed step open clears the step's stored deadline in the
-/// live store, which `steps_by_deadline` then leaves out (its membership is
-/// `the_step_deadline_index_holds_only_open_timed_steps`'s), and `next_deadline` names none; a
+/// live store, which `steps_by_deadline` then leaves out (the index membership is checked by
+/// `the_step_deadline_index_holds_only_open_timed_steps`), and `next_deadline` names none; a
 /// rebuild of `read.db` from the log folds the same rows.
 #[tokio::test]
 async fn an_ended_runs_open_step_leaves_no_deadline_live_or_rebuilt() {

@@ -103,7 +103,7 @@ _Avoid_: Log record (that is the segment log's own type)
 The head of every record after the genesis record: format version, incarnation token, record ID, attribution and event-clock time.
 
 **Entry**:
-One change inside a record, of one kind: an event, or one of execution rules' (a function put, a run created, a claim, a lease renewed or lost, a run released, a step begun, completed or failed, a run completed or failed). A record's entries are ordered.
+One change inside a record, of one kind: an event, or one of execution rules' (among them a function put, a run created, a claim, a lease renewed or lost, a run released, a step begun, completed or failed, a run completed or failed, and from 0.6 the companions of a put, a creation or a fork, and a begin: a function's timeouts, a run's deadline, a step's deadline and a scheduled sleep). A record's entries are ordered.
 
 **Record ID**:
 A record's own UUIDv7, drawn by the writer at the append and copied by replay. A copy of a directory keeps the IDs of the records it copied, and what each copy appends next has its own. `read.db` keeps the last applied record's, and open compares it with the log's record at that position.
@@ -218,13 +218,13 @@ _Avoid_: the origin of a run, which is what created it
 A direct start's or a fork's idempotency key. Start keys are a space of their own, beside events' keys, shared by starts and forks, and each names one run of one function for as long as the run lasts: a start or a fork of that function again with it answers that run as a duplicate, and a start or a fork of another function with it is a conflict (`idempotency_key_other_function`).
 
 **Run summary**:
-A run as a list shows it: without its input, its output or its error's message.
+A run as a list shows it: without its input, its output, its error's message or its deadlines, the run's and the open step's.
 
 **Executor**:
 Any program that claims runs and performs their code, with a key that holds `execute`.
 
 **Execution**:
-One executor's turn at a run, from its claim until it ends, is released, is superseded or its run is relabelled; numbered from 1 per run.
+One executor's turn at a run, from its claim until it ends, is released, sleeps, times out, is superseded or its run is relabelled; numbered from 1 per run.
 
 **Lease**:
 An execution's hold on its run, with a deadline after which another claim may take the run; its text is `<run-id>.<execution>`, and every call about the run sends it. An accepted call that appends renews it.
@@ -309,7 +309,7 @@ An operation that would move the run, ready to send: its whole request as JSON t
 How many runs of the same function and code label an execution holds at that moment. It counts leases, not executors: zero means most likely no executor serves the label.
 
 **Queued because** (`queued_because`):
-The last thing that left a waiting run queued: `created`, `forked`, `released`, `retried` or `relabelled`, the latest such entry of its journal.
+The last thing that left a waiting run queued: `created`, `forked`, `released`, `retried`, `relabelled` or `slept` (a sleep's `released`, once its due time has come), the latest such entry of its journal.
 
 ### Packaging
 

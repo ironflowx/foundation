@@ -98,6 +98,13 @@ The behavior runner and its feature files are workspace test inputs.
 | The execution service as 0.4 has it: an executor cannot tell a fork or a relabelled run, but that a `ReleaseRun` from an execution a relabel ended is `Conflict` (FRK-040) | OPR-9 in [Invariants](../invariants.md): `ci/execution-descriptor.sh`, and the app's `executors.feature` |
 | Execution request limits, lost lease replies and retry wakes | Integration tests under RUN-12, RUN-13 and RUN-16 in [Invariants](../invariants.md) |
 | Scenarios for the host helper's readiness, access log, and drain then close (D133) | `ironflowx-host`'s integration tests, `tests/readiness.rs`, `tests/logging.rs` and `tests/serve.rs` |
+| Nothing fires before its effective deadline, at every boundary | TMR-1: `a_step_timeout_fires_at_its_effective_deadline_not_before` and `a_deadline_is_due_at_it_earliest_first` in `ironflowx-execution`'s `tests/rules.rs`, and the execution model ([Invariants](../invariants.md)) |
+| Every passed deadline fires in a batch with room for it, earliest first | TMR-2: `twelve_hundred_overdue_runs_drain_in_three_fires_by_run_id` in `ironflowx-behaviors`' `tests/run_timeouts.rs`, and the execution model |
+| The race between a late report and a fire, and every call's answer after each kind of timeout | TMR-3: `every_call_after_each_kind_of_timeout` in `tests/rules.rs`, and the execution model, which interleaves calls and fires at random |
+| A 0.5 executor works unchanged | TMR-9: OPR-9's check, `ci/execution-descriptor.sh`, and the app's `executors.feature` with the 0.5 reference executors |
+| A fire's record stays under the append cap | RUN-12: `a_full_fire_is_one_record_under_the_cap` in `ironflowx-cell` and `a_step_timeouts_entry_at_its_largest` in `tests/rules.rs` |
+| A test-mode engine whose clock a test moves through the door | The testing row after 0.6 |
+| Timers under clock skew and storage faults | The M0 gate's seeded simulation |
 | No `Call` can act as the engine (`embedder:engine`) | No call carries the engine's maker, so no scenario can try: TMR-8's unit tests and lint in [Invariants](../invariants.md) (D165) |
 | The embedder's call as a scenario | In process only, and no door carries it, so the proto client adapter cannot run it: a test per operation in `ironflowx-operations`' `tests/embedder.rs` proves it (TEN-1, TEN-6, D121) |
 | What a restart does with its read store: keeps one that matches its log, rebuilds one that diverged from it whatever its last record holds, and refuses one ahead of it or a log in another format | LED-8 and LED-12: the deterministic tests and the crash test (`../invariants.md`) |

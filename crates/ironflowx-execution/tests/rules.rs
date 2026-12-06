@@ -7844,7 +7844,12 @@ fn a_put_folds_only_what_kind_1_encodes() {
     });
     let mut written = Vec::new();
     encode(&put.clone().into(), &mut written);
-    let decoded = decode(&mut written.as_slice()).expect("decodes");
+    let mut rest = written.as_slice();
+    let decoded = decode(&mut rest).expect("decodes");
+    assert!(
+        rest.is_empty(),
+        "kind 1 leaves no bytes, a timeout's among them"
+    );
     let timeout_after = |entries: &[Stored]| {
         let mut s = Store::default();
         fold(&mut s.tables, entries, Timestamp::from_millis(T), &key(1)).unwrap();
@@ -8137,12 +8142,19 @@ fn a_begin_takes_the_lower_timeout_and_writes_its_deadline() {
 /// combining accent (U+0301, 2 bytes) escapes to `\u{301}`, 7 bytes, the widest escape for its
 /// length; a quote doubles, and a longer character escapes to at most 9 bytes from 3 or 4. A
 /// retried timeout writes one `RetryScheduled`, a final one a `StepFailed` and a `Released`.
-/// architecture.md quotes both as step-1 measurements, beside its own bound on a fire of 500.
+/// Each is measured at a 13-digit time, `T`, and at a 14-digit one, a byte more each.
+/// architecture.md quotes all four as step-1 measurements, beside its own bound on a fire of 500.
 #[test]
 fn a_step_timeouts_entry_at_its_largest() {
-    for (max_attempts, size) in [(3, 1_306), (1, 1_342)] {
+    const T14: i64 = 10_000_000_000_000;
+    for (begun, max_attempts, size) in [
+        (T, 3, 1_306),
+        (T, 1, 1_342),
+        (T14, 3, 1_307),
+        (T14, 1, 1_343),
+    ] {
         let mut s = Store {
-            time: T,
+            time: begun,
             ..Store::default()
         };
         let d = Definition {
@@ -8155,7 +8167,7 @@ fn a_step_timeouts_entry_at_its_largest() {
         let lease = claim_10(&mut s, &key(1)).unwrap().to_string();
         let name = "\u{301}".repeat(128);
         s.outcome(begin(&lease, 1, &name), &key(1)).unwrap();
-        s.time = T + 30_000;
+        s.time = begun + 30_000;
         let (_, entries, _) = fire(&mut s, 500).into_parts();
         assert!(
             matches!(
@@ -8172,7 +8184,7 @@ fn a_step_timeouts_entry_at_its_largest() {
         assert_eq!(
             bytes.len(),
             size,
-            "the entries of {max_attempts} attempts, before the record's framing"
+            "the entries of {max_attempts} attempts begun at {begun}, before the record's framing"
         );
     }
 }

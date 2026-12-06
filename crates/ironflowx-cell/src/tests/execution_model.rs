@@ -1185,8 +1185,8 @@ fn times_out_once(conn: &rusqlite::Connection, view: &ReadStore<'_>, id: RunId, 
     let events: usize = conn
         .query_row(
             "SELECT count(*) FROM events WHERE name IN ('ironflowx.run.completed', \
-             'ironflowx.run.failed') AND instr(data, ?1) > 0",
-            [format!(r#""run_id":"{id}""#).into_bytes()],
+             'ironflowx.run.failed') AND json_extract(CAST(data AS TEXT), '$.run_id') = ?1",
+            [id.to_string()],
             |row| row.get(0),
         )
         .unwrap();
@@ -2011,7 +2011,7 @@ impl Model {
         &self,
         limit: FireLimit,
         now: Timestamp,
-        live: &[(Timestamp, String, RunId)],
+        live: &[(Timestamp, String)],
         (steps, fired): (usize, Option<u32>),
     ) {
         let conn = self.ledger.store.lock().unwrap();
@@ -2028,7 +2028,7 @@ impl Model {
                 steps_left.push((effective, found.steps, found.sequence));
             }
         }
-        for (deadline, text, id) in live {
+        for (deadline, text) in live {
             let key = (*deadline, text.clone());
             if ironflowx_execution::get_run(&view, text)
                 .unwrap()
@@ -2043,8 +2043,8 @@ impl Model {
             let sequence: u64 = conn
                 .query_row(
                     "SELECT sequence FROM events WHERE name = 'ironflowx.run.failed' \
-                     AND instr(data, ?1) > 0",
-                    [format!(r#""run_id":"{id}""#).into_bytes()],
+                     AND json_extract(CAST(data AS TEXT), '$.run_id') = ?1",
+                    [text],
                     |row| row.get(0),
                 )
                 .unwrap();
@@ -2131,7 +2131,7 @@ impl Model {
         let runs: Vec<_> = live
             .iter()
             .filter(|(.., step)| step.is_none())
-            .map(|(deadline, text, id, _)| (*deadline, text.clone(), *id))
+            .map(|(deadline, text, ..)| (*deadline, text.clone()))
             .collect();
         let steps = fired.iter().filter(|(.., step)| step.is_some()).count();
         let answered = match &result {
