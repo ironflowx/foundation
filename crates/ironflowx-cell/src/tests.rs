@@ -6942,16 +6942,16 @@ async fn after_a_reopen_steps_fire_in_effective_order() {
 }
 
 /// D182: a store this version wrote is never reused by an earlier 0.6 build, and a store such a
-/// build made or folded into is never reused by this one. Every writer from v0.5.0 until the
-/// rename probes `triggers` at open, as this version probes `function_triggers`, and probes
-/// nothing else this version lacks; so the newest of them rebuilds this store. The emulated
-/// rollback leaves what an earlier build's fold leaves: `triggers`, a final step timeout folded
-/// without its run's `timed_out` mark (before #362), and the deadline of a released execution's
-/// open step kept (#361, or a round trip through it). Opened again here, the store is rebuilt,
-/// and the timed-out execution's release answers `Conflict` rather than `Released`.
+/// build made or folded into is never reused by this one. The newest earlier writer's open is this
+/// one's but for the name it probes the triggers' table by, `triggers`: `store::existing` under
+/// that name is its decision, and discards this store. The emulated rollback leaves what an
+/// earlier build's fold leaves: `triggers`, a final step timeout folded without its run's
+/// `timed_out` mark (before #362), and the deadline of a released execution's open step kept
+/// (#361, or a round trip through it). Opened again here, the store is rebuilt, and the timed-out
+/// execution's release answers `Conflict` rather than `Released`.
 #[tokio::test]
 async fn a_store_an_earlier_0_6_build_reads_is_rebuilt_both_ways() {
-    use ironflowx_execution::{Command, FireLimit, Outcome as Answer};
+    use ironflowx_execution::{Command, Entry, FireLimit, Outcome as Answer};
     let dir = tempfile::tempdir().unwrap();
     let env = new_env_ref();
     let clock = clock();
@@ -7003,18 +7003,52 @@ async fn a_store_an_earlier_0_6_build_reads_is_rebuilt_both_ways() {
     let fired = execute(&ledger, fire).await.unwrap();
     assert!(matches!(fired, Answer::Fired { fired: 1, .. }), "{fired:?}");
     let read = ledger.get_run(&timed_out.to_string()).await.unwrap();
-    assert!(read.timed_out, "a final step timeout: {read:?}");
+    assert!(read.timed_out, "{read:?}");
     ledger.close().await;
-    let path = dir.path().join("read.db");
-    let conn = rusqlite::Connection::open(&path).unwrap();
-    let probe = |table: &str| {
-        conn.prepare(&format!("SELECT function, event_name FROM {table} LIMIT 0"))
-            .is_ok()
+    // A final timeout, the step's outcome and a release, not a retry, which sets the mark too.
+    let (records, head) = log_records(dir.path());
+    let Some(record::Decoded::Entries { entries, .. }) = records.last() else {
+        panic!("the fire's record");
     };
-    assert!(!probe("triggers"), "an earlier build's probe fails here");
-    assert!(probe("function_triggers"), "this version's probe prepares");
-    conn.execute_batch("CREATE TABLE sentinel (x)").unwrap();
-    drop(conn);
+    let path = dir.path().join("read.db");
+    // None after a retry, which leaves the step open: the comparison below then names it.
+    let message: Option<String> = rusqlite::Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT error_message FROM steps WHERE run_id = ?1",
+            [timed_out.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let error = ironflowx_execution::RunError {
+        code: Some("ironflowx.step_timed_out".into()),
+        message: message.unwrap_or_default(),
+        step: Some(ironflowx_execution::StepRef {
+            position: 1,
+            name: "pay".into(),
+        }),
+    };
+    let expected = [
+        Entry::StepFailed {
+            run: *timed_out,
+            position: 1,
+            error,
+        },
+        Entry::Released { run: *timed_out },
+    ];
+    assert!(
+        entries.execution.len() == 2
+            && entries.execution.iter().zip(&expected).all(|(s, e)| s == e),
+        "{:?}",
+        entries.execution
+    );
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("CREATE TABLE sentinel (x)")
+        .unwrap();
+    let kept = |triggers| crate::store::existing(&path, env, head, triggers).is_some();
+    assert!(!kept("triggers"), "the newest earlier writer discards it");
+    assert!(kept(crate::store::TRIGGERS), "this version keeps it");
     let sentinel = |ledger: &Ledger| -> u64 {
         let conn = ledger.store.lock().unwrap();
         let sql = "SELECT count(*) FROM sqlite_master WHERE name = 'sentinel'";
@@ -7026,25 +7060,38 @@ async fn a_store_an_earlier_0_6_build_reads_is_rebuilt_both_ways() {
     let open_step = (released.to_string(), 1, None);
     assert!(before.4.contains(&open_step), "{:?}", before.4);
     ledger.close().await;
+    let stale = || -> Option<i64> {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let sql = "SELECT deadline FROM steps WHERE run_id = ?1";
+        conn.query_row(sql, [released.to_string()], |r| r.get(0))
+            .unwrap()
+    };
     // What an earlier build's fold leaves, with or without its table's name.
     let folded_earlier = |rename: &str| {
         let conn = rusqlite::Connection::open(&path).unwrap();
         conn.execute_batch(rename).unwrap();
-        conn.execute("UPDATE runs SET timed_out = 0", []).unwrap();
-        conn.execute(
+        let marks = conn.execute(
+            "UPDATE runs SET timed_out = 0 WHERE id = ?1",
+            [timed_out.to_string()],
+        );
+        assert_eq!(marks.unwrap(), 1);
+        let kept = conn.execute(
             "UPDATE steps SET deadline = ?1 WHERE run_id = ?2",
             rusqlite::params![T + 30_000, released.to_string()],
-        )
-        .unwrap();
+        );
+        assert_eq!(kept.unwrap(), 1);
+        drop(conn);
+        assert_eq!(stale(), Some(T + 30_000));
     };
     // The hazard the rename fences: the records alone do not show an earlier build's fold, so a
-    // store that kept this version's table names is reused and misreads the timed-out run.
+    // store that kept this version's table names is reused and misreads both runs.
     folded_earlier("");
     let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
     assert_eq!(sentinel(&ledger), 1, "reused without the rename");
     let read = ledger.get_run(&timed_out.to_string()).await.unwrap();
     assert!(!read.timed_out, "the mark an earlier build's fold left out");
     ledger.close().await;
+    assert_eq!(stale(), Some(T + 30_000), "the deadline it kept");
     folded_earlier("ALTER TABLE function_triggers RENAME TO triggers");
     let ledger = Ledger::open(dir.path(), env, clock.clone()).await.unwrap();
     assert_eq!(sentinel(&ledger), 0, "a rebuild");

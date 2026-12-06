@@ -251,7 +251,7 @@ pub(crate) fn open(
     rebuild: bool,
 ) -> std::io::Result<Connection> {
     let path = dir.join("read.db");
-    if !rebuild && let Some(conn) = existing(&path, env, watermark) {
+    if !rebuild && let Some(conn) = existing(&path, env, watermark, TRIGGERS) {
         return with_later_indexes(conn).map_err(std::io::Error::other);
     }
     for suffix in ["", "-wal", "-shm"] {
@@ -273,7 +273,8 @@ pub(crate) fn open(
 /// one also clears each open step deadline whose execution ended, which #361 kept, so the store
 /// matches a rebuild's: a step's still open, and a `once` step's a later begin failed with
 /// `ironflowx.unknown_outcome`, open when its execution ended. Before the index, so an open that
-/// fails between them clears again.
+/// fails between them clears again. Since D182, open rebuilds every store an earlier build wrote
+/// before this runs, so on the stores it keeps these change nothing.
 fn with_later_indexes(conn: Connection) -> rusqlite::Result<Connection> {
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS events_by_name ON events (name, sequence);
@@ -341,7 +342,19 @@ fn ours(conn: &Connection, env: EnvRef) -> Option<u64> {
     ours.then_some(applied)
 }
 
-fn existing(path: &Path, env: EnvRef, watermark: u64) -> Option<Connection> {
+/// The table of each function's triggers, which `existing` probes by this name. Every writer from
+/// v0.5.0 to the one before this rename called it `triggers` and probed that; the newest of them
+/// opens as this one does otherwise, so `existing` with `"triggers"` is its decision (D182).
+pub(crate) const TRIGGERS: &str = "function_triggers";
+
+/// The store at `path`, if `meta` agrees and every table this version reads prepares, the
+/// triggers' as the table `triggers` names; none, to be rebuilt, otherwise.
+pub(crate) fn existing(
+    path: &Path,
+    env: EnvRef,
+    watermark: u64,
+    triggers: &str,
+) -> Option<Connection> {
     if !path.exists() {
         return None;
     }
@@ -352,7 +365,9 @@ fn existing(path: &Path, env: EnvRef, watermark: u64) -> Option<Connection> {
         conn.prepare(&format!("SELECT {EVENT_COLUMNS} LIMIT 0"))?;
         conn.prepare("SELECT key, event_id FROM event_idempotency LIMIT 0")?;
         conn.prepare(&format!("SELECT {FUNCTION_COLUMNS} LIMIT 0"))?;
-        conn.prepare("SELECT function, event_name FROM function_triggers LIMIT 0")?;
+        conn.prepare(&format!(
+            "SELECT function, event_name FROM {triggers} LIMIT 0"
+        ))?;
         conn.prepare(&format!("SELECT {RUN_COLUMNS} LIMIT 0"))?;
         // `run_id` too, which the step lookup reads beside the columns it returns.
         conn.prepare(&format!("SELECT run_id, {STEP_COLUMNS} LIMIT 0"))?;
