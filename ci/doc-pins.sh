@@ -15,7 +15,10 @@ ci/must-reject.sh "release.sh reads version 0.5.0," "b is at 0.5.0," "z is liste
   "b requires a ^0.5.0," "b requires a from git," "a requires b from git," \
   "a requires c by path alone," "b requires c by path alone," "e requires a ^0.5," \
   "g requires a ^0.4," "f requires a from git," "'y z' is not one crate name" \
+  "a is listed more than once" "requires a 0.6.0,<0.6.4," "a requires a *," "c requires a *," \
   "newest release section is '## 0.5.0'," -- \
   ci/check-versions.sh ci/fixtures/stale-version
 ci/must-reject.sh "no [workspace.package] version" -- ci/check-versions.sh ci/fixtures/versions-unset
+ci/must-reject.sh "newest release section is '## 0.6.0'," -- \
+  ci/check-versions.sh ci/fixtures/versions-bare-heading
 ci/check-versions.sh ci/fixtures/versions-ok

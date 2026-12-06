@@ -4,7 +4,7 @@ Each release lists what it adds and changes. All published crates share one vers
 
 ## 0.6.0 - Timers
 
-A run can wait for a time, and nothing waits for ever: sleep, step timeouts and run timeouts, and
+A run can wait for a time, and a run or a step can time out: sleep, step and run timeouts, and
 the engine's first work no request asks for, the timer driver that fires the timeouts that are due
 ([#354](https://github.com/ironflowx/foundation/issues/354)). An executor written for 0.5 works
 unchanged; an embedder that wants timeouts serves through `ironflowx-host`, which runs the driver,

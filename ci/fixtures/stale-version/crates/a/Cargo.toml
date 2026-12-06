@@ -6,3 +6,4 @@ edition.workspace = true
 [dev-dependencies]
 b-git = { package = "b", git = "https://example.invalid/b", tag = "v0.5.0", version = "=0.5.0" }
 c = { path = "../c" }
+a-self = { package = "a", path = ".", version = "*" }

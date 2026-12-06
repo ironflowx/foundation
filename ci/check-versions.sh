@@ -13,10 +13,9 @@
 # package, or a published crate's on itself as a dev-dependency, which Cargo strips when it
 # packages; and a git requirement of an unpublished package's dev-dependency (the behaviors'
 # v0.5.0 client, TMR-9).
-# A `[workspace.dependencies]` requirement is compared as Cargo reads it: spaces and build
-# metadata (`+...`) dropped.
-# shortcut: a self dev-dependency written with `version = "*"` reads as path-only, since Cargo
-# reports both as `*`, and would ship; no manifest here writes one. Upgrade if one ever does.
+# A path dependency that writes `version = "*"` is not path-only: Cargo reports both as `*`, so
+# the manifests are read for it. A `[workspace.dependencies]` requirement is compared as Cargo
+# reads it: spaces and each comparator's build metadata (`+...`) dropped.
 # shortcut: tomllib reads TOML 1.0, so a manifest only TOML 1.1 allows (a multi-line inline table)
 # is refused although Cargo takes it; none here is. Upgrade when tomllib reads 1.1.
 # Needs `jq`, and Python 3.11 or later for `tomllib`: Cargo reports neither the workspace's own
@@ -28,13 +27,13 @@ python3 -c 'import tomllib' 2>/dev/null ||
 
 # The workspace version and every [workspace.dependencies] entry, as Cargo's TOML reads them.
 manifest=$(python3 -c '
-import json, sys, tomllib
+import json, re, sys, tomllib
 ws = tomllib.load(open(sys.argv[1], "rb")).get("workspace", {})
 deps = []
 for key, d in ws.get("dependencies", {}).items():
     d = {"version": d} if isinstance(d, str) else d
     req = d.get("version")
-    req = req.replace(" ", "").split("+")[0] if isinstance(req, str) else req
+    req = re.sub(r"\+[0-9A-Za-z.-]*", "", req.replace(" ", "")) if isinstance(req, str) else req
     deps.append({"name": d.get("package", key), "req": req,
                  "path": "path" in d, "git": "git" in d})
 print(json.dumps({"version": ws.get("package", {}).get("version"), "deps": deps}))
@@ -55,10 +54,14 @@ found+=$'\n'$(jq -r --arg v "$version" '.packages[] | select(.publish != [] and 
 
 # The published crates against ci/published, the list ci/public-api.sh snapshots.
 # A line that is not one name is a finding, and left out of the comparison.
-lines=$(grep -v -e '^#' -e '^$' "$root/ci/published")
-bad=$(grep -v -x -E '[a-z0-9_-]+' <<<"$lines" || [ $? -eq 1 ])
+lines=$(grep -v -e '^#' -e '^$' "$root/ci/published" || [ $? -eq 1 ])
+bad=$(grep -v -x -E '[A-Za-z0-9_-]+' <<<"$lines" | sed '/^$/d' || [ $? -eq 1 ])
 [ -z "$bad" ] || found+=$'\n'"$root/ci/published: '${bad%%$'\n'*}' is not one crate name"
-listed=$(grep -x -E '[a-z0-9_-]+' <<<"$lines" | sort || [ $? -eq 1 ])
+listed=$(grep -x -E '[A-Za-z0-9_-]+' <<<"$lines" | sort || [ $? -eq 1 ])
+for name in $(uniq -d <<<"$listed"); do
+  found+=$'\n'"$root/ci/published: $name is listed more than once"
+done
+listed=$(uniq <<<"$listed")
 published=$(jq -r '.packages[] | select(.publish != []) | .name' <<<"$workspace" | sort)
 count=$(jq '[.packages[] | select(.publish != [])] | length' <<<"$workspace")
 only_listed=$(comm -23 <(echo "$listed") <(echo "$published"))
@@ -80,7 +83,8 @@ found+=$'\n'$(jq -r --arg v "$version" --argjson m "$members" --arg at "$root/Ca
 # manifest Cargo cannot read stops the check.
 json=$workspace
 if [ -d "$root/examples" ]; then
-  # Relative to examples/, so a `target` above it in <root> skips nothing; a link loop stops it.
+  # Relative to examples/, so a `target` above it in <root> skips nothing. A link loop is skipped
+  # (BSD find) or stops the check (GNU find), never followed for ever.
   examples=$(cd "$root/examples" && find -L . -name target -prune -o -name Cargo.toml -print | sort)
   while IFS= read -r example; do
     [ -n "$example" ] || continue
@@ -88,14 +92,31 @@ if [ -d "$root/examples" ]; then
     json+=$'\n'$out
   done <<<"$examples"
 fi
-deps=$(jq -s -c --argjson m "$members" 'map(.packages[]) | unique_by(.id) | [.[] as $p
-  | $p.dependencies[] | select(.name as $n | $m | index($n))
+list=$(jq -s -r 'map(.packages[].manifest_path) | unique | .[]' <<<"$json")
+paths=()
+while IFS= read -r path; do [ -z "$path" ] || paths+=("$path"); done <<<"$list"
+# Each manifest's dependency keys that write `version = "*"`, in any table, as Cargo's TOML reads.
+starred=$(python3 -c '
+import json, sys, tomllib
+out = {}
+for path in sys.argv[1:]:
+    m = tomllib.load(open(path, "rb"))
+    tables = [m] + list(m.get("target", {}).values())
+    out[path] = sorted({key for t in tables for s in ("dependencies", "dev-dependencies",
+        "build-dependencies", "dev_dependencies", "build_dependencies")
+        for key, d in t.get(s, {}).items()
+        if isinstance(d, dict) and str(d.get("version", "")).replace(" ", "") == "*"})
+print(json.dumps(out))
+' "${paths[@]}")
+deps=$(jq -s -c --argjson m "$members" --argjson s "$starred" 'map(.packages[]) | unique_by(.id)
+  | [.[] as $p | $p.dependencies[] | select(.name as $n | $m | index($n))
   | . + {from: "\($p.manifest_path): \($p.name)", published: ($p.publish != []),
-    own: (.name == $p.name)}]' <<<"$json")
+    own: (.name == $p.name), starred: ((.rename // .name) as $k | $s[$p.manifest_path] | index($k))}]' \
+  <<<"$json")
 found+=$'\n'$(jq -r --arg v "$version" '.[]
   | if (.source // "") | startswith("git+") then
       select(.published or .kind != "dev") | "\(.from) requires \(.name) from git, not \($v)"
-    elif .req == "*" and .path != null then
+    elif .req == "*" and .path != null and .starred == null then
       select(.published and (.kind != "dev" or (.own | not)))
       | "\(.from) requires \(.name) by path alone, not \($v)"
     else
