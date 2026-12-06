@@ -1,0 +1,10 @@
+[package]
+name = "b"
+version = "0.5.0"
+edition.workspace = true
+
+[dependencies]
+a.workspace = true
+
+[dev-dependencies]
+b = { path = "." }

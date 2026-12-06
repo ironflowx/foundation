@@ -237,7 +237,8 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: ci/public-api.sh
 
-  # D16: docs name only the segment-log version Cargo.toml pins.
+  # D16: docs name only the segment-log version Cargo.toml pins. The published crates and every
+  # requirement on one are at the workspace version, the newest CHANGELOG release (#366).
   doc-pins:
     runs-on: ubuntu-latest
     steps:

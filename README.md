@@ -27,11 +27,12 @@ Library crates: an engine that opens on a data directory and admits calls with a
 - Read an event by ID or idempotency key, or list events newest first, all of them or one exact name, as soon as any emit returns.
 - Define functions that start runs from events or direct requests. Executors claim leased runs,
   record step outcomes and replay them after a crash.
+- Wait without holding anything: a sleep step queues its run until a time, with no lease held. Bound hung work and long-lived runs: a step attempt or a run that passes its timeout fails, attributed to the engine, and a failed attempt is retried under the function's policy. The engine's timer driver fires them with no request; `ironflowx-host` runs it, and an embedder without it runs `Engine::drive_timers` itself.
 - Operate a run. Read its journal, step by step and in pages. Ask why it is where it is, and which requests would move it on from the state the explanation read. Fork it from a step, with its function's code label or another, and repeat a fork safely with an idempotency key. Relabel a run that has not ended, and list runs by the code label they are on.
 - Refusals carry an error kind and, where the rules define one, a stable reason code.
 - Reopen after a crash with nothing acknowledged lost, and recover an admin key from the data directory when the last one is lost.
 
-An app that needs no keys opens a ledger directly. An app that serves its engine over HTTP itself mounts the door's routes in its own router, and can use `ironflowx-host` for readiness, access logs and a drain before close.
+An app that needs no keys opens a ledger directly. An app that serves its engine over HTTP itself mounts the door's routes in its own router, and can use `ironflowx-host` for readiness, access logs, the timer driver and a drain before close.
 
 ## Architecture
 
@@ -41,13 +42,13 @@ A write is acknowledged once its record is fsynced, and a read sees every write 
 
 ![Emit, then read your write](https://raw.githubusercontent.com/ironflowx/foundation/main/docs/img/flow-emit-read.svg)
 
-More diagrams (crates, modules and seams, crash recovery) and the details are in [`docs/architecture.md`](https://github.com/ironflowx/foundation/blob/main/docs/architecture.md); the decisions behind them are in [`docs/decisions.md`](https://github.com/ironflowx/foundation/blob/main/docs/decisions.md).
+More diagrams (crates, modules and seams, crash recovery, timers) and the details are in [`docs/architecture.md`](https://github.com/ironflowx/foundation/blob/main/docs/architecture.md); the decisions behind them are in [`docs/decisions.md`](https://github.com/ironflowx/foundation/blob/main/docs/decisions.md).
 
 | Crate | Contents |
 | --- | --- |
 | ironflowx-core | IDs, the environment reference, attribution, scopes, addresses, secrets, stored and event-clock time, the clock trait, error kinds |
 | ironflowx-events | event rules: what an event is and when an emit is refused |
-| ironflowx-execution | execution rules: functions, runs, claims and steps; published from 0.4 |
+| ironflowx-execution | execution rules: functions, runs, claims, steps, sleeps and timeouts; published from 0.4 |
 | ironflowx-proto | the Operations interface and its request and answer types; behind features, the proto, its wire messages and the proto client |
 | ironflowx-cell | the ledger: one environment's durable commit log and read store |
 | ironflowx-authz | credentials: the key format, and whether a key is valid and may make a call |
@@ -55,7 +56,7 @@ More diagrams (crates, modules and seams, crash recovery) and the details are in
 | ironflowx-operations | the engine: admits every call, then runs it on the ledger or the keys |
 | ironflowx | the crates an app uses, re-exported: `core`, `proto`, `cell` and `operations` |
 | ironflowx-doors | the HTTP door a host serves an engine through; published from 0.4 |
-| ironflowx-host | opt-in readiness, access logging and graceful shutdown for an embedded HTTP door; published from 0.5 |
+| ironflowx-host | opt-in readiness, access logging, the timer driver and graceful shutdown for an embedded HTTP door; published from 0.5 |
 | ironflowx-codegen | the generator: a CLI's commands, from the proto, at build time; published from 0.4 |
 
 ## Use it
@@ -70,13 +71,13 @@ Depend on the facade, with `tokio` for the runtime the engine and the ledger run
 
 ```toml
 [dependencies]
-ironflowx = "0.5"
+ironflowx = "0.6"
 tokio = { version = "1", default-features = false, features = ["rt"] }
 ```
 
-The 0.5 facade re-exports `core`, `proto`, `cell` and `operations`. The engine's own crates, `ironflowx-store`, `ironflowx-authz`, `ironflowx-events` and `ironflowx-execution`, are published to satisfy the engine's dependencies.
+The 0.6 facade re-exports `core`, `proto`, `cell` and `operations`. The engine's own crates, `ironflowx-store`, `ironflowx-authz`, `ironflowx-events` and `ironflowx-execution`, are published to satisfy the engine's dependencies.
 
-[`examples/embed`](https://github.com/ironflowx/foundation/tree/main/examples/embed) bootstraps an engine with a seed it wrote to disk first, emits an event, reads it back with a read-only key and sees that key's emit refused, then restarts the engine and reads the event with the seed from disk and emits as the app itself using `Engine::embedder_call` ([Engine open](https://github.com/ironflowx/foundation/blob/main/docs/architecture.md#engine-open)). 0.5 opens a 0.4 data directory; older ledger and control-plane formats are refused, and going back to 0.4 after 0.5 wrote a content type, a fork or a relabel is not supported ([changelog](https://github.com/ironflowx/foundation/blob/main/CHANGELOG.md)). To try a rollback, close the engine, roll back a copy of the whole data directory, and keep the original (D153).
+[`examples/embed`](https://github.com/ironflowx/foundation/tree/main/examples/embed) bootstraps an engine with a seed it wrote to disk first, emits an event, reads it back with a read-only key and sees that key's emit refused, then restarts the engine and reads the event with the seed from disk and emits as the app itself using `Engine::embedder_call` ([Engine open](https://github.com/ironflowx/foundation/blob/main/docs/architecture.md#engine-open)). 0.6 opens a 0.5 data directory; older ledger and control-plane formats are refused, and going back to 0.5 after 0.6 wrote a function with a timeout, a run with a deadline, a step with a timeout or a sleep that waits is not supported ([changelog](https://github.com/ironflowx/foundation/blob/main/CHANGELOG.md)). To try a rollback, close the engine, roll back a copy of the whole data directory, and keep the original (D153).
 
 [`examples/coffee-shop`](https://github.com/ironflowx/foundation/tree/main/examples/coffee-shop) is a web app outside the workspace: it serves an embedded engine with `ironflowx-host` and drives its runs with `ironflowx::proto::Client`.
 

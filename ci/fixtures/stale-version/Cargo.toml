@@ -1,0 +1,14 @@
+# Fixture for ci/check-versions.sh: b is at 0.5.0 and requires a ^0.5.0, the example e requires
+# a ^0.5, and CHANGELOG.md's newest release is 0.5.0. a, b's path-only self dev-dependency and
+# the unpublished c pass.
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+exclude = ["examples/e"]
+
+[workspace.package]
+version = "0.6.0"
+edition = "2024"
+
+[workspace.dependencies]
+a = { path = "crates/a", version = "0.5.0" }

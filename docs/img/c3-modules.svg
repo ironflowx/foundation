@@ -1,14 +1,24 @@
-<svg width="900" height="748" viewBox="0 0 900 748" role="img" aria-label="C3: modules and seams inside the ledger. The ledger interface includes open, submit, event, function and run queries, state, faulted and close. Inside: the writer decides with the event and execution rules against the read store, appends to the commit log with fsync, publishes the committed head to the read gate, and acknowledges; then, before the next submission, the fold applies the record and the applied position to the SQLite read store in one transaction and tells the read gate; a read snapshots the committed head on arrival and waits at the gate until it is applied. Recovery replays the log tail through the fold on open. Recovery checks the genesis record first. Inside the segment log library is its own storage seam, which foundation does not reach. The engine and ledger use the pure execution rules in ironflowx-execution, which depend on event rules and core types." xmlns="http://www.w3.org/2000/svg" font-family="sans-serif" fill="currentColor">
+<svg width="900" height="818" viewBox="0 0 900 818" role="img" aria-label="C3: modules and seams inside the ledger. Above the engine, the timer driver, the one task no request starts, spawned by ironflowx-host's serve or the binary, calls fire_due across the timer-driving seam, which a test or an embedder may call instead; no door reaches it, and fire_due submits Command::Fire to the ledger as embedder:engine. The ledger interface includes open, submit, next_deadline, changes, event, function and run queries, state, faulted and close. Inside: the writer decides with the event and execution rules against the read store, appends to the commit log with fsync, publishes the committed head to the read gate, and acknowledges; then, before the next submission, the fold applies the record and the applied position to the SQLite read store in one transaction and tells the read gate; a read snapshots the committed head on arrival and waits at the gate until it is applied. Recovery replays the log tail through the fold on open. Recovery checks the genesis record first. Inside the segment log library is its own storage seam, which foundation does not reach. The engine and ledger use the pure execution rules in ironflowx-execution, which depend on event rules and core types." xmlns="http://www.w3.org/2000/svg" font-family="sans-serif" fill="currentColor">
   <style>svg{color:#1b1b1b}.bg{fill:#ffffff}.band{fill:#f3f5f8}.pure{fill:#e8f1fb}.lib{fill:#f6efe6}.crate{font-family:ui-monospace,Menlo,Consolas,monospace;font-weight:700;fill:#b45309}@media (prefers-color-scheme:dark){svg{color:#e6e6e6}.bg{fill:#16181d}.band{fill:#1f232b}.pure{fill:#18283a}.lib{fill:#2b241b}.crate{fill:#f5a524}}</style>
-  <rect class="bg" width="900" height="748" rx="8"/>
+  <rect class="bg" width="900" height="818" rx="8"/>
   <defs><marker id="a-c3-modules" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="currentColor"/></marker></defs>
   <text x="20" y="28" font-size="14" font-weight="600" text-anchor="start">C3 · Modules and seams inside the ledger</text>
+  <rect x="560" y="40" width="320" height="46" rx="5" fill="none" stroke="#8a5cd1" stroke-width="2"/>
+  <text x="720" y="59" text-anchor="middle" font-size="12" font-weight="600">Timer driver · <tspan class="crate">ironflowx-operations</tspan></text>
+  <text x="720" y="76" text-anchor="middle" font-size="11">drive_timers(), spawned by ironflowx-host's serve</text>
+  <path d="M20 102 H880" stroke="#8a5cd1" stroke-width="2" fill="none" stroke-dasharray="6 4"/>
+  <text x="24" y="96" font-size="11" font-weight="600" text-anchor="start" fill="#8a5cd1">TIMER DRIVING</text>
+  <text x="130" y="68" font-size="11" text-anchor="start" fill="#8a5cd1">fire_due(limit) → Fired · not an operation: no door</text>
+  <text x="130" y="82" font-size="11" text-anchor="start" fill="#8a5cd1">or a test, or an embedder, calls fire_due itself</text>
+  <text x="130" y="96" font-size="11" text-anchor="start" fill="#8a5cd1">fire_due submits Command::Fire as embedder:engine</text>
+  <path d="M640 86 V112" stroke="#8a5cd1" stroke-width="1.5" fill="none" marker-end="url(#a-c3-modules)"/>
+  <g transform="translate(0 70)">
   <rect x="560" y="44" width="320" height="34" rx="5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-dasharray="4 3"/>
   <text x="720" y="65" text-anchor="middle" font-size="12" font-weight="600">Engine, as Operations · <tspan class="crate">ironflowx-operations</tspan></text>
   <text x="782" y="94" font-size="10">or an embedder</text>
   <path d="M20 104 H880" stroke="#2f7fd1" stroke-width="2.4" fill="none"/>
   <text x="24" y="98" font-size="11" font-weight="600" text-anchor="start" fill="#2f7fd1">LEDGER INTERFACE</text>
-  <text x="150" y="84" font-size="11" text-anchor="start" fill="#2f7fd1">open(dir, EnvRef, Clock) · state() · faulted() · close()</text>
+  <text x="150" y="84" font-size="11" text-anchor="start" fill="#2f7fd1">open(dir, EnvRef, Clock) · state() · faulted() · changes() · next_deadline() · close()</text>
   <text x="150" y="98" font-size="11" text-anchor="start" fill="#2f7fd1">submit(submission, SubmitAs) → Committed { outcome } · event, function and run queries</text>
   <path d="M770 78 V102" stroke="currentColor" stroke-width="1.3" fill="none" marker-end="url(#a-c3-modules)"/>
   <rect class="band" x="20" y="118" width="600" height="410" rx="8"/>
@@ -22,7 +32,7 @@
   <rect x="340" y="270" width="260" height="60" rx="5" fill="none" stroke="currentColor" stroke-width="1.5"/>
   <text x="470.0" y="292.0" text-anchor="middle" font-size="13" font-weight="600">Read store</text>
   <text x="470.0" y="308.0" text-anchor="middle" font-size="11">SQLite: events, keys, functions, runs</text>
-  <text x="470.0" y="322.0" text-anchor="middle" font-size="11">and the applied position</text>
+  <text x="470.0" y="322.0" text-anchor="middle" font-size="11">with deadlines, and the applied position</text>
   <rect x="40" y="380" width="250" height="60" rx="5" fill="none" stroke="currentColor" stroke-width="1.5"/>
   <text x="165.0" y="408.0" text-anchor="middle" font-size="13" font-weight="600">Commit log</text>
   <text x="165.0" y="424.0" text-anchor="middle" font-size="11">append + fsync (writer thread)</text>
@@ -79,7 +89,7 @@
   <rect x="650" y="370" width="230" height="70" rx="5" fill="none" stroke="currentColor" stroke-width="1.5"/>
   <text x="765" y="392" font-size="13" font-weight="600" text-anchor="middle">Execution rules</text>
   <text x="765" y="409" font-size="11" text-anchor="middle"><tspan class="crate">ironflowx-execution</tspan> · pure</text>
-  <text x="765" y="426" font-size="11" text-anchor="middle">decide · trigger · fold · queries</text>
+  <text x="765" y="426" font-size="11" text-anchor="middle">decide · trigger · due · fold · queries</text>
   <path d="M880 60 H890 V405 H882" stroke="currentColor" stroke-width="1.3" fill="none" marker-end="url(#a-c3-modules)"/>
   <path d="M636 146 V315 M636 325 V385 H648" stroke="currentColor" stroke-width="1.3" fill="none" marker-end="url(#a-c3-modules)"/>
   <path d="M630 425 H648" stroke="currentColor" stroke-width="1.3" fill="none" marker-end="url(#a-c3-modules)"/>
@@ -94,5 +104,6 @@
   <text x="20" y="680" font-size="11" text-anchor="start">Solid blue: the ledger's interface, the only way in. Dashed blue: the library's own seam. Shaded blue: pure, no I/O, no clock.</text>
   <text x="20" y="698" font-size="11" text-anchor="start">Ack follows fsync and the head the writer publishes (green); the fold runs after the ack, before the next submission,</text>
   <text x="20" y="716" font-size="11" text-anchor="start">and a read waits for the head it saw on arrival.</text>
-  <text x="20" y="734" font-size="11" text-anchor="start">Orange monospace: the crate that holds the module.</text>
+  <text x="20" y="734" font-size="11" text-anchor="start">Orange monospace: the crate that holds the module. Purple: the timer driver, the one task no request starts.</text>
+  </g>
 </svg>

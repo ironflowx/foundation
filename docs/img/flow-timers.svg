@@ -1,0 +1,44 @@
+<svg width="860" height="400" viewBox="0 0 860 400" role="img" aria-label="Three timelines. Sleep: an execution begins a sleep step, the engine answers sleeping and queues the run until its due time; no lease is held; after the due time a claim takes the run and the next begin records the sleep completed with null. Step timeout: an execution begins a step with a deadline; when the effective deadline passes the driver calls fire_due, which records the attempt failed with ironflowx.step_timed_out and retries it or makes it final, the run queued, due now; a late report is a conflict, or, once the failure is final, answers that failure. Run timeout: from creation; when the deadline passes fire_due fails the run with ironflowx.run_timed_out and writes its end event, whatever the run is doing." xmlns="http://www.w3.org/2000/svg" font-family="sans-serif" fill="currentColor">
+  <style>svg{color:#1b1b1b}.bg{fill:#ffffff}.band{fill:#f3f5f8}.pure{fill:#e8f1fb}.new{fill:#efe8fb}@media (prefers-color-scheme:dark){svg{color:#e6e6e6}.bg{fill:#16181d}.band{fill:#1f232b}.pure{fill:#18283a}.new{fill:#2a2140}}</style>
+  <rect class="bg" width="860" height="400" rx="8"/>
+  <defs><marker id="a-fl-tmr" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="currentColor"/></marker></defs>
+  <text x="20" y="28" font-size="14" font-weight="600">Due times are checked at claim; deadlines are fired</text>
+  <text x="20" y="66" font-size="13" font-weight="600">Sleep</text>
+  <line x1="130" y1="80" x2="830" y2="80" stroke="currentColor" stroke-width="1.4" marker-end="url(#a-fl-tmr)"/>
+  <circle cx="160" cy="80" r="5"/>
+  <text x="160" y="104" text-anchor="middle" font-size="11">begin-step sleep</text>
+  <text x="160" y="118" text-anchor="middle" font-size="11">→ sleeping, execution over</text>
+  <rect class="pure" x="240" y="70" width="340" height="20" rx="4"/>
+  <text x="410" y="84" text-anchor="middle" font-size="11">queued, no lease, nothing fires</text>
+  <line x1="600" y1="66" x2="600" y2="94" stroke="#2f7fd1" stroke-width="2"/>
+  <text x="600" y="60" text-anchor="middle" font-size="11" fill="#2f7fd1">due_at</text>
+  <circle cx="660" cy="80" r="5"/>
+  <text x="680" y="104" text-anchor="middle" font-size="11">claim; begin again</text>
+  <text x="680" y="118" text-anchor="middle" font-size="11">→ completed, null</text>
+  <text x="20" y="176" font-size="13" font-weight="600">Step timeout</text>
+  <line x1="130" y1="190" x2="830" y2="190" stroke="currentColor" stroke-width="1.4" marker-end="url(#a-fl-tmr)"/>
+  <circle cx="160" cy="190" r="5"/>
+  <text x="160" y="214" text-anchor="middle" font-size="11">begin-step → run,</text>
+  <text x="160" y="228" text-anchor="middle" font-size="11">timeout_at</text>
+  <rect class="bg" x="240" y="180" width="300" height="20" rx="4" fill="none" stroke="currentColor" stroke-dasharray="4 3"/>
+  <text x="390" y="194" text-anchor="middle" font-size="11">heartbeats renew the lease, not the deadline</text>
+  <line x1="560" y1="176" x2="560" y2="204" stroke="#c0392b" stroke-width="2"/>
+  <text x="560" y="170" text-anchor="middle" font-size="11" fill="#c0392b">effective deadline</text>
+  <rect class="new" x="600" y="178" width="200" height="24" rx="4"/>
+  <text x="700" y="194" text-anchor="middle" font-size="11">fire_due: step_timed_out</text>
+  <text x="700" y="220" text-anchor="middle" font-size="11">retry, or final + queued</text>
+  <text x="700" y="234" text-anchor="middle" font-size="11">late report: Conflict, or the</text>
+  <text x="700" y="248" text-anchor="middle" font-size="11">final step's recorded failure</text>
+  <text x="20" y="286" font-size="13" font-weight="600">Run timeout</text>
+  <line x1="130" y1="300" x2="830" y2="300" stroke="currentColor" stroke-width="1.4" marker-end="url(#a-fl-tmr)"/>
+  <circle cx="160" cy="300" r="5"/>
+  <text x="160" y="324" text-anchor="middle" font-size="11">created (or forked)</text>
+  <rect class="bg" x="240" y="290" width="300" height="20" rx="4" fill="none" stroke="currentColor" stroke-dasharray="4 3"/>
+  <text x="390" y="304" text-anchor="middle" font-size="11">queued, running or sleeping: all count</text>
+  <line x1="560" y1="286" x2="560" y2="314" stroke="#c0392b" stroke-width="2"/>
+  <text x="560" y="280" text-anchor="middle" font-size="11" fill="#c0392b">deadline</text>
+  <rect class="new" x="600" y="288" width="200" height="24" rx="4"/>
+  <text x="700" y="304" text-anchor="middle" font-size="11">fire_due: run_timed_out</text>
+  <text x="700" y="330" text-anchor="middle" font-size="11">failed, end event, by the engine</text>
+  <text x="20" y="380" font-size="11">Blue: a due time a claim checks. Red: a deadline the driver fires, through fire_due, as the engine.</text>
+</svg>

@@ -23,7 +23,7 @@
   <rect class="eng" x="20" y="172" width="700" height="90" rx="0" stroke-width="1.4"/>
   <text x="34" y="205"><tspan font-size="14.5" class="te" font-weight="600">Engine</tspan><tspan font-size="11" class="sub" dx="9">ironflowx-operations</tspan></text>
   <text x="34" y="225" font-size="12">Who is calling, and may they?  parse → lookup_key → verify → admit. An embedder call uses the app's own grant.</text>
-  <text x="34" y="241" font-size="12">Host entry points include Engine::open, embedder_call, health, begin_drain, faulted, close and recover_admin_key.</text>
+  <text x="34" y="241" font-size="12">Host entry points include Engine::open, embedder_call, health, drive_timers, begin_drain, faulted, close and recover_admin_key.</text>
   <rect class="ok" x="32" y="161" width="35.3" height="22" rx="11" stroke-width="1.4"/>
   <text x="49.6" y="176" font-size="10.5" class="tk" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">emit</text>
   <rect class="ok" x="71.3" y="161" width="73.3" height="22" rx="11" stroke-width="1.4"/>
@@ -95,7 +95,7 @@
   <path class="si" d="M600,458 V499" fill="none" stroke-width="1.6" marker-end="url(#a-layers-i)"/>
   <rect class="pure" x="470" y="500" width="265" height="70" rx="0" stroke-width="1.4"/>
   <text x="484" y="528"><tspan font-size="14.5" class="tp" font-weight="600">Execution rules</tspan><tspan font-size="11" class="sub" dx="9">ironflowx-execution</tspan></text>
-  <text x="484" y="548" font-size="12">Functions, triggers, runs and steps.</text>
+  <text x="484" y="548" font-size="12">Functions, triggers, runs, steps, timeouts.</text>
   <path class="sp" d="M730,570 V611" fill="none" stroke-width="1.6" marker-end="url(#a-layers-p)"/>
   <path class="sp" d="M735,535 H755 M765,535 H850 V765 H841" fill="none" stroke-width="1.6" marker-end="url(#a-layers-p)"/>
   <rect class="pure" x="20" y="612" width="402" height="84" rx="0" stroke-width="1.4"/>

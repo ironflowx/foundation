@@ -50,7 +50,7 @@ In front of the engine, in a host, a call goes through:
 3. the slot, which answers for the engine until it is open;
 4. the engine, through `Operations`; the answer, or the error, goes back the same way.
 
-`Operations` is a real seam: the engine in process and the proto client over Connect are its two adapters.
+`Operations` is a real seam: the engine in process and the proto client over Connect are its two adapters. So is timer driving, drawn above the engine: the driver a host runs calls `fire_due`, which no door serves, or a test or an embedder calls it itself ([Seams](#seams)); `fire_due` submits like any command, as the engine.
 
 ## Flows
 
@@ -61,6 +61,8 @@ How a write becomes visible to every reader: [Commit and read](#commit-and-read)
 ![Open after a crash, and a failed append](img/flow-restart.svg)
 
 The rows behind it: [Open](#open); an engine's are in [Engine open](#engine-open).
+
+![Due times are checked at claim; deadlines are fired](img/flow-timers.svg)
 
 Time moves a run two ways ([Sleep](#sleep), [Run timeouts](#run-timeouts), [Step timeouts](#step-timeouts)): a sleep's or a retry's due time is checked by the next claim, and nothing fires for it; a deadline is committed by the timer driver, which calls `fire_due` once it has passed.
 
@@ -1295,8 +1297,9 @@ shutdown. The runtime must remain alive for it to finish.
 
 Foundation publishes the reusable libraries and the `ironflowx` facade at one version (D125).
 0.4.0 first released `ironflowx-execution` (execution rules), `ironflowx-doors` (including the
-`http` feature) and `ironflowx-codegen` (build-time CLI generation); 0.5.0 first releases
-`ironflowx-host` (D164). Cargo publishes the workspace's library packages in dependency order. The behavior
+`http` feature) and `ironflowx-codegen` (build-time CLI generation); 0.5.0 first released
+`ironflowx-host` (D164); 0.6.0 adds no crate (D183). Every published crate is at the workspace version, and every
+requirement on one names it, as the `doc-pins` job checks. Cargo publishes the workspace's library packages in dependency order. The behavior
 runner and crash-test harness stay in the workspace for verification.
 
 ## Depends on
