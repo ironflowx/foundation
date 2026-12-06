@@ -712,7 +712,7 @@ reject nested-root "$not_listed .review.PathProbe 1 note optional string json=\"
 # sibling its lossy text names. A filesystem that refuses such a name with "Illegal byte sequence",
 # as macOS's does, skips both; any other failure to make them fails.
 raw="$desc/non-utf8/raw-"$'\377'
-if made=$(mkdir -p "$raw/ironflowx/v1" 2>&1); then
+if made=$(LC_ALL=C mkdir -p "$raw/ironflowx/v1" 2>&1); then
   printf '%s\n' 'syntax = "proto3";' 'package review;' 'message PathProbe {' '  string note = 1;' '}' \
     >"$raw/ironflowx/v1/path_probe.proto"
   mkdir "$desc/non-utf8/raw-"$'\357\277\275'
@@ -725,7 +725,7 @@ if made=$(mkdir -p "$raw/ironflowx/v1" 2>&1); then
     >"$names/"$'\377'".proto"
   printf '%s\n' 'syntax = "proto3";' 'package review;' >"$names/"$'\357\277\275'".proto"
   ci/must-reject.sh "not a UTF-8 name" -- ci/proto-fields.sh "$desc/non-utf8-names" "$proto"
-elif [[ $made == *"Illegal byte sequence"* ]]; then
+elif [[ $made == *": Illegal byte sequence" ]]; then
   echo "purity: $made; the fixtures of names that are not UTF-8 are skipped"
 else
   echo "$made"
