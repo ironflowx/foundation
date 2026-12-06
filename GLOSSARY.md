@@ -218,7 +218,7 @@ _Avoid_: the origin of a run, which is what created it
 A direct start's or a fork's idempotency key. Start keys are a space of their own, beside events' keys, shared by starts and forks, and each names one run of one function for as long as the run lasts: a start or a fork of that function again with it answers that run as a duplicate, and a start or a fork of another function with it is a conflict (`idempotency_key_other_function`).
 
 **Run summary**:
-A run as a list shows it: without its input, its output or its error's message.
+A run as a list shows it: without its input, its output, its error's message or its deadlines, the run's and the open step's.
 
 **Executor**:
 Any program that claims runs and performs their code, with a key that holds `execute`.
