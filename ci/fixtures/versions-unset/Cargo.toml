@@ -1,0 +1,3 @@
+# Fixture for ci/check-versions.sh: no [workspace.package] version.
+[workspace]
+members = []

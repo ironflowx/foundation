@@ -1,11 +1,15 @@
-# Fixture for ci/check-versions.sh: b is at 0.5.0 and requires a ^0.5.0, d unused at 0.5.0;
-# b requires c by path alone and a from git; the examples e and group/f require a ^0.5 and
-# a from git; CHANGELOG.md's newest release is a bare 0.5.0. a, b's path-only self
-# dev-dependency and the unpublished c pass.
+# Fixture for ci/check-versions.sh: release.sh reads 0.5.0 first; b is at 0.5.0, published and
+# unlisted, z listed and unpublished; a ^0.5.0 used, c 0.5.0 and 0.4.0 unused, the second indented
+# with a quoted key; b requires c by path alone and a from git; the examples e and group/f
+# require a ^0.5 and a from git; CHANGELOG.md's newest release is a bare 0.5.0. a, b's path-only
+# self dev-dependency and the unpublished c pass.
 [workspace]
 resolver = "3"
 members = ["crates/*"]
 exclude = ["examples"]
+
+[workspace.metadata.previous]
+version = "0.5.0"
 
 [workspace.package]
 version = "0.6.0"
@@ -14,3 +18,4 @@ edition = "2024"
 [workspace.dependencies]
 a = { path = "crates/a", version = "0.5.0" }
 d = { path = "crates/c", package = "c", version = "0.5.0" }
+  "e-c" = { path = "crates/c", package = "c", version = "0.4.0" }

@@ -9,8 +9,11 @@ ci/check-pins.sh crates/ironflowx-cell/Cargo.toml docs crates README.md GLOSSARY
 ci/must-reject.sh "ci/fixtures/stale-pin/doc.md:3:" "ci/fixtures/stale-pin/doc.md:5:" -- \
   ci/check-pins.sh ci/fixtures/stale-pin/Cargo.toml ci/fixtures/stale-pin/doc.md
 ci/check-versions.sh .
-ci/must-reject.sh "b is at 0.5.0," "[workspace.dependencies] requires a 0.5.0," \
-  "[workspace.dependencies] requires c 0.5.0," "b requires a ^0.5.0," "b requires a from git," \
-  "b requires c by path alone," "e requires a ^0.5," "f requires a from git," \
-  "newest release section is 0.5.0," -- ci/check-versions.sh ci/fixtures/stale-version
+ci/must-reject.sh "release.sh reads version 0.5.0," "b is at 0.5.0," "z is listed as published," \
+  "b is published, but" "[workspace.dependencies] requires a 0.5.0," \
+  "[workspace.dependencies] requires c 0.5.0," "[workspace.dependencies] requires c 0.4.0," \
+  "b requires a ^0.5.0," "b requires a from git," "b requires c by path alone," \
+  "e requires a ^0.5," "f requires a from git," "newest release section is '## 0.5.0'," -- \
+  ci/check-versions.sh ci/fixtures/stale-version
+ci/must-reject.sh "no [workspace.package] version" -- ci/check-versions.sh ci/fixtures/versions-unset
 ci/check-versions.sh ci/fixtures/versions-ok
