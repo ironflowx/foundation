@@ -25,20 +25,8 @@
 # in code it lints, not in a doctest. Nor a `::` in a `mod x;` declaration's outer docs whose
 # `engine` is in `x.rs`'s inner docs, since each file is read alone (a fence there with the whole
 # call in `x.rs` is caught); no `mod x;` here carries doc text.
-# D184: it refuses an attribute that holds a macro variable (`#[$meta]`, `#![$m]`,
-# `#[cfg_attr(x, $m)]`) or whose brackets one supplies (`# $attr`), through which a macro may
-# forward a `doc = include_str!(..)` no `#[..]` here shows, and an `include!` of anything but one
-# string literal naming a file this walk reads or exactly `concat!(env!("OUT_DIR"), "<...>.rs")`,
-# since behind an off feature clippy does not lint it (ci/ban-check refuses both for every rule
-# that reads docs, and the second for every rule). Not seen: an `include!` inside a doc example,
-# nor a file a `#[path]` loads from outside the roots or with another extension; every `#[path]`
-# here names a `.rs` file under its crate, and the one `include!`, ironflowx-proto's wire.rs,
-# takes the OUT_DIR form.
-# It refuses as well a harmless attribute that holds a macro variable (`$(#[$m:meta])*`,
-# `#[cfg(feature = $f)]`, `#[doc = concat!("A ", stringify!($n))]`); none is here outside the
-# fixtures. Nor does it see an include under another name (`use std::include as inc;`,
-# `include_proto!`), nor an attribute whose `#` a macro supplies too (`$p $b` over `#`, `[..]`);
-# none is here.
+# What it cannot read and refuses, and how it follows an `include!` or a `#[path]` into a file
+# its walk skips, is in ci/README.md, "Source ban checks" (D184), with the limits there.
 # shortcut: names, not paths. It refuses another type's or module's `engine` (`Harness::engine()`,
 # `use base64::engine;`, `use codec::engine::{A, B};`, `use codec::engine::*;`), in code or docs;
 # a path going on with a macro variable (`codec::engine::$name`); tokens used as data

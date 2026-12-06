@@ -1,4 +1,14 @@
+use std::sync::{Mutex, MutexGuard};
 use std::{fs, process::Command};
+
+/// Every spawn here holds this lock, and a test that opens a descriptor its child must not share
+/// holds it from opening it until its child exits: a child another test forks meanwhile inherits
+/// the descriptor until it execs, keeping a pipe's reader alive or a copied binary busy.
+static SPAWN: Mutex<()> = Mutex::new(());
+
+fn spawning() -> MutexGuard<'static, ()> {
+    SPAWN.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 #[test]
 fn counts_tokens_in_the_exempt_file() {
@@ -12,6 +22,7 @@ fn counts_tokens_in_the_exempt_file() {
         ("from_event_clock(); r#from_event_clock()", 1),
     ] {
         fs::write(&file, source).unwrap();
+        let _spawn = spawning();
         let result = Command::new(env!("CARGO_BIN_EXE_ban-check"))
             .current_dir(root.path())
             .args(["event-clock", "crates"])
@@ -58,6 +69,7 @@ fn conditional() {}"###,
         ),
     ] {
         fs::write(dir.path().join(file), source).unwrap();
+        let _spawn = spawning();
         let out = Command::new(env!("CARGO_BIN_EXE_ban-check"))
             .current_dir(dir.path())
             .args(["engine-event", file])
@@ -85,6 +97,7 @@ fn multiline_string_is_never_a_clippy_ban() {
         format!("{config}\nnotes = '''\n{{ path = \"ironflowx_events::engine_event\" }}\n'''\n"),
     )
     .unwrap();
+    let _spawn = spawning();
     let out = Command::new(env!("CARGO_BIN_EXE_ban-check"))
         .current_dir(dir.path())
         .args(["clippy", "."])
@@ -98,6 +111,7 @@ fn multiline_string_is_never_a_clippy_ban() {
 }
 
 fn check(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
+    let _spawn = spawning();
     Command::new(env!("CARGO_BIN_EXE_ban-check"))
         .current_dir(dir)
         .args(args)
@@ -122,7 +136,9 @@ fn incomplete_scan_takes_precedence_over_a_violation() {
     fs::remove_dir(&input).unwrap();
     fs::write(&input, "").unwrap();
     fs::set_permissions(&input, fs::Permissions::from_mode(0o000)).unwrap();
-    // Root can read mode 000. Run the checker as an unprivileged reader in that case.
+    // Root can read mode 000. Run the checker as an unprivileged reader in that case, from a
+    // copy no other test's child holds open.
+    let _spawn = spawning();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ban-check"));
     if fs::File::open(&input).is_ok() {
         use std::os::unix::process::CommandExt;
@@ -181,6 +197,7 @@ fn key_check_matches_tokens_across_comments_and_doc_examples() {
 fn full_disk_fails_the_check() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("test.rs"), "engine_event()").unwrap();
+    let _spawn = spawning();
     let out = Command::new(env!("CARGO_BIN_EXE_ban-check"))
         .current_dir(dir.path())
         .args(["engine-event", "test.rs"])
@@ -199,6 +216,7 @@ fn full_disk_fails_the_check() {
 fn broken_output_pipe_fails_the_check() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("test.rs"), "engine_event()").unwrap();
+    let _spawn = spawning();
     let (reader, writer) = std::io::pipe().unwrap();
     drop(reader);
     let out = Command::new(env!("CARGO_BIN_EXE_ban-check"))
@@ -293,6 +311,8 @@ macro_rules! tokens { ($($t:tt)*) => { include! $($t)* }; }
 include!(concat!(env!("OUT_DIR"), "/wire.rs"]);
 include!("hidden/.rs");
 include!("missing.rs");
+use std::include as inc;
+use core::{include as other};
 "#;
     fs::write(dir.path().join("lib.rs"), source).unwrap();
     // The walk reads `cases.rs` and `nested/cases.rs`, not `hidden/.rs`, which has no extension.
@@ -301,7 +321,7 @@ include!("missing.rs");
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(file, "fn included() {}\n").unwrap();
     }
-    let refused = [2, 3, 6, 8, 9, 11, 13, 14, 15, 16, 17];
+    let refused = [2, 3, 6, 8, 9, 11, 13, 14, 15, 16, 17, 18, 19];
     for rule in [
         "event-clock",
         "key-attribution",
@@ -337,6 +357,8 @@ fn plain() {}
 macro_rules! nested { ($m:meta) => { #[cfg_attr(all(), x = [0], $m)] fn n() {} }; }
 macro_rules! supplied { ($attr:tt) => { # $attr fn s() {} }; }
 macro_rules! lone { ($n:ident) => { # (); let $n = [0]; }; }
+macro_rules! harmless { ($f:literal, $n:literal) => { #[cfg(feature = $f)] #[serde(rename = $n)] #[cfg_attr($p, allow(dead_code))] #[cfg_attr(all(), cfg(any(feature = "a", $f)))] fn x() {} }; }
+macro_rules! twice { ($m:meta) => { #[cfg_attr(all(), cfg_attr(all(), $m))] fn t() {} }; }
 "#;
     fs::write(dir.path().join("lib.rs"), source).unwrap();
     let message = |n: usize| {
@@ -348,7 +370,7 @@ macro_rules! lone { ($n:ident) => { # (); let $n = [0]; }; }
     for rule in ["key-attribution", "engine-event", "engine-attribution"] {
         let out = check(dir.path(), &[rule, "lib.rs"]);
         assert_eq!(out.status.code(), Some(1), "{rule}: {out:?}");
-        let expected = [1, 3, 4, 8, 9].map(message).concat();
+        let expected = [1, 3, 4, 8, 9, 12].map(message).concat();
         assert_eq!(String::from_utf8(out.stdout).unwrap(), expected, "{rule}");
     }
     for rule in ["event-clock", "digest-codec"] {
@@ -370,7 +392,7 @@ fn markdown_prose_may_name_an_include_or_a_forwarded_attribute() {
 }
 
 #[test]
-fn an_include_of_a_file_the_walk_skips_is_refused() {
+fn a_file_the_walk_skips_is_checked_where_it_is_included() {
     let dir = tempfile::tempdir().unwrap();
     let doors = dir.path().join("crates/ironflowx-doors");
     for (file, source) in [
@@ -378,6 +400,7 @@ fn an_include_of_a_file_the_walk_skips_is_refused() {
             "crates/ironflowx-authz/src/helpers.rs",
             "fn h(id: KeyId) { SubmitAs::key(id); }\n",
         ),
+        ("crates/ironflowx-authz/src/clean.rs", "fn c() {}\n"),
         (
             "crates/ironflowx-doors/target/gen.rs",
             "fn g(id: KeyId) { SubmitAs::key(id); }\n",
@@ -388,15 +411,75 @@ fn an_include_of_a_file_the_walk_skips_is_refused() {
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(file, source).unwrap();
     }
-    let source = "#[cfg(feature = \"off\")]\ninclude!(\"../../ironflowx-authz/src/helpers.rs\");\ninclude!(\"../target/gen.rs\");\ninclude!(\"sibling.rs\");\n";
+    let source = "#[cfg(feature = \"off\")]\ninclude!(\"../../ironflowx-authz/src/helpers.rs\");\ninclude!(\"../target/gen.rs\");\ninclude!(\"sibling.rs\");\n#[path = \"../../ironflowx-authz/src/clean.rs\"]\nmod clean;\n#[path = \"../../ironflowx-authz/src/helpers.rs\"]\nmod again;\ninclude!(\"../../ironflowx-authz/src/folder.rs\");\n";
     fs::write(doors.join("src/lib.rs"), source).unwrap();
+    // A directory the walk skips, named as a Rust file.
+    fs::create_dir(dir.path().join("crates/ironflowx-authz/src/folder.rs")).unwrap();
     let out = check(dir.path(), &["key-attribution", "crates"]);
     assert_eq!(out.status.code(), Some(1), "{out:?}");
+    // The exempt crate's file is checked once, under the rule of the crate that compiles it.
     assert_eq!(
         String::from_utf8(out.stdout).unwrap(),
-        "crates/ironflowx-doors/src/lib.rs:2: an include! this check cannot read, so it refuses it: include!(\"../../ironflowx-authz/src/helpers.rs\");\n\
-         crates/ironflowx-doors/src/lib.rs:3: an include! this check cannot read, so it refuses it: include!(\"../target/gen.rs\");\n"
+        "crates/ironflowx-doors/src/lib.rs:3: an include! this check cannot read, so it refuses it: include!(\"../target/gen.rs\");\n\
+         crates/ironflowx-doors/src/lib.rs:9: an include! this check cannot read, so it refuses it: include!(\"../../ironflowx-authz/src/folder.rs\");\n\
+         crates/ironflowx-doors/src/../../ironflowx-authz/src/helpers.rs:1: fn h(id: KeyId) { SubmitAs::key(id); }\n"
     );
+}
+
+#[test]
+fn every_rule_refuses_a_path_it_cannot_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = r#"#[path = "sub/ok.rs"]
+mod ok;
+#[path = "cases.inc"]
+mod cases;
+#[cfg_attr(feature = "x", path = "missing.rs")]
+mod missing;
+#[path = r"sub/ok.rs"] mod again;
+#[cfg_attr(feature = "x", path = $p)]
+mod forwarded;
+macro_rules! hash { () => { # }; }
+#[cfg_attr(feature = "x", path = "missing2.rs")] mod m2;
+"#;
+    fs::write(dir.path().join("lib.rs"), source).unwrap();
+    fs::create_dir(dir.path().join("sub")).unwrap();
+    fs::write(dir.path().join("sub/ok.rs"), "fn ok() {}\n").unwrap();
+    for rule in [
+        "event-clock",
+        "key-attribution",
+        "digest-codec",
+        "engine-event",
+        "engine-attribution",
+    ] {
+        let out = check(dir.path(), &[rule, "."]);
+        assert_eq!(out.status.code(), Some(1), "{rule}: {out:?}");
+        let expected: String = [3, 5, 8, 11]
+            .iter()
+            .map(|n| {
+                format!(
+                    "./lib.rs:{n}: a #[path] this check cannot read, so it refuses it: {}\n",
+                    source.lines().nth(n - 1).unwrap()
+                )
+            })
+            .collect();
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), expected, "{rule}");
+    }
+}
+
+#[test]
+fn an_include_in_a_doc_example_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = "/// Mentions `include!(\"cases.inc\")` in prose.\n/// ```\n/// include!(\"cases.inc\");\n/// ```\nfn a() {}\n";
+    fs::write(dir.path().join("lib.rs"), source).unwrap();
+    for rule in ["key-attribution", "engine-event", "engine-attribution"] {
+        let out = check(dir.path(), &[rule, "lib.rs"]);
+        assert_eq!(out.status.code(), Some(1), "{rule}: {out:?}");
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            "lib.rs:3: /// include!(\"cases.inc\");\n",
+            "{rule}"
+        );
+    }
 }
 
 #[test]

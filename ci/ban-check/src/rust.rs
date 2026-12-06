@@ -210,7 +210,8 @@ fn unhide(line: &str) -> &str {
 }
 
 // CommonMark supplies both the example text (without list/quote prefixes) and its source range.
-fn markdown(rule: Rule, source: &str, mut found: impl FnMut(usize)) {
+// `each` gets a Rust example's code, as rustdoc compiles it, and each of its lines' source line.
+fn examples(source: &str, mut each: impl FnMut(&str, &[usize])) {
     let newlines: Vec<_> = source.match_indices('\n').map(|(i, _)| i).collect();
     let mut code = String::new();
     let mut locations = Vec::new();
@@ -228,7 +229,7 @@ fn markdown(rule: Rule, source: &str, mut found: impl FnMut(usize)) {
                 }
             }
             Event::End(TagEnd::CodeBlock) if active => {
-                identifiers(rule, &code, |n| found(locations[n]));
+                each(&code, &locations);
                 active = false;
                 code.clear();
                 locations.clear();
@@ -236,6 +237,16 @@ fn markdown(rule: Rule, source: &str, mut found: impl FnMut(usize)) {
             _ => {}
         }
     }
+}
+
+/// Each match in a Rust example, and each `include!` there, whose path no walk resolves.
+fn markdown(rule: Rule, source: &str, mut found: impl FnMut(usize)) {
+    examples(source, |code, locations| {
+        identifiers(rule, code, |n| found(locations[n]));
+        for (line, _) in includes(code) {
+            found(locations[line - 1]);
+        }
+    });
 }
 
 #[derive(Default)]
@@ -291,6 +302,12 @@ impl Docs {
                     stripped.max(kept),
                 ));
             }
+            // An `include!` in a Rust example loads a file no walk resolves.
+            examples(&self.markdown, |code, locations| {
+                for (line, _) in includes(code) {
+                    found.push(self.source_lines[locations[line - 1]]);
+                }
+            });
         } else {
             markdown(rule, &self.markdown, |n| found.push(self.source_lines[n]));
         }
@@ -478,9 +495,16 @@ pub(super) fn includes(source: &str) -> Vec<(usize, Option<String>)> {
     let mut found = Vec::new();
     while let Some(token) = tokens.next() {
         if !(matches!(token.kind, TokenKind::Ident | TokenKind::RawIdent)
-            && token.text.strip_prefix("r#").unwrap_or(token.text) == "include"
-            && tokens.next_if(|t| t.kind == TokenKind::Bang).is_some())
+            && token.text.strip_prefix("r#").unwrap_or(token.text) == "include")
         {
+            continue;
+        }
+        // `use std::include as inc;` renames the macro past this check.
+        if tokens.next_if(|t| t.text == "as").is_some() {
+            found.push((token.line, None));
+            continue;
+        }
+        if tokens.next_if(|t| t.kind == TokenKind::Bang).is_none() {
             continue;
         }
         let open = tokens.next_if(|t| {
@@ -526,21 +550,18 @@ pub(super) fn includes(source: &str) -> Vec<(usize, Option<String>)> {
     found
 }
 
-/// The lines of each attribute that holds a macro variable (`#[$meta]`, `#![$m]`,
-/// `#[cfg_attr(x, $m)]`), or whose brackets one supplies (`# $attr`): a macro may forward a doc
-/// value through it, which no `doc =` here shows.
-pub(super) fn macro_attributes(source: &str) -> Vec<usize> {
+/// Each attribute, `#[..]` or `#![..]`, with its line and the tokens inside its brackets; a `#`
+/// that a macro variable follows (`# $attr`) gives that variable alone.
+fn attributes(source: &str) -> Vec<(usize, Vec<Token<'_>>)> {
     let mut tokens = code_tokens(source).peekable();
-    let mut lines = Vec::new();
+    let mut found = Vec::new();
     while let Some(token) = tokens.next() {
         if token.kind != TokenKind::Pound {
             continue;
         }
         tokens.next_if(|t| t.kind == TokenKind::Bang);
-        if tokens.next_if(|t| t.kind == TokenKind::Dollar).is_some() {
-            if lines.last() != Some(&token.line) {
-                lines.push(token.line);
-            }
+        if let Some(dollar) = tokens.next_if(|t| t.kind == TokenKind::Dollar) {
+            found.push((token.line, vec![dollar]));
             continue;
         }
         if tokens
@@ -549,22 +570,91 @@ pub(super) fn macro_attributes(source: &str) -> Vec<usize> {
         {
             continue;
         }
+        let mut body = Vec::new();
         let mut depth = 1;
-        let mut forwarded = false;
         for t in tokens.by_ref() {
             match t.kind {
                 TokenKind::OpenBracket => depth += 1,
                 TokenKind::CloseBracket => depth -= 1,
-                TokenKind::Dollar => forwarded = true,
                 _ => {}
             }
             if depth == 0 {
                 break;
             }
+            body.push(t);
         }
-        if forwarded && lines.last() != Some(&token.line) {
-            lines.push(token.line);
+        found.push((token.line, body));
+    }
+    found
+}
+
+/// The attributes an attribute's tokens apply: itself, or what a `cfg_attr` may apply, nested
+/// ones included.
+fn fragments<'a, 't>(body: &'a [Token<'t>]) -> Vec<&'a [Token<'t>]> {
+    let [name, open, args @ .., close] = body else {
+        return vec![body];
+    };
+    if name.text.strip_prefix("r#").unwrap_or(name.text) != "cfg_attr"
+        || open.kind != TokenKind::OpenParen
+        || close.kind != TokenKind::CloseParen
+    {
+        return vec![body];
+    }
+    let mut parts = Vec::new();
+    let mut depth = 0;
+    let mut start = 0;
+    for (i, token) in args.iter().enumerate() {
+        match token.kind {
+            TokenKind::OpenParen | TokenKind::OpenBrace | TokenKind::OpenBracket => depth += 1,
+            TokenKind::CloseParen | TokenKind::CloseBrace | TokenKind::CloseBracket => depth -= 1,
+            TokenKind::Comma if depth == 0 => {
+                parts.push(&args[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&args[start..]);
+    // The first part is the predicate.
+    parts.into_iter().skip(1).flat_map(fragments).collect()
+}
+
+/// The lines of each attribute a macro variable supplies whole (`#[$meta]`, `#![$m]`,
+/// `#[cfg_attr(x, $m)]`, `# $attr`): a macro may forward a doc value through it, which no
+/// `doc =` here shows.
+pub(super) fn macro_attributes(source: &str) -> Vec<usize> {
+    let mut lines = Vec::new();
+    for (line, body) in attributes(source) {
+        let forwarded = fragments(&body)
+            .iter()
+            .any(|f| f.first().is_some_and(|t| t.kind == TokenKind::Dollar));
+        if forwarded && lines.last() != Some(&line) {
+            lines.push(line);
         }
     }
     lines
+}
+
+/// Each `#[path]` attribute, `cfg_attr`'s included, with the path of its one string literal, which
+/// the caller checks as an `include!`'s, or `None` for any other value. A module it loads behind
+/// an off feature is one clippy does not lint.
+pub(super) fn paths(source: &str) -> Vec<(usize, Option<String>)> {
+    let mut found = Vec::new();
+    for (line, body) in attributes(source) {
+        for fragment in fragments(&body) {
+            let Some(name) = fragment.first() else {
+                continue;
+            };
+            if name.text.strip_prefix("r#").unwrap_or(name.text) != "path" {
+                continue;
+            }
+            // `path = "<file>"` is the one form with three tokens.
+            let file = match fragment {
+                [_, _, lit] => string_value(lit),
+                _ => None,
+            };
+            found.push((line, file));
+        }
+    }
+    found
 }

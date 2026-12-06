@@ -231,7 +231,8 @@ done
     "key-attribution-in-docs/lib.rs:9: ///" \
     "key-attribution-in-docs/lib.rs:14:  *" \
     "key-attribution-in-docs/lib.rs:20: /// #" \
-    "key-attribution-in-docs/lib.rs:24: #[cfg_attr" -- \
+    "key-attribution-in-docs/lib.rs:24: #[cfg_attr" \
+    "key-attribution-in-docs/lib.rs:28: ///" -- \
     ci/no-key-attribution.sh ci/fixtures/key-attribution-in-docs
   ci/must-reject.sh \
     "key-attribution-unreadable/lib.rs:3: a doc value this check cannot read" \
@@ -245,8 +246,10 @@ done
   for check in no-key-attribution no-engine-attribution no-engine-event \
     no-event-clock-outside-ledger no-digest-codec; do
     ci/must-reject.sh \
-      "attribution-included-file/lib.rs:5: an include! this check cannot read" \
-      "attribution-included-file/lib.rs:7: an include! this check cannot read" -- \
+      "attribution-included-file/lib.rs:6: an include! this check cannot read" \
+      "attribution-included-file/lib.rs:8: an include! this check cannot read" \
+      "attribution-included-file/lib.rs:10: a #[path] this check cannot read" \
+      "attribution-included-file/lib.rs:12: an include! this check cannot read" -- \
       "ci/$check.sh" ci/fixtures/attribution-included-file
   done
   ci/must-reject.sh \

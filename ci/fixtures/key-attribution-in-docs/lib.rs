@@ -23,3 +23,8 @@ pub fn hidden() {}
 
 #[cfg_attr(feature = "off", doc = "```\nlet who = ironflowx_core::SubmitAs::key(id);\n```")]
 pub fn behind_a_feature() {}
+
+/// ```
+/// include!("../examples.inc");
+/// ```
+pub fn included() {}
