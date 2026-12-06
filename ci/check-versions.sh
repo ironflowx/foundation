@@ -27,13 +27,13 @@ python3 -c 'import tomllib' 2>/dev/null ||
   { echo "check-versions: needs python3 3.11 or later (tomllib)"; exit 2; }
 
 # A workspace's version and every [workspace.dependencies] entry, as Cargo's TOML reads them; a
-# requirement loses the spaces after each comparator's operator and its well-formed build metadata,
-# so any other space or `+` is left to differ.
+# requirement loses the ASCII spaces around each comparator and after its operator, and its
+# well-formed build metadata, so any other blank or `+` is left to differ.
 workspace_toml() {
   python3 -c '
 import json, re, sys, tomllib
 def norm(req):
-    parts = [re.sub(r"^([=^~<>]*)\s*", r"\1", p.strip()) for p in req.split(",")]
+    parts = [re.sub(r"^([=^~<>]*) *", r"\1", p.strip(" ")) for p in req.split(",")]
     return ",".join(re.sub(r"\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*$", "", p) for p in parts)
 ws = tomllib.load(open(sys.argv[1], "rb")).get("workspace", {})
 deps = []
