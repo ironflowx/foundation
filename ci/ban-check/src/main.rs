@@ -49,8 +49,9 @@ impl Rule {
 
     fn scans(self, path: &Path) -> bool {
         let ext = path.extension().and_then(|s| s.to_str());
-        // A Markdown file is an example only where a doc attribute includes it, which the maker
-        // rule refuses as a value it cannot read, so it reads only Rust.
+        // For the maker rule a Markdown file is an example only where a doc attribute includes
+        // it, which it refuses as a value it cannot read, or where rustdoc tests it by hand,
+        // which nothing here does (ci/no-engine-attribution.sh's header), so it reads only Rust.
         ext == Some("rs") || (self == Self::Engine && ext == Some("md"))
     }
 }

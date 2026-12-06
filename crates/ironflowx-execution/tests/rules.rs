@@ -7844,7 +7844,12 @@ fn a_put_folds_only_what_kind_1_encodes() {
     });
     let mut written = Vec::new();
     encode(&put.clone().into(), &mut written);
-    let decoded = decode(&mut written.as_slice()).expect("decodes");
+    let mut rest = written.as_slice();
+    let decoded = decode(&mut rest).expect("decodes");
+    assert!(
+        rest.is_empty(),
+        "kind 1 leaves no bytes, a timeout's among them"
+    );
     let timeout_after = |entries: &[Stored]| {
         let mut s = Store::default();
         fold(&mut s.tables, entries, Timestamp::from_millis(T), &key(1)).unwrap();
@@ -8137,7 +8142,8 @@ fn a_begin_takes_the_lower_timeout_and_writes_its_deadline() {
 /// combining accent (U+0301, 2 bytes) escapes to `\u{301}`, 7 bytes, the widest escape for its
 /// length; a quote doubles, and a longer character escapes to at most 9 bytes from 3 or 4. A
 /// retried timeout writes one `RetryScheduled`, a final one a `StepFailed` and a `Released`.
-/// architecture.md quotes both as step-1 measurements, beside its own bound on a fire of 500.
+/// The sizes are at a 13-digit time, `T`; a 14-digit time gave 1,307 and 1,343. architecture.md
+/// quotes all four as step-1 measurements, beside its own bound on a fire of 500.
 #[test]
 fn a_step_timeouts_entry_at_its_largest() {
     for (max_attempts, size) in [(3, 1_306), (1, 1_342)] {
