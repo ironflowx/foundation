@@ -38,8 +38,9 @@ The runner is the `cucumber` crate, in an unpublished workspace crate (D20). It 
 
 The [execution model](../invariants.md#execution-model) complements the scenarios with generated
 histories at the ledger. It varies executors, repeated requests, lease takeovers, clock changes,
-forks and relabels, checks every run's journal, explanation and `next`s after each command, and
-checks the same run reads and journals after a rebuild.
+forks and relabels, and from 0.6 sleeps, timeouts, fires and reopens, checks every run's journal,
+explanation, `next`s and timers after each command, and checks the same run reads and journals
+after a rebuild.
 
 Run these scenarios from the repository before rehearsing a release (D125).
 The behavior runner and its feature files are workspace test inputs.
