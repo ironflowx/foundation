@@ -868,26 +868,26 @@ impl Model {
             }
             let replayed = replay(run.id, journal.entries.iter().cloned()).unwrap();
             completes_once(&journal.entries, sequence);
-            // OPR-1: each begin of a sleep carries the due time the model holds for it; replay
-            // alone would take it from the release that follows.
+            // OPR-1: each begin carries the due time the model holds for its step, none but a
+            // sleep's, and a sleep's begin no deadline; replay alone would take a sleep's due time
+            // from the release that follows.
             for e in &journal.entries {
                 let JournalKind::StepBegan {
                     position,
                     sleep_until,
+                    deadline,
                     ..
                 } = &e.kind
                 else {
                     continue;
                 };
-                let held = self.steps.get(&(run.id, *position));
-                if let Some(expected) = held.and_then(|step| step.sleep_until) {
-                    assert_eq!(
-                        *sleep_until,
-                        Some(expected),
-                        "OPR-1 the journal of sequence {sequence} begins step {position} as the \
-                         sleep the model holds",
-                    );
-                }
+                let expected = self.steps[&(run.id, *position)].sleep_until;
+                assert_eq!(
+                    (*sleep_until, expected.and(*deadline)),
+                    (expected, None),
+                    "OPR-1 the journal of sequence {sequence} begins step {position} as the model \
+                     holds it: its due time, and no deadline on a sleep",
+                );
             }
             drop(journals);
             holds_no_sleep(&view, run, sequence);

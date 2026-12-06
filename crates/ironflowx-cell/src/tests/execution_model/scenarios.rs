@@ -647,6 +647,20 @@ async fn clock_and_losses(mut m: Model, rng: &mut Seed) -> Model {
     m
 }
 
+/// A fire by `who` with a limit of 1 to 3, after the clock moves forward onto `next`, a
+/// millisecond before it (TMR-031), or by up to 15 seconds.
+async fn fire_near(m: &mut Model, who: usize, next: Option<Timestamp>, rng: &mut Seed) {
+    let now = m.now();
+    let to = match (next, rng.pick(3)) {
+        (Some(deadline), 0) => deadline,
+        (Some(deadline), 1) => plus(deadline, -1),
+        _ => plus(now, i64::try_from(rng.pick(15_001)).unwrap()),
+    };
+    m.clock.step(to.as_millis() - m.clock.now().as_millis());
+    let limit = 1 + u16::try_from(rng.pick(3)).unwrap();
+    m.fire(who, FireLimit::new(limit).unwrap()).await;
+}
+
 /// A generated client makes progress on one of several runs or tries an old lease. The state
 /// guides which requests it can make, so a seed reaches more than a stream of invalid requests.
 /// It also forks and relabels any run of the case, in whatever state it is, and moves the
@@ -733,14 +747,7 @@ async fn walk(mut m: Model, rng: &mut Seed) -> Model {
                     .filter_map(|run| run.deadline)
                     .filter(|&deadline| deadline > now)
                     .min();
-                let to = match (next, rng.pick(3)) {
-                    (Some(deadline), 0) => deadline,
-                    (Some(deadline), 1) => plus(deadline, -1),
-                    _ => plus(now, i64::try_from(rng.pick(15_001)).unwrap()),
-                };
-                m.clock.step(to.as_millis() - m.clock.now().as_millis());
-                let limit = 1 + u16::try_from(rng.pick(3)).unwrap();
-                m.fire(who, FireLimit::new(limit).unwrap()).await;
+                fire_near(&mut m, who, next, rng).await;
             }
             _ if leases.is_empty() => {}
             _ => {
@@ -825,8 +832,9 @@ async fn walk(mut m: Model, rng: &mut Seed) -> Model {
 /// third, or a once step on any (one begin in four is once), which fails for good, the run queued
 /// due now (#362). Either way its execution is over: every call it makes answers `Conflict`,
 /// "this execution timed out", and appends nothing, until the next claim takes the run, but a
-/// report of the step a final timeout failed, which answers that failure. Owner 2 only fires, so
-/// the store check can tell its entries from an execution's.
+/// report of the step a final timeout failed, or of a step recorded earlier, which answers that
+/// step's outcome; once the run has ended, its calls answer as after any end. Owner 2 only fires,
+/// so the store check can tell its entries from an execution's.
 async fn timers(mut m: Model, rng: &mut Seed) -> Model {
     // A default of 1 to 20 seconds, or none; a begin's own of 1 to 40, 0 (none) or absent, so
     // either may be the lower, or the only one. A run timeout of 20 to 80 seconds one time in
@@ -849,7 +857,10 @@ async fn timers(mut m: Model, rng: &mut Seed) -> Model {
     m.put(first).await;
     let mut leases: Vec<(usize, Lease)> = Vec::new();
     for _ in 0..60 {
+        // A clock step is a command of its own: every run is checked at its new time, so a sleep
+        // or a retry delay come due, or a deadline passed, is read before anything acts on it.
         m.clock.step(i64::try_from(rng.pick(4_001)).unwrap());
+        m.settle().await;
         let who = usize::try_from(rng.pick(2)).unwrap();
         match rng.pick(11) {
             0 => {
@@ -887,14 +898,7 @@ async fn timers(mut m: Model, rng: &mut Seed) -> Model {
                     .chain(deadlines)
                     .filter(|&effective| effective > now)
                     .min();
-                let to = match (next, rng.pick(3)) {
-                    (Some(effective), 0) => effective,
-                    (Some(effective), 1) => plus(effective, -1),
-                    _ => plus(now, i64::try_from(rng.pick(15_001)).unwrap()),
-                };
-                m.clock.step(to.as_millis() - m.clock.now().as_millis());
-                let limit = 1 + u16::try_from(rng.pick(3)).unwrap();
-                m.fire(2, FireLimit::new(limit).unwrap()).await;
+                fire_near(&mut m, 2, next, rng).await;
                 // A reopen in the fire's millisecond, which must not move what it fired, nor any
                 // deadline or due time (TMR-6).
                 if rng.pick(4) == 0 {
