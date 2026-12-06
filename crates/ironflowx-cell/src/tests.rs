@@ -7000,8 +7000,11 @@ async fn a_store_an_earlier_0_6_build_reads_is_rebuilt_both_ways() {
     let fire = Command::Fire {
         limit: FireLimit::MAX,
     };
-    let fired = execute(&ledger, fire).await.unwrap();
-    assert!(matches!(fired, Answer::Fired { fired: 1, .. }), "{fired:?}");
+    let fired = Answer::Fired {
+        fired: 1,
+        next_due: None,
+    };
+    assert_eq!(execute(&ledger, fire).await.unwrap(), fired);
     let read = ledger.get_run(&timed_out.to_string()).await.unwrap();
     assert!(read.timed_out, "{read:?}");
     ledger.close().await;
