@@ -937,7 +937,28 @@ async fn timers(mut m: Model, rng: &mut Seed) -> Model {
                 } else if run.timed_out {
                     // A final timeout recorded the step's failure, which its reports answer.
                     let failed = m.steps[&(lease.run, position)].error.clone();
-                    let pick = rng.pick(7);
+                    let pick = rng.pick(8);
+                    // A report of a step recorded earlier answers its outcome (TMR-3).
+                    if pick == 7 && position > 1 {
+                        let earlier = 1 + u32::try_from(rng.pick(u64::from(position - 1))).unwrap();
+                        let step = &m.steps[&(lease.run, earlier)];
+                        let answer = match (&step.output, &step.error) {
+                            (Some(output), _) => Answer::StepCompleted {
+                                output: output.clone(),
+                            },
+                            (None, Some(error)) => Answer::StepFailed {
+                                error: error.clone(),
+                            },
+                            (None, None) => unreachable!("a step before the last is recorded"),
+                        };
+                        let cmd = if rng.pick(2) == 0 {
+                            complete_step(&text, earlier, b"null")
+                        } else {
+                            fail_step(&text, earlier, false)
+                        };
+                        m.appends_nothing(owner, cmd, Ok(answer)).await;
+                        continue;
+                    }
                     if let (Some(error), 1 | 2) = (failed, pick) {
                         let cmd = if pick == 1 {
                             complete_step(&text, position, b"null")
@@ -991,7 +1012,8 @@ async fn timers(mut m: Model, rng: &mut Seed) -> Model {
                         // A reported failure retries a step with attempts left, as a timeout does.
                         (true, 3)
                             if !m.steps[&(lease.run, position)].once
-                                && m.steps[&(lease.run, position)].failures + 1 < 3 =>
+                                && m.steps[&(lease.run, position)].failures + 1
+                                    < m.functions["tick"].definition.max_attempts.unwrap() =>
                         {
                             let error =
                                 run_error(None, "step could not finish", Some(step_ref(position)));
@@ -1482,6 +1504,37 @@ async fn execution_model_each_end_clears_step_deadline() {
     m.retried(0, &leases[1], RetryTarget::Step(1), cmd, error)
         .await;
     m.relabel(1, leases[2].run, "v2", false).await;
+    m.verify().await;
+}
+
+/// TMR-3: after a step timeout, the execution it ended still has a step recorded earlier answered
+/// by its outcome, `CompleteStep` and `FailStep` alike, and appends nothing (#364).
+#[tokio::test]
+async fn execution_model_timed_out_execution_reports_an_earlier_step() {
+    let mut m = Model::new().await;
+    m.put(Definition {
+        step_timeout_seconds: Some(30),
+        ..def("late", "v1", &[])
+    })
+    .await;
+    m.start("late", b"null", None).await;
+    let lease = m.claim(0, &["late@v1"]).await.unwrap();
+    m.open_step(0, &lease, 1, false, b"null").await;
+    m.record_output(0, &lease, 1, b"1").await;
+    m.open_step(0, &lease, 2, false, b"null").await;
+    m.clock.step(30_000);
+    m.fire(2, FireLimit::new(1).unwrap()).await;
+    assert!(m.run(lease.run).timed_out);
+    let (text, recorded) = (
+        lease.to_string(),
+        Answer::StepCompleted {
+            output: b"1".to_vec(),
+        },
+    );
+    m.appends_nothing(0, complete_step(&text, 1, b"null"), Ok(recorded.clone()))
+        .await;
+    m.appends_nothing(0, fail_step(&text, 1, false), Ok(recorded))
+        .await;
     m.verify().await;
 }
 

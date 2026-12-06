@@ -186,6 +186,8 @@ impl Model {
     pub(super) async fn reopen(mut self, rebuild: bool) -> Self {
         self.opened = self.now();
         self.journals.get_mut().clear();
+        // A reopen at the last sweep's times and count is still swept whole after it.
+        self.swept.set(None);
         self.ledger.close().await;
         if rebuild {
             std::fs::remove_file(self.dir.path().join("read.db")).unwrap();
@@ -207,8 +209,8 @@ impl Model {
         self
     }
 
-    /// Moves the clock past the protection the last open gives every lease, one lease length
-    /// from its time (RUN-18), for the scripted cases after a generated one, which lapse a lease by
+    /// Moves the clock past the protection the last open gives a lease of `LEASE_MS`, from its
+    /// time (RUN-18), for the scripted cases after a generated one, which lapse such a lease by
     /// its own deadline alone.
     pub(super) fn past_reopen(&self) {
         self.clock.set(self.now().max(plus(self.opened, LEASE_MS)));
