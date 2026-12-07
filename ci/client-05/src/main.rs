@@ -3,8 +3,9 @@
 //! `embedder:engine`. Run by that test against the engine it serves, in a process of its own
 //! (D187).
 //!
-//! Usage: `client-05 <url> <admin key> <run ID>...`, each run failed by a fired run timeout. It
-//! exits 0 when every check holds, else 1, naming the first that failed.
+//! Usage: `client-05 <url> <run ID>...`, each run failed by a fired run timeout, with the admin
+//! key as the first line of stdin, never an argument (TEN-3). It exits 0 when every check holds,
+//! else 1, naming the first that failed.
 
 use std::process::ExitCode;
 
@@ -18,11 +19,16 @@ const ENGINE: &str = "embedder:engine";
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let [url, key, runs @ ..] = &args[..] else {
-        eprintln!("usage: client-05 <url> <admin key> <run ID>...");
+    let [url, runs @ ..] = &args[..] else {
+        eprintln!("usage: client-05 <url> <run ID>..., the admin key on stdin");
         return ExitCode::from(2);
     };
-    match check(url, key, runs).await {
+    let mut key = String::new();
+    if std::io::stdin().read_line(&mut key).is_err() || key.trim().is_empty() {
+        eprintln!("client-05: no admin key on stdin");
+        return ExitCode::from(2);
+    }
+    match check(url, key.trim(), runs).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(failed) => {
             eprintln!("client-05: {failed}");

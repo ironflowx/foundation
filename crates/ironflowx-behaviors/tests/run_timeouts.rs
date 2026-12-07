@@ -11,7 +11,12 @@
 #[path = "support/log.rs"]
 mod ledger_log;
 
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use ironflowx_cell::ManualClock;
 use ironflowx_core::{Clock, Emitter, ErrorKind, RunId, Timestamp};
@@ -406,29 +411,87 @@ async fn a_05_client_reads_fired_entries() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(axum::serve(listener, router(slot.clone())).into_future());
-    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let mut client = std::process::Command::new(cargo);
-    // A target directory of its own, so the build does not wait on the lock of the one running
-    // this test.
-    client
-        .env("CARGO_TARGET_DIR", format!("{root}/target/client-05"))
-        .args(["run", "--quiet", "--locked", "--manifest-path"])
-        .arg(format!("{root}/ci/client-05/Cargo.toml"))
-        .args(["--", &url, &key, &held.to_string(), &queued.to_string()]);
-    let ran = tokio::task::spawn_blocking(move || client.output())
+    let runs = [held.to_string(), queued.to_string()];
+    let (status, stderr) = tokio::task::spawn_blocking(move || client_05(&url, &key, &runs))
         .await
-        .unwrap()
         .unwrap();
-    assert!(
-        ran.status.success(),
-        "{}",
-        String::from_utf8_lossy(&ran.stderr)
-    );
+    assert!(status.success(), "{status}: {stderr}");
     server.abort();
     assert!(server.await.unwrap_err().is_cancelled());
     slot.close();
     Arc::try_unwrap(engine).ok().unwrap().close().await;
+}
+
+/// Runs `ci/client-05` against `url` with the admin key on its stdin, never in its arguments
+/// (TEN-3), and waits up to a minute for it: its exit status and what it wrote to stderr.
+fn client_05(url: &str, key: &str, runs: &[String]) -> (ExitStatus, String) {
+    let mut child = Command::new(client_05_built())
+        .arg(url)
+        .args(runs)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Dropped at the end of the statement, so the client reads its end.
+    writeln!(child.stdin.take().unwrap(), "{key}").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() > deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("ci/client-05 did not answer within a minute");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    (status, stderr)
+}
+
+/// `ci/client-05`'s executable, built once for each content of its sources, under
+/// `$CARGO_TARGET_DIR/client-05` or the workspace's `target/client-05`. The 0.5 release's build
+/// script rewrites a file it reads, so Cargo builds it again every time: a build per run would
+/// take seconds and queue every parallel run on one lock. The lock file pins its dependencies, so
+/// its content stands for theirs. An offline run fetches them first (`ci/README.md`).
+fn client_05_built() -> PathBuf {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let source = root.join("ci/client-05");
+    let mut hasher = DefaultHasher::new();
+    for file in ["Cargo.toml", "Cargo.lock", "src/main.rs"] {
+        std::fs::read(source.join(file)).unwrap().hash(&mut hasher);
+    }
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .map_or_else(|| root.join("target"), PathBuf::from)
+        .join("client-05");
+    let exe = std::env::consts::EXE_SUFFIX;
+    let built = target.join(format!("client-05-{:016x}{exe}", hasher.finish()));
+    if built.exists() {
+        return built;
+    }
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    // A target directory of its own, so the build does not wait on the lock of the one running
+    // this test.
+    let status = Command::new(cargo)
+        .env("CARGO_TARGET_DIR", &target)
+        .args(["build", "--quiet", "--locked", "--manifest-path"])
+        .arg(source.join("Cargo.toml"))
+        .status()
+        .unwrap();
+    assert!(status.success(), "ci/client-05 did not build: {status}");
+    // Copied, then renamed into place, so a parallel run never starts a half-written file.
+    let partial = target.join(format!("client-05-{}.partial", std::process::id()));
+    std::fs::copy(target.join(format!("debug/client-05{exe}")), &partial).unwrap();
+    std::fs::rename(&partial, &built).unwrap();
+    built
 }
 
 /// A claim may take a queued run whose deadline has passed and not fired: explain says so first,

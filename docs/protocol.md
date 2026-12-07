@@ -148,6 +148,7 @@ A caller that shows a run, or waits for its end, does not poll `GetRun` (D186):
 - **Send the length it last read.** `GetRun` with `seen_journal_length`, the run's `journal_length` from its last read, and `wait_seconds` (1–20). It answers once the length differs from the one sent, when the wait ends, or at a drain, always with the run. Compare the lengths to tell a change from the end of the wait, then read again with the new length.
 - **Wait only with a length.** A wait without `seen_journal_length` is `Invalid`, reason `wait_without_seen_journal_length`. `wait_seconds` absent or 0 answers at once.
 - **A refused key stops the wait.** A key revoked or expired while it waits gets the admission's refusal, not the run. A ledger fault answers `Unavailable`.
+- **Pause after an early unchanged answer.** The same length before the wait's end means the engine is draining, and every later wait answers at once: wait a moment before reading again, as after an `Unavailable`.
 - **A length of 0 means the engine cannot wait.** An engine before 0.7 ignores both fields and answers at once, with no `journal_length`. Every run has at least one entry, so read again after a pause instead of waiting from 0.
 
 <a id="partial-output"></a>
