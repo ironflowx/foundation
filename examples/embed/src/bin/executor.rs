@@ -310,6 +310,8 @@ mod watched {
     use ironflowx::cell::ManualClock;
     use ironflowx::core::{ErrorKind, Timestamp};
     use ironflowx::operations::Engine;
+    use std::time::Duration;
+
     use ironflowx::proto::*;
     use tokio::time::Instant;
 
@@ -331,6 +333,16 @@ mod watched {
         /// Calls, by method name, each failed once, the first time the method is called: with
         /// `Unavailable`, not passed on; with `Unknown`, passed on and its answer lost.
         pub(super) faults: Mutex<Vec<(&'static str, ErrorKind)>>,
+        /// Operations, by method name, every call of which is passed on and none answered: the
+        /// first's answer never comes, and each later one's is lost (`Unknown`).
+        pub(super) unanswered: Vec<&'static str>,
+        /// The heartbeats, counted from 1, never passed on, nor answered.
+        pub(super) stalled: Vec<usize>,
+        /// A heartbeat, counted from 1, passed on at the first time after [`Self::follow`]'s
+        /// origin and answered at the second.
+        pub(super) late: Option<(usize, Duration, Duration)>,
+        /// Each lease call as it arrives, with its request, faults or not.
+        pub(super) requests: Log<String>,
         /// On a scenario's tokio clock ([`super::Driven`]): before each call the engine's clock is
         /// set to [`START`] plus the time since this instant, and steps, heartbeats and reports
         /// are noted with that time, and a run's completion when it is answered.
@@ -349,6 +361,10 @@ mod watched {
                 refused: Vec::new(),
                 heartbeat_delay: None,
                 faults: Mutex::new(Vec::new()),
+                unanswered: Vec::new(),
+                stalled: Vec::new(),
+                late: None,
+                requests: Log::new(),
                 follow: None,
                 heartbeats: AtomicUsize::new(0),
                 out: AtomicUsize::new(0),
@@ -402,7 +418,15 @@ mod watched {
                 self.seen.push(format!("heartbeat {heartbeat}{at}"));
             }
             if self.follow.is_some()
-                && ["begin_step", "complete_step", "fail_step", "complete_run"].contains(&method)
+                && [
+                    "begin_step",
+                    "complete_step",
+                    "fail_step",
+                    "complete_run",
+                    "fail_run",
+                    "release_run",
+                ]
+                .contains(&method)
             {
                 self.seen.push(format!("{method}{at}"));
             }
@@ -410,7 +434,9 @@ mod watched {
         }
 
         async fn answered(&self, method: &str, answer: &(dyn Any + Send + Sync), heartbeat: usize) {
-            if self.follow.is_some() && ["fail_step", "complete_run"].contains(&method) {
+            if self.follow.is_some()
+                && ["fail_step", "complete_run", "release_run"].contains(&method)
+            {
                 self.seen.push(format!("{method} answered"));
             }
             if let Some(claimed) = answer.downcast_ref::<Result<Option<Claim>, OpError>>() {
@@ -425,7 +451,7 @@ mod watched {
             if let Some(renewed) = renewed {
                 if self.held.contains(&heartbeat) {
                     self.seen.push(format!("heartbeat {heartbeat} held"));
-                    std::future::pending::<()>().await;
+                    self.forever(heartbeat).await;
                 }
                 let lease = match renewed {
                     Ok(answer) => match answer.results.first() {
@@ -436,6 +462,45 @@ mod watched {
                 };
                 self.seen.push(format!("heartbeat {heartbeat}: {lease}"));
             }
+        }
+    }
+
+    impl Watched {
+        /// Never ends; notes "heartbeat {heartbeat} given up" when dropped.
+        async fn forever(&self, heartbeat: usize) {
+            let _given_up = GivenUp(&self.seen, heartbeat);
+            std::future::pending::<()>().await;
+        }
+
+        /// Sets the engine's clock to the time since the origin, in follow mode.
+        pub(super) fn follow_clock(&self) {
+            if let Some((clock, origin)) = &self.follow {
+                clock.set(Timestamp::from_millis(START + millis(origin.elapsed())));
+            }
+        }
+
+        /// Notes a lease call's request as it arrives.
+        fn arrived(&self, method: &str, request: &dyn std::fmt::Debug) {
+            const LEASE_CALLS: [&str; 6] = [
+                "begin_step",
+                "complete_step",
+                "fail_step",
+                "complete_run",
+                "fail_run",
+                "release_run",
+            ];
+            if LEASE_CALLS.contains(&method) {
+                self.requests.push(format!("{method}: {request:?}"));
+            }
+        }
+    }
+
+    /// Notes, when dropped, that its heartbeat's answer was given up.
+    struct GivenUp<'a>(&'a Log<String>, usize);
+
+    impl Drop for GivenUp<'_> {
+        fn drop(&mut self) {
+            self.0.push(format!("heartbeat {} given up", self.1));
         }
     }
 
@@ -470,6 +535,7 @@ mod watched {
                     ) -> impl Future<Output = Result<$answer, OpError>> + Send {
                         async move {
                             let method = stringify!($method);
+                            self.arrived(method, &request);
                             if self.refused.contains(&method) {
                                 return Err(Self::refusal());
                             }
@@ -483,10 +549,37 @@ mod watched {
                                 tokio::time::sleep(delay).await;
                             }
                             let heartbeat = self.sent(method, &request);
+                            if self.stalled.contains(&heartbeat) {
+                                self.seen.push(format!("heartbeat {heartbeat} stalled"));
+                                self.forever(heartbeat).await;
+                            }
+                            let late = self.late.filter(|(n, ..)| *n == heartbeat);
+                            let origin = self.follow.as_ref().map(|(_, origin)| *origin);
+                            if let (Some((_, reach, _)), Some(origin)) = (late, origin) {
+                                tokio::time::sleep_until(origin + reach).await;
+                                self.follow_clock();
+                            }
                             let out = Out::new(&self.out);
                             let answer = self.engine.$method(call, request).await;
                             drop(out);
+                            if let (Some((_, _, answer_at)), Some(origin)) = (late, origin) {
+                                tokio::time::sleep_until(origin + answer_at).await;
+                            }
                             self.answered(method, &answer, heartbeat).await;
+                            if self.unanswered.contains(&method) {
+                                let note = format!("{method} unanswered");
+                                let first = self.seen.all().iter().all(|n| *n != note);
+                                self.seen.push(note);
+                                if first {
+                                    std::future::pending::<()>().await;
+                                }
+                                return Err(OpError {
+                                    kind: ErrorKind::Unknown,
+                                    message: format!("{method}'s answer was lost"),
+                                    hint: None,
+                                    reason: None,
+                                });
+                            }
                             match fault {
                                 Some(lost) => Err(lost),
                                 None => answer,
@@ -1009,6 +1102,11 @@ async fn drive(watched: &watched::Watched, driven: &Driven, until: &str) {
                 !seen.iter().any(|n| n == RIVAL_CLAIMED),
                 "the rival took the run before {until} was noted: {seen:?}"
             );
+            // No driven scenario's body fails, so a run failure is the loop's own mistake.
+            assert!(
+                !seen.iter().any(|n| n.starts_with("fail_run at")),
+                "the run failed before {until} was noted: {seen:?}"
+            );
             if !watched.busy() {
                 break seen;
             }
@@ -1027,9 +1125,6 @@ async fn drive(watched: &watched::Watched, driven: &Driven, until: &str) {
     }
 }
 
-/// What the watched engine noted but claims, from the first step's begin, with times since then.
-/// Tokio fires a timer in the millisecond after its deadline, so a time a timer set is one
-/// millisecond on for each timer in turn.
 /// What a rival's claim notes when it takes the run, which ends a [`drive`].
 const RIVAL_CLAIMED: &str = "the rival claimed the run";
 
@@ -1049,6 +1144,9 @@ async fn rival(watched: &watched::Watched, call: &Call, function: &str) {
     watched.seen.push(noted.to_owned());
 }
 
+/// What the watched engine noted but claims, from the first step's begin, with times since then.
+/// Tokio fires a timer in the millisecond after its deadline, so a time a timer set is one
+/// millisecond on for each timer in turn.
 fn renewals(watched: &watched::Watched) -> Vec<String> {
     let noted: Vec<String> = watched.seen.all();
     let begun = noted
@@ -1174,10 +1272,12 @@ async fn keeps_renewing_while_a_renewal_is_unanswered() {
             "heartbeat 4 at 12001",
             "heartbeat 4: lease to 22001",
             "the rival found the run held",
+            "heartbeat 1 given up",
             "complete_step at 12501",
             "begin_step at 12501",
             "heartbeat 5 at 15502",
             "heartbeat 5 held",
+            "heartbeat 5 given up",
             "complete_step at 16502",
             "complete_run at 16502",
         ],
@@ -1422,23 +1522,28 @@ async fn stops_when_a_step_times_out() {
     .await;
     let (answers, fires) = (Log::new(), Log::new());
     let (hands, answered, fired) = (rig.hands(), answers.clone(), fires.clone());
-    let executor = executor(&rig).function("roast", "v1", move |mut execution| {
-        let (hands, answered, fired) = (hands.clone(), answered.clone(), fired.clone());
-        async move {
-            let answer = execution
-                .step("roast", None, |attempt| async move {
-                    if attempt.number == 1 {
-                        // Past the step's deadline, and the open plus the lease's length.
-                        hands.clock.step(61_000);
-                        fired.push(hands.fire().await);
-                    }
-                    Ok(format!(r#""attempt {}""#, attempt.number).into_bytes())
-                })
-                .await;
-            answered.push(answer.clone());
-            answer
-        }
-    });
+    // The loop's clock stands still, so the engine's fired timeout alone ends the attempt.
+    let start = rig.clock.now();
+    let executor =
+        executor(&rig)
+            .clock(move || start)
+            .function("roast", "v1", move |mut execution| {
+                let (hands, answered, fired) = (hands.clone(), answered.clone(), fired.clone());
+                async move {
+                    let answer = execution
+                        .step("roast", None, |attempt| async move {
+                            if attempt.number == 1 {
+                                // Past the step's deadline, and the open plus the lease's length.
+                                hands.clock.step(61_000);
+                                fired.push(hands.fire().await);
+                            }
+                            Ok(format!(r#""attempt {}""#, attempt.number).into_bytes())
+                        })
+                        .await;
+                    answered.push(answer.clone());
+                    answer
+                }
+            });
     let served = rig.serve(executor);
     let run_id = rig.start("roast").await;
     rig.until(&run_id, "retry_delay").await;
@@ -1720,7 +1825,6 @@ async fn finishes_its_run_when_the_engine_drains() {
     rig.shut().await;
 }
 
-/// Calls `$then!` with every scenario, so the binary and its tests run one list.
 /// Renewals whose answers never come do not stop the next ones: with every slot taken by one,
 /// the oldest is given up for a new renewal, which keeps the run from a later claim.
 async fn keeps_renewing_while_every_renewal_is_unanswered() {
@@ -1759,6 +1863,8 @@ async fn keeps_renewing_while_every_renewal_is_unanswered() {
             "heartbeat 2 held",
             "heartbeat 3 at 9001",
             "heartbeat 3 held",
+            // The oldest, given up for the fourth.
+            "heartbeat 1 given up",
             "heartbeat 4 at 12001",
             "heartbeat 4: lease to 22001",
             "heartbeat 5 at 15001",
@@ -1766,6 +1872,8 @@ async fn keeps_renewing_while_every_renewal_is_unanswered() {
             "heartbeat 6 at 18001",
             "heartbeat 6: lease to 28001",
             "the rival found the run held",
+            "heartbeat 2 given up",
+            "heartbeat 3 given up",
             "complete_step at 20501",
             "complete_run at 20501",
         ],
@@ -1830,6 +1938,30 @@ async fn sends_a_report_again_whose_answer_was_lost() {
         "complete_run Unknown",
     ] {
         assert!(seen.iter().any(|n| n == fault), "{fault} was met: {seen:?}");
+    }
+    // The run's report, sent again after a pause, arrives once the run reads completed.
+    let patience = tokio::time::Instant::now() + PATIENCE;
+    while watched
+        .requests
+        .all()
+        .iter()
+        .filter(|r| r.starts_with("complete_run: "))
+        .count()
+        < 2
+        && tokio::time::Instant::now() < patience
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let requests = watched.requests.all();
+    for method in ["begin_step", "complete_step", "complete_run"] {
+        let sent: Vec<&String> = requests
+            .iter()
+            .filter(|r| r.starts_with(&format!("{method}: ")))
+            .collect();
+        assert!(
+            sent.len() == 2 && sent[0] == sent[1],
+            "{method} was sent twice, unchanged: {requests:?}"
+        );
     }
     assert_eq!(
         rig.journal(&run_id).await,
@@ -1932,8 +2064,11 @@ async fn stops_a_step_at_its_deadline() {
     let watched = Arc::new(watched);
     let answers = Log::new();
     let answered = answers.clone();
+    let origin = driven.origin;
     let executor = executor_on(Arc::clone(&watched), &rig)
         .lease_seconds(10)
+        // The engine's clock as the watched calls set it, read between them too.
+        .clock(move || Timestamp::from_millis(START + millis(origin.elapsed())))
         .function("simmer", "v1", move |mut execution| {
             let answered = answered.clone();
             async move {
@@ -1972,6 +2107,232 @@ async fn stops_a_step_at_its_deadline() {
     rig.close(served).await;
 }
 
+/// A renewal's `Conflict` that comes as a tick would give it up, every slot being taken, ends
+/// the execution: answers are read before the oldest renewal is given up.
+async fn stops_on_a_conflict_that_comes_as_a_renewal_is_given_up() {
+    let rig = Rig::open().await;
+    rig.put(function("guard")).await;
+    let (mut watched, driven) = following(&rig).await;
+    // The first reaches the engine once a rival holds the run, and is answered as the fourth is
+    // due; the others never leave, so only the first can answer `Conflict`.
+    watched.late = Some((
+        1,
+        Duration::from_millis(11_000),
+        Duration::from_millis(12_000),
+    ));
+    watched.stalled = (2..=8).collect();
+    let watched = Arc::new(watched);
+    let answers = Log::new();
+    let (watching, call, answered) = (
+        Arc::clone(&watched),
+        Arc::clone(&rig.scenario),
+        answers.clone(),
+    );
+    let executor = executor_on(Arc::clone(&watched), &rig)
+        .lease_seconds(10)
+        .function("guard", "v1", move |mut execution| {
+            let (watched, call, answered) =
+                (Arc::clone(&watching), Arc::clone(&call), answered.clone());
+            let noted = watched.seen.clone();
+            async move {
+                let answer = execution
+                    .step("guard", None, |_| async move {
+                        // Past the claim's lease, which no renewal moved.
+                        tokio::time::sleep(Duration::from_millis(10_500)).await;
+                        // Through the watched engine, so the clock waits for it.
+                        let request = ClaimRunRequest {
+                            functions: vec!["guard@v1".to_owned()],
+                            lease_seconds: Some(10),
+                            wait_seconds: Some(0),
+                        };
+                        let taken = watched.claim_run(&call, request).await;
+                        let taken = taken.expect("the claim is answered").is_some();
+                        watched.seen.push(format!("rival took the run: {taken}"));
+                        tokio::time::sleep(Duration::from_millis(4_500)).await;
+                        watched.seen.push("the work ran out".to_owned());
+                        Ok(b"1".to_vec())
+                    })
+                    .await;
+                answered.push(answer.clone());
+                noted.push("answered".to_owned());
+                answer
+            }
+        });
+    // Due before the loop claims, so its first claim does not wait.
+    rig.start("guard").await;
+    let served = rig.serve(executor);
+    drive(&watched, &driven, "answered").await;
+    let seen = watched.seen.all();
+    assert!(
+        seen.contains(&"rival took the run: true".to_owned()),
+        "the rival took the run: {seen:?}"
+    );
+    assert!(
+        matches!(answers.all()[..], [Err(Stop::Over(Over::Conflict(_)))])
+            && !seen.contains(&"the work ran out".to_owned()),
+        "the renewal's Conflict stopped the work: {seen:?}"
+    );
+    driven.release();
+    drop(watched);
+    rig.close(served).await;
+}
+
+/// A report whose answer never comes, then is lost each time it is sent again, is given up
+/// after about a lease's length: the run is handed back, with no attempt charged to the body,
+/// and the loop ends on the last error.
+async fn hands_back_a_run_whose_reports_go_unanswered() {
+    let rig = Rig::open().await;
+    rig.put(function("post")).await;
+    let (mut watched, driven) = following(&rig).await;
+    watched.unanswered = vec!["complete_step"];
+    let watched = Arc::new(watched);
+    let executor = executor_on(Arc::clone(&watched), &rig)
+        .lease_seconds(10)
+        .function("post", "v1", |mut execution| async move {
+            execution
+                .step("post", None, |_| async { Ok(b"1".to_vec()) })
+                .await
+        });
+    // Due before the loop claims, so its first claim does not wait.
+    let run_id = rig.start("post").await;
+    let served = rig.serve(executor);
+    drive(&watched, &driven, "release_run answered").await;
+    let noted = renewals(&watched);
+    let sent: Vec<&String> = noted
+        .iter()
+        .filter(|n| n.starts_with("complete_step at"))
+        .collect();
+    assert_eq!(
+        sent.first().map(|n| n.as_str()),
+        Some("complete_step at 0"),
+        "{noted:?}"
+    );
+    // The first waits a third of the lease for its answer, then each lost one a pause; tokio
+    // rounds each timer up to its next millisecond, or not, as the clock stands when it is set.
+    let again: Option<i64> = sent
+        .get(1)
+        .and_then(|n| n.rsplit_once(' '))
+        .and_then(|(_, at)| at.parse().ok());
+    assert!(
+        again.is_some_and(|at| (3_250..=3_252).contains(&at)),
+        "the unanswered report was sent again: {noted:?}"
+    );
+    let last = noted
+        .iter()
+        .rev()
+        .find(|n| n.starts_with("release_run at"))
+        .expect("released");
+    let at: i64 = last
+        .rsplit_once(' ')
+        .expect("a time")
+        .1
+        .parse()
+        .expect("a number");
+    assert!(
+        (9_000..9_500).contains(&at),
+        "the report was given up after about a lease's length: {noted:?}"
+    );
+    let ended = ended(served).await;
+    assert_eq!(
+        ended.kind,
+        ErrorKind::Unknown,
+        "the loop ended on the last error"
+    );
+    assert_eq!(
+        rig.journal(&run_id).await,
+        [
+            "created",
+            "claimed 1",
+            "1 began 1 post",
+            "1 completed 1: 1",
+            "released 1",
+        ],
+        "the run was handed back, with no attempt charged"
+    );
+    assert_eq!(rig.outcome(&run_id).await, (RunStatus::Queued, None));
+    driven.release();
+    drop(watched);
+    rig.shut().await;
+}
+
+/// A step's deadline is on the engine's clock: while that clock stands, the work runs on past
+/// the step's timeout on tokio's.
+async fn keeps_working_while_the_engines_clock_stands() {
+    let rig = Rig::open().await;
+    rig.put(PutFunctionRequest {
+        step_timeout_seconds: Some(1),
+        ..function("rest")
+    })
+    .await;
+    let executor = executor(&rig).function("rest", "v1", |mut execution| async move {
+        execution
+            .step("rest", None, |_| async {
+                tokio::time::sleep(Duration::from_millis(1_500)).await;
+                Ok(br#""rested""#.to_vec())
+            })
+            .await
+    });
+    let served = rig.serve(executor);
+    let run_id = rig.start("rest").await;
+    rig.until(&run_id, "completed").await;
+    assert_eq!(
+        rig.journal(&run_id).await,
+        [
+            "created",
+            "claimed 1",
+            "1 began 1 rest with a deadline",
+            r#"1 completed 1: "rested""#,
+            r#"1 completed the run: "rested""#,
+        ],
+        "the work ran past a second on tokio's clock"
+    );
+    rig.close(served).await;
+}
+
+/// A step whose deadline has passed on the engine's clock by the time `BeginStep` is answered
+/// fails without its work starting.
+async fn skips_the_work_of_a_step_whose_deadline_passed() {
+    let rig = Rig::open().await;
+    rig.put(PutFunctionRequest {
+        step_timeout_seconds: Some(1),
+        ..function("late")
+    })
+    .await;
+    let works = Count::default();
+    let worked = works.clone();
+    let clock = rig.clock.clone();
+    let executor = executor(&rig)
+        // Two seconds on from the engine's, as when `BeginStep`'s answer was that long coming.
+        .clock(move || Timestamp::from_millis(clock.now().as_millis() + 2_000))
+        .function("late", "v1", move |mut execution| {
+            let worked = worked.clone();
+            async move {
+                execution
+                    .step("late", None, |_| {
+                        // Counted as the work is started, before its future is polled.
+                        worked.add();
+                        async { Ok(b"1".to_vec()) }
+                    })
+                    .await
+            }
+        });
+    let served = rig.serve(executor);
+    let run_id = rig.start("late").await;
+    rig.until(&run_id, "retry_delay").await;
+    assert_eq!(works.get(), 0, "the work never started");
+    assert_eq!(
+        rig.journal(&run_id).await,
+        [
+            "created",
+            "claimed 1",
+            "1 began 1 late with a deadline",
+            "1 failed 1, attempt 1, retried: step_deadline_passed",
+        ]
+    );
+    rig.close(served).await;
+}
+
+/// Calls `$then!` with every scenario, so the binary and its tests run one list.
 macro_rules! each_scenario {
     ($then:ident) => {
         $then! {
@@ -1988,6 +2349,10 @@ macro_rules! each_scenario {
             sends_a_report_again_whose_answer_was_lost,
             fails_a_step_whose_output_is_refused,
             stops_a_step_at_its_deadline,
+            stops_on_a_conflict_that_comes_as_a_renewal_is_given_up,
+            hands_back_a_run_whose_reports_go_unanswered,
+            keeps_working_while_the_engines_clock_stands,
+            skips_the_work_of_a_step_whose_deadline_passed,
             stops_when_a_later_claim_takes_the_run,
             stops_when_a_step_times_out,
             forwards_pieces_only_while_it_holds_the_run,

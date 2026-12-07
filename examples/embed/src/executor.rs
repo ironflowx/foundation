@@ -15,10 +15,11 @@
 //!   ended run or a sleep;
 //! - renewing the lease every `renew_after_seconds` while a step's work runs, and stopping the
 //!   work at the step's `timeout_at`;
-//! - reporting each step and the run, sending a report again whose answer was lost or that met
-//!   `Unavailable`: a step's output over the limit or refused as invalid fails the step; a
-//!   run's, or a run report refused as invalid, fails the run; a report refused for another
-//!   reason hands the run back and ends the loop;
+//! - reporting each step and the run, sending a report again whose answer was lost, never came
+//!   or met `Unavailable`: a step's output over the limit or refused as invalid fails the step;
+//!   a run's, or a run report refused as invalid, fails the run; a report refused for another
+//!   reason, or left without an answer for about a lease's length, hands the run back, with no
+//!   attempt charged to the body, and ends the loop;
 //! - stopping work on a run at the first `Conflict`: superseded, relabelled or timed out;
 //! - ending when a claim is refused, which is how a drain shows: the run in hand is finished
 //!   first, since a drain ends only claims.
@@ -59,26 +60,49 @@ const RENEWALS_IN_FLIGHT: usize = 3;
 /// How long the loop waits before it sends a lease call again (see [`resend`]).
 const RESEND_PAUSE: Duration = Duration::from_millis(250);
 
+/// How often the loop reads the engine's clock while a step's work runs toward its deadline:
+/// the deadline is on that clock, which tokio's does not follow when it is set.
+const CLOCK_CHECK: Duration = Duration::from_secs(1);
+
 /// Sends a lease call, then again, unchanged, while it is answered `Unknown`, its answer lost,
-/// which a lease call may repeat without repeating work, or `Unavailable`, nothing having run:
-/// for up to `for_at_most`, about the lease's length, past which the run is another claim's.
-/// Answers the last answer.
+/// which a lease call may repeat without repeating work, or `Unavailable`, nothing having run,
+/// or goes unanswered for a third of `for_at_most`, which counts as `Unknown`: for up to
+/// `for_at_most`, about the lease's length, past which the run may be another claim's. Answers
+/// the last answer.
 async fn resend<T, Fut>(for_at_most: Duration, send: impl Fn() -> Fut) -> Result<T, OpError>
 where
     Fut: Future<Output = Result<T, OpError>>,
 {
     let until = tokio::time::Instant::now() + for_at_most;
+    let wait = for_at_most / 3;
     loop {
-        match send().await {
+        let left = until.saturating_duration_since(tokio::time::Instant::now());
+        let answer = match tokio::time::timeout(wait.min(left), send()).await {
+            Ok(answer) => answer,
+            Err(_) => Err(OpError {
+                kind: ErrorKind::Unknown,
+                message: format!("no answer within {:?}", wait.min(left)),
+                hint: None,
+                reason: None,
+            }),
+        };
+        match answer {
             Err(error)
                 if matches!(error.kind, ErrorKind::Unknown | ErrorKind::Unavailable)
                     && tokio::time::Instant::now() < until =>
             {
-                tokio::time::sleep(RESEND_PAUSE).await;
+                let left = until.saturating_duration_since(tokio::time::Instant::now());
+                tokio::time::sleep(RESEND_PAUSE.min(left)).await;
             }
             answer => return answer,
         }
     }
+}
+
+/// Whether a lease call's error is [`resend`]'s giving up: no answer came through for about the
+/// lease's length, so what the engine did is not known.
+fn unanswered(error: &OpError) -> bool {
+    matches!(error.kind, ErrorKind::Unknown | ErrorKind::Unavailable)
 }
 
 /// The time an engine's own clock reads: the system's.
@@ -228,9 +252,10 @@ impl<O: Operations + 'static> Executor<O> {
     /// Claims and runs one run at a time until a claim is refused, and answers that refusal:
     /// `Unavailable` once the engine drains. A run in hand is finished before the next claim.
     /// It also ends, answering the refusal, when a run's report is refused for a reason other
-    /// than `Conflict` or `Invalid`, after handing the run back: the next claim would likely meet
-    /// the same refusal. Through the proto client a lost connection answers `Unavailable` too,
-    /// and ends it: an app that wants to ride one out calls `serve` again.
+    /// than `Conflict` or `Invalid`, or left without an answer for about a lease's length, after
+    /// handing the run back: the next claim would likely meet the same refusal. Through the proto
+    /// client a lost connection answers `Unavailable` too, and ends it: an app that wants to ride
+    /// one out calls `serve` again.
     pub async fn serve(&self) -> OpError {
         let functions: Vec<String> = self.bodies.keys().cloned().collect();
         loop {
@@ -252,7 +277,8 @@ impl<O: Operations + 'static> Executor<O> {
     }
 
     /// Runs one claimed run's body and reports how it stopped. Answers a report's refusal other
-    /// than `Conflict` or `Invalid`, once the run is handed back or that failed too.
+    /// than `Conflict` or `Invalid`, or a lease call [`resend`] gave up on, once the run is
+    /// handed back or that failed too.
     async fn execute(&self, claim: Claim) -> Result<(), OpError> {
         let body = &self.bodies[&format!("{}@{}", claim.function, claim.code)];
         let steps = Arc::new(AtomicU32::new(0));
@@ -300,6 +326,8 @@ impl<O: Operations + 'static> Executor<O> {
                 resend(resend_for, send).await.map(|_| ())
             }
             Err(Stop::Failed(failure)) => self.fail_body(resend_for, lease.clone(), failure).await,
+            // Not the body's failure: the run is handed back below, with no attempt charged.
+            Err(Stop::Error(error)) if unanswered(&error) => Err(error),
             Err(Stop::Error(error)) => {
                 let failure = Failure::retryable(format!("a call failed: {error}"));
                 self.fail_body(resend_for, lease.clone(), failure).await
@@ -398,21 +426,23 @@ impl<O: Operations + 'static> Execution<O> {
             Begun::Recorded(recorded) => return recorded,
         };
         let deadline = attempt.timeout_at;
-        // Left until the deadline on the engine's clock, counted on tokio's from now.
-        let left = deadline.map(|at| {
-            let left = at.as_millis() - (self.now)().as_millis();
-            Duration::from_millis(u64::try_from(left).unwrap_or(0))
-        });
-        let Some(worked) = self.renewing(work(attempt), left).await? else {
-            let at = deadline.map_or(0, Timestamp::as_millis);
+        let passed = |at: Timestamp| {
             let failure = Failure {
                 code: Some(STEP_DEADLINE_PASSED.to_owned()),
                 message: format!(
-                    "the step's work was stopped at its deadline, {at} ms after the epoch"
+                    "the step's work was stopped at its deadline, {} ms after the epoch",
+                    at.as_millis()
                 ),
                 final_failure: false,
             };
-            return self.fail_step(position, failure).await;
+            self.fail_step(position, failure)
+        };
+        // Passed while `BeginStep`'s answer was on its way: the work does not start.
+        if let Some(at) = deadline.filter(|at| (self.now)() >= *at) {
+            return passed(at).await;
+        }
+        let Some(worked) = self.renewing(work(attempt), deadline).await? else {
+            return passed(deadline.expect("only a deadline stops the work")).await;
         };
         let output = match worked {
             // Sized before it is sent, as the run's output is.
@@ -513,24 +543,45 @@ impl<O: Operations + 'static> Execution<O> {
         Ok(begun)
     }
 
-    /// Runs `work`, renewing the lease every `renew_after`, until it is done, or `left` has passed
-    /// (`None`). The renewals run beside the work, so a renewal still waiting for its answer does
-    /// not hold back work that is done, nor the next renewal: each is sent on time, and a slow
-    /// one is not given up until [`RENEWALS_IN_FLIGHT`] are out. A renewal refused `Conflict`
+    /// Runs `work`, renewing the lease every `renew_after`, until it is done, or the engine's
+    /// clock reaches `deadline` (`None`), read every [`CLOCK_CHECK`] at most. The renewals run
+    /// beside the work, so a renewal still waiting for its answer does not hold back work that is
+    /// done, nor the next renewal: each is sent on time, and a slow one is not given up until
+    /// [`RENEWALS_IN_FLIGHT`] are out. A renewal refused `Conflict`
     /// drops the work: the execution is over, and nothing it reports would count. Any other
     /// refusal, such as a lost connection through the proto client, leaves the lease to the next
     /// renewal. Renewals still out when the work ends are dropped.
     async fn renewing<T>(
         &self,
         work: impl Future<Output = T>,
-        left: Option<Duration>,
+        deadline: Option<Timestamp>,
     ) -> Result<Option<T>, Stop> {
         let period = self.renew_after;
         let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         let mut out: Vec<Renewal<'_>> = Vec::new();
         // Each renewal sent on its tick, and every one out polled, until one answers `Conflict`.
+        // Answers are read before a tick gives up the oldest renewal, so a `Conflict` it holds
+        // is not dropped with it.
         let renewals = std::future::poll_fn(|cx| {
-            while ticks.poll_tick(cx).is_ready() {
+            loop {
+                let mut i = 0;
+                while i < out.len() {
+                    let Poll::Ready(answered) = out[i].as_mut().poll(cx) else {
+                        i += 1;
+                        continue;
+                    };
+                    drop(out.remove(i));
+                    let refused = match answered {
+                        Ok(mut answer) => answer.results.pop().and_then(Result::err),
+                        Err(error) => Some(error),
+                    };
+                    if let Some(over) = refused.filter(|e| e.kind == ErrorKind::Conflict) {
+                        return Poll::Ready(over);
+                    }
+                }
+                if ticks.poll_tick(cx).is_pending() {
+                    return Poll::Pending;
+                }
                 if out.len() == RENEWALS_IN_FLIGHT {
                     drop(out.remove(0));
                 }
@@ -539,33 +590,27 @@ impl<O: Operations + 'static> Execution<O> {
                 };
                 out.push(Box::pin(self.ops.heartbeat(&self.call, request)));
             }
-            let mut i = 0;
-            while i < out.len() {
-                let Poll::Ready(answered) = out[i].as_mut().poll(cx) else {
-                    i += 1;
-                    continue;
-                };
-                drop(out.remove(i));
-                let refused = match answered {
-                    Ok(mut answer) => answer.results.pop().and_then(Result::err),
-                    Err(error) => Some(error),
-                };
-                if let Some(over) = refused.filter(|e| e.kind == ErrorKind::Conflict) {
-                    return Poll::Ready(over);
-                }
-            }
-            Poll::Pending
         });
-        let deadline = async {
-            match left {
-                Some(left) => tokio::time::sleep(left).await,
-                None => std::future::pending().await,
+        let reached = async {
+            let Some(at) = deadline else {
+                return std::future::pending().await;
+            };
+            loop {
+                let left = at.as_millis() - (self.now)().as_millis();
+                if left <= 0 {
+                    return;
+                }
+                let left = Duration::from_millis(u64::try_from(left).unwrap_or(u64::MAX));
+                tokio::time::sleep(left.min(CLOCK_CHECK)).await;
             }
         };
+        // In this order when more than one is ready: a `Conflict` ends the execution, and a
+        // deadline reached stops the work even if it is done.
         tokio::select! {
-            done = work => Ok(Some(done)),
+            biased;
             over = renewals => Err(Stop::Over(Over::Conflict(over))),
-            () = deadline => Ok(None),
+            () = reached => Ok(None),
+            done = work => Ok(Some(done)),
         }
     }
 
