@@ -78,27 +78,35 @@ where
     let mut last: Option<OpError> = None;
     loop {
         let resent = last.is_some();
-        let mut call = std::pin::pin!(send());
-        // The budget is read as the call is first polled, after its request is made, so no
-        // call starts past it, however long the loop took to get there: the last error is
-        // the answer.
-        let mut first = true;
-        let attempt = std::future::poll_fn(|cx| {
-            if std::mem::take(&mut first) && resent && tokio::time::Instant::now() >= until {
-                return Poll::Ready(None);
+        // A resend is not made once the budget is spent, nor sent if it is spent by the time
+        // the call, made, is first polled, however long the loop took to get there: the last
+        // error is the answer.
+        if resent && tokio::time::Instant::now() >= until {
+            return Err(last.expect("a resend follows an error"));
+        }
+        let started = tokio::time::Instant::now();
+        let ends = (started + wait).min(until);
+        // In a block, so a call given up is dropped before the pause, as a transport that
+        // cancels on drop needs.
+        let answer = {
+            let mut call = std::pin::pin!(send());
+            let mut first = true;
+            let attempt = std::future::poll_fn(|cx| {
+                if std::mem::take(&mut first) && resent && tokio::time::Instant::now() >= until {
+                    return Poll::Ready(None);
+                }
+                call.as_mut().poll(cx).map(Some)
+            });
+            match tokio::time::timeout_at(ends, attempt).await {
+                Ok(Some(answer)) => answer,
+                Ok(None) => return Err(last.expect("a resend follows an error")),
+                Err(_) => Err(OpError {
+                    kind: ErrorKind::Unknown,
+                    message: format!("no answer within {:?}", ends - started),
+                    hint: None,
+                    reason: None,
+                }),
             }
-            call.as_mut().poll(cx).map(Some)
-        });
-        let ends = (tokio::time::Instant::now() + wait).min(until);
-        let answer = match tokio::time::timeout_at(ends, attempt).await {
-            Ok(Some(answer)) => answer,
-            Ok(None) => return Err(last.expect("a resend follows an error")),
-            Err(_) => Err(OpError {
-                kind: ErrorKind::Unknown,
-                message: format!("no answer within {wait:?}"),
-                hint: None,
-                reason: None,
-            }),
         };
         match answer {
             Err(error) if matches!(error.kind, ErrorKind::Unknown | ErrorKind::Unavailable) => {
@@ -432,10 +440,12 @@ impl<O: Operations + 'static> Execution<O> {
     }
 
     /// The next step, named `name`. Its work runs only when the engine answers `run`, with the
-    /// lease renewed while it does, and is stopped at the step's `timeout_at`, at its next await
-    /// once that has passed, which fails the attempt with [`STEP_DEADLINE_PASSED`]; a recorded
-    /// output or failure is replayed without it. An output over the limit, or one the engine
-    /// refuses as invalid, fails the attempt. Answers the step's recorded output.
+    /// lease renewed while it does, and is stopped once the step's `timeout_at` has passed:
+    /// it is not polled again, and a result it returns past it is discarded; either fails the
+    /// attempt with [`STEP_DEADLINE_PASSED`]. A poll begun before the deadline runs as long
+    /// as the work does not wait. A recorded output or failure is replayed without it. An
+    /// output over the limit, or one the engine refuses as invalid, fails the attempt. Answers
+    /// the step's recorded output.
     ///
     /// # Errors
     ///
@@ -643,8 +653,8 @@ impl<O: Operations + 'static> Execution<O> {
         let past = || deadline.is_some_and(|at| (self.now)() >= at);
         // The clock is read before each poll of the work and once it is done: a poll that starts
         // past the deadline does not happen, and output from one that ends past it does not
-        // count. A poll begun before it runs on to its next await, as work runs between them;
-        // `reached` wakes work that waits.
+        // count. A poll begun before it runs until the work waits, which a future that is
+        // already ready does not make it do; `reached` wakes work that waits.
         let mut work = std::pin::pin!(work);
         let timed = std::future::poll_fn(|cx| {
             if past() {

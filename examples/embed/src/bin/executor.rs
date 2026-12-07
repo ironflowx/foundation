@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use embed::executor::{Executor, Failure, Over, SLEEP_UNSUPPORTED, Stop};
 use ironflowx::cell::{ManualClock, new_env_ref};
-use ironflowx::core::limits::MAX_DATA_BYTES;
+use ironflowx::core::limits::{MAX_DATA_BYTES, MAX_ERROR_MESSAGE_BYTES};
 use ironflowx::core::{Clock, ErrorKind, Timestamp};
 use ironflowx::operations::{Engine, FireLimit};
 use ironflowx::proto::{
@@ -343,13 +343,15 @@ mod watched {
         pub(super) late: Option<(usize, Duration, Duration)>,
         /// Each lease call as it arrives, with its request, faults or not.
         pub(super) requests: Log<String>,
-        /// An operation, by method name, each call of which made more than eight seconds after
-        /// the first takes until nine seconds and a tenth after it to make: the loop stalls
-        /// between deciding to send it and sending it. Each call's arrival is noted in
-        /// [`Self::arrivals`], with the first's making.
-        pub(super) slow_to_make: Option<&'static str>,
+        /// An operation, by method name, and a call of it, counted from 1, that takes until
+        /// nine seconds and a tenth after the first was made to make: the loop stalls between
+        /// deciding to send it and sending it. The operation's arrivals are noted in
+        /// [`Self::arrivals`], and its first making in [`Self::made_first`].
+        pub(super) slow_to_make: Option<(&'static str, usize)>,
         pub(super) made_first: Mutex<Option<std::time::Instant>>,
         pub(super) arrivals: Log<std::time::Instant>,
+        /// Each call made, by method name, sent or not.
+        pub(super) made: Log<String>,
         /// On a scenario's tokio clock ([`super::Driven`]): before each call the engine's clock is
         /// set to [`START`] plus the time since this instant, and steps, heartbeats and reports
         /// are noted with that time, and a run's completion when it is answered.
@@ -375,6 +377,7 @@ mod watched {
                 slow_to_make: None,
                 made_first: Mutex::new(None),
                 arrivals: Log::new(),
+                made: Log::new(),
                 follow: None,
                 heartbeats: AtomicUsize::new(0),
                 out: AtomicUsize::new(0),
@@ -489,16 +492,20 @@ mod watched {
             }
         }
 
-        /// Makes a call of [`Self::slow_to_make`]'s operation, slowly once eight seconds have
-        /// passed since the first was made.
-        fn make(&self, method: &str) {
-            if self.slow_to_make != Some(method) {
+        /// Notes a call made; makes [`Self::slow_to_make`]'s call slowly.
+        fn make(&self, method: &'static str) {
+            self.made.push(method.to_owned());
+            let Some((slow, ordinal)) = self.slow_to_make.filter(|(m, _)| *m == method) else {
                 return;
-            }
+            };
             let now = std::time::Instant::now();
-            let mut first = self.made_first.lock().expect("unpoisoned");
-            let first = *first.get_or_insert(now);
-            if now > first + Duration::from_secs(8) {
+            let first = *self
+                .made_first
+                .lock()
+                .expect("unpoisoned")
+                .get_or_insert(now);
+            let made = self.made.all().iter().filter(|m| *m == slow).count();
+            if made == ordinal {
                 let made = first + Duration::from_millis(9_100);
                 std::thread::sleep(made.saturating_duration_since(now));
             }
@@ -526,6 +533,18 @@ mod watched {
     impl Drop for GivenUp<'_> {
         fn drop(&mut self) {
             self.0.push(format!("heartbeat {} given up", self.1));
+        }
+    }
+
+    /// Notes, when dropped, that its call's answer was given up, with the time in follow mode.
+    struct CallGivenUp<'a>(&'a Watched, &'static str);
+
+    impl Drop for CallGivenUp<'_> {
+        fn drop(&mut self) {
+            let at = self.0.follow.as_ref().map_or(String::new(), |(_, origin)| {
+                format!(" at {}", millis(origin.elapsed()))
+            });
+            self.0.seen.push(format!("{} given up{at}", self.1));
         }
     }
 
@@ -561,7 +580,7 @@ mod watched {
                         self.make(stringify!($method));
                         async move {
                             let method = stringify!($method);
-                            if self.slow_to_make == Some(method) {
+                            if self.slow_to_make.is_some_and(|(m, _)| m == method) {
                                 self.arrivals.push(std::time::Instant::now());
                             }
                             self.arrived(method, &request);
@@ -600,6 +619,7 @@ mod watched {
                                 let first = self.seen.all().iter().all(|n| *n != note);
                                 self.seen.push(note);
                                 if first {
+                                    let _given_up = CallGivenUp(self, method);
                                     std::future::pending::<()>().await;
                                 }
                                 return Err(OpError {
@@ -1103,7 +1123,8 @@ impl Driven {
 async fn following(rig: &Rig) -> (watched::Watched, Driven) {
     tokio::time::pause();
     // Tokio rounds a timer's deadline up to its next millisecond: a sleep, which it ends on one,
-    // starts the clocks there, so each timer rounds the same way every run.
+    // starts the clocks there, so most timers round the same way every run; a scenario whose
+    // times still move by one says so where it asserts them.
     tokio::time::sleep(Duration::from_millis(1)).await;
     let (hold, held) = std::sync::mpsc::channel::<()>();
     tokio::task::spawn_blocking(move || held.recv());
@@ -1130,6 +1151,11 @@ async fn drive(watched: &watched::Watched, driven: &Driven, until: &str) {
             assert!(
                 !seen.iter().any(|n| n == RIVAL_CLAIMED),
                 "the rival took the run before {until} was noted: {seen:?}"
+            );
+            assert!(
+                until == "complete_run answered"
+                    || !seen.iter().any(|n| n == "complete_run answered"),
+                "the run completed before {until} was noted: {seen:?}"
             );
             // No driven scenario's body fails, so a run failure is the loop's own mistake.
             assert!(
@@ -1174,8 +1200,8 @@ async fn rival(watched: &watched::Watched, call: &Call, function: &str) {
 }
 
 /// What the watched engine noted but claims, from the first step's begin, with times since then.
-/// Tokio fires a timer in the millisecond after its deadline, so a time a timer set is one
-/// millisecond on for each timer in turn.
+/// Tokio fires a timer in the millisecond after its deadline, so a time a timer set is mostly
+/// one millisecond on for each timer in turn.
 fn renewals(watched: &watched::Watched) -> Vec<String> {
     let noted: Vec<String> = watched.seen.all();
     let begun = noted
@@ -2262,6 +2288,25 @@ async fn hands_back_a_run_whose_reports_go_unanswered() {
         matches!(times("release_run at ")[..], [9_000..=9_002]),
         "the report was given up after about a lease's length: {noted:?}"
     );
+    let made = watched
+        .made
+        .all()
+        .iter()
+        .filter(|m| *m == "complete_step")
+        .count();
+    let sent = watched
+        .requests
+        .all()
+        .iter()
+        .filter(|r| r.starts_with("complete_step: "))
+        .count();
+    assert_eq!(made, sent, "no call was made past the budget");
+    let given_up = times("complete_step given up at ");
+    let sends = times("complete_step at ");
+    assert!(
+        matches!((&given_up[..], &sends[..]), ([dropped], [_, again, ..]) if again - dropped >= 250),
+        "the unanswered call was dropped before the pause: {noted:?}"
+    );
     let ended = ended(served).await;
     assert_eq!(
         ended.kind,
@@ -2440,12 +2485,19 @@ async fn deadline_passes_in_the_work(name: &'static str, waits: bool) {
 /// refusal.
 async fn retries_a_body_whose_error_message_is_unreportable() {
     let rig = Rig::open().await;
+    const PREFIX: &str = "a call failed: Unavailable: ";
+    // Its two-byte character starts on the limit's last byte, so the cut falls before it.
+    let fill = "x".repeat(MAX_ERROR_MESSAGE_BYTES - PREFIX.len() - 1);
     let runs = [
-        ("long", "x".repeat(MAX_DATA_BYTES)),
-        ("nul", "a\0b".to_owned()),
+        (
+            "long",
+            format!("{fill}\u{e9}tail"),
+            format!("{PREFIX}{fill}"),
+        ),
+        ("nul", "a\0b".to_owned(), format!("{PREFIX}a\u{fffd}b")),
     ];
     let mut executor = executor(&rig);
-    for (name, message) in runs.clone() {
+    for (name, message, _) in runs.clone() {
         rig.put(function(name)).await;
         executor = executor.function(name, "v1", move |_| {
             let message = message.clone();
@@ -2460,14 +2512,14 @@ async fn retries_a_body_whose_error_message_is_unreportable() {
         });
     }
     let served = rig.serve(executor);
-    for (name, _) in runs {
+    for (name, _, reported) in runs {
         let run_id = rig.start(name).await;
         rig.until(&run_id, "retry_delay").await;
         let journal = rig.journal(&run_id).await;
         assert!(
-            journal[2].starts_with("1 failed the body, attempt 1: a call failed: Unavailable: "),
-            "the {name} message's failure was reported, for a retry: {:?}",
-            journal[2].get(..80)
+            journal[2] == format!("1 failed the body, attempt 1: {reported}"),
+            "the {name} message was reported as made reportable: {:?}",
+            journal[2].get(journal[2].len().saturating_sub(40)..)
         );
     }
     rig.close(served).await;
@@ -2503,13 +2555,16 @@ async fn retries_a_body_whose_own_call_is_unavailable() {
 }
 
 /// A resend the loop decides on within its budget, but whose call is made only past it, is not
-/// sent: the budget is read again as the call is first polled.
+/// sent: the budget is read again as the call is first polled, and the loop ends on the lost
+/// reply before it.
 async fn sends_no_report_once_its_budget_is_spent() {
     let rig = Rig::open().await;
     rig.put(function("mail")).await;
     let mut watched = rig.watched();
     watched.unanswered = vec!["complete_step"];
-    watched.slow_to_make = Some("complete_step");
+    // The fourth: the first waits three seconds for its answer, the next two are lost, and the
+    // fourth is decided on with more than five seconds of the nine left.
+    watched.slow_to_make = Some(("complete_step", 4));
     let watched = Arc::new(watched);
     let executor = executor_on(Arc::clone(&watched), &rig)
         .lease_seconds(10)
@@ -2521,26 +2576,32 @@ async fn sends_no_report_once_its_budget_is_spent() {
     let run_id = rig.start("mail").await;
     let served = rig.serve(executor);
     let ended = ended(served).await;
-    assert_eq!(
-        ended.kind,
-        ErrorKind::Unknown,
-        "the loop ended on the last error"
-    );
+    let made = watched
+        .made
+        .all()
+        .iter()
+        .filter(|m| *m == "complete_step")
+        .count();
+    assert_eq!(made, 4, "the slow call was the last made");
     let first = watched
         .made_first
         .lock()
         .expect("unpoisoned")
         .expect("a report was made");
-    // The budget, nine seconds, began as the first was made.
-    let budget = first + Duration::from_secs(9);
-    let arrivals = watched.arrivals.all();
+    let arrivals: Vec<Duration> = watched
+        .arrivals
+        .all()
+        .iter()
+        .map(|at| at.duration_since(first))
+        .collect();
     assert!(
-        arrivals.len() > 1 && arrivals.iter().all(|at| *at < budget),
-        "no report was sent once the budget was spent: {:?}",
-        arrivals
-            .iter()
-            .map(|at| at.duration_since(first))
-            .collect::<Vec<_>>()
+        arrivals.len() == 3 && arrivals.iter().all(|at| *at < Duration::from_secs(9)),
+        "the call made past the budget was never sent: {arrivals:?}"
+    );
+    assert_eq!(
+        (ended.kind, ended.message.as_str()),
+        (ErrorKind::Unknown, "complete_step's answer was lost"),
+        "the loop ended on the lost reply before it"
     );
     assert_eq!(
         rig.journal(&run_id).await,
