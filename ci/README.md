@@ -190,12 +190,15 @@ of what 0.5 decodes runs in a process of its own: the 0.5 release pins `serde_js
 another version than the workspace's, and one graph holds one (D187). The test builds it on every
 run, under its test target's `tmp/client-05`, or runs the one `IRONFLOWX_CLIENT_05` names, an
 absolute path, which the caller builds and keeps current. To run it many times, build it and take
-the path Cargo reports, wherever `CARGO_TARGET_DIR` puts it (`jq`):
+the path Cargo reports, wherever `CARGO_TARGET_DIR` puts it, in Bash from the repository's root
+(`jq`); a failed build stops it before the runs:
 
-```sh
-export IRONFLOWX_CLIENT_05=$(cargo build --locked --message-format=json \
-  --manifest-path ci/client-05/Cargo.toml | jq -r 'select(.executable) | .executable')
-ci/stable.sh ironflowx-behaviors run_timeouts --exact a_05_client_reads_fired_entries
+```bash
+set -o pipefail
+client=$(cargo build --locked --message-format=json \
+  --manifest-path ci/client-05/Cargo.toml | jq -r 'select(.executable) | .executable') &&
+  [ -n "$client" ] && export IRONFLOWX_CLIENT_05="$client" &&
+  ci/stable.sh ironflowx-behaviors run_timeouts --exact a_05_client_reads_fired_entries
 ```
 
 Runs that build it themselves share its path under a lock held until the client starts. On
