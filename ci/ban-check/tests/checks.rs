@@ -428,6 +428,39 @@ macro_rules! named { ($n:ident) => { #[$n = "x"] fn n() {} }; }
 }
 
 #[test]
+fn doc_reading_rules_refuse_each_item_head_a_macro_variable_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = r#"extern crate self as api;
+#[macro_export]
+macro_rules! ty { () => { W } }
+pub struct W;
+macro_rules! make { ($a:tt, $b:tt) => {
+/// First.
+$a ::api::ty!() {}
+/// Second.
+$b ::api::ty!() {}
+}; }
+"#;
+    fs::write(dir.path().join("lib.rs"), source).unwrap();
+    let message = |n: usize| {
+        format!(
+            "lib.rs:{n}: an item head a macro variable opens, which this check cannot read, so it refuses it: {}\n",
+            source.lines().nth(n - 1).unwrap()
+        )
+    };
+    for rule in ["key-attribution", "engine-event", "engine-attribution"] {
+        let out = check(dir.path(), &[rule, "lib.rs"]);
+        assert_eq!(out.status.code(), Some(1), "{rule}: {out:?}");
+        let expected = [7, 9].map(message).concat();
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), expected, "{rule}");
+    }
+    for rule in ["event-clock", "digest-codec"] {
+        let out = check(dir.path(), &[rule, "lib.rs"]);
+        assert_eq!(out.status.code(), Some(0), "{rule}: {out:?}");
+    }
+}
+
+#[test]
 fn markdown_prose_may_name_an_include_or_a_forwarded_attribute() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(
@@ -1197,21 +1230,25 @@ fn an_item_s_docs_are_rustdoc_s_whatever_its_head() {
             "extern crate self as api;\n#[macro_export]\nmacro_rules! ty { () => { W } }\npub struct W;\nmacro_rules! make { ($impl:tt) => {\n/// ```\n$impl ::api::ty!() {\n    //! Self::key();\n    //! ```\n}\n}; }\nmake!(impl);\n",
             "lib.rs:7: an item head a macro variable opens, which this check cannot read, so it refuses it: $impl ::api::ty!() {\n",
         ),
-        // ...as it is past the atoms it reads, where it cannot tell whether a build holds them...
+        // ...whatever its body holds and whether a build holds its docs: a macro may supply the
+        // body, and the check does not ask (a listed limit)...
+        (
+            "extern crate self as api;\npub struct W;\nmacro_rules! make {\n    ($k:tt, $body:tt) => {\n        /// ```\n        $k ::api::W $body\n    };\n}\nmake!(impl, {\n    //! Self::key();\n    //! ```\n});\n",
+            "lib.rs:6: an item head a macro variable opens, which this check cannot read, so it refuses it:         $k ::api::W $body\n",
+        ),
         (
             "extern crate self as api;\n#[macro_export]\nmacro_rules! ty { () => { W } }\npub struct W;\nmacro_rules! make { ($impl:tt) => {\n#[cfg_attr(all(a, b, c, d, e, f, g, h, i, j, k), doc = \"```\")]\n$impl ::api::ty!() {\n    //! Self::key();\n    //! ```\n}\n}; }\nmake!(impl);\n",
             "lib.rs:6: a doc value this check cannot read, so it refuses it: #[cfg_attr(all(a, b, c, d, e, f, g, h, i, j, k), doc = \"```\")]\nlib.rs:7: an item head a macro variable opens, which this check cannot read, so it refuses it: $impl ::api::ty!() {\n",
         ),
-        // ...but not where no build holds the docs, no inner docs follow, or `:` and `::` are
-        // apart (a field's type)...
         (
             "extern crate self as api;\n#[macro_export]\nmacro_rules! ty { () => { W } }\npub struct W;\nmacro_rules! make { ($impl:tt) => {\n#[cfg_attr(any(), doc = \"```\")]\n$impl ::api::ty!() {\n    //! Self::key();\n    //! ```\n}\n}; }\nmake!(impl);\n",
-            "",
+            "lib.rs:7: an item head a macro variable opens, which this check cannot read, so it refuses it: $impl ::api::ty!() {\n",
         ),
         (
             "extern crate self as api;\n#[macro_export]\nmacro_rules! ty { () => { W } }\npub struct W;\nmacro_rules! make { ($impl:tt) => {\n/// Documented type.\n$impl ::api::ty!() {}\n}; }\nmake!(impl);\n",
-            "",
+            "lib.rs:7: an item head a macro variable opens, which this check cannot read, so it refuses it: $impl ::api::ty!() {}\n",
         ),
+        // ...but not where `:` and `::` are apart (a field's type)...
         (
             "macro_rules! make { ($field:ident) => {\npub struct S {\n    /// Stores the value.\n    $field: ::core::primitive::u8,\n}\n}; }\nmake!(value);\n",
             "",

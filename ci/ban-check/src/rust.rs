@@ -408,7 +408,7 @@ struct Fragment {
 struct Docs {
     fragments: Vec<Fragment>,
     unreadable: Vec<usize>,
-    // The lines of item heads it cannot read (`Body::Unread`) after docs a build may hold.
+    // The lines of item heads after docs it cannot read (`Body::Unread`).
     heads: Vec<usize>,
     // The predicates of the cfg_attrs that enclose the attribute being read.
     conditions: Vec<Cfg>,
@@ -730,14 +730,26 @@ impl Docs {
         if rule == Rule::Maker {
             maker_paths(&fragments, found);
         }
-        let Some(readings) = readings(&fragments) else {
+        // A cfg atom holds or not in a build, for every predicate it is in.
+        let mut atoms = Vec::new();
+        for condition in fragments.iter().flat_map(|f| &f.conditions) {
+            condition.atoms(&mut atoms);
+        }
+        atoms.sort_unstable();
+        atoms.dedup();
+        if atoms.len() > MAX_OPTIONAL {
             let first = fragments.iter().find(|f| !f.conditions.is_empty());
             self.unreadable.extend(first.map(|f| f.line));
             return;
-        };
-        // Each is a text rustdoc may read; a match in any counts.
+        }
+        // Each combination of atoms is a text rustdoc may read; a match in any counts.
         let mut lines = std::collections::BTreeSet::new();
-        for chosen in readings {
+        for mask in 0..1usize << atoms.len() {
+            let atom = |a: &str| mask & 1 << atoms.binary_search(&a).unwrap() != 0;
+            let chosen: Vec<_> = fragments
+                .iter()
+                .filter(|f| f.conditions.iter().all(|c| c.holds(&atom)))
+                .collect();
             let (text, source) = render(&chosen);
             markdown(rule, &text, true, |n| {
                 lines.insert(source[n]);
@@ -745,34 +757,6 @@ impl Docs {
         }
         found.extend(lines);
     }
-
-    /// Whether a build may hold any of these docs: some reading has a fragment, or the check
-    /// cannot tell (more atoms than it reads).
-    fn may_hold(&self) -> bool {
-        readings(&self.fragments).is_none_or(|r| r.iter().any(|chosen| !chosen.is_empty()))
-    }
-}
-
-/// The fragments each build may hold: a cfg atom holds or not, for every predicate it is in, so
-/// each combination of atoms is a reading. `None` past `MAX_OPTIONAL` atoms.
-fn readings(fragments: &[Fragment]) -> Option<Vec<Vec<&Fragment>>> {
-    let mut atoms = Vec::new();
-    for condition in fragments.iter().flat_map(|f| &f.conditions) {
-        condition.atoms(&mut atoms);
-    }
-    atoms.sort_unstable();
-    atoms.dedup();
-    if atoms.len() > MAX_OPTIONAL {
-        return None;
-    }
-    let reading = |mask: usize| {
-        let atom = |a: &str| mask & 1 << atoms.binary_search(&a).unwrap() != 0;
-        fragments
-            .iter()
-            .filter(|f| f.conditions.iter().all(|c| c.holds(&atom)))
-            .collect()
-    };
-    Some((0..1usize << atoms.len()).map(reading).collect())
 }
 
 /// The maker rule's raw reading of one item's docs (`raw_paths`), both readings of a block doc's
@@ -863,9 +847,10 @@ fn attribute(docs: &mut Docs, attr: &[Token<'_>]) {
     }
 }
 
-/// The keywords no edition lets name a macro: the strict ones of every edition, but those a path
-/// may open with (`crate`, `self`, `super`, `Self`). One strict or reserved in some editions only
-/// (`async`, `dyn`, `gen`) may name a macro in another, as a weak one (`union`) may in any.
+/// The keywords strict in every edition that an item's head may hold, but those a path may open
+/// with (`crate`, `self`, `super`, `Self`): none names a macro. One strict or reserved in some
+/// editions only (`async`, `dyn`, `gen`) may name a macro in another, as a weak one (`union`) may
+/// in any; a reserved one (`abstract`) no item holds.
 const KEYWORDS: &[&str] = &[
     "as", "break", "const", "continue", "else", "enum", "extern", "false", "fn", "for", "if",
     "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return", "static",
@@ -878,9 +863,9 @@ enum Body {
     Inner(usize),
     /// No body whose inner docs join the outer ones.
     None,
-    /// A body that opens with inner docs, after a head a macro variable opens before `::`,
-    /// which may be a keyword (`$k` as `impl`: the inner docs join the outer ones) or a path's
-    /// first name (`$m` as a crate's: a macro call, whose docs end with it).
+    /// A head a macro variable opens before `::`, which may be a keyword (`$k` as `impl`: its
+    /// body's inner docs, a macro may supply them, join the outer ones) or a path's first name
+    /// (`$m` as a crate's: a macro call, whose docs end with it).
     Unread,
 }
 
@@ -896,7 +881,8 @@ fn inner_body(tokens: &[Token<'_>], at: usize) -> Body {
     // or a macro variable's two (`$m`). A path opens with `::`, a `$` or a name no keyword but
     // `crate`, `self`, `super` and `Self` is, so `impl ty!()` and `impl ::api::ty!()` are a
     // type's, and two names side by side no path. A macro variable but `$crate` before `::` may
-    // be either (`$k ::api::ty!()`), so that head is refused.
+    // be either (`$k ::api::ty!()`), so that head is refused, whatever its body: a macro may
+    // supply that too.
     let kind = |k: usize| tokens.get(at + k).map(|t| t.kind);
     // `::` is two `:` side by side; `$f: ::u8` holds a field's `:` and a path's `::`.
     let joint = |k: usize| match (tokens.get(at + k), tokens.get(at + k + 1)) {
@@ -915,9 +901,12 @@ fn inner_body(tokens: &[Token<'_>], at: usize) -> Body {
         }
     };
     let head = &tokens[at];
-    let unread = head.kind == TokenKind::Dollar
+    if head.kind == TokenKind::Dollar
         && tokens.get(at + 1).is_some_and(|t| t.text != "crate")
-        && joint(2);
+        && joint(2)
+    {
+        return Body::Unread;
+    }
     let opens = match head.kind {
         TokenKind::Ident => !KEYWORDS.contains(&head.text),
         TokenKind::RawIdent | TokenKind::Dollar => true,
@@ -927,8 +916,7 @@ fn inner_body(tokens: &[Token<'_>], at: usize) -> Body {
     while joint(k + 1) {
         k = name(k + 3);
     }
-    // An unread head is read as a type's too, so its body is looked for.
-    if opens && !unread && kind(k + 1) == Some(TokenKind::Bang) {
+    if opens && kind(k + 1) == Some(TokenKind::Bang) {
         return Body::None;
     }
     let mut groups = 0usize;
@@ -955,10 +943,10 @@ fn inner_body(tokens: &[Token<'_>], at: usize) -> Body {
                     }
                     _ => false,
                 };
-                return match (inner, unread) {
-                    (true, false) => Body::Inner(i + 1),
-                    (true, true) => Body::Unread,
-                    (false, _) => Body::None,
+                return if inner {
+                    Body::Inner(i + 1)
+                } else {
+                    Body::None
                 };
             }
             TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace => groups += 1,
@@ -1054,9 +1042,7 @@ fn doc_examples(rule: Rule, source: &str, found: &mut Vec<usize>) -> (Vec<usize>
                 match (!docs.inner).then(|| inner_body(&tokens, i - 1)) {
                     Some(Body::Inner(body)) => i = body,
                     Some(Body::Unread) => {
-                        if docs.may_hold() {
-                            docs.heads.push(first);
-                        }
+                        docs.heads.push(first);
                         docs.finish(rule, found);
                     }
                     Some(Body::None) | None => docs.finish(rule, found),
