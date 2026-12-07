@@ -1002,11 +1002,28 @@ impl Model {
         }
     }
 
-    /// `run` as `GetRun` reads it, with the journal length its whole journal's entries count.
+    /// `run` as `GetRun` reads it, with the journal length its journal's entries count: those
+    /// the sweep read and checked, and the pages after them, read once the fold is done.
     async fn expected_read(&self, run: &Run) -> Run {
-        let journal = super::whole_journal(&self.ledger, &run.id.to_string(), 200).await;
+        self.ledger.get_run(&run.id.to_string()).await.unwrap();
+        let conn = self.ledger.store.lock().unwrap();
+        let view = ReadStore(&conn);
+        let kept = self
+            .journals
+            .borrow()
+            .get(&run.id)
+            .and_then(|j| j.pages.last().cloned());
+        let (mut count, mut cursor) = kept.map_or((0, None), |(count, next)| (count, Some(next)));
+        loop {
+            let (page, next) = journal_page(&view, run.id, cursor.as_deref());
+            count += page.len();
+            match next {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
         Run {
-            journal_length: u32::try_from(journal.len()).unwrap(),
+            journal_length: u32::try_from(count).unwrap(),
             ..self.expected(run)
         }
     }

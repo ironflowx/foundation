@@ -210,9 +210,9 @@ Feature: Reading what a run did
   Scenario Outline: A wait outside the rules is refused
     Given an execution began step 1 "pay"
     When the operator reads the run, <asking>
-    Then the read of the run is refused as invalid, with <reason> and the message "<message>"
+    Then the read of the run is refused as invalid, with <reason>, the message "<message>" and <hint>
 
     Examples:
-      | asking                                                      | reason                                      | message                                             |
-      | waiting up to 5 seconds, having seen no journal length      | the reason wait_without_seen_journal_length | a wait needs the journal length the caller last saw |
-      | having seen a journal length of 3, waiting up to 21 seconds | no reason                                   | a wait is 0 to 20 seconds                           |
+      | asking                                                      | reason                                      | message                                             | hint                                                        |
+      | waiting up to 5 seconds, having seen no journal length      | the reason wait_without_seen_journal_length | a wait needs the journal length the caller last saw | the hint "read the run, then wait from its journal_length" |
+      | having seen a journal length of 3, waiting up to 21 seconds | no reason                                   | a wait is 0 to 20 seconds                           | no hint                                                     |

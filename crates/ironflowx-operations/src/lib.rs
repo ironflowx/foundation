@@ -201,7 +201,9 @@ impl Engine {
     /// same pre-read sample. At the drain check, a drain already sampled ends the claim as
     /// `Unavailable`. A drain first seen after the sample causes another read. A busy blocking
     /// pool or a fold holding the read store can stretch a read.
-    /// Not an operation: it takes no key (TEN-1). Every other operation is served as before.
+    /// A waiting `GetRun` answers at once, with the run as a read made after the drain was seen
+    /// found it (D185). Not an operation: it takes no key (TEN-1). Every other operation is served
+    /// as before.
     pub fn begin_drain(&self) {
         self.drain.send_replace(true);
     }
@@ -606,7 +608,8 @@ impl Operations for Engine {
     /// by a monotonic clock for the run's journal length to differ from `seen_journal_length`: it
     /// reads, admits the key again, and while the length is the one seen, waits for the first of a
     /// commit, the end of the wait or [`Engine::begin_drain`], then reads again. Whichever ends
-    /// the wait, it answers the run as its last read found it, and it appends nothing (D185).
+    /// the wait, it answers the run as its last read found it, a read made once the end was seen,
+    /// and it appends nothing (D185).
     ///
     /// # Errors
     ///
@@ -637,16 +640,20 @@ impl Operations for Engine {
         let limit = Duration::from_secs(wait.seconds.into());
         let mut drain = self.drain.subscribe();
         loop {
+            // Seen before the read, so the read that answers an ended wait comes after its end,
+            // and a commit before the end is in it.
+            let ended = limit <= started.elapsed() || *drain.borrow();
             // Taken before the read, so a fold after its snapshot wakes the wait. A failed ledger
             // wakes it too, and the read then answers `Unavailable`.
             let mut changes = self.ledger(&a).changes();
             let run = read(&a).await?;
             // So a key revoked or expired during the wait is not answered the run.
             a = self.admit(cx, op).await?;
-            let left = limit.saturating_sub(started.elapsed());
-            if run.journal_length != wait.seen || left.is_zero() || *drain.borrow() {
+            if run.journal_length != wait.seen || ended {
                 return Ok(run);
             }
+            // A drain or the wait's end found here wakes it at once, for the read that answers.
+            let left = limit.saturating_sub(started.elapsed());
             unless_drained(&mut drain, changed_or_slept(&mut changes, left)).await;
         }
     }

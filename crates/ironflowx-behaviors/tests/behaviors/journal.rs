@@ -1338,17 +1338,20 @@ async fn answers_on_the_change(w: &mut Runs, length: u32) {
 }
 
 #[then(
-    regex = r#"^the read of the run is refused as invalid, with (the reason \S+|no reason) and the message "(.*)"$"#
+    regex = r#"^the read of the run is refused as invalid, with (the reason \S+|no reason), the message "(.*)" and (the hint "[^"]*"|no hint)$"#
 )]
-fn run_read_refused(w: &mut Runs, reason: String, message: String) {
+fn run_read_refused(w: &mut Runs, reason: String, message: String, hint: String) {
     let reason = reason.strip_prefix("the reason ").map(str::to_owned);
+    let hint = hint
+        .strip_prefix("the hint \"")
+        .map(|h| h.trim_end_matches('"').to_owned());
     let read = w.read_run.as_ref().expect("a read of the run");
     let refused = read
         .as_ref()
-        .map_err(|e| (e.kind, e.reason.clone(), e.message.clone()));
+        .map_err(|e| (e.kind, e.reason.clone(), e.message.clone(), e.hint.clone()));
     assert_eq!(
         refused,
-        Err((ErrorKind::Invalid, reason, message)),
+        Err((ErrorKind::Invalid, reason, message, hint)),
         "{read:?}"
     );
 }

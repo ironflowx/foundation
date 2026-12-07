@@ -1786,17 +1786,21 @@ fn relabel<V: ExecutionView>(
             .with_reason("run_held");
         return Err(refused(r));
     }
+    // As `GetRun` reads it once the relabel's one journal entry is folded.
+    let journal_length = run
+        .journal_length
+        .checked_add(1)
+        .ok_or_else(|| invalid("journal numbers are used up"))?;
     let entry = Entry::RunRelabelled {
         run: run.id,
         from: run.code.clone(),
         to: code.to_owned(),
         ended,
     };
-    // As `GetRun` reads it once the relabel's one journal entry is folded.
     let mut after = Run {
         code: code.to_owned(),
         lost_leases: 0,
-        journal_length: run.journal_length + 1,
+        journal_length,
         ..run
     };
     if ended {

@@ -2181,7 +2181,11 @@ impl ExecutionView for Failing<'_> {
         self.fail("queued_because", self.store.queued_because(run))
     }
 
+    /// With a `read` of `journal_length=<n>`, every run's journal is `n` entries long.
     fn journal_length(&self, run: RunId) -> Result<u32, String> {
+        if let Some(n) = self.read.strip_prefix("journal_length=") {
+            return Ok(n.parse().expect("a journal length"));
+        }
         self.fail("journal_length", self.store.journal_length(run))
     }
 
@@ -5535,6 +5539,54 @@ fn a_relabel_if_unheld_never_takes_a_run_a_claim_may_not() {
 fn claim_10_again(s: &mut Store) -> Lease {
     s.time += 60_000;
     claim_10(s, &key(2)).expect("a lapsed lease is taken")
+}
+
+/// A failed read of a run's journal length is the store's error, for a read of the run and a
+/// relabel alike; a relabel that would number its entry past the last journal number is refused
+/// before it appends, and one that changes nothing still answers at that length.
+#[test]
+fn a_relabel_and_a_read_take_the_journal_length_from_the_store() {
+    let (s, _) = claimed();
+    let id = the_run(&s).id;
+    let decide_with = |read, code| {
+        let draws = Draws {
+            run_ids: &mut std::iter::empty(),
+            retry_jitter: &mut std::iter::empty(),
+        };
+        let view = Failing { store: &s, read };
+        decide(
+            &view,
+            &relabel(id, code, false),
+            &key(3),
+            now(T),
+            now(T),
+            draws,
+        )
+    };
+    let failed = || Error::Store("journal_length failed".into());
+    let view = Failing {
+        store: &s,
+        read: "journal_length",
+    };
+    assert_eq!(get_run(&view, &id.to_string()), Err(failed()));
+    assert_eq!(decide_with("journal_length", "v2"), Err(failed()));
+    let length = |decided: Result<Decision, Error<String>>| match decided.unwrap().into_parts() {
+        (Outcome::Relabelled { run, changed }, entries, _) => {
+            (run.journal_length, changed, entries.len())
+        }
+        other => panic!("{other:?}"),
+    };
+    // u32::MAX - 1, then u32::MAX.
+    let (before_last, last) = ("journal_length=4294967294", "journal_length=4294967295");
+    assert_eq!(length(decide_with(before_last, "v2")), (u32::MAX, true, 1));
+    assert_eq!(length(decide_with(last, "v1")), (u32::MAX, false, 0));
+    let Err(Error::Refused(r)) = decide_with(last, "v2") else {
+        panic!("a relabel past the last journal number is refused");
+    };
+    assert_eq!(
+        (r.kind(), r.message()),
+        (ErrorKind::Invalid, "journal numbers are used up")
+    );
 }
 
 /// A relabel sets the lost leases in a row to 0, so the new label's next lost lease is the first
