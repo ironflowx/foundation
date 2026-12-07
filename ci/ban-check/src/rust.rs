@@ -845,45 +845,67 @@ fn attribute(docs: &mut Docs, attr: &[Token<'_>]) {
     }
 }
 
-/// Rust's strict keywords, but those a path may open with (`crate`, `self`, `super`, `Self`);
-/// a weak one (`union`) may name a macro.
+/// The keywords strict in every edition, but those a path may open with (`crate`, `self`,
+/// `super`, `Self`). One strict in some editions only (`async`, `dyn`, `gen`) may name a macro in
+/// another, as a weak one (`union`) may in any.
 const KEYWORDS: &[&str] = &[
-    "as", "async", "await", "break", "const", "continue", "dyn", "else", "enum", "extern", "false",
-    "fn", "for", "gen", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub",
-    "ref", "return", "static", "struct", "trait", "true", "type", "unsafe", "use", "where",
-    "while",
+    "as", "break", "const", "continue", "else", "enum", "extern", "false", "fn", "for", "if",
+    "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return", "static",
+    "struct", "trait", "true", "type", "unsafe", "use", "where", "while",
 ];
 
-/// Where an item's body starts, if the item at `at` has a body that opens with inner docs, as an
-/// inline `mod`'s may: rustdoc joins them to the item's outer docs.
-fn inner_body(tokens: &[Token<'_>], at: usize) -> Option<usize> {
+/// What follows an item's outer docs.
+enum Body {
+    /// A body that opens with inner docs, at this token: rustdoc joins them to the outer docs.
+    Inner(usize),
+    /// No body whose inner docs join the outer ones.
+    None,
+    /// A head a macro variable opens before `::`, which may be a keyword (`$k` as `impl`, the
+    /// head a type's) or a path's first name (the head a macro call's).
+    Unread,
+}
+
+/// What the item at `at`, a token of `tokens`, has after its outer docs, as an inline `mod`'s
+/// body may open with inner docs.
+fn inner_body(tokens: &[Token<'_>], at: usize) -> Body {
     // In an item's head a `;` or `{` that is not its end sits in a delimited group, as an array
     // type's length, or in generics, as a const argument's braces. A `<` or `>` in a group is no
     // generic's (`{ 1 < 2 }`, `ty!(1 < 2)`), and `->` closes nothing. A macro's braces
     // (`-> ty! { u8 }`) are a group too.
-    // A macro call (`generate! {}`, `crate::m! {}`, `$crate::m! {}`, `macro_rules! m {}`) has
-    // no body rustdoc reads docs in: a path, names joined by `::`, then `!`. A path opens with
-    // `::`, a `$` (`$crate`, or a macro's `$m:ident`) or a name no keyword but `crate`, `self`,
-    // `super` and `Self` is, so `impl ty!()` and `impl ::api::ty!()` are a type's, and two
-    // names side by side no path.
+    // A macro call (`generate! {}`, `crate::m! {}`, `$crate::$m! {}`, `macro_rules! m {}`) has
+    // no body rustdoc reads docs in: a path, names joined by `::`, then `!`. A name is one token,
+    // or a macro variable's two (`$m`). A path opens with `::`, a `$` or a name no keyword but
+    // `crate`, `self`, `super` and `Self` is, so `impl ty!()` and `impl ::api::ty!()` are a
+    // type's, and two names side by side no path. A macro variable but `$crate` before `::` may
+    // be either (`$k ::api::ty!()`), so that head is refused.
     let kind = |k: usize| tokens.get(at + k).map(|t| t.kind);
     let joint =
         |k: usize| kind(k) == Some(TokenKind::Colon) && kind(k + 1) == Some(TokenKind::Colon);
-    let opens = tokens.get(at).is_some_and(|t| match t.kind {
-        TokenKind::Ident => !KEYWORDS.contains(&t.text),
+    let name = |k: usize| {
+        if kind(k) == Some(TokenKind::Dollar) {
+            k + 1
+        } else {
+            k
+        }
+    };
+    let head = &tokens[at];
+    if head.kind == TokenKind::Dollar
+        && tokens.get(at + 1).is_some_and(|t| t.text != "crate")
+        && joint(2)
+    {
+        return Body::Unread;
+    }
+    let opens = match head.kind {
+        TokenKind::Ident => !KEYWORDS.contains(&head.text),
         TokenKind::RawIdent | TokenKind::Dollar => true,
         _ => joint(0),
-    });
-    let mut k = if joint(0) {
-        2
-    } else {
-        usize::from(kind(0) == Some(TokenKind::Dollar))
     };
+    let mut k = name(if joint(0) { 2 } else { 0 });
     while joint(k + 1) {
-        k += 3;
+        k = name(k + 3);
     }
     if opens && kind(k + 1) == Some(TokenKind::Bang) {
-        return None;
+        return Body::None;
     }
     let mut groups = 0usize;
     let mut generics = 0usize;
@@ -909,7 +931,11 @@ fn inner_body(tokens: &[Token<'_>], at: usize) -> Option<usize> {
                     }
                     _ => false,
                 };
-                return inner.then_some(i + 1);
+                return if inner {
+                    Body::Inner(i + 1)
+                } else {
+                    Body::None
+                };
             }
             TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace => groups += 1,
             TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace
@@ -919,11 +945,13 @@ fn inner_body(tokens: &[Token<'_>], at: usize) -> Option<usize> {
             }
             TokenKind::Lt if groups == 0 => generics += 1,
             TokenKind::Gt if groups == 0 && !arrow => generics = generics.saturating_sub(1),
-            TokenKind::Semi | TokenKind::CloseBrace if groups == 0 && generics == 0 => return None,
+            TokenKind::Semi | TokenKind::CloseBrace if groups == 0 && generics == 0 => {
+                return Body::None;
+            }
             _ => {}
         }
     }
-    None
+    Body::None
 }
 
 /// Pushes each match in a doc example to `found`, and returns the lines of `doc =` values it cannot
@@ -999,9 +1027,13 @@ fn doc_examples(rule: Rule, source: &str, found: &mut Vec<usize>) -> Vec<usize> 
             }
             // Only an item's outer docs join the inner docs that open its body.
             _ if !docs.fragments.is_empty() => {
-                match (!docs.inner).then(|| inner_body(&tokens, i - 1)).flatten() {
-                    Some(body) => i = body,
-                    None => docs.finish(rule, found),
+                match (!docs.inner).then(|| inner_body(&tokens, i - 1)) {
+                    Some(Body::Inner(body)) => i = body,
+                    Some(Body::Unread) => {
+                        docs.unreadable.push(first);
+                        docs.finish(rule, found);
+                    }
+                    Some(Body::None) | None => docs.finish(rule, found),
                 }
             }
             _ => {}

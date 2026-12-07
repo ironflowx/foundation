@@ -1175,6 +1175,34 @@ fn an_item_s_docs_are_rustdoc_s_whatever_its_head() {
             "macro_rules! ty { () => { u8 } }\n/// ```\npub fn f() -> r#ty! {} {\n    //! Self::key();\n    //! ```\n    0\n}\n",
             "lib.rs:4:     //! Self::key();\n",
         ),
+        // ...a macro variable may name a path's part...
+        (
+            "#[macro_export]\nmacro_rules! generate { () => { pub struct Example; } }\nmacro_rules! make { ($m:ident) => {\n/// Generated type.\n$crate::$m! {}\n/// ```\npub fn f() {\n    //! Self::key();\n    //! ```\n}\n}; }\nmake!(generate);\n",
+            "lib.rs:8:     //! Self::key();\n",
+        ),
+        (
+            "#[macro_export]\nmacro_rules! generate { () => { pub struct Example; } }\nmacro_rules! make { ($m:ident) => {\n/// ```\n$crate::$m! {}\n/// Function docs.\npub fn f() {\n    //! Self::key();\n    //! More prose.\n}\n}; }\nmake!(generate);\n",
+            "",
+        ),
+        (
+            "macro_rules! generate { () => { pub struct Example; } }\nmacro_rules! make { ($m:ident) => {\n/// Generated type.\n$m! {}\n/// ```\npub fn f() {\n    //! Self::key();\n    //! ```\n}\n}; }\nmake!(generate);\n",
+            "lib.rs:7:     //! Self::key();\n",
+        ),
+        // ...and one before `::` may be a keyword (`impl`), so that head is refused...
+        (
+            "extern crate self as api;\n#[macro_export]\nmacro_rules! ty { () => { W } }\npub struct W;\nmacro_rules! make { ($k:tt) => {\n/// ```\n$k ::api::ty!() {\n    //! Self::key();\n    //! ```\n}\n}; }\nmake!(impl);\n",
+            "lib.rs:7: a doc value this check cannot read, so it refuses it: $k ::api::ty!() {\n",
+        ),
+        // ...a keyword of a later edition may name a macro in an earlier one...
+        (
+            "#[macro_export]\nmacro_rules! gen { () => { pub struct Example; } }\n/// Generated type.\ngen! {}\n/// ```\npub fn f() {\n    //! Self::key();\n    //! ```\n}\n",
+            "lib.rs:7:     //! Self::key();\n",
+        ),
+        // ...a name and one `:` open no path (a macro's input)...
+        (
+            "pub trait T {}\nmacro_rules! ty { () => { u8 } }\nmacro_rules! impl_for {\n    ($(#[$doc:meta])* $tr:ident: $ty:ty { $($body:tt)* }) => {\n        $(#[$doc])*\n        impl $tr for $ty { $($body)* }\n    };\n}\nimpl_for! {\n    /// ```\n    T: &ty!() {\n        //! Self::key();\n        //! ```\n    }\n}\n",
+            "lib.rs:5: an attribute a macro fills in, which this check cannot read, so it refuses it:         $(#[$doc])*\nlib.rs:12:         //! Self::key();\n",
+        ),
         // ...nor is a call by a path from the crate root, or from `$crate`.
         (
             "#[macro_export]\nmacro_rules! generate { () => { pub struct Example; } }\nmacro_rules! make {\n    () => {\n        /// Generated types.\n        $crate::generate! {}\n        /// ```\n        pub fn f() {\n            //! Self::key();\n            //! ```\n        }\n    };\n}\nmake!();\n",
