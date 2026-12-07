@@ -5771,46 +5771,48 @@ fn relabel_next(id: RunId, code: &str) -> Next {
 }
 
 /// OPR-5: a relabel is offered only while the run's journal has room for its entry; at the last
-/// journal number one is refused, so none is offered.
+/// journal number one is refused, so none is offered. So for a run waiting for a claim and one
+/// whose lease lapsed, and a failed read of the length is the store's error for both.
 #[test]
 fn a_relabel_is_offered_only_while_the_journal_has_room() {
-    let (mut s, _) = claimed();
-    s.time += 1_000;
-    s.outcome(start(), &key(1)).unwrap();
-    let queued = s
-        .runs
-        .values()
-        .find(|r| r.status == Status::Queued)
-        .unwrap()
-        .id;
-    let v2 = Definition {
-        code: "v2".into(),
-        ..definition()
-    };
-    s.outcome(Command::PutFunction(v2), &key(1)).unwrap();
-    let next = |read| {
-        let view = Failing { store: &s, read };
-        let e = explain(&view, &queued.to_string(), now(s.time), now(s.opened)).unwrap();
-        e.next
-    };
-    // u32::MAX - 1, then u32::MAX.
-    assert_eq!(
-        next("journal_length=4294967294"),
-        [relabel_next(queued, "v2")]
-    );
-    assert_eq!(next("journal_length=4294967295"), []);
-    assert_eq!(
-        explain(
-            &Failing {
-                store: &s,
-                read: "journal_length"
-            },
-            &queued.to_string(),
-            now(s.time),
-            now(s.opened)
-        ),
-        Err(Error::Store("journal_length failed".into()))
-    );
+    for lapsed in [false, true] {
+        let (mut s, _) = claimed();
+        let run = if lapsed {
+            the_run(&s).id
+        } else {
+            s.time += 1_000;
+            s.outcome(start(), &key(1)).unwrap();
+            let queued = s.runs.values().find(|r| r.status == Status::Queued);
+            queued.unwrap().id
+        };
+        let v2 = Definition {
+            code: "v2".into(),
+            ..definition()
+        };
+        s.outcome(Command::PutFunction(v2), &key(1)).unwrap();
+        // Past the claim's 60 s lease, for the run it holds.
+        let at = if lapsed { s.time + 120_000 } else { s.time };
+        let explained = |read| {
+            let view = Failing { store: &s, read };
+            explain(&view, &run.to_string(), now(at), now(s.opened)).map(|e| e.next)
+        };
+        // u32::MAX - 1, then u32::MAX.
+        assert_eq!(
+            explained("journal_length=4294967294"),
+            Ok(vec![relabel_next(run, "v2")]),
+            "lapsed: {lapsed}"
+        );
+        assert_eq!(
+            explained("journal_length=4294967295"),
+            Ok(vec![]),
+            "lapsed: {lapsed}"
+        );
+        assert_eq!(
+            explained("journal_length"),
+            Err(Error::Store("journal_length failed".into())),
+            "lapsed: {lapsed}"
+        );
+    }
 }
 
 /// XPL-001, XPL-002, XPL-003: a run nobody has claimed waits for a claim from its due time, and

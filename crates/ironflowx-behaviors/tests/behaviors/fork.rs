@@ -319,7 +319,7 @@ async fn source_run(w: &ForkWorld) -> Run {
         .await
         .unwrap()
 }
-#[then(regex = r"^the source is as it was(, completed)?$")]
+#[then(regex = r"^the source is as it was(, completed)?, but for one journal entry more$")]
 async fn unchanged(w: &mut ForkWorld, status: String) {
     let r = source_run(w).await;
     // But for its journal length, which the fork's one `forked` entry on it raises (D185).

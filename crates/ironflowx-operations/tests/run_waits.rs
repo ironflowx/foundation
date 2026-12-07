@@ -237,8 +237,8 @@ async fn a_ledger_fault_ends_a_waiting_read() {
 }
 
 /// A commit of another run wakes a waiting read, which reads, finds its run unchanged and waits
-/// on: held at the admission after that read while its own run is relabelled, it then answers the
-/// relabelled run, not the unchanged one it read.
+/// on: held at the admission after that read while its own run is relabelled and folded, it then
+/// answers the relabelled run, woken by that commit, not at the end of its wait.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_commit_of_another_run_leaves_the_read_waiting() {
     let clock = Probe::at(T);
@@ -246,29 +246,45 @@ async fn a_commit_of_another_run_leaves_the_read_waiting() {
     let run_id = f.start().await;
     let (reader, _) = f.reader().await;
     let before = f.read(&run_id).await;
+    // The embedder admits with no key and so reads no clock: only the reader's admissions count.
+    let embedder = f.engine.embedder_call("test").unwrap();
     let readings = clock.tell_others();
     // Armed before the read is sent, since a reading is told before it counts down: the plain
-    // read's admission, the wait's, the one after its first read and the start's pass; the read's
-    // after the read the commit woke stops.
-    let (reached, go) = clock.stop_other(4);
+    // read's admission, the wait's and the one after its first read pass; the reader's next stops.
+    let (reached, go) = clock.stop_other(3);
     let read = f.spawn_read(&reader, &run_id, 20).await;
     receive(&readings, 3);
-    f.start().await;
+    let other = StartRunRequest {
+        function: "charge".into(),
+        ..StartRunRequest::default()
+    };
+    f.engine.start_run(&embedder, other).await.unwrap();
     reached.recv_timeout(Duration::from_secs(10)).unwrap();
     let req = RelabelRunRequest {
         run_id: run_id.clone(),
         code: "v2".into(),
         ..RelabelRunRequest::default()
     };
-    // As the embedder, which admits with no key and so reads no clock.
-    let embedder = f.engine.embedder_call("test").unwrap();
     f.engine.relabel_run(&embedder, req).await.unwrap();
+    // Folded before the read goes on, so only a wake by its commit answers it soon.
+    let plain = GetRunRequest {
+        run_id: run_id.clone(),
+        ..GetRunRequest::default()
+    };
+    let folded = f.engine.get_run(&embedder, plain).await.unwrap();
+    assert_eq!(folded.code, "v2");
+    let released = Instant::now();
     go.send(()).unwrap();
-    let (read, _) = read.await.unwrap();
+    let (read, at) = read.await.unwrap();
     let run = read.unwrap();
     assert_eq!(
         (run.code.as_str(), run.journal_length),
         ("v2", before.journal_length + 1)
+    );
+    assert!(
+        at - released < Duration::from_secs(4),
+        "{:?}",
+        at - released
     );
     f.close().await;
 }

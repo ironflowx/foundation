@@ -74,7 +74,7 @@ The behavior runner and its feature files are workspace test inputs.
 - FUN-010 and EXE-050 use `ListRuns` and read every page, two runs at a time. FUN-022 uses the same operation to check that no run of "refund" exists.
 - FRK-038 lists runs by `code` (D139) across a relabel. `ironflowx-behaviors`' `tests/runs_by_code.rs` keeps the filter's edges: `code` with `status`, a label no run has, one outside a label's rules, and paging.
 - A refusal as not found names what the call named, a run or a function. A conflict on a start's or a fork's idempotency key has its own reason, `idempotency_key_other_function`, message and hint, the same from both (FRK-009, FRK-021).
-- FRK-001's and FRK-011's "the source is as it was" compares the source's `GetRun` before and after the fork in every field but its journal length, which must be one higher: the fork's `forked` entry on the source raises it (D185).
+- FRK-001's and FRK-011's "the source is as it was, but for one journal entry more" compares the source's `GetRun` before and after the fork in every field but its journal length, which must be one higher: the fork's `forked` entry on the source raises it (D185).
 - FRK-008 checks the run a repeated fork key answers has the first fork's one carried step, not the second's none; FRK-020 checks that a repeat's refusals leave the source's journal with one `forked` entry.
 - FUN-003's last step claims both code labels and gets an empty answer. It catches an emit that creates a run of a function whose current definition has no matching trigger.
 - FUN-011 and FUN-012 count claims of the function's label without waiting, until a claim is empty. FUN-012 also checks that the claims carry the two stored events in order.
