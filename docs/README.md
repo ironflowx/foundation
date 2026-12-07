@@ -5,6 +5,7 @@ The system as it is now. Each PR that changes it updates these files; milestone 
 | File | Read it for |
 |---|---|
 | [`architecture.md`](architecture.md) | C1, C2, C3, the flows, modules, seams, interfaces, event rules, errors, storage, wire, and where the host and CLI are |
+| [`protocol.md`](protocol.md) | What a client must do: the scope of each call, what to do with each answer and refusal, idempotency |
 | [`decisions.md`](decisions.md) | Every decision (D1, D2, …), numbered across milestones |
 | [`invariants.md`](invariants.md) | Ledger, tenancy, serving and run properties and their proofs, including the crash tests |
 | [`behaviors/`](behaviors/README.md) | The executable scenarios, how they run, what is out of scope |

@@ -516,7 +516,7 @@ A page holds 20 events unless asked otherwise, at most 200, and stops before its
 
 ## Execution rules
 
-A function is a definition in the ledger; a run is one durable invocation of it; an executor claims a run and asks the engine about each step. The operation table describes the protocol. [Invariants](invariants.md) names the engine and door tests for request limits, repeats after lost replies, and waiting claims that take retries.
+A function is a definition in the ledger; a run is one durable invocation of it; an executor claims a run and asks the engine about each step. The operation table describes the protocol; what a client must do with each answer is in [`protocol.md`](protocol.md). [Invariants](invariants.md) names the engine and door tests for request limits, repeats after lost replies, and waiting claims that take retries.
 
 | Operation | Scope | Does |
 |---|---|---|
