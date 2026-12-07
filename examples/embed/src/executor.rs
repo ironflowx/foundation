@@ -29,6 +29,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::task::Poll;
 use std::time::Duration;
 
 use ironflowx::core::{ErrorKind, Timestamp};
@@ -36,14 +37,18 @@ use ironflowx::proto::limits::MAX_DATA_BYTES;
 use ironflowx::proto::{
     BeginStepRequest, BeginStepResponse, Call, Claim, ClaimRunRequest, CompleteRunRequest,
     CompleteStepRequest, CompleteStepResponse, FailRunRequest, FailStepRequest, FailStepResponse,
-    GetRunRequest, HeartbeatRequest, OpError, Operations, ReleaseRunRequest, RunEnd, RunError,
-    RunStatus,
+    GetRunRequest, HeartbeatRequest, HeartbeatResponse, OpError, Operations, ReleaseRunRequest,
+    RunEnd, RunError, RunStatus,
 };
 
 /// The code `sleep` fails a step with when the engine answers a sleep with `run`: an engine
 /// before 0.6 ignores the sleep fields, or the position was begun as work by another code label.
 /// The wait must not pass as done (T14).
 pub const SLEEP_UNSUPPORTED: &str = "sleep_unsupported";
+
+/// How many renewals of one lease may wait for their answers at once: the engine asks for one
+/// every third of the lease, so a lease's worth. At the limit, a renewal's turn passes.
+const RENEWALS_IN_FLIGHT: usize = 3;
 
 /// A failure the app reports, of a step's work or of the body.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,6 +120,7 @@ impl From<OpError> for Stop {
 }
 
 type BodyFuture = Pin<Box<dyn Future<Output = Result<Vec<u8>, Stop>> + Send>>;
+type Renewal<'a> = Pin<Box<dyn Future<Output = Result<HeartbeatResponse, OpError>> + Send + 'a>>;
 type Body<O> = Box<dyn Fn(Execution<O>) -> BodyFuture + Send + Sync>;
 
 /// Claims runs of the functions it serves and runs their bodies.
@@ -250,14 +256,16 @@ impl<O: Operations + 'static> Executor<O> {
             Err(error) if error.kind != ErrorKind::Conflict => error,
             _ => return Ok(()),
         };
-        // The same body would make the same report: end the run with the refusal instead.
+        // The same body would make the same report: end the run with the refusal instead. If
+        // that is refused too, its refusal is the one to answer.
+        let mut refused = refused;
         if refused.kind == ErrorKind::Invalid {
             let message = format!("the engine refused the run's report: {refused}");
             match self
                 .fail_body(lease.clone(), Failure::final_failure(message))
                 .await
             {
-                Err(error) if error.kind != ErrorKind::Conflict => {}
+                Err(error) if error.kind != ErrorKind::Conflict => refused = error,
                 _ => return Ok(()),
             }
         }
@@ -411,32 +419,43 @@ impl<O: Operations + 'static> Execution<O> {
     }
 
     /// Runs `work`, renewing the lease every `renew_after`. The renewals run beside the work, so
-    /// a renewal still waiting for its answer does not hold back work that is done, and a
-    /// renewal unanswered by the next one's time gives way to it. A renewal refused
-    /// `Conflict` drops the work: the execution is over, and nothing it reports would count.
-    /// Any other refusal, such as a lost connection through the proto client, leaves the lease
-    /// to the next renewal.
+    /// a renewal still waiting for its answer does not hold back work that is done, nor the next
+    /// renewal: each is sent on time, and a slow one is not given up, up to
+    /// [`RENEWALS_IN_FLIGHT`]. A renewal refused `Conflict` drops the work: the execution is
+    /// over, and nothing it reports would count. Any other refusal, such as a lost connection
+    /// through the proto client, leaves the lease to the next renewal. Renewals still out when
+    /// the work ends are dropped.
     async fn renewing<T>(&self, work: impl Future<Output = T>) -> Result<T, Stop> {
         let period = self.renew_after;
-        let renewals = async {
-            let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-            loop {
-                let due = ticks.tick().await;
-                let request = HeartbeatRequest {
-                    leases: vec![self.lease.clone()],
-                };
-                let answer = self.ops.heartbeat(&self.call, request);
-                // Unanswered by the next renewal's time, it gives way to that renewal.
-                let refused = match tokio::time::timeout_at(due + period, answer).await {
-                    Ok(Ok(mut answer)) => answer.results.pop().and_then(Result::err),
-                    Ok(Err(error)) => Some(error),
-                    Err(_unanswered) => None,
-                };
-                if let Some(over) = refused.filter(|e| e.kind == ErrorKind::Conflict) {
-                    return over;
+        let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        let mut out: Vec<Renewal<'_>> = Vec::new();
+        // Each renewal sent on its tick, and every one out polled, until one answers `Conflict`.
+        let renewals = std::future::poll_fn(|cx| {
+            while ticks.poll_tick(cx).is_ready() {
+                if out.len() < RENEWALS_IN_FLIGHT {
+                    let request = HeartbeatRequest {
+                        leases: vec![self.lease.clone()],
+                    };
+                    out.push(Box::pin(self.ops.heartbeat(&self.call, request)));
                 }
             }
-        };
+            let mut i = 0;
+            while i < out.len() {
+                let Poll::Ready(answered) = out[i].as_mut().poll(cx) else {
+                    i += 1;
+                    continue;
+                };
+                drop(out.swap_remove(i));
+                let refused = match answered {
+                    Ok(mut answer) => answer.results.pop().and_then(Result::err),
+                    Err(error) => Some(error),
+                };
+                if let Some(over) = refused.filter(|e| e.kind == ErrorKind::Conflict) {
+                    return Poll::Ready(over);
+                }
+            }
+            Poll::Pending
+        });
         tokio::select! {
             done = work => Ok(done),
             over = renewals => Err(Stop::Over(Over::Conflict(over))),

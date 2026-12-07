@@ -320,15 +320,18 @@ mod watched {
         /// The heartbeats, counted from 1, that the engine answers and whose answers never
         /// reach the loop.
         pub(super) held: Vec<usize>,
-        /// Refuses each `CompleteRun` `ResourceExhausted` without passing it on, as the proto
-        /// client refuses a payload over the message limit.
-        pub(super) refuse_reports: bool,
-        /// On paused tokio time: before each call the engine's clock is set to [`START`] plus the
-        /// time since this instant, and the call holds tokio's clock still while the engine
-        /// commits on its own thread, but for a claim that may wait. Steps, heartbeats and
-        /// reports are then noted with that time.
+        /// The operations, by method name, refused `ResourceExhausted` without being passed on,
+        /// as the proto client refuses a payload over the message limit.
+        pub(super) refused: Vec<&'static str>,
+        /// How long each heartbeat takes to reach the engine.
+        pub(super) heartbeat_delay: Option<std::time::Duration>,
+        /// On a scenario's tokio clock ([`super::Driven`]): before each call the engine's clock is
+        /// set to [`START`] plus the time since this instant, and steps, heartbeats and reports
+        /// are noted with that time, and a run's completion when it is answered.
         pub(super) follow: Option<(ManualClock, Instant)>,
         heartbeats: AtomicUsize,
+        /// Calls at the engine.
+        out: AtomicUsize,
     }
 
     impl Watched {
@@ -337,13 +340,20 @@ mod watched {
                 engine,
                 seen: Log::new(),
                 held: Vec::new(),
-                refuse_reports: false,
+                refused: Vec::new(),
+                heartbeat_delay: None,
                 follow: None,
                 heartbeats: AtomicUsize::new(0),
+                out: AtomicUsize::new(0),
             }
         }
 
-        /// What a refused report answers.
+        /// Whether a call is at the engine.
+        pub(super) fn busy(&self) -> bool {
+            self.out.load(Ordering::SeqCst) > 0
+        }
+
+        /// What a refused call answers.
         pub(super) fn refusal() -> OpError {
             OpError {
                 kind: ErrorKind::ResourceExhausted,
@@ -353,28 +363,13 @@ mod watched {
             }
         }
 
-        /// Notes a call about to be passed on. Answers its heartbeat's number, if it is one,
-        /// and what holds tokio's clock still until it is dropped.
-        fn sent(
-            &self,
-            method: &str,
-            request: &(dyn Any + Send + Sync),
-        ) -> (usize, Option<std::sync::mpsc::Sender<()>>) {
-            let mut still = None;
+        /// Notes a call about to be passed on. Answers its heartbeat's number, if it is one.
+        fn sent(&self, method: &str, request: &(dyn Any + Send + Sync)) -> usize {
             let mut at = String::new();
             if let Some((clock, origin)) = &self.follow {
                 let now = millis(origin.elapsed());
                 clock.set(Timestamp::from_millis(START + now));
                 at = format!(" at {now}");
-                let waits = request
-                    .downcast_ref::<ClaimRunRequest>()
-                    .is_some_and(|claim| claim.wait_seconds != Some(0));
-                if !waits {
-                    // A blocking task running keeps paused time from advancing.
-                    let (done, ended) = std::sync::mpsc::channel::<()>();
-                    tokio::task::spawn_blocking(move || ended.recv());
-                    still = Some(done);
-                }
             }
             if let Some(claim) = request.downcast_ref::<ClaimRunRequest>() {
                 let wait = claim.wait_seconds;
@@ -390,10 +385,13 @@ mod watched {
             {
                 self.seen.push(format!("{method}{at}"));
             }
-            (heartbeat, still)
+            heartbeat
         }
 
-        async fn answered(&self, answer: &(dyn Any + Send + Sync), heartbeat: usize) {
+        async fn answered(&self, method: &str, answer: &(dyn Any + Send + Sync), heartbeat: usize) {
+            if self.follow.is_some() && method == "complete_run" {
+                self.seen.push("complete_run answered".to_owned());
+            }
             if let Some(claimed) = answer.downcast_ref::<Result<Option<Claim>, OpError>>() {
                 let what = match claimed {
                     Ok(Some(_)) => "claimed",
@@ -420,6 +418,22 @@ mod watched {
         }
     }
 
+    /// A call at the engine, counted until it is answered or dropped.
+    struct Out<'a>(&'a AtomicUsize);
+
+    impl<'a> Out<'a> {
+        fn new(out: &'a AtomicUsize) -> Self {
+            out.fetch_add(1, Ordering::SeqCst);
+            Self(out)
+        }
+    }
+
+    impl Drop for Out<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
     macro_rules! watched {
         ($($service:ident {
             $($method:ident $variant:ident: $request:ty | wire::$wire_request:ident
@@ -435,13 +449,17 @@ mod watched {
                     ) -> impl Future<Output = Result<$answer, OpError>> + Send {
                         async move {
                             let method = stringify!($method);
-                            if self.refuse_reports && method == "complete_run" {
+                            if self.refused.contains(&method) {
                                 return Err(Self::refusal());
                             }
-                            let (heartbeat, still) = self.sent(method, &request);
+                            if let (Some(delay), "heartbeat") = (self.heartbeat_delay, method) {
+                                tokio::time::sleep(delay).await;
+                            }
+                            let heartbeat = self.sent(method, &request);
+                            let out = Out::new(&self.out);
                             let answer = self.engine.$method(call, request).await;
-                            drop(still);
-                            self.answered(&answer, heartbeat).await;
+                            drop(out);
+                            self.answered(method, &answer, heartbeat).await;
                             answer
                         }
                     }
@@ -746,7 +764,7 @@ async fn retries_a_failed_step() {
 /// `Conflict` is reported as a body failure, so the policy retries the run.
 async fn reports_how_a_body_fails() {
     let rig = Rig::open().await;
-    for name in ["charge", "pick", "label", "export", "audit"] {
+    for name in ["charge", "pick", "label", "export", "fits", "audit"] {
         rig.put(function(name)).await;
     }
     let executor = executor(&rig)
@@ -770,6 +788,10 @@ async fn reports_how_a_body_fails() {
             // A JSON string one byte over the limit, which the loop does not send.
             Ok(format!(r#""{}""#, "a".repeat(MAX_DATA_BYTES - 1)).into_bytes())
         })
+        .function("fits", "v1", |_| async {
+            // A JSON string at the limit, which the loop sends.
+            Ok(format!(r#""{}""#, "a".repeat(MAX_DATA_BYTES - 2)).into_bytes())
+        })
         .function("audit", "v1", |_| async {
             // A code in the engine's own namespace: the report is refused `Invalid`.
             Err(Stop::Failed(Failure {
@@ -778,18 +800,25 @@ async fn reports_how_a_body_fails() {
             }))
         });
     let served = rig.serve(executor);
-    let (charge, pick, label, export, audit) = (
+    let (charge, pick, label, export, fits, audit) = (
         rig.start("charge").await,
         rig.start("pick").await,
         rig.start("label").await,
         rig.start("export").await,
+        rig.start("fits").await,
         rig.start("audit").await,
     );
     rig.until(&charge, "failed").await;
     rig.until(&pick, "failed").await;
     rig.until(&label, "retry_delay").await;
     rig.until(&export, "failed").await;
+    rig.until(&fits, "completed").await;
     rig.until(&audit, "failed").await;
+    let at_limit = format!(r#""{}""#, "a".repeat(MAX_DATA_BYTES - 2)).into_bytes();
+    assert!(
+        rig.run(&fits).await.output == Some(at_limit),
+        "the output at the limit was stored whole"
+    );
     assert_eq!(
         rig.journal(&charge).await,
         [
@@ -872,14 +901,96 @@ async fn reports_how_a_body_fails() {
     rig.close(served).await;
 }
 
-/// The engine's clock follows tokio's, paused, so a renewal costs no real time; see
-/// [`watched::Watched`]. Answers the watched engine, and when the clocks started.
-fn following(rig: &Rig) -> (watched::Watched, tokio::time::Instant) {
+/// A run report the engine refuses `Invalid`, whose failure report is refused in turn: the loop
+/// hands the run back and ends on the second refusal, the one that left the run unended.
+async fn hands_back_a_run_whose_failure_report_is_refused() {
+    let rig = Rig::open().await;
+    rig.put(function("sign")).await;
+    let mut watched = rig.watched();
+    watched.refused = vec!["fail_run"];
+    let executor = executor_on(Arc::new(watched), &rig).function("sign", "v1", |_| async {
+        // Not JSON: `CompleteRun` is refused `Invalid`.
+        Ok(b"{".to_vec())
+    });
+    let served = rig.serve(executor);
+    let run_id = rig.start("sign").await;
+    assert_eq!(
+        ended(served).await,
+        watched::Watched::refusal(),
+        "the loop ended on the failure report's refusal"
+    );
+    assert_eq!(
+        rig.journal(&run_id).await,
+        ["created", "claimed 1", "released 1"],
+        "the run was handed back"
+    );
+    assert_eq!(rig.outcome(&run_id).await, (RunStatus::Queued, None));
+    rig.shut().await;
+}
+
+/// Tokio's clock for a scenario on it, paused and held still: tokio moves it only when the
+/// scenario does, in [`drive`]. The engine's clock follows it (see [`watched::Watched`]), so a
+/// renewal costs no real time.
+struct Driven {
+    /// A blocking task, which keeps tokio from advancing a paused clock on its own, runs until
+    /// this is dropped. Left to itself, tokio would advance it whenever its tasks all wait, as
+    /// they do while the engine commits on its own thread.
+    hold: std::sync::mpsc::Sender<()>,
+    origin: tokio::time::Instant,
+}
+
+impl Driven {
+    /// Hands the clock back to real time.
+    fn release(self) {
+        drop(self.hold);
+        tokio::time::resume();
+    }
+}
+
+/// Pauses tokio's clock and watches the engine with its clock following tokio's.
+async fn following(rig: &Rig) -> (watched::Watched, Driven) {
     tokio::time::pause();
+    // Tokio rounds a timer's deadline up to its next millisecond: a sleep, which it ends on one,
+    // starts the clocks there, so each timer rounds the same way every run.
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    let (hold, held) = std::sync::mpsc::channel::<()>();
+    tokio::task::spawn_blocking(move || held.recv());
     let origin = tokio::time::Instant::now();
     let mut watched = rig.watched();
     watched.follow = Some((rig.clock.clone(), origin));
-    (watched, origin)
+    (watched, Driven { hold, origin })
+}
+
+/// Moves tokio's clock a millisecond at a time, each time once every task waits and no call is
+/// at the engine, until the watched engine notes `until`. The run must be due before the loop
+/// claims: a claim that waits is a call out, so the clock would not move.
+async fn drive(watched: &watched::Watched, driven: &Driven, until: &str) {
+    let started = std::time::Instant::now();
+    loop {
+        let seen = loop {
+            for _ in 0..3 {
+                tokio::task::yield_now().await;
+            }
+            let seen = watched.seen.all();
+            if seen.iter().any(|n| n == until) {
+                return;
+            }
+            if !watched.busy() {
+                break seen;
+            }
+            // A claim that waits, once the run is no longer due, is out until the loop stops.
+            assert!(
+                started.elapsed() < PATIENCE,
+                "{until} not noted, and a call still out, after {PATIENCE:?}: {seen:?}"
+            );
+            std::thread::sleep(Duration::from_micros(100));
+        };
+        assert!(
+            driven.origin.elapsed() < Duration::from_secs(60),
+            "{until} not noted after a minute: {seen:?}"
+        );
+        tokio::time::advance(Duration::from_millis(1)).await;
+    }
 }
 
 /// What the watched engine noted but claims, from the first step's begin, with times since then.
@@ -894,7 +1005,7 @@ fn renewals(watched: &watched::Watched) -> Vec<String> {
     let begun: i64 = begun.parse().expect("a time");
     noted
         .iter()
-        .filter(|n| !n.starts_with("claim"))
+        .filter(|n| !n.starts_with("claim") && *n != "complete_run answered")
         .map(|n| {
             // Each time, the last word but a lease's, moves to the step's begin.
             let (what, at) = n.rsplit_once(' ').expect("two words");
@@ -914,7 +1025,7 @@ fn renewals(watched: &watched::Watched) -> Vec<String> {
 async fn renews_the_lease_during_a_long_step() {
     let rig = Rig::open().await;
     rig.put(function("long")).await;
-    let (watched, _) = following(&rig);
+    let (watched, driven) = following(&rig).await;
     let watched = Arc::new(watched);
     let executor = executor_on(Arc::clone(&watched), &rig)
         .lease_seconds(10)
@@ -926,9 +1037,10 @@ async fn renews_the_lease_during_a_long_step() {
                 })
                 .await
         });
-    let served = rig.serve(executor);
+    // Due before the loop claims, so its first claim does not wait.
     let run_id = rig.start("long").await;
-    rig.until(&run_id, "completed").await;
+    let served = rig.serve(executor);
+    drive(&watched, &driven, "complete_run answered").await;
     assert_eq!(
         renewals(&watched),
         [
@@ -956,9 +1068,9 @@ async fn renews_the_lease_during_a_long_step() {
         rig.outcome(&run_id).await,
         (RunStatus::Completed, Some(r#""done""#.to_owned()))
     );
+    driven.release();
     drop(watched);
     rig.close(served).await;
-    tokio::time::resume();
 }
 
 /// A renewal whose answer never comes gives way to the next one a period later, so the lease
@@ -966,7 +1078,7 @@ async fn renews_the_lease_during_a_long_step() {
 async fn keeps_renewing_while_a_renewal_is_unanswered() {
     let rig = Rig::open().await;
     rig.put(function("hold")).await;
-    let (mut watched, _) = following(&rig);
+    let (mut watched, driven) = following(&rig).await;
     // The first of each step's.
     watched.held = vec![1, 5];
     let watched = Arc::new(watched);
@@ -998,9 +1110,10 @@ async fn keeps_renewing_while_a_renewal_is_unanswered() {
                     .await
             }
         });
-    let served = rig.serve(executor);
+    // Due before the loop claims, so its first claim does not wait.
     let run_id = rig.start("hold").await;
-    rig.until(&run_id, "completed").await;
+    let served = rig.serve(executor);
+    drive(&watched, &driven, "complete_run answered").await;
     assert_eq!(
         renewals(&watched),
         [
@@ -1048,9 +1161,88 @@ async fn keeps_renewing_while_a_renewal_is_unanswered() {
         rig.outcome(&run_id).await,
         (RunStatus::Completed, Some("2".to_owned()))
     );
+    driven.release();
     drop(watched);
     rig.close(served).await;
-    tokio::time::resume();
+}
+
+/// Renewals slower to reach the engine than the time between them are each sent on time and
+/// none is given up, so the lease holds against a rival's claim.
+async fn keeps_renewing_while_renewals_are_slow() {
+    let rig = Rig::open().await;
+    rig.put(function("slowly")).await;
+    let (mut watched, driven) = following(&rig).await;
+    // Longer than a third of the lease.
+    watched.heartbeat_delay = Some(Duration::from_secs(4));
+    let watched = Arc::new(watched);
+    let (rival, call) = (Arc::clone(&watched), Arc::clone(&rig.scenario));
+    let executor = executor_on(Arc::clone(&watched), &rig)
+        .lease_seconds(10)
+        .function("slowly", "v1", move |mut execution| {
+            let (rival, call) = (Arc::clone(&rival), Arc::clone(&call));
+            async move {
+                execution
+                    .step("slowly", None, |_| async move {
+                        // Past the claim's lease, which only the slow renewals moved.
+                        tokio::time::sleep(Duration::from_millis(12_500)).await;
+                        let request = ClaimRunRequest {
+                            functions: vec!["slowly@v1".to_owned()],
+                            lease_seconds: Some(10),
+                            wait_seconds: Some(0),
+                        };
+                        let claimed = rival.claim_run(&call, request).await;
+                        claimed.expect("the claim is answered");
+                        Ok(b"1".to_vec())
+                    })
+                    .await
+            }
+        });
+    // Due before the loop claims, so its first claim does not wait.
+    let run_id = rig.start("slowly").await;
+    let served = rig.serve(executor);
+    drive(&watched, &driven, "complete_run answered").await;
+    assert_eq!(
+        renewals(&watched),
+        [
+            "begin_step at 0",
+            // Sent at 3001 and 6001, each four seconds on the way; the third, sent at 9001, is
+            // still on its way when the work ends.
+            "heartbeat 1 at 7002",
+            "heartbeat 1: lease to 17002",
+            "heartbeat 2 at 10002",
+            "heartbeat 2: lease to 20002",
+            "complete_step at 12501",
+            "complete_run at 12501",
+        ],
+        "each slow renewal reached the engine"
+    );
+    let claims: Vec<String> = watched.seen.all();
+    let rival = claims
+        .iter()
+        .position(|n| n == "claim, waiting Some(0)")
+        .expect("the rival claimed");
+    assert_eq!(
+        claims[rival + 1],
+        "claimed none",
+        "the rival found the run held"
+    );
+    assert_eq!(
+        rig.journal(&run_id).await,
+        [
+            "created",
+            "claimed 1",
+            "1 began 1 slowly",
+            "1 completed 1: 1",
+            "1 completed the run: 1",
+        ]
+    );
+    assert_eq!(
+        rig.outcome(&run_id).await,
+        (RunStatus::Completed, Some("1".to_owned()))
+    );
+    driven.release();
+    drop(watched);
+    rig.close(served).await;
 }
 
 /// A run's report refused for a reason other than `Conflict` or `Invalid` would likely be refused
@@ -1059,7 +1251,7 @@ async fn hands_back_a_run_whose_report_is_refused() {
     let rig = Rig::open().await;
     rig.put(function("send")).await;
     let mut watched = rig.watched();
-    watched.refuse_reports = true;
+    watched.refused = vec!["complete_run"];
     let executor =
         executor_on(Arc::new(watched), &rig).function("send", "v1", |mut execution| async move {
             execution
@@ -1514,8 +1706,10 @@ macro_rules! each_scenario {
             retries_a_failed_step,
             reports_how_a_body_fails,
             hands_back_a_run_whose_report_is_refused,
+            hands_back_a_run_whose_failure_report_is_refused,
             renews_the_lease_during_a_long_step,
             keeps_renewing_while_a_renewal_is_unanswered,
+            keeps_renewing_while_renewals_are_slow,
             stops_when_a_later_claim_takes_the_run,
             stops_when_a_step_times_out,
             forwards_pieces_only_while_it_holds_the_run,
