@@ -474,6 +474,7 @@ pub fn run() -> Run {
         event_id: None,
         deadline: Some(Timestamp::from_millis(1_700_000_000_007)),
         step_deadline: Some(Timestamp::from_millis(1_700_000_000_017)),
+        journal_length: u32::MAX - 2,
     }
 }
 

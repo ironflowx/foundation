@@ -405,6 +405,7 @@ pub async fn collect_state(state: &WebState) -> Result<ShopState, OpError> {
                     &state.call,
                     GetRunRequest {
                         run_id: run_id_str.clone(),
+                        ..GetRunRequest::default()
                     },
                 )
                 .await

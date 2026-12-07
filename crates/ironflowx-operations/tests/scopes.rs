@@ -126,6 +126,7 @@ async fn call(engine: &Engine, op: Operation, cx: &Call, t: &Targets) -> Result<
         Operation::GetRun => {
             let req = GetRunRequest {
                 run_id: t.run_id.clone(),
+                ..GetRunRequest::default()
             };
             engine.get_run(cx, req).await.map(drop)
         }
@@ -276,6 +277,7 @@ async fn every_operation_admits_exactly_the_keys_holding_its_scope() {
             &admin,
             GetRunRequest {
                 run_id: second.to_string(),
+                ..GetRunRequest::default()
             },
         )
         .await

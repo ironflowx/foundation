@@ -11,7 +11,11 @@
 #[path = "support/log.rs"]
 mod ledger_log;
 
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use ironflowx_cell::ManualClock;
 use ironflowx_core::{Clock, Emitter, ErrorKind, RunId, Timestamp};
@@ -143,6 +147,7 @@ async fn end_events(o: &Opened) -> Vec<ironflowx_proto::Event> {
 async fn timed_out_once(o: &Opened, run: RunId, execution: u32, ended_at: i64) {
     let read = GetRunRequest {
         run_id: run.to_string(),
+        ..GetRunRequest::default()
     };
     let read = o.engine.get_run(&o.admin, read).await.unwrap();
     let error = read.error.unwrap();
@@ -388,11 +393,10 @@ async fn a_fire_while_the_engine_drains_is_refused() {
 }
 
 /// TMR-8: the 0.5 release's `Client` decodes a journal and an event page that hold fired entries,
-/// and reads their maker as `embedder:engine`.
+/// and reads their maker as `embedder:engine`. It runs in a process of its own, `ci/client-05`,
+/// since the 0.5 release pins another `serde_json` than this checkout's (D187).
 #[tokio::test]
 async fn a_05_client_reads_fired_entries() {
-    use ironflowx_proto_05::Operations as _;
-
     let o = open().await;
     let (held, _, queued) = two_runs(&o).await;
     o.clock.set(Timestamp::from_millis(DEADLINE));
@@ -406,43 +410,110 @@ async fn a_05_client_reads_fired_entries() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(axum::serve(listener, router(slot.clone())).into_future());
-    let old = ironflowx_proto_05::Client::new(&url).unwrap();
-    let admin = ironflowx_proto_05::Call::with_key(ironflowx_core_05::Secret::new(key));
-    for run in [held, queued] {
-        let journal = ironflowx_proto_05::GetRunJournalRequest {
-            run_id: run.to_string(),
-            ..Default::default()
-        };
-        let journal = old.get_run_journal(&admin, journal).await.unwrap();
-        let ends: Vec<_> = journal
-            .entries
-            .iter()
-            .filter(|e| matches!(e.kind, ironflowx_proto_05::JournalKind::Failed { .. }))
-            .collect();
-        assert_eq!(ends.len(), 1, "0.5 reads one end of {run}");
-        assert_eq!(ends[0].by.to_string(), "embedder:engine");
-        let ironflowx_proto_05::JournalKind::Failed { error, .. } = &ends[0].kind else {
-            unreachable!()
-        };
-        assert_eq!(error.code.as_deref(), Some(TIMED_OUT));
-    }
-    let page = ironflowx_proto_05::ListEventsRequest {
-        name: Some("ironflowx.run.failed".into()),
-        ..Default::default()
-    };
-    let page = old.list_events(&admin, page).await.unwrap();
-    assert_eq!(page.events.len(), 2);
-    assert!(
-        page.events
-            .iter()
-            .all(|e| e.emitted_by.to_string() == "embedder:engine"),
-        "{:?}",
-        page.events
-    );
+    let runs = [held.to_string(), queued.to_string()];
+    let (status, stderr) = tokio::task::spawn_blocking(move || client_05(&url, &key, &runs))
+        .await
+        .unwrap();
+    assert!(status.success(), "{status}: {stderr}");
     server.abort();
     assert!(server.await.unwrap_err().is_cancelled());
     slot.close();
     Arc::try_unwrap(engine).ok().unwrap().close().await;
+}
+
+/// A child process killed and reaped however its caller leaves, a panic included.
+struct Reaped(Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Runs `ci/client-05` against `url` with the admin key on its stdin, never in its arguments
+/// (TEN-3), and waits up to a minute for it: its exit status and what it wrote to stderr, read as
+/// it runs so a long diagnostic cannot fill the pipe and stall it.
+fn client_05(url: &str, key: &str, runs: &[String]) -> (ExitStatus, String) {
+    let (client, built) = client_05_built();
+    let mut child = Reaped(
+        Command::new(client)
+            .arg(url)
+            .args(runs)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    // Started: another run may build over the executable now.
+    drop(built);
+    let mut pipe = child.0.stderr.take().unwrap();
+    let stderr = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = pipe.read_to_string(&mut text);
+        text
+    });
+    // A client that left first fails without the key, which its status shows; the end is closed
+    // as the handle drops.
+    let _ = writeln!(child.0.stdin.take().unwrap(), "{key}");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            break Some(status);
+        }
+        if Instant::now() > deadline {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    drop(child);
+    let stderr = stderr.join().unwrap();
+    let status = status.unwrap_or_else(|| panic!("ci/client-05 took over a minute: {stderr}"));
+    (status, stderr)
+}
+
+/// `ci/client-05`'s executable: the one `IRONFLOWX_CLIENT_05` names, else one built now, every
+/// run, so it is always the client of this checkout's sources and this run's settings. The 0.5
+/// release's build script rewrites a file it reads, so Cargo builds it again every time, in
+/// seconds: a caller that runs the test many times, as `ci/stable.sh` does, builds it once and
+/// names it (`ci/README.md`). The build has a target directory of its own under the test target's
+/// (`CARGO_TARGET_TMPDIR`), so it does not wait on the lock of the build running this test. Runs
+/// of the test share that directory and so the executable's path: the file lock returned, held
+/// from before the build until the client has started, keeps another run's build from replacing
+/// it in between. An offline run fetches its dependencies first.
+fn client_05_built() -> (PathBuf, Option<std::fs::File>) {
+    if let Some(named) = std::env::var_os("IRONFLOWX_CLIENT_05") {
+        return (PathBuf::from(named), None);
+    }
+    let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("client-05");
+    std::fs::create_dir_all(&target).unwrap();
+    let lock = std::fs::File::create(target.join("lock")).unwrap();
+    lock.lock().unwrap();
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ci/client-05/Cargo.toml");
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let built = Command::new(cargo)
+        .env("CARGO_TARGET_DIR", &target)
+        .args(["build", "--quiet", "--locked"])
+        // Diagnostics rendered to stderr, which the test shows; artifacts as JSON on stdout.
+        .arg("--message-format=json-render-diagnostics")
+        .arg("--manifest-path")
+        .arg(manifest)
+        .stderr(Stdio::inherit())
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "ci/client-05 did not build: {}",
+        built.status
+    );
+    let executable = String::from_utf8(built.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find_map(|m| m["executable"].as_str().map(PathBuf::from))
+        .expect("Cargo reports client-05's executable");
+    (executable, Some(lock))
 }
 
 /// A claim may take a queued run whose deadline has passed and not fired: explain says so first,
@@ -589,6 +660,7 @@ async fn a_timed_out_runs_fork_sent_as_it_stands_gets_a_fresh_deadline() {
     let deadline = Some(Timestamp::from_millis(forked.as_millis() + 60_000));
     let read = GetRunRequest {
         run_id: fork.run_id.to_string(),
+        ..GetRunRequest::default()
     };
     let read = o.engine.get_run(&o.admin, read).await.unwrap();
     assert_eq!(

@@ -985,7 +985,7 @@ const SCENARIOS: &[(&str, usize)] = &[
     ("tenancy.feature", 40),
     ("functions.feature", 19),
     ("execution.feature", 51),
-    ("journal.feature", 19),
+    ("journal.feature", 25),
     ("fork.feature", 21),
     ("relabel.feature", 14),
     ("explain.feature", 25),

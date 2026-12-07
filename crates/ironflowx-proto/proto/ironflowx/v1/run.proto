@@ -30,7 +30,9 @@ service RunService {
   rpc GetRun(GetRunRequest) returns (Run) {
     option idempotency_level = NO_SIDE_EFFECTS;
     option (ironflowx.v1.cli) = "runs get";
-    option (ironflowx.v1.summary) = "Read one run by its ID: its status, steps, lease and output";
+    option (ironflowx.v1.summary) =
+      "Read one run by its ID: its status, steps, lease and output. With wait_seconds, answer once "
+      "its journal_length differs from seen_journal_length, or when the wait ends";
     option (ironflowx.v1.example) = "{\"run_id\": \"0190b5f0-0000-7000-8000-000000000001\"}";
   }
   // Lists a page of runs, newest first.
@@ -231,6 +233,12 @@ message StartRunResponse {
 
 message GetRunRequest {
   string run_id = 1 [json_name = "run_id"];
+  // The run's journal_length as the caller last read it. A wait needs it.
+  optional uint32 seen_journal_length = 2 [json_name = "seen_journal_length"];
+  // In ClaimRunRequest.wait_seconds' range. Absent or 0: answer at once. How long to wait,
+  // appending nothing, for the run's journal_length to differ from seen_journal_length; the run is
+  // answered as it is either way.
+  optional uint32 wait_seconds = 3 [json_name = "wait_seconds"];
 }
 
 message ListRunsRequest {
@@ -298,6 +306,8 @@ message Run {
   // step, if it set one. A fire fails the attempt with ironflowx.step_timed_out once it, and the
   // engine's open plus the lease's length too, have passed. Absent: none.
   optional google.protobuf.Timestamp step_deadline = 21 [json_name = "step_deadline"];
+  // The number of the run's last journal entry: every entry raises it, and nothing else does.
+  uint32 journal_length = 22 [json_name = "journal_length"];
 }
 
 // A run as a list shows it: without its input or output, and its error without its message.

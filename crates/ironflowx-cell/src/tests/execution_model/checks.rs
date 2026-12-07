@@ -73,7 +73,7 @@ impl Model {
 
     async fn queries(&self) {
         for expected in &self.runs {
-            let expected = &self.expected(expected);
+            let expected = &self.expected_read(expected).await;
             let found = self.ledger.get_run(&expected.id.to_string()).await.unwrap();
             assert_eq!(
                 &found, expected,

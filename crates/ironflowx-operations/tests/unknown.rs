@@ -162,6 +162,7 @@ async fn an_unknown_fire_is_settled_by_firing_again_after_reopening_the_engine()
         assert_eq!(fired.fired, u32::from(!landed), "{landed}");
         let get = GetRunRequest {
             run_id: run_id.to_string(),
+            ..GetRunRequest::default()
         };
         let run = engine.get_run(&cx, get).await.unwrap();
         assert_eq!(run.status, RunStatus::Failed, "{landed}");

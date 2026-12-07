@@ -126,6 +126,7 @@ async fn a_recorded_output_is_answered_byte_for_byte_on_every_protocol() {
             let folded = async || {
                 let req = GetRunRequest {
                     run_id: run.clone(),
+                    ..GetRunRequest::default()
                 };
                 engine.get_run(&admin, req).await.unwrap();
             };
@@ -237,6 +238,7 @@ async fn repeat_lost_reply(operation: Operation) {
     let run_id = engine.start_run(&admin, start).await.unwrap().run_id;
     let get = GetRunRequest {
         run_id: run_id.to_string(),
+        ..GetRunRequest::default()
     };
     engine.get_run(&admin, get.clone()).await.unwrap();
     let claim = ClaimRunRequest {

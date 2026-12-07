@@ -262,6 +262,7 @@ pub fn run(triggered: bool) -> wire::Run {
         lost_leases: u32::MAX - 1,
         body_failures: 2,
         error: Some(error(!triggered)).into(),
+        journal_length: u32::MAX - 2,
         ..Default::default()
     }; created_at = 3, due_at = 4, lease_until = 5, ended_at = 6, deadline = 7, step_deadline = 17)
 }

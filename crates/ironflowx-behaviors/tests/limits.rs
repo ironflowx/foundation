@@ -72,6 +72,7 @@ impl<O: Operations> Cases<'_, O> {
                 self.admin,
                 GetRunRequest {
                     run_id: started.run_id.to_string(),
+                    ..GetRunRequest::default()
                 },
             )
             .await
@@ -333,6 +334,7 @@ async fn step_limits<O: Operations>(cases: &mut Cases<'_, O>, claim: &Claim) {
     );
     let get = GetRunRequest {
         run_id: ended.run_id.to_string(),
+        ..GetRunRequest::default()
     };
     assert_eq!(
         cases.ops.get_run(cases.admin, get).await.unwrap().output,
@@ -404,6 +406,7 @@ async fn report_limits<O: Operations>(cases: &mut Cases<'_, O>) {
     );
     let read = GetRunRequest {
         run_id: claim.lease.run.to_string(),
+        ..GetRunRequest::default()
     };
     let error = cases
         .ops

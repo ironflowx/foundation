@@ -886,7 +886,11 @@ impl TryFrom<GetRunRequest> for crate::GetRunRequest {
     type Error = OpError;
 
     fn try_from(r: GetRunRequest) -> Result<Self, OpError> {
-        Ok(Self { run_id: r.run_id })
+        Ok(Self {
+            run_id: r.run_id,
+            seen_journal_length: r.seen_journal_length,
+            wait_seconds: r.wait_seconds,
+        })
     }
 }
 
@@ -896,6 +900,8 @@ impl TryFrom<crate::GetRunRequest> for GetRunRequest {
     fn try_from(r: crate::GetRunRequest) -> Result<Self, OpError> {
         Ok(Self {
             run_id: r.run_id,
+            seen_journal_length: r.seen_journal_length,
+            wait_seconds: r.wait_seconds,
             ..Self::default()
         })
     }
@@ -1675,6 +1681,7 @@ impl From<crate::Run> for Run {
             error: r.error.map(run_error).into(),
             deadline: r.deadline.map(sent_time).into(),
             step_deadline: r.step_deadline.map(sent_time).into(),
+            journal_length: r.journal_length,
             ..Self::default()
         }
     }
@@ -1725,6 +1732,7 @@ impl TryFrom<Run> for crate::Run {
                 .transpose()?,
             deadline: time(r.deadline.into_option())?,
             step_deadline: time(r.step_deadline.into_option())?,
+            journal_length: r.journal_length,
         })
     }
 }

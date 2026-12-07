@@ -1510,6 +1510,7 @@ fn row_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
         deadline: r.get::<_, Option<Millis>>(28)?.map(|m| m.0),
         timed_out: flag(r, 29)?,
         step_deadline: None,
+        journal_length: 0,
     })
 }
 
@@ -2051,6 +2052,12 @@ impl ExecutionView for ReadStore<'_> {
             });
         // No row: a run's journal is lost, so the read store has failed.
         store_err(kind)
+    }
+
+    fn journal_length(&self, run: RunId) -> Result<u32, StoreError> {
+        let sql = "SELECT number FROM journal WHERE run_id = ?1 ORDER BY number DESC LIMIT 1";
+        // No row: a run's journal is lost, so the read store has failed.
+        store_err(self.0.query_row(sql, [run.to_string()], |r| r.get(0)))
     }
 }
 

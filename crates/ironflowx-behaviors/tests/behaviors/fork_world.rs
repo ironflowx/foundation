@@ -156,6 +156,7 @@ impl ForkWorld {
     async fn get(&self) -> Run {
         let req = GetRunRequest {
             run_id: self.run_id(),
+            ..GetRunRequest::default()
         };
         self.ops().get_run(&self.operator(), req).await.unwrap()
     }
