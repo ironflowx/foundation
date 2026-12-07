@@ -1,0 +1,8 @@
+# Fixture for ci/check-versions.sh: the workspace version has build metadata, which Cargo drops
+# from every requirement it reports, so no requirement could name it; ci/published lists nothing,
+# as no crate is.
+[workspace]
+members = []
+
+[workspace.package]
+version = "0.6.0+build"

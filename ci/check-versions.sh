@@ -3,12 +3,14 @@
 # Fails unless, for the workspace at <root>:
 # - its published crates are exactly those <root>/ci/published lists, one name a line (so the
 #   facade cannot drop out unseen), each at the workspace version, `[workspace.package]`'s, which
-#   is also the first `version = "x.y.z"` line of Cargo.toml, as ci/release.sh reads it;
+#   carries no build metadata and is also the first `version = "x.y.z"` line of Cargo.toml, as
+#   ci/release.sh reads it;
 # - every requirement on a workspace crate names exactly that version (`x.y.z`, `^x.y.z` or
 #   `=x.y.z`): each `[workspace.dependencies]` entry, used or not, and each dependency of the
 #   workspace's packages and of every package under <root>/examples (links followed, `target`
 #   directories under it skipped);
-# - CHANGELOG.md's first `## <digit>` heading is `## <version> `, the section the release reads.
+# - CHANGELOG.md's first `## <digit>` heading is `## <version> - <title>`, the section the release
+#   reads, in D183's form.
 # Skipped, as naming no version on purpose: a path-only requirement (`*`) of an unpublished
 # package, or a published crate's on itself as a dev-dependency, which Cargo strips when it
 # packages; and a git requirement of an unpublished package's dev-dependency (the behaviors'
@@ -56,6 +58,9 @@ manifest=$(workspace_toml "$root/Cargo.toml")
 version=$(jq -r '.version // empty' <<<"$manifest")
 [ -n "$version" ] || { echo "$root/Cargo.toml: no [workspace.package] version"; exit 1; }
 found=""
+# Cargo drops build metadata from every requirement it reports, so none could name this version.
+[[ $version != *+* ]] ||
+  found+=$'\n'"$root/Cargo.toml: workspace version $version has build metadata, which no release carries"
 released=$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml")
 released=${released%%$'\n'*}
 [ "$released" = "$version" ] ||
@@ -116,7 +121,9 @@ fi
 list=$(jq -s -r 'map(.packages[].manifest_path) | unique | .[]' <<<"$json")
 paths=()
 while IFS= read -r path; do [ -z "$path" ] || paths+=("$path"); done <<<"$list"
-# Each manifest's dependency keys that write a wildcard, `*`, `x` or `X`, in any table.
+# Each manifest's dependency keys that write a wildcard, `*`, `x` or `X`, in any table. Not scoped
+# by table on purpose: a key starred only in a table Cargo ignores (a redundant `dev_dependencies`)
+# makes its path-only requirement a finding, the strict side; edition 2024 refuses those tables.
 starred=$(python3 -c '
 import json, sys, tomllib
 out = {}
@@ -147,9 +154,11 @@ reqs=$(jq --arg v "$version" 'map(select(.req == "^\($v)" or .req == "=\($v)")) 
 
 # `|| [ $? -eq 1 ]`: no heading is a finding below, a grep that fails stops the check. A `## x.y.z`
 # line inside a code fence counts as a heading, as it does for release.yml's awk; none is there.
+# Passed, as no title is checked further: a title that is itself a dash (`## 0.6.0 - -`) or starts
+# with a zero-width space; no heading here has either.
 heading=$(grep -m 1 -E '^## [0-9]' "$root/CHANGELOG.md" || [ $? -eq 1 ])
-[[ $heading == "## $version "[![:space:]]* ]] ||
-  found+=$'\n'"$root/CHANGELOG.md: newest release section is '${heading:-none}', not '## $version ...'"
+[[ $heading == "## $version - "[![:space:]]* ]] ||
+  found+=$'\n'"$root/CHANGELOG.md: newest release section is '${heading:-none}', not '## $version - <title>'"
 
 found=$(sed '/^$/d' <<<"$found")
 if [ -n "$found" ]; then
