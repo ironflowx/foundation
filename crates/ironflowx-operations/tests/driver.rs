@@ -100,6 +100,7 @@ impl<C> Opened<C> {
     async fn run(&self, run_id: &str) -> Run {
         let get = GetRunRequest {
             run_id: run_id.to_owned(),
+            ..GetRunRequest::default()
         };
         self.engine.get_run(&self.admin, get).await.unwrap()
     }

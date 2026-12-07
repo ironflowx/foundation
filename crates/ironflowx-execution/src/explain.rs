@@ -169,7 +169,7 @@ pub fn explain<V: ExecutionView>(
             let due_at = run.due_at.expect("a queued run is due");
             if due_at <= now {
                 let function_code = function_code(view, &run)?;
-                next.extend(relabel_next(&run, function_code.as_deref()));
+                next.extend(relabel_offer(view, &run, function_code.as_deref())?);
                 Reason::WaitingForClaim {
                     since: due_at,
                     queued_because: view.queued_because(run.id).map_err(store)?,
@@ -191,7 +191,7 @@ pub fn explain<V: ExecutionView>(
             let lease_until = run.lease_until.expect("a running run has a lease");
             if claimable_at <= now {
                 let function_code = function_code(view, &run)?;
-                next.extend(relabel_next(&run, function_code.as_deref()));
+                next.extend(relabel_offer(view, &run, function_code.as_deref())?);
                 Reason::LeaseLapsed {
                     lease_until,
                     claimable_at,
@@ -260,6 +260,19 @@ fn held<V: ExecutionView>(
 
 /// A relabel to the function's label, with `if_unheld`, so a change of label sent while an
 /// execution holds the run is refused (O17).
+/// [`relabel_next`], when the run's journal has room for the relabel's entry: one at the last
+/// journal number is refused (`journal numbers are used up`), so none is offered (OPR-5).
+fn relabel_offer<V: ExecutionView>(
+    view: &V,
+    run: &Run,
+    function_code: Option<&str>,
+) -> Result<Option<Next>, Error<V::Error>> {
+    if function_code.is_none() || view.journal_length(run.id).map_err(Error::Store)? == u32::MAX {
+        return Ok(None);
+    }
+    Ok(relabel_next(run, function_code))
+}
+
 fn relabel_next(run: &Run, function_code: Option<&str>) -> Option<Next> {
     let code = function_code?;
     // A run ID and a code label hold nothing JSON escapes (`is_label`).

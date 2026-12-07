@@ -380,6 +380,7 @@ pub(crate) fn run(r: execution::Run) -> Run {
         event_id,
         deadline: r.deadline,
         step_deadline: r.step_deadline,
+        journal_length: r.journal_length,
     }
 }
 

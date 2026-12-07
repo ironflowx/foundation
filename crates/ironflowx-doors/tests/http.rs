@@ -199,7 +199,7 @@ async fn an_operation_is_served_at_its_rpc() {
         "ListFunctionsRequest { limit: None, cursor: None }".to_owned(),
         r#"ForkRunRequest { run_id: "", from_step: 0, code: None, idempotency_key: None }"#.to_owned(),
         r#"StartRunRequest { function: "", input: None, idempotency_key: None }"#.to_owned(),
-        r#"GetRunRequest { run_id: "" }"#.to_owned(),
+        r#"GetRunRequest { run_id: "", seen_journal_length: None, wait_seconds: None }"#.to_owned(),
         "ListRunsRequest { function: None, code: None, status: None, event_id: None, limit: None, cursor: None }"
             .to_owned(),
         r#"GetRunJournalRequest { run_id: "", position: None, limit: None, cursor: None }"#
@@ -643,10 +643,14 @@ async fn record_run_operations(protocol: &str, addr: SocketAddr, recording: &Rec
                     runs,
                     get_run_with_options,
                     api::GetRunRequest {
-                        run_id: common::run().run_id.to_string()
+                        run_id: common::run().run_id.to_string(),
+                        seen_journal_length: Some(u32::MAX),
+                        wait_seconds: Some(20),
                     },
                     wire::GetRunRequest {
                         run_id: common::run().run_id.to_string(),
+                        seen_journal_length: Some(u32::MAX),
+                        wait_seconds: Some(20),
                         ..Default::default()
                     },
                     replies::run(false),
@@ -656,7 +660,8 @@ async fn record_run_operations(protocol: &str, addr: SocketAddr, recording: &Rec
                     runs,
                     get_run_with_options,
                     api::GetRunRequest {
-                        run_id: common::TRIGGERED.into()
+                        run_id: common::TRIGGERED.into(),
+                        ..api::GetRunRequest::default()
                     },
                     wire::GetRunRequest {
                         run_id: common::TRIGGERED.into(),

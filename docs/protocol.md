@@ -2,7 +2,7 @@
 
 What a client of the engine must do. A client is a program that calls the engine's operations over the wire: an **executor**, which claims runs and performs their code, or a caller, which emits events, starts runs and reads them. This page is for whoever writes one, by hand or by generating it. It states what a client does with each answer and links the rule it follows from. The rules themselves are in [`architecture.md`](architecture.md), and this page restates none of them: where the two seem to differ, the rule wins and this page is wrong.
 
-The executor's loop as pseudocode, and the reference executors, are `ironflowx/ironflow`'s ([`docs/executors.md`](https://github.com/ironflowx/ironflow/blob/main/docs/executors.md)), as is the `ironflowx` binary that serves an engine (D85, D119). An app that runs its functions' code in the engine's own process copies a reference loop in Rust, [`examples/embed/src/executor.rs`](../examples/embed/src/executor.rs), which calls the same operations in process (D186).
+The executor's loop as pseudocode, and the reference executors, are `ironflowx/ironflow`'s ([`docs/executors.md`](https://github.com/ironflowx/ironflow/blob/main/docs/executors.md)), as is the `ironflowx` binary that serves an engine (D85, D119). An app that runs its functions' code in the engine's own process copies a reference loop in Rust, [`examples/embed/src/executor.rs`](../examples/embed/src/executor.rs), which calls the same operations in process (D188).
 
 ## Scope
 
@@ -138,6 +138,18 @@ A caller meets these refusals by reason:
 - **Start keys.** `StartRun` and `ForkRun` share one key space of their own, beside the events' keys: a key names one run of one function for as long as the run lasts. A repeat answers that run with `duplicate: true`, whatever its input, `from_step` or `code`; a key that named a run of another function is `Conflict` ([Starting a run](architecture.md#starting-a-run), [Forking a run](architecture.md#fork-keys)).
 - **Lease calls.** A call that names a lease, sent again with the same lease, repeats no work: the step's first outcome stands, and the answer says which it was (RUN-3).
 - **Work outside the engine.** Key it by the run ID and the step's position ([Steps](#steps)).
+
+<a id="waiting-for-a-run"></a>
+
+## Waiting for a run
+
+A caller that shows a run, or waits for its end, does not poll `GetRun` (D186):
+
+- **Send the length it last read.** `GetRun` with `seen_journal_length`, the run's `journal_length` from its last read, and `wait_seconds` (1–20). It answers once the length differs from the one sent, when the wait ends, or at a drain, always with the run. Compare the lengths to tell a change from the end of the wait, then read again with the new length.
+- **Wait only with a length.** A wait without `seen_journal_length` is `Invalid`, reason `wait_without_seen_journal_length`. `wait_seconds` absent or 0 answers at once.
+- **A refused key stops the wait.** A key revoked or expired while it waits gets the admission's refusal, not the run. A ledger fault answers `Unavailable`.
+- **Pause after an early unchanged answer.** The same nonzero length before the wait's end means the engine is draining, and every later wait answers at once: wait a moment before reading again, as after an `Unavailable`.
+- **A length of 0 means the engine cannot wait.** An engine before 0.7 ignores both fields and answers at once, with no `journal_length`. Every run has at least one entry, so read again after a pause instead of waiting from 0.
 
 <a id="partial-output"></a>
 

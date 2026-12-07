@@ -138,6 +138,7 @@ impl Runs {
         for run_id in runs {
             let req = GetRunRequest {
                 run_id: run_id.clone(),
+                ..GetRunRequest::default()
             };
             let run = self.ops().get_run(&bootstrap, req).await.unwrap();
             read.push((run.status, run.error.and_then(|e| e.code)));
@@ -731,6 +732,7 @@ async fn fork_deadline(w: &mut Runs, seconds: i64) {
     let operator = w.builder().await;
     let req = GetRunRequest {
         run_id: fork.clone(),
+        ..GetRunRequest::default()
     };
     let run = w.ops().get_run(&operator, req).await.unwrap();
     assert_eq!(

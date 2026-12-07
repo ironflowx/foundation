@@ -2181,6 +2181,14 @@ impl ExecutionView for Failing<'_> {
         self.fail("queued_because", self.store.queued_because(run))
     }
 
+    /// With a `read` of `journal_length=<n>`, every run's journal is `n` entries long.
+    fn journal_length(&self, run: RunId) -> Result<u32, String> {
+        if let Some(n) = self.read.strip_prefix("journal_length=") {
+            return Ok(n.parse().expect("a journal length"));
+        }
+        self.fail("journal_length", self.store.journal_length(run))
+    }
+
     fn journal_before(
         &self,
         run: RunId,
@@ -2589,6 +2597,12 @@ fn release(lease: &str) -> Command {
 
 fn the_run(s: &Store) -> Run {
     s.runs.values().next().expect("a run").clone()
+}
+
+/// The store's one run as `GetRun` reads it: with its open step's deadline and its journal length,
+/// which the tables do not keep.
+fn the_run_read(s: &Store) -> Run {
+    get_run(&s.tables, &the_run(s).id.to_string()).unwrap()
 }
 
 /// A claim of "charge" by `by`, 10 seconds long: its lease, if it took a run.
@@ -5208,10 +5222,10 @@ fn a_relabel_ends_a_running_execution_whose_calls_change_nothing() {
     assert_eq!(
         outcome,
         Outcome::Relabelled {
-            run: after.clone(),
+            run: the_run_read(&s),
             changed: true
         },
-        "the answer is the run as the store holds it"
+        "the answer is the run as GetRun reads it, its journal length with the relabel's entry"
     );
     assert_eq!(
         after,
@@ -5336,7 +5350,7 @@ fn a_relabel_keeps_a_retry_and_every_attempt_count() {
     assert_eq!(
         outcome,
         Outcome::Relabelled {
-            run: after,
+            run: the_run_read(&s),
             changed: true
         }
     );
@@ -5415,7 +5429,7 @@ fn a_relabel_is_checked_in_its_order() {
             (outcome, entries),
             (
                 Outcome::Relabelled {
-                    run,
+                    run: the_run_read(&s),
                     changed: false
                 },
                 Vec::new()
@@ -5525,6 +5539,54 @@ fn a_relabel_if_unheld_never_takes_a_run_a_claim_may_not() {
 fn claim_10_again(s: &mut Store) -> Lease {
     s.time += 60_000;
     claim_10(s, &key(2)).expect("a lapsed lease is taken")
+}
+
+/// A failed read of a run's journal length is the store's error, for a read of the run and a
+/// relabel alike; a relabel that would number its entry past the last journal number is refused
+/// before it appends, and one that changes nothing still answers at that length.
+#[test]
+fn a_relabel_and_a_read_take_the_journal_length_from_the_store() {
+    let (s, _) = claimed();
+    let id = the_run(&s).id;
+    let decide_with = |read, code| {
+        let draws = Draws {
+            run_ids: &mut std::iter::empty(),
+            retry_jitter: &mut std::iter::empty(),
+        };
+        let view = Failing { store: &s, read };
+        decide(
+            &view,
+            &relabel(id, code, false),
+            &key(3),
+            now(T),
+            now(T),
+            draws,
+        )
+    };
+    let failed = || Error::Store("journal_length failed".into());
+    let view = Failing {
+        store: &s,
+        read: "journal_length",
+    };
+    assert_eq!(get_run(&view, &id.to_string()), Err(failed()));
+    assert_eq!(decide_with("journal_length", "v2"), Err(failed()));
+    let length = |decided: Result<Decision, Error<String>>| match decided.unwrap().into_parts() {
+        (Outcome::Relabelled { run, changed }, entries, _) => {
+            (run.journal_length, changed, entries.len())
+        }
+        other => panic!("{other:?}"),
+    };
+    // u32::MAX - 1, then u32::MAX.
+    let (before_last, last) = ("journal_length=4294967294", "journal_length=4294967295");
+    assert_eq!(length(decide_with(before_last, "v2")), (u32::MAX, true, 1));
+    assert_eq!(length(decide_with(last, "v1")), (u32::MAX, false, 0));
+    let Err(Error::Refused(r)) = decide_with(last, "v2") else {
+        panic!("a relabel past the last journal number is refused");
+    };
+    assert_eq!(
+        (r.kind(), r.message()),
+        (ErrorKind::Invalid, "journal numbers are used up")
+    );
 }
 
 /// A relabel sets the lost leases in a row to 0, so the new label's next lost lease is the first
@@ -5705,6 +5767,51 @@ fn relabel_next(id: RunId, code: &str) -> Next {
         request: format!(r#"{{"run_id":"{id}","code":"{code}","if_unheld":true}}"#),
         scope: Scope::Write,
         effect: format!("moves the run to code label {code}, unless an execution holds it by then"),
+    }
+}
+
+/// OPR-5: a relabel is offered only while the run's journal has room for its entry; at the last
+/// journal number one is refused, so none is offered. So for a run waiting for a claim and one
+/// whose lease lapsed, and a failed read of the length is the store's error for both.
+#[test]
+fn a_relabel_is_offered_only_while_the_journal_has_room() {
+    for lapsed in [false, true] {
+        let (mut s, _) = claimed();
+        let run = if lapsed {
+            the_run(&s).id
+        } else {
+            s.time += 1_000;
+            s.outcome(start(), &key(1)).unwrap();
+            let queued = s.runs.values().find(|r| r.status == Status::Queued);
+            queued.unwrap().id
+        };
+        let v2 = Definition {
+            code: "v2".into(),
+            ..definition()
+        };
+        s.outcome(Command::PutFunction(v2), &key(1)).unwrap();
+        // Past the claim's 60 s lease, for the run it holds.
+        let at = if lapsed { s.time + 120_000 } else { s.time };
+        let explained = |read| {
+            let view = Failing { store: &s, read };
+            explain(&view, &run.to_string(), now(at), now(s.opened)).map(|e| e.next)
+        };
+        // u32::MAX - 1, then u32::MAX.
+        assert_eq!(
+            explained("journal_length=4294967294"),
+            Ok(vec![relabel_next(run, "v2")]),
+            "lapsed: {lapsed}"
+        );
+        assert_eq!(
+            explained("journal_length=4294967295"),
+            Ok(vec![]),
+            "lapsed: {lapsed}"
+        );
+        assert_eq!(
+            explained("journal_length"),
+            Err(Error::Store("journal_length failed".into())),
+            "lapsed: {lapsed}"
+        );
     }
 }
 

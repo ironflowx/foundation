@@ -265,7 +265,7 @@ impl Model {
     async fn settle(&self) {
         let first = self.runs.first().map(|run| run.id.to_string());
         if let Some(id) = first {
-            let expected = self.expected(&self.runs[0]);
+            let expected = self.expected_read(&self.runs[0]).await;
             assert_eq!(self.ledger.get_run(&id).await.as_ref(), Ok(&expected));
             self.sweep();
         }
@@ -398,6 +398,8 @@ impl Model {
             timed_out: false,
             deadline,
             step_deadline: None,
+            // Not modelled: `GetRun` is checked against the count of its journal's entries.
+            journal_length: 0,
         });
         let mut kinds = vec![created];
         kinds.extend(deadline.map(|_| Kind::RunDeadline));
@@ -505,10 +507,15 @@ impl Model {
         } else {
             Some(self.forked(who, &parent, cmd, from_step, code, key).await)
         };
+        // But its journal length, which its one entry raises.
+        let grown = u32::from(made.is_some());
         assert_eq!(
             self.ledger.get_run(&text).await,
-            run_before,
-            "OPR-6 a fork changes nothing of its source's run",
+            run_before.map(|run| Run {
+                journal_length: run.journal_length + grown,
+                ..run
+            }),
+            "OPR-6 a fork changes nothing of its source's run but its journal length",
         );
         if let Some(run) = made {
             journal.push(JournalEntry {
@@ -636,7 +643,7 @@ impl Model {
         }
         if before.code == code {
             let unchanged = Answer::Relabelled {
-                run: self.expected(&before),
+                run: self.expected_read(&before).await,
                 changed: false,
             };
             assert_eq!(result, Ok(unchanged), "relabel to the same label");
@@ -654,7 +661,8 @@ impl Model {
             self.end_execution(id);
         }
         let after = self.run(id).clone();
-        let after = self.expected(&after);
+        // Its journal as read now holds the relabel's entry, which the answer counts.
+        let after = self.expected_read(&after).await;
         let changed = Answer::Relabelled {
             run: after,
             changed: true,
@@ -788,7 +796,7 @@ impl Model {
         self.deadlines_hold();
         assert_eq!(
             self.ledger.get_run(&id.to_string()).await,
-            Ok(self.expected(self.run(id))),
+            Ok(self.expected_read(self.run(id)).await),
             "RUN-7/8/9/10/11 GetRun of sequence {}",
             self.run(id).sequence,
         );
@@ -860,13 +868,18 @@ impl Model {
             }
             times_out_once(&conn, &view, run.id, sequence);
             let found = get_run(&view, &id).ok();
-            assert_eq!(found.as_ref(), Some(run), "GetRun of sequence {sequence}");
             let mut journals = self.journals.borrow_mut();
             let journal = journals.entry(run.id).or_default();
             let whole = run.ended_at.is_some();
             if journal.reread(&view, run.id, whole, sequence) && !whole {
                 journal.reread(&view, run.id, true, sequence);
             }
+            // Its journal length is the count of the entries read, numbered from 1 with no gap.
+            let run = &Run {
+                journal_length: u32::try_from(journal.entries.len()).unwrap(),
+                ..run.clone()
+            };
+            assert_eq!(found.as_ref(), Some(run), "GetRun of sequence {sequence}");
             let replayed = replay(run.id, journal.entries.iter().cloned()).unwrap();
             completes_once(&journal.entries, sequence, |at| {
                 self.passed.contains(&(run.id, at))
@@ -986,6 +999,32 @@ impl Model {
         Run {
             step_deadline: open.and_then(|step| step.deadline),
             ..run.clone()
+        }
+    }
+
+    /// `run` as `GetRun` reads it, with the journal length its journal's entries count: those
+    /// the sweep read and checked, and the pages after them, read once the fold is done.
+    async fn expected_read(&self, run: &Run) -> Run {
+        self.ledger.get_run(&run.id.to_string()).await.unwrap();
+        let conn = self.ledger.store.lock().unwrap();
+        let view = ReadStore(&conn);
+        let kept = self
+            .journals
+            .borrow()
+            .get(&run.id)
+            .and_then(|j| j.pages.last().cloned());
+        let (mut count, mut cursor) = kept.map_or((0, None), |(count, next)| (count, Some(next)));
+        loop {
+            let (page, next) = journal_page(&view, run.id, cursor.as_deref());
+            count += page.len();
+            match next {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        Run {
+            journal_length: u32::try_from(count).unwrap(),
+            ..self.expected(run)
         }
     }
 

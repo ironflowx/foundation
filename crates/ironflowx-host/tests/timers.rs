@@ -56,6 +56,7 @@ async fn a_served_engine_fires_a_run_timeout_with_no_call() {
     tokio::time::sleep(Duration::from_millis(3_500)).await;
     let get = GetRunRequest {
         run_id: run_id.to_string(),
+        ..GetRunRequest::default()
     };
     let run = client.get_run(&admin, get).await.unwrap();
     let code = run.error.as_ref().and_then(|e| e.code.as_deref());

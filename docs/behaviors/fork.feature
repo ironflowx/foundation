@@ -16,7 +16,7 @@ Feature: Forking a run
     Then the answer is a new run ID, not a duplicate
     And the fork reads as queued, due at once, with input {"order": 7}, code "v1", 1 step, execution 0, created by the operator
     And its forked_from is the source and step 2
-    And the source is as it was
+    And the source is as it was, but for one journal entry more
 
   @FRK-002 @release-0.5
   Scenario: A fork answers its carried steps with their recorded outcomes
@@ -105,7 +105,7 @@ Feature: Forking a run
     Given an execution completed steps 1 "reserve" and 2 "pay" and completed the run
     When the operator forks the run from step 2
     Then the fork is queued with 1 step
-    And the source is as it was, completed
+    And the source is as it was, completed, but for one journal entry more
 
   @FRK-012 @release-0.5
   Scenario: A run that has not ended can be forked, and goes on

@@ -13,8 +13,8 @@
 #   reads, in D183's form.
 # Skipped, as naming no version on purpose: a path-only requirement (`*`) of an unpublished
 # package, or a published crate's on itself as a dev-dependency, which Cargo strips when it
-# packages; and a git requirement of an unpublished package's dev-dependency (the behaviors'
-# v0.5.0 client, TMR-9).
+# packages; and a git requirement of an unpublished package's dev-dependency (none since D187,
+# which moved the behaviors' v0.5.0 client to ci/client-05, outside the workspace).
 # A path dependency that writes a wildcard (`*`, `x`, `X`) is not path-only: Cargo reports both as
 # `*`, so the manifests are read for it. A `[workspace.dependencies]` requirement, the root's and
 # each example workspace's, is compared as Cargo reads it: spaces after an operator and each

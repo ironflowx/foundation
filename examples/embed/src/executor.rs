@@ -1,5 +1,5 @@
 //! A reference executor loop for an app that runs its functions' code in its own process (#385,
-//! D186). Copy this file: it is an example, not a library, and it uses only the `ironflowx`
+//! D188). Copy this file: it is an example, not a library, and it uses only the `ironflowx`
 //! facade and `tokio`. It is written against [`Operations`], so the same loop runs on an
 //! in-process `Engine` with the app's own call, or on the proto client with a key that holds
 //! `execute`.
@@ -721,8 +721,10 @@ impl<O: Operations> Attempt<O> {
     ///
     /// The read's own refusal.
     pub async fn holds(&self) -> Result<bool, OpError> {
+        // Read as it is now, not waited on.
         let request = GetRunRequest {
             run_id: self.run_id.clone(),
+            ..GetRunRequest::default()
         };
         let run = self.ops.get_run(&self.call, request).await?;
         Ok(run.status == RunStatus::Running && run.execution == self.execution)

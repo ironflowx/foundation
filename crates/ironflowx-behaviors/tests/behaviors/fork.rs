@@ -151,7 +151,13 @@ async fn that_run_has(w: &mut ForkWorld, steps: u32) {
     let first = w.fork.first.as_ref().unwrap().run_id.to_string();
     let r = w
         .ops()
-        .get_run(&w.operator(), GetRunRequest { run_id: first })
+        .get_run(
+            &w.operator(),
+            GetRunRequest {
+                run_id: first,
+                ..GetRunRequest::default()
+            },
+        )
         .await
         .unwrap();
     assert_eq!(r.steps, steps);
@@ -307,15 +313,22 @@ async fn source_run(w: &ForkWorld) -> Run {
             &w.operator(),
             GetRunRequest {
                 run_id: w.fork.source.as_ref().unwrap().run_id.to_string(),
+                ..GetRunRequest::default()
             },
         )
         .await
         .unwrap()
 }
-#[then(regex = r"^the source is as it was(, completed)?$")]
+#[then(regex = r"^the source is as it was(, completed)?, but for one journal entry more$")]
 async fn unchanged(w: &mut ForkWorld, status: String) {
     let r = source_run(w).await;
-    assert_eq!(&r, w.fork.source.as_ref().unwrap());
+    // But for its journal length, which the fork's one `forked` entry on it raises (D186).
+    let before = w.fork.source.clone().unwrap();
+    let grown = Run {
+        journal_length: before.journal_length + 1,
+        ..before
+    };
+    assert_eq!(r, grown);
     if !status.is_empty() {
         assert_eq!(r.status, RunStatus::Completed);
     }

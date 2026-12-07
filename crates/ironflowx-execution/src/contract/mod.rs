@@ -80,6 +80,7 @@ fn queued(n: u32, due: i64) -> Run {
         deadline: None,
         timed_out: false,
         step_deadline: None,
+        journal_length: 0,
     }
 }
 
@@ -1635,6 +1636,10 @@ fn explain_reads(t: &mut (impl ExecutionTables<Error: Debug> + ExecutionView<Err
     let id = queued(5, 100).id;
     t.create_run(&queued(5, 100)).unwrap();
     assert!(t.queued_because(id).is_err(), "a run with no journal");
+    assert!(
+        t.journal_length(id).is_err(),
+        "a run with no journal has no length"
+    );
     let error = body_error();
     let because = [
         (
