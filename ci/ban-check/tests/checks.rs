@@ -1152,6 +1152,10 @@ fn an_item_s_docs_are_rustdoc_s_whatever_its_head() {
             "#[macro_export]\nmacro_rules! generate { () => { pub struct Example; } }\n/// Generated types.\ncrate::r#generate! {}\n/// ```\npub fn f() {\n    //! Self::key();\n    //! ```\n}\n",
             "lib.rs:7:     //! Self::key();\n",
         ),
+        (
+            "macro_rules! generate { () => { pub struct Example; } }\n/// Generated types.\nr#generate! {}\n/// ```\npub fn f() {\n    //! Self::key();\n    //! ```\n}\n",
+            "lib.rs:6:     //! Self::key();\n",
+        ),
         // A type a macro names is no macro call...
         (
             "macro_rules! ty { () => { W } }\npub struct W;\n/// ```\nimpl ty!() {\n    //! Self::key();\n    //! ```\n}\n",
@@ -1161,12 +1165,21 @@ fn an_item_s_docs_are_rustdoc_s_whatever_its_head() {
             "pub unsafe trait Tr {}\nmacro_rules! ty { () => { W } }\npub struct W;\n/// ```\nunsafe impl Tr for ty!() {\n    //! Self::key();\n    //! ```\n}\n",
             "lib.rs:6:     //! Self::key();\n",
         ),
+        // ...nor one named by a path from the crate root...
+        (
+            "extern crate self as api;\n#[macro_export]\nmacro_rules! ty { () => { W } }\npub struct W;\n/// ```\nimpl ::api::ty!() {\n    //! Self::key();\n    //! ```\n}\n",
+            "lib.rs:7:     //! Self::key();\n",
+        ),
         // ...a raw name's braces are a macro's too...
         (
             "macro_rules! ty { () => { u8 } }\n/// ```\npub fn f() -> r#ty! {} {\n    //! Self::key();\n    //! ```\n    0\n}\n",
             "lib.rs:4:     //! Self::key();\n",
         ),
-        // ...nor is a call by a path from the crate root.
+        // ...nor is a call by a path from the crate root, or from `$crate`.
+        (
+            "#[macro_export]\nmacro_rules! generate { () => { pub struct Example; } }\nmacro_rules! make {\n    () => {\n        /// Generated types.\n        $crate::generate! {}\n        /// ```\n        pub fn f() {\n            //! Self::key();\n            //! ```\n        }\n    };\n}\nmake!();\n",
+            "lib.rs:9:             //! Self::key();\n",
+        ),
         (
             "/// Thread state.\n::std::thread_local! {}\n/// ```\npub fn f() {\n    //! Self::key();\n    //! ```\n}\n",
             "lib.rs:5:     //! Self::key();\n",
@@ -1664,6 +1677,22 @@ fn an_exemption_is_a_crate_s() {
     assert_eq!(
         String::from_utf8(out.stdout).unwrap(),
         "./docs/mod.rs:1: pub fn engine_event() {}\n./docs/mod.rs:2: pub fn exercise() { engine_event(); }\n"
+    );
+}
+
+#[test]
+fn a_module_a_one_file_scan_does_not_read_is_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("crates/ironflowx/src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("lib.rs"), "mod inner;\n").unwrap();
+    fs::write(src.join("inner.rs"), "pub fn engine_event() {}\n").unwrap();
+    // A file in place, under `crates/`, that neither the walk reads nor the rule exempts.
+    let out = check(dir.path(), &["engine-event", "crates/ironflowx/src/lib.rs"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "crates/ironflowx/src/inner.rs:1: pub fn engine_event() {}\n"
     );
 }
 

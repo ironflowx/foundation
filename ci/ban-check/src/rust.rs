@@ -845,6 +845,15 @@ fn attribute(docs: &mut Docs, attr: &[Token<'_>]) {
     }
 }
 
+/// Rust's strict keywords, but those a path may open with (`crate`, `self`, `super`, `Self`);
+/// a weak one (`union`) may name a macro.
+const KEYWORDS: &[&str] = &[
+    "as", "async", "await", "break", "const", "continue", "dyn", "else", "enum", "extern", "false",
+    "fn", "for", "gen", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub",
+    "ref", "return", "static", "struct", "trait", "true", "type", "unsafe", "use", "where",
+    "while",
+];
+
 /// Where an item's body starts, if the item at `at` has a body that opens with inner docs, as an
 /// inline `mod`'s may: rustdoc joins them to the item's outer docs.
 fn inner_body(tokens: &[Token<'_>], at: usize) -> Option<usize> {
@@ -852,17 +861,28 @@ fn inner_body(tokens: &[Token<'_>], at: usize) -> Option<usize> {
     // type's length, or in generics, as a const argument's braces. A `<` or `>` in a group is no
     // generic's (`{ 1 < 2 }`, `ty!(1 < 2)`), and `->` closes nothing. A macro's braces
     // (`-> ty! { u8 }`) are a group too.
-    // A macro call (`generate! {}`, `crate::m! {}`, `macro_rules! m {}`) has no body rustdoc
-    // reads docs in: a path, names joined by `::`, then `!`. Two names side by side
-    // (`impl ty!()`) are no path; an item opens with a name, so what `::` joins is one.
+    // A macro call (`generate! {}`, `crate::m! {}`, `$crate::m! {}`, `macro_rules! m {}`) has
+    // no body rustdoc reads docs in: a path, names joined by `::`, then `!`. A path opens with
+    // `::`, a `$` (`$crate`, or a macro's `$m:ident`) or a name no keyword but `crate`, `self`,
+    // `super` and `Self` is, so `impl ty!()` and `impl ::api::ty!()` are a type's, and two
+    // names side by side no path.
     let kind = |k: usize| tokens.get(at + k).map(|t| t.kind);
     let joint =
         |k: usize| kind(k) == Some(TokenKind::Colon) && kind(k + 1) == Some(TokenKind::Colon);
-    let mut k = if joint(0) { 2 } else { 0 };
+    let opens = tokens.get(at).is_some_and(|t| match t.kind {
+        TokenKind::Ident => !KEYWORDS.contains(&t.text),
+        TokenKind::RawIdent | TokenKind::Dollar => true,
+        _ => joint(0),
+    });
+    let mut k = if joint(0) {
+        2
+    } else {
+        usize::from(kind(0) == Some(TokenKind::Dollar))
+    };
     while joint(k + 1) {
         k += 3;
     }
-    if kind(k + 1) == Some(TokenKind::Bang) {
+    if opens && kind(k + 1) == Some(TokenKind::Bang) {
         return None;
     }
     let mut groups = 0usize;
