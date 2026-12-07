@@ -221,10 +221,10 @@ async fn a_key_revoked_or_expired_mid_wait_is_not_answered_the_run() {
         };
         assert_eq!(read, Err(refused), "{case}: refused as any invalid key");
         // This does not order the answer after the fold: a read that answered between `committed`
-        // and the fold would pass. The wait sleeps on the ledger's `Changes`, which resolve only
-        // once a commit is folded (the cell's
-        // `changes_resolve_at_a_commit_and_a_failure_and_never_after_a_close`); the idle read
-        // shows it does not poll within a 6 s wait.
+        // and the fold would pass. The wait sleeps on the ledger's `Changes`: on a healthy ledger
+        // they wake it for a commit only after its fold, and a failed ledger wakes it at once
+        // (the cell's `changes_resolve_at_a_commit_and_a_failure_and_never_after_a_close`). The
+        // idle read shows it does not poll within a 6 s wait.
         assert!(at >= committed, "{case}: answered before the commit");
         // Woken by the commit, made just after the call: not answered at its 20 s wait's end.
         assert!(
