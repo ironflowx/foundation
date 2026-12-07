@@ -807,7 +807,7 @@ A reader that needs any guarantee waits for the outcome.
 
 **Checking the fence before forwarding.** Before it forwards a piece, or a batch of pieces, the executor reads `GetRun` and forwards only while the run is `running` and its `execution` is the executor's own. Those are the fence's own conditions, less the key, which is the executor's. A run whose lease has lapsed but that no claim has taken still passes, as its calls do. A piece sent within one check of the execution's end may still reach the reader. The check is a read: it appends nothing and needs `read`, which an embedder's call holds. Comparing the lease deadline the executor holds with its clock is not a check: a relabel or a fired timeout ends the execution before its deadline.
 
-The engine carries no piece to a reader in another process, such as a client of a served engine. Through the engine, such a reader sees the open step's name in `GetRun` and its recorded begin and outcome in `GetRunJournal`, but cannot follow its pieces. No reader needs a fenced, unrecorded channel to them yet, so [#393](https://github.com/ironflowx/foundation/issues/393) is not planned; it reopens when a client of a served engine has to follow a step's pieces (D184).
+The engine carries no piece to a reader in another process, such as a client of a served engine. Through the engine, such a reader sees the open step's name in `GetRun` and its recorded begin and outcome in `GetRunJournal`, but cannot follow its pieces. No reader needs a fenced, unrecorded channel to such readers yet, so [#393](https://github.com/ironflowx/foundation/issues/393) is not planned; it reopens when a client of a served engine has to follow a step's pieces (D184).
 
 <a id="explain"></a>
 
