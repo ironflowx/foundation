@@ -14,8 +14,9 @@
 //! - every `BeginStep` answer: run the work, replay a recorded output or failure, stop on an
 //!   ended run or a sleep;
 //! - renewing the lease every `renew_after_seconds` while a step's work runs;
-//! - reporting each step and the run, and ending the run with a report the engine refuses as
-//!   invalid, or else handing it back, so it does not wait out its lease;
+//! - reporting each step and the run: a run's output over the limit, or a report the engine
+//!   refuses as invalid, ends the run with that failure; a report refused for another reason
+//!   hands the run back and ends the loop;
 //! - stopping work on a run at the first `Conflict`: superseded, relabelled or timed out;
 //! - ending when a claim is refused, which is how a drain shows: the run in hand is finished
 //!   first, since a drain ends only claims.
@@ -31,6 +32,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use ironflowx::core::{ErrorKind, Timestamp};
+use ironflowx::proto::limits::MAX_DATA_BYTES;
 use ironflowx::proto::{
     BeginStepRequest, BeginStepResponse, Call, Claim, ClaimRunRequest, CompleteRunRequest,
     CompleteStepRequest, CompleteStepResponse, FailRunRequest, FailStepRequest, FailStepResponse,
@@ -169,10 +171,10 @@ impl<O: Operations + 'static> Executor<O> {
 
     /// Claims and runs one run at a time until a claim is refused, and answers that refusal:
     /// `Unavailable` once the engine drains. A run in hand is finished before the next claim.
-    /// It also ends, answering the report's refusal, when a run can be neither finished nor
-    /// handed back, so the run waits out its lease. Through the proto client a lost connection
-    /// answers `Unavailable` too, and ends it: an app that wants to ride one out calls `serve`
-    /// again.
+    /// It also ends, answering the refusal, when a run's report is refused for a reason other
+    /// than `Conflict` or `Invalid`, after handing the run back: the next claim would likely meet
+    /// the same refusal. Through the proto client a lost connection answers `Unavailable` too,
+    /// and ends it: an app that wants to ride one out calls `serve` again.
     pub async fn serve(&self) -> OpError {
         let functions: Vec<String> = self.bodies.keys().cloned().collect();
         loop {
@@ -193,8 +195,8 @@ impl<O: Operations + 'static> Executor<O> {
         }
     }
 
-    /// Runs one claimed run's body and reports how it stopped. Answers a refusal that left the
-    /// run neither finished nor handed back.
+    /// Runs one claimed run's body and reports how it stopped. Answers a report's refusal other
+    /// than `Conflict` or `Invalid`, once the run is handed back or that failed too.
     async fn execute(&self, claim: Claim) -> Result<(), OpError> {
         let body = &self.bodies[&format!("{}@{}", claim.function, claim.code)];
         let steps = Arc::new(AtomicU32::new(0));
@@ -210,6 +212,16 @@ impl<O: Operations + 'static> Executor<O> {
         let stopped = body(execution).await;
         let call = &self.call;
         let reported = match stopped {
+            // Sized before it is sent, as through the proto client a payload over the message
+            // limit is refused before it leaves, as `ResourceExhausted`.
+            Ok(output) if output.len() > MAX_DATA_BYTES => {
+                let message = format!(
+                    "the run's output is {} bytes, over the limit of {MAX_DATA_BYTES}",
+                    output.len()
+                );
+                self.fail_body(lease.clone(), Failure::final_failure(message))
+                    .await
+            }
             Ok(output) => {
                 let request = CompleteRunRequest {
                     lease: lease.clone(),
@@ -249,15 +261,13 @@ impl<O: Operations + 'static> Executor<O> {
                 _ => return Ok(()),
             }
         }
-        // Hand the run back, so another claim takes it now; failing that, it waits out the lease.
-        match self
+        // Hand the run back, so another claim takes it now, else it waits out the lease; either
+        // way, stop claiming.
+        let _ = self
             .ops
             .release_run(call, ReleaseRunRequest { lease })
-            .await
-        {
-            Err(error) if error.kind != ErrorKind::Conflict => Err(refused),
-            _ => Ok(()),
-        }
+            .await;
+        Err(refused)
     }
 
     async fn fail_body(&self, lease: String, failure: Failure) -> Result<(), OpError> {
@@ -401,20 +411,26 @@ impl<O: Operations + 'static> Execution<O> {
     }
 
     /// Runs `work`, renewing the lease every `renew_after`. The renewals run beside the work, so
-    /// a renewal still waiting for its answer does not hold back work that is done. A renewal
-    /// refused `Conflict` drops the work: the execution is over, and nothing it reports would
-    /// count. Any other refusal, such as a lost connection through the proto client, leaves the
-    /// lease to the next renewal.
+    /// a renewal still waiting for its answer does not hold back work that is done, and a
+    /// renewal unanswered by the next one's time gives way to it. A renewal refused
+    /// `Conflict` drops the work: the execution is over, and nothing it reports would count.
+    /// Any other refusal, such as a lost connection through the proto client, leaves the lease
+    /// to the next renewal.
     async fn renewing<T>(&self, work: impl Future<Output = T>) -> Result<T, Stop> {
+        let period = self.renew_after;
         let renewals = async {
+            let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
             loop {
-                tokio::time::sleep(self.renew_after).await;
+                let due = ticks.tick().await;
                 let request = HeartbeatRequest {
                     leases: vec![self.lease.clone()],
                 };
-                let refused = match self.ops.heartbeat(&self.call, request).await {
-                    Ok(mut answer) => answer.results.pop().and_then(Result::err),
-                    Err(error) => Some(error),
+                let answer = self.ops.heartbeat(&self.call, request);
+                // Unanswered by the next renewal's time, it gives way to that renewal.
+                let refused = match tokio::time::timeout_at(due + period, answer).await {
+                    Ok(Ok(mut answer)) => answer.results.pop().and_then(Result::err),
+                    Ok(Err(error)) => Some(error),
+                    Err(_unanswered) => None,
                 };
                 if let Some(over) = refused.filter(|e| e.kind == ErrorKind::Conflict) {
                     return over;

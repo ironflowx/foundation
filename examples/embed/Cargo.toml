@@ -8,4 +8,5 @@ edition = "2024"
 
 [dependencies]
 ironflowx = "0.6.0"
-tokio = { version = "1", default-features = false, features = ["macros", "rt", "time"] }
+# The executor loop needs `macros` and `time`; its scenarios pause tokio's clock with `test-util`.
+tokio = { version = "1", default-features = false, features = ["macros", "rt", "test-util", "time"] }
