@@ -154,6 +154,8 @@ reqs=$(jq --arg v "$version" 'map(select(.req == "^\($v)" or .req == "=\($v)")) 
 
 # `|| [ $? -eq 1 ]`: no heading is a finding below, a grep that fails stops the check. A `## x.y.z`
 # line inside a code fence counts as a heading, as it does for release.yml's awk; none is there.
+# Passed, as no title is checked further: a title that is itself a dash (`## 0.6.0 - -`) or starts
+# with a zero-width space; no heading here has either.
 heading=$(grep -m 1 -E '^## [0-9]' "$root/CHANGELOG.md" || [ $? -eq 1 ])
 [[ $heading == "## $version - "[![:space:]]* ]] ||
   found+=$'\n'"$root/CHANGELOG.md: newest release section is '${heading:-none}', not '## $version - <title>'"

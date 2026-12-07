@@ -29,7 +29,7 @@ listed=$(grep -c "is listed as published, but" <<<"$found" || [ $? -eq 1 ])
 ci/must-reject.sh "no [workspace.package] version" -- ci/check-versions.sh ci/fixtures/versions-unset
 ci/must-reject.sh "newest release section is '## 0.6.0'," -- \
   ci/check-versions.sh ci/fixtures/versions-bare-heading
-ci/must-reject.sh "newest release section is '## 0.6.0   '," -- \
+ci/must-reject.sh "newest release section is '## 0.6.0 -   '," -- \
   ci/check-versions.sh ci/fixtures/versions-blank-title
 ci/must-reject.sh "newest release section is '## 0.6.0 -'," -- \
   ci/check-versions.sh ci/fixtures/versions-dash-only
