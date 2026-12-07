@@ -247,10 +247,12 @@ async fn a_commit_of_another_run_leaves_the_read_waiting() {
     let (reader, _) = f.reader().await;
     let before = f.read(&run_id).await;
     let readings = clock.tell_others();
+    // Armed before the read is sent, since a reading is told before it counts down: the plain
+    // read's admission, the wait's, the one after its first read and the start's pass; the read's
+    // after the read the commit woke stops.
+    let (reached, go) = clock.stop_other(4);
     let read = f.spawn_read(&reader, &run_id, 20).await;
     receive(&readings, 3);
-    // The start's admission passes; the read's after the read the commit woke stops.
-    let (reached, go) = clock.stop_other(1);
     f.start().await;
     reached.recv_timeout(Duration::from_secs(10)).unwrap();
     let req = RelabelRunRequest {
