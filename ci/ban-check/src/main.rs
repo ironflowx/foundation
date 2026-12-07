@@ -72,10 +72,13 @@ fn read(path: &Path) -> Result<String> {
 struct Scan {
     rule: Rule,
     cwd: PathBuf,
+    // The working directory as the roots are spelled from it, which `cwd` canonicalizes.
+    root: PathBuf,
     // Each file read as loaded: the file, the directory it is reached in (a link elsewhere loads
     // its `mod` files there), and the name its `mod` files sit under.
     visited: HashSet<(PathBuf, PathBuf, Option<String>)>,
-    // Each file the walk reads, as spelled from its root.
+    // Each file the walk reads, as spelled from its root, made absolute; a path's `.`s count
+    // for nothing in its comparison.
     walked: HashSet<PathBuf>,
     // Each finding printed, by file, so a file read twice reports it once.
     printed: HashSet<(PathBuf, usize, String)>,
@@ -108,7 +111,8 @@ fn scan(rule: Rule, roots: &[PathBuf], output: &mut impl Write) -> Result<bool> 
     let mut scan = Scan {
         rule,
         cwd: cwd.canonicalize()?,
-        walked: files.iter().map(|f| lexical(f)).collect(),
+        walked: files.iter().map(|f| cwd.join(f)).collect(),
+        root: cwd,
         visited: HashSet::new(),
         printed: HashSet::new(),
         report: String::new(),
@@ -238,16 +242,13 @@ impl Scan {
             None => {}
         }
         // A loaded file passes where it is a Rust file the walk could read, and is checked after
-        // this one; anything else is refused. The walk reads a `mod` file where it lies, as its
-        // own crate's, unless an inline module's `#[path]` moves it.
+        // this one; anything else is refused. A `mod` file has one of the two names its `mod`
+        // files sit under that the walk reads every file with, wherever its frames or the file
+        // that loads it put it; an `include!`d or a `#[path]` file is read here.
         let mut refused = Vec::new();
         let mut next = Vec::new();
         for load in loads {
-            let natural = load
-                .frames
-                .iter()
-                .all(|f| matches!(f, rust::Frame::Name(_)));
-            let walked = loaded.is_none() && load.load == rust::Load::Module && natural;
+            let walked = load.load == rust::Load::Module;
             let what = match load.load {
                 rust::Load::Include => "an include!",
                 rust::Load::Path => "a #[path]",
@@ -274,17 +275,21 @@ impl Scan {
                 }
                 found = true;
                 // A walked file's `mod` file the walk reads, or skips as its own crate's exempt
-                // file, is the walk's; one past a directory link, or in a directory the walk
-                // prunes (the fixtures), is loaded.
-                let spelled = lexical(&path);
-                let exempt = rule.exempt(spelled.strip_prefix(&self.cwd).unwrap_or(&spelled));
+                // file where it lies, by no link, is the walk's; one past a directory link, or in
+                // a directory the walk prunes (the fixtures), is loaded.
+                let spelled = self.root.join(&path);
+                let Some(canonical) = readable(&path) else {
+                    unreadable = true;
+                    continue;
+                };
+                let real = canonical.strip_prefix(&self.cwd).unwrap_or(&canonical);
+                let exempt = spelled
+                    .strip_prefix(&self.root)
+                    .is_ok_and(|spelled| spelled == real && rule.exempt(real));
                 if walked && (exempt || self.walked.contains(&spelled)) {
                     continue;
                 }
-                match readable(&path) {
-                    Some(_) => next.push((path, relative)),
-                    None => unreadable = true,
-                }
+                next.push((path, relative));
             }
             // A missing `mod` file is one no build compiles.
             if unreadable || (!found && load.load != rust::Load::Module) {

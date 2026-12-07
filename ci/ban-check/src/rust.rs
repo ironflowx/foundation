@@ -412,6 +412,8 @@ struct Docs {
     conditions: Vec<Cfg>,
     // Whether an inner doc was read since the last item's docs ended.
     inner: bool,
+    // The first line of the attribute being read.
+    attribute: usize,
 }
 
 /// One reading of an item's docs as rustdoc unindents them: by the least indent of a non-blank
@@ -519,48 +521,63 @@ fn beautify(data: &str, block: bool) -> Vec<(&str, usize)> {
 
 /// The source line of each line of a string literal's value, from the literal's first line: an
 /// escaped newline (`\n`, `\x0a`, `\u{a}`) breaks a line where it stands, and an escaped line
-/// end joins two, past the whitespace after it.
+/// end joins two, past the whitespace after it. A value line is where its first character is, so
+/// one an escaped line end opens starts past it.
 fn value_lines(literal: &str, line: usize) -> Vec<usize> {
     let mut at = line;
     let mut lines = vec![line];
     let raw = literal.starts_with('r');
-    let mut chars = literal.chars().peekable();
+    let mut chars = literal.chars().skip_while(|c| *c != '"').skip(1).peekable();
+    // Whether the value line last opened has no character yet.
+    let mut fresh = true;
     while let Some(c) = chars.next() {
+        let mut broke = false;
         match c {
             '\\' if !raw => match chars.next() {
-                Some('n') => lines.push(at),
+                Some('n') => broke = true,
                 Some('x') => {
                     let code: String = chars.by_ref().take(2).collect();
-                    if u32::from_str_radix(&code, 16) == Ok(10) {
-                        lines.push(at);
-                    }
+                    broke = u32::from_str_radix(&code, 16) == Ok(10);
                 }
                 Some('u') => {
                     let code: String = chars.by_ref().take_while(|c| *c != '}').collect();
-                    if u32::from_str_radix(code.trim_start_matches('{'), 16) == Ok(10) {
-                        lines.push(at);
-                    }
+                    let code = code.trim_start_matches('{').replace('_', "");
+                    broke = u32::from_str_radix(&code, 16) == Ok(10);
                 }
-                Some('\n') => {
+                Some(end @ ('\n' | '\r')) => {
+                    if end == '\r' {
+                        chars.next_if_eq(&'\n');
+                    }
                     at += 1;
                     while let Some(c) = chars.next_if(|c| c.is_whitespace()) {
                         at += usize::from(c == '\n');
                     }
+                    if fresh {
+                        *lines.last_mut().unwrap() = at;
+                    }
+                    continue;
                 }
                 _ => {}
             },
             '\n' => {
                 at += 1;
                 lines.push(at);
+                fresh = true;
+                continue;
             }
             _ => {}
         }
+        if broke {
+            lines.push(at);
+        }
+        fresh = broke;
     }
     lines
 }
 
 /// A cfg predicate, read as rustc reads one: atoms (`alt`, `feature = "x"`) joined by `all`,
-/// `any` and `not`.
+/// `any` and `not`. An atom is named by what it means, so `r#alt` is `alt` and `r"x"` is `"x"`;
+/// `true` is an empty `all`, which holds, and `false` an empty `any`, which does not.
 #[derive(Clone)]
 enum Cfg {
     Atom(String),
@@ -571,7 +588,19 @@ enum Cfg {
 
 impl Cfg {
     fn parse(tokens: &[Token<'_>]) -> Cfg {
-        let text = || tokens.iter().map(|t| t.text).collect::<Vec<_>>().join(" ");
+        let bare = |t: &Token<'_>| t.text.strip_prefix("r#").unwrap_or(t.text).to_owned();
+        let text = || {
+            tokens
+                .iter()
+                .map(|t| string_value(t).map_or_else(|| bare(t), |v| format!("{v:?}")))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        match tokens {
+            [t] if t.text == "true" => return Cfg::All(Vec::new()),
+            [t] if t.text == "false" => return Cfg::Any(Vec::new()),
+            _ => {}
+        }
         let [name, open, args @ .., close] = tokens else {
             return Cfg::Atom(text());
         };
@@ -583,7 +612,7 @@ impl Cfg {
             .filter(|p| !p.is_empty())
             .map(Cfg::parse)
             .collect();
-        match (name.text, parts.as_slice()) {
+        match (bare(name).as_str(), parts.as_slice()) {
             ("not", [part]) => Cfg::Not(Box::new(part.clone())),
             ("all", _) => Cfg::All(parts),
             ("any", _) => Cfg::Any(parts),
@@ -632,7 +661,14 @@ fn split<'a, 't>(args: &'a [Token<'t>]) -> Vec<&'a [Token<'t>]> {
 impl Docs {
     /// One doc fragment: its string `data`, whose lines sit at `source`; a block doc's `body` is
     /// the comment as written, for the maker rule.
-    fn append(&mut self, sugared: bool, block: Option<&str>, data: &str, source: &[usize]) {
+    fn append(
+        &mut self,
+        sugared: bool,
+        block: Option<&str>,
+        data: &str,
+        source: &[usize],
+        line: usize,
+    ) {
         let at = |i: usize| source[i.min(source.len() - 1)];
         let (lines, at_lines): (Vec<_>, Vec<_>) = if data.is_empty() {
             (vec![String::new()], vec![at(0)])
@@ -661,7 +697,7 @@ impl Docs {
             sugared,
             lines,
             source: at_lines,
-            line: at(0),
+            line,
             conditions: self.conditions.clone(),
             raw,
         });
@@ -761,7 +797,10 @@ fn attribute(docs: &mut Docs, attr: &[Token<'_>]) {
             _ => None,
         };
         match text {
-            Some((text, lit)) => docs.append(false, None, &text, &value_lines(lit.text, lit.line)),
+            Some((text, lit)) => {
+                let lines = value_lines(lit.text, lit.line);
+                docs.append(false, None, &text, &lines, docs.attribute);
+            }
             None => docs.unreadable.push(name.line),
         }
     }
@@ -800,13 +839,15 @@ fn attribute(docs: &mut Docs, attr: &[Token<'_>]) {
 fn inner_body(tokens: &[Token<'_>], at: usize) -> Option<usize> {
     // In an item's head a `;` or `{` that is not its end sits in a delimited group, as an array
     // type's length, or in generics, as a const argument's braces. A `<` or `>` in a group is no
-    // generic's (`{ 1 < 2 }`, `ty!(1 < 2)`), and `->` closes nothing.
+    // generic's (`{ 1 < 2 }`, `ty!(1 < 2)`), and `->` closes nothing. A macro's braces
+    // (`-> ty! { u8 }`) are a group too.
     let mut groups = 0usize;
     let mut generics = 0usize;
     for (i, token) in tokens.iter().enumerate().skip(at) {
         let arrow = i > 0 && tokens[i - 1].kind == TokenKind::Minus;
+        let invoked = i > 0 && tokens[i - 1].kind == TokenKind::Bang;
         match token.kind {
-            TokenKind::OpenBrace if groups == 0 && generics == 0 => {
+            TokenKind::OpenBrace if groups == 0 && generics == 0 && !invoked => {
                 let inner = match tokens.get(i + 1).map(|t| t.kind) {
                     Some(
                         TokenKind::LineComment {
@@ -870,7 +911,7 @@ fn doc_examples(rule: Rule, source: &str, found: &mut Vec<usize>) -> Vec<usize> 
                 doc_style: Some(style),
             } => {
                 docs.style(rule, style == DocStyle::Inner, found);
-                docs.append(true, None, &text[3..], &[first]);
+                docs.append(true, None, &text[3..], &[first], first);
             }
             TokenKind::BlockComment {
                 doc_style: Some(style),
@@ -879,7 +920,7 @@ fn doc_examples(rule: Rule, source: &str, found: &mut Vec<usize>) -> Vec<usize> 
                 docs.style(rule, style == DocStyle::Inner, found);
                 let body = &text[3..text.len() - 2];
                 let source: Vec<_> = (first..=first + height).collect();
-                docs.append(true, Some(body), body, &source);
+                docs.append(true, Some(body), body, &source, first);
             }
             TokenKind::Pound => {
                 let inner = tokens.get(i).is_some_and(|t| t.kind == TokenKind::Bang);
@@ -904,6 +945,7 @@ fn doc_examples(rule: Rule, source: &str, found: &mut Vec<usize>) -> Vec<usize> 
                         attr.push(token);
                     }
                     docs.style(rule, inner, found);
+                    docs.attribute = first;
                     attribute(&mut docs, &attr);
                 } else {
                     docs.finish(rule, found);
@@ -1172,10 +1214,14 @@ pub(super) fn loads(source: &str) -> (Vec<Loaded>, Option<bool>) {
     let mut in_use = false;
     let ident = |t: &Token<'_>| matches!(t.kind, TokenKind::Ident | TokenKind::RawIdent);
     let mut owns = None;
+    // Whether only attributes have been read: a file's own inner ones are there, and none after
+    // its first item or in a macro's input (`stringify!(#![path = "x"])`) is the file's.
+    let mut file_start = true;
     let mut i = 0;
     while let Some(&token) = tokens.get(i) {
         i += 1;
         let frames = || braces.iter().flatten().cloned().collect::<Vec<_>>();
+        file_start &= token.kind == TokenKind::Pound;
         let name = token.text.strip_prefix("r#").unwrap_or(token.text);
         match token.kind {
             TokenKind::Pound => {
@@ -1234,8 +1280,7 @@ pub(super) fn loads(source: &str) -> (Vec<Loaded>, Option<bool>) {
                 // An inline module's inner `#![path]` names its directory; with an outer one too, a
                 // conditional one, or one a macro may fill in, it is unknown.
                 if inner {
-                    if braces.is_empty() && fragments(&body).iter().any(|f| path_value(f).is_some())
-                    {
+                    if file_start && fragments(&body).iter().any(|f| path_value(f).is_some()) {
                         owns = Some(owns.unwrap_or(false) || !conditional);
                     }
                     if let Some(Some(frame)) = braces.last_mut() {

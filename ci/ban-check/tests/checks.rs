@@ -317,6 +317,20 @@ fn doc_reading_rules_refuse_a_doc_value_they_cannot_read() {
         String::from_utf8(out.stdout).unwrap(),
         "lib.rs:1: a doc value this check cannot read, so it refuses it: #[cfg_attr(p0, doc = \"\\n\")]\n"
     );
+    // An attribute over several lines is refused at its first.
+    let source = format!(
+        "#[cfg_attr(\n    p0,\n    doc =\n    \"x\"\n)]\n{}pub fn f() {{}}\n",
+        (1..11)
+            .map(|i| format!("#[cfg_attr(p{i}, doc = \"x\")]\n"))
+            .collect::<String>()
+    );
+    fs::write(dir.path().join("lib.rs"), source).unwrap();
+    let out = check(dir.path(), &["key-attribution", "lib.rs"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "lib.rs:1: a doc value this check cannot read, so it refuses it: #[cfg_attr(\n"
+    );
 }
 
 #[test]
@@ -871,6 +885,35 @@ fn a_path_allowance_stays_in_its_own_crate() {
 }
 
 #[test]
+fn a_walked_file_is_the_walk_s_however_its_root_is_spelled() {
+    let dir = tempfile::tempdir().unwrap();
+    let tests = dir.path().join("crates/ironflowx-events/tests");
+    fs::create_dir_all(&tests).unwrap();
+    fs::write(tests.join("integration.rs"), "mod rules;\n").unwrap();
+    fs::write(
+        tests.join("rules.rs"),
+        "pub fn helper() { from_event_clock(); }\n",
+    )
+    .unwrap();
+    // `rules.rs`, walked, keeps its allowance, though `integration.rs` names it from another
+    // spelling of the same directory.
+    let absolute = dir
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("crates/ironflowx-events/tests");
+    let relative = std::path::PathBuf::from("crates/ironflowx-events/tests");
+    for (a, b) in [(&absolute, &relative), (&relative, &absolute)] {
+        let (a, b) = (a.join("integration.rs"), b.join("rules.rs"));
+        let out = check(
+            dir.path(),
+            &["event-clock", a.to_str().unwrap(), b.to_str().unwrap()],
+        );
+        assert_eq!(out.status.code(), Some(0), "{a:?} {b:?}: {out:?}");
+    }
+}
+
+#[test]
 fn every_rule_refuses_a_mod_whose_path_a_macro_fills_in() {
     let dir = tempfile::tempdir().unwrap();
     let source = r#"macro_rules! module { ($m:meta) => { #[$m] mod helper; }; }
@@ -1094,14 +1137,21 @@ fn an_item_s_docs_are_rustdoc_s_whatever_its_head() {
             "/// ```rust\npub fn demo() -> [u8; { 1 }] {\n    //! Self::key();\n    //! ```\n    [0]\n}\n",
             "lib.rs:3:     //! Self::key();\n",
         ),
-        // A comparison in a macro's parentheses is no generic's bracket.
+        // A comparison in a macro's parentheses is no generic's bracket...
         (
             "macro_rules! ty { ($e:expr) => { u8 } }\n/// ```\npub fn f(_: ty!(1 < 2)) {\n    //! Self::key();\n    //! ```\n}\n",
+            "lib.rs:4:     //! Self::key();\n",
+        ),
+        // ...nor are a macro's braces the body.
+        (
+            "macro_rules! ty { ($e:expr) => { u8 } }\n/// ```\npub fn f() -> ty! {1 < 2} {\n    //! Self::key();\n    //! ```\n    0\n}\n",
             "lib.rs:4:     //! Self::key();\n",
         ),
     ] {
         fs::write(dir.path().join("lib.rs"), source).unwrap();
         let out = check(dir.path(), &["key-attribution", "lib.rs"]);
+        let code = if expected.is_empty() { 0 } else { 1 };
+        assert_eq!(out.status.code(), Some(code), "{source}: {out:?}");
         assert_eq!(String::from_utf8(out.stdout).unwrap(), expected, "{source}");
     }
 }
@@ -1242,9 +1292,64 @@ fn doc_text_is_read_as_rustdoc_cleans_and_parses_it() {
             "#[cfg_attr(alt, doc = \"```text\")]\n#[cfg_attr(not(alt,), doc = \"```text\")]\n/// ```\n/// Self::key();\npub fn f() {}\n",
             "",
         ),
+        // A block doc's inner docs are its module's, not the next item's.
+        (
+            "/*! ```\n*/\n/// Self::key();\n/// ```\npub fn f() {}\n",
+            "",
+        ),
+        // `all` holds where each part does...
+        (
+            "#[cfg_attr(all(alt, beta), doc = \"```rust\")]\n/// Self::key();\n/// ```\npub fn f() {}\n",
+            "lib.rs:2: /// Self::key();\n",
+        ),
+        // ...`true` always...
+        (
+            "#[cfg_attr(true, doc = \"```text\")]\n/// ```\n/// Self::key();\npub fn f() {}\n",
+            "",
+        ),
+        // ...and `false` never.
+        (
+            "#[cfg_attr(not(false), doc = \"```text\")]\n/// ```\n/// Self::key();\npub fn f() {}\n",
+            "",
+        ),
+        // An atom is the same however it is spelled: a raw string or name, an escape...
+        (
+            "#[cfg_attr(feature = \"x\", doc = \"```text\")]\n#[cfg_attr(not(feature = r\"x\"), doc = \"```text\")]\n/// ```\n/// Self::key();\npub fn f() {}\n",
+            "",
+        ),
+        (
+            "#[cfg_attr(feature = \"x\", doc = \"```text\")]\n#[cfg_attr(not(feature = \"\\x78\"), doc = \"```text\")]\n/// ```\n/// Self::key();\npub fn f() {}\n",
+            "",
+        ),
+        // ...and so is an operator.
+        (
+            "#[cfg_attr(alt, doc = \"```text\")]\n#[cfg_attr(r#not(r#alt), doc = \"```text\")]\n/// ```\n/// Self::key();\npub fn f() {}\n",
+            "",
+        ),
+        // An escaped newline's digits may hold `_`...
+        (
+            "#[doc = \"```rust\\u{0_0a}# let _ = ();\nSelf::key();\n```\"]\npub fn f() {}\n",
+            "lib.rs:2: Self::key();\n",
+        ),
+        // ...a line may end in `\\r\\n`...
+        (
+            "#[doc = \"```rust\nlet _ = 0; \\\r\n\r\n    0;\r\nSelf::key();\n```\"]\npub fn f() {}\n",
+            "lib.rs:5: Self::key();\n",
+        ),
+        // ...and a line an escaped line end opens starts past it, the value's first too.
+        (
+            "/// ```rust\n#[doc = \"\\\nSelf::key();\"]\n/// ```\npub fn f() {}\n",
+            "lib.rs:3: Self::key();\"]\n",
+        ),
+        (
+            "#[doc = \"```rust\\n\\\n    Self::key();\n```\"]\npub fn f() {}\n",
+            "lib.rs:2:     Self::key();\n",
+        ),
     ] {
         fs::write(dir.path().join("lib.rs"), source).unwrap();
         let out = check(dir.path(), &["key-attribution", "lib.rs"]);
+        let code = if expected.is_empty() { 0 } else { 1 };
+        assert_eq!(out.status.code(), Some(code), "{source}: {out:?}");
         assert_eq!(String::from_utf8(out.stdout).unwrap(), expected, "{source}");
     }
 }
@@ -1404,6 +1509,26 @@ fn a_module_the_walk_does_not_read_is_checked() {
         String::from_utf8(out.stdout).unwrap(),
         "./shared/mod.rs:1: pub fn engine_event() {}\n./ci/fixtures/moved/inner.rs:1: pub fn engine_event() {}\n"
     );
+    // Nor does a name the rule exempts keep a module a link leads elsewhere.
+    fs::write(
+        dir.path().join("lib.rs"),
+        "pub mod shared;\n#[path = \"ci/fixtures/moved\"]\nmod m {\n    mod inner;\n}\npub mod docs;\n",
+    )
+    .unwrap();
+    let examples = dir.path().join("ci/fixtures/examples");
+    fs::create_dir_all(&examples).unwrap();
+    fs::write(examples.join("mod.rs"), "pub fn engine_event() {}\n").unwrap();
+    std::os::unix::fs::symlink("ci/fixtures/examples", dir.path().join("docs")).unwrap();
+    // Nor does a file it skips as exempt where a name the rule does not exempt leads to it.
+    fs::write(
+        dir.path().join("lib.rs"),
+        "pub mod shared;\n#[path = \"ci/fixtures/moved\"]\nmod m {\n    mod inner;\n}\npub mod docs;\npub mod events;\n",
+    )
+    .unwrap();
+    let events = dir.path().join("crates/ironflowx-events/src");
+    fs::create_dir_all(&events).unwrap();
+    fs::write(events.join("mod.rs"), "pub fn engine_event() {}\n").unwrap();
+    std::os::unix::fs::symlink("crates/ironflowx-events/src", dir.path().join("events")).unwrap();
     // Nor one in a directory it prunes.
     fs::write(dir.path().join("ci/lib.rs"), "pub mod fixtures;\n").unwrap();
     fs::write(
@@ -1415,7 +1540,7 @@ fn a_module_the_walk_does_not_read_is_checked() {
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert_eq!(
         String::from_utf8(out.stdout).unwrap(),
-        "./ci/fixtures/mod.rs:1: pub fn engine_event() {}\n./shared/mod.rs:1: pub fn engine_event() {}\n./ci/fixtures/moved/inner.rs:1: pub fn engine_event() {}\n"
+        "./ci/fixtures/mod.rs:1: pub fn engine_event() {}\n./shared/mod.rs:1: pub fn engine_event() {}\n./ci/fixtures/moved/inner.rs:1: pub fn engine_event() {}\n./docs/mod.rs:1: pub fn engine_event() {}\n./events/mod.rs:1: pub fn engine_event() {}\n"
     );
 }
 
@@ -1482,7 +1607,7 @@ fn a_module_is_found_where_rustc_finds_it() {
     );
     write(
         "ci/fixtures/entry.rs",
-        "pub mod outer;\npub mod maybe;\npub mod inl;\n",
+        "pub mod outer;\npub mod maybe;\npub mod inl;\npub mod mac;\n",
     );
     write(
         "ci/fixtures/outer.rs",
@@ -1503,6 +1628,13 @@ fn a_module_is_found_where_rustc_finds_it() {
     );
     write("ci/fixtures/x.rs", "pub fn engine_event() {}\n");
     write("ci/fixtures/inl/x.rs", "pub fn engine_event() {}\n");
+    // Nor does one in a macro's input.
+    write(
+        "ci/fixtures/mac.rs",
+        "pub const E: &str = stringify!(#![path = \"moved\"]);\npub mod y;\n",
+    );
+    write("ci/fixtures/y.rs", "pub fn engine_event() {}\n");
+    write("ci/fixtures/mac/y.rs", "pub fn engine_event() {}\n");
     // A file where a module's directory would be (`rustc main.rs` leaves `main`) holds none.
     write("main.rs", "mod helper;\nfn main() {}\n");
     write("helper.rs", "pub fn f() {}\n");
@@ -1521,7 +1653,8 @@ fn a_module_is_found_where_rustc_finds_it() {
         "./ci/fixtures/part.rs:1: pub fn engine_event() {}\n\
          ./ci/fixtures/half.rs:1: pub fn engine_event() {}\n\
          ./ci/fixtures/maybe/half.rs:1: pub fn engine_event() {}\n\
-         ./ci/fixtures/inl/x.rs:1: pub fn engine_event() {}\n"
+         ./ci/fixtures/inl/x.rs:1: pub fn engine_event() {}\n\
+         ./ci/fixtures/mac/y.rs:1: pub fn engine_event() {}\n"
     );
     write(
         "lib.rs",
