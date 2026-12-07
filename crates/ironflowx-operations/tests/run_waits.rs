@@ -24,6 +24,9 @@ use ironflowx_proto::{
 
 type Read = Result<Run, OpError>;
 
+/// A read's answer, when it came, and how long after the waiting call was made.
+type Answer = (Read, Instant, Duration);
+
 impl Fixture {
     /// A key that holds `read` alone and expires an hour after `T`: its text and its ID.
     async fn reader(&self) -> (String, String) {
@@ -38,13 +41,13 @@ impl Fixture {
     }
 
     /// `key`'s read of `run_id`, having seen its journal length now and waiting up to `wait`
-    /// seconds, on a task of its own: its answer, and when it came.
+    /// seconds, on a task of its own: its answer, when it came, and how long after the call.
     async fn spawn_read(
         &self,
         key: &str,
         run_id: &str,
         wait: u32,
-    ) -> tokio::task::JoinHandle<(Read, Instant)> {
+    ) -> tokio::task::JoinHandle<Answer> {
         let seen = self.read(run_id).await.journal_length;
         let (engine, cx) = (
             self.engine.clone(),
@@ -55,7 +58,12 @@ impl Fixture {
             seen_journal_length: Some(seen),
             wait_seconds: Some(wait),
         };
-        tokio::spawn(async move { (engine.get_run(&cx, req).await, Instant::now()) })
+        tokio::spawn(async move {
+            let called = Instant::now();
+            let read = engine.get_run(&cx, req).await;
+            let at = Instant::now();
+            (read, at, at - called)
+        })
     }
 
     async fn read(&self, run_id: &str) -> Run {
@@ -82,7 +90,7 @@ async fn an_idle_waiting_read_appends_nothing_and_does_not_poll() {
     let readings = clock.tell_others();
     let sent = Instant::now();
     let read = f.spawn_read(&reader, &run_id, 6).await;
-    let (read, at) = read.await.unwrap();
+    let (read, at, _) = read.await.unwrap();
     assert_eq!(read, Ok(before_run));
     // It waited 6 s, past a 5 s tick, and no longer.
     let waited = at - sent;
@@ -112,12 +120,12 @@ async fn a_drain_ends_a_waiting_read_with_the_run() {
     receive(&readings, 3);
     let drained = Instant::now();
     f.engine.begin_drain();
-    let (read, at) = read.await.unwrap();
+    let (read, at, _) = read.await.unwrap();
     assert_eq!(read, Ok(run.clone()));
     assert!(at - drained < Duration::from_secs(1), "{:?}", at - drained);
     let readings = clock.tell_others();
     let sent = Instant::now();
-    let (read, at) = f.spawn_read(&reader, &run_id, 20).await.await.unwrap();
+    let (read, at, _) = f.spawn_read(&reader, &run_id, 20).await.await.unwrap();
     assert_eq!(read, Ok(run));
     assert!(at - sent < Duration::from_secs(1), "{:?}", at - sent);
     // The plain read's admission, then the wait's, and one after its one read.
@@ -155,7 +163,7 @@ async fn a_commit_before_the_end_of_a_wait_is_in_its_answer() {
             tokio::time::sleep(Duration::from_secs(1).saturating_sub(held.elapsed())).await;
         }
         go.send(()).unwrap();
-        let (read, _) = read.await.unwrap();
+        let (read, _, _) = read.await.unwrap();
         let run = read.unwrap();
         assert_eq!(
             (run.code.as_str(), run.journal_length),
@@ -199,17 +207,29 @@ async fn a_key_revoked_or_expired_mid_wait_is_not_answered_the_run() {
             // A commit of another run's: it wakes the read, which finds its run unchanged.
             f.start().await;
         }
-        let (read, at) = tokio::time::timeout(Duration::from_secs(30), read)
+        let (read, at, took) = tokio::time::timeout(Duration::from_secs(30), read)
             .await
             .expect("the read answers")
             .unwrap();
-        let e = read.unwrap_err();
         let case = format!("revoked: {revoked}, relabelled: {relabelled}");
-        assert_eq!(e.kind, ErrorKind::Unauthenticated, "{case}");
+        // One answer for every invalid key (D30).
+        let refused = OpError {
+            kind: ErrorKind::Unauthenticated,
+            message: "invalid API key".into(),
+            hint: None,
+            reason: None,
+        };
+        assert_eq!(read, Err(refused), "{case}: refused as any invalid key");
+        assert!(at >= committed, "{case}: answered before the commit");
         assert!(
             at - committed < Duration::from_secs(4),
             "{case}: {:?}",
             at - committed
+        );
+        // Not answered at its 20 s wait's end, however late the commit.
+        assert!(
+            took < Duration::from_secs(4),
+            "{case}: answered in {took:?}"
         );
         f.close().await;
     }
@@ -253,7 +273,7 @@ async fn a_fork_wakes_a_read_waiting_on_its_ended_source() {
         ..ForkRunRequest::default()
     };
     f.engine.fork_run(&embedder, req).await.unwrap();
-    let (read, at) = tokio::time::timeout(Duration::from_secs(30), read)
+    let (read, at, took) = tokio::time::timeout(Duration::from_secs(30), read)
         .await
         .expect("the read answers")
         .unwrap();
@@ -264,9 +284,12 @@ async fn a_fork_wakes_a_read_waiting_on_its_ended_source() {
         Ok(Run {
             journal_length,
             ..before
-        })
+        }),
+        "the source, one entry longer"
     );
     assert!(at - forked < Duration::from_secs(4), "{:?}", at - forked);
+    // Not answered at its 20 s wait's end, however late the fork.
+    assert!(took < Duration::from_secs(4), "answered in {took:?}");
     f.close().await;
 }
 
@@ -296,7 +319,7 @@ async fn a_ledger_fault_ends_a_waiting_read() {
         f.engine.start_run(&f.admin, req).await.unwrap();
         faulted.await;
         let at_fault = Instant::now();
-        let (read, at) = read.await.unwrap();
+        let (read, at, _) = read.await.unwrap();
         let kind = read.map(|_| ()).map_err(|e| e.kind);
         let expected = if revoked {
             ErrorKind::Unauthenticated
@@ -353,7 +376,7 @@ async fn a_commit_of_another_run_leaves_the_read_waiting() {
     assert_eq!(folded.code, "v2");
     let released = Instant::now();
     go.send(()).unwrap();
-    let (read, at) = read.await.unwrap();
+    let (read, at, _) = read.await.unwrap();
     let run = read.unwrap();
     assert_eq!(
         (run.code.as_str(), run.journal_length),
@@ -397,7 +420,7 @@ async fn a_fired_run_timeout_wakes_a_waiting_read() {
     clock.set(T + 60_000);
     let fired = f.engine.fire_due(FireLimit::MAX).await.unwrap();
     assert_eq!(fired.fired, 1, "{fired:?}");
-    let (read, at) = read.await.unwrap();
+    let (read, at, _) = read.await.unwrap();
     let run = read.unwrap();
     assert_eq!(
         (run.status, run.journal_length),
