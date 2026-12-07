@@ -343,6 +343,13 @@ mod watched {
         pub(super) late: Option<(usize, Duration, Duration)>,
         /// Each lease call as it arrives, with its request, faults or not.
         pub(super) requests: Log<String>,
+        /// An operation, by method name, each call of which made more than eight seconds after
+        /// the first takes until nine seconds and a tenth after it to make: the loop stalls
+        /// between deciding to send it and sending it. Each call's arrival is noted in
+        /// [`Self::arrivals`], with the first's making.
+        pub(super) slow_to_make: Option<&'static str>,
+        pub(super) made_first: Mutex<Option<std::time::Instant>>,
+        pub(super) arrivals: Log<std::time::Instant>,
         /// On a scenario's tokio clock ([`super::Driven`]): before each call the engine's clock is
         /// set to [`START`] plus the time since this instant, and steps, heartbeats and reports
         /// are noted with that time, and a run's completion when it is answered.
@@ -365,6 +372,9 @@ mod watched {
                 stalled: Vec::new(),
                 late: None,
                 requests: Log::new(),
+                slow_to_make: None,
+                made_first: Mutex::new(None),
+                arrivals: Log::new(),
                 follow: None,
                 heartbeats: AtomicUsize::new(0),
                 out: AtomicUsize::new(0),
@@ -479,6 +489,21 @@ mod watched {
             }
         }
 
+        /// Makes a call of [`Self::slow_to_make`]'s operation, slowly once eight seconds have
+        /// passed since the first was made.
+        fn make(&self, method: &str) {
+            if self.slow_to_make != Some(method) {
+                return;
+            }
+            let now = std::time::Instant::now();
+            let mut first = self.made_first.lock().expect("unpoisoned");
+            let first = *first.get_or_insert(now);
+            if now > first + Duration::from_secs(8) {
+                let made = first + Duration::from_millis(9_100);
+                std::thread::sleep(made.saturating_duration_since(now));
+            }
+        }
+
         /// Notes a lease call's request as it arrives.
         fn arrived(&self, method: &str, request: &dyn std::fmt::Debug) {
             const LEASE_CALLS: [&str; 6] = [
@@ -533,8 +558,12 @@ mod watched {
                         call: &Call,
                         request: $request,
                     ) -> impl Future<Output = Result<$answer, OpError>> + Send {
+                        self.make(stringify!($method));
                         async move {
                             let method = stringify!($method);
+                            if self.slow_to_make == Some(method) {
+                                self.arrivals.push(std::time::Instant::now());
+                            }
                             self.arrived(method, &request);
                             if self.refused.contains(&method) {
                                 return Err(Self::refusal());
@@ -2085,9 +2114,10 @@ async fn stops_a_step_at_its_deadline() {
     let served = rig.serve(executor);
     drive(&watched, &driven, "fail_step answered").await;
     let noted = renewals(&watched);
-    assert_eq!(
-        noted[noted.len() - 1],
-        "fail_step at 31001",
+    // Tokio rounds the step's begin, which the times are counted from, to its millisecond, or
+    // not, as the clock stands: the deadline's timer falls on 31000 or 31001 after it.
+    assert!(
+        ["fail_step at 31000", "fail_step at 31001"].contains(&noted[noted.len() - 1].as_str()),
         "the work was stopped at its deadline: {noted:?}"
     );
     assert!(
@@ -2472,6 +2502,60 @@ async fn retries_a_body_whose_own_call_is_unavailable() {
     rig.close(served).await;
 }
 
+/// A resend the loop decides on within its budget, but whose call is made only past it, is not
+/// sent: the budget is read again as the call is first polled.
+async fn sends_no_report_once_its_budget_is_spent() {
+    let rig = Rig::open().await;
+    rig.put(function("mail")).await;
+    let mut watched = rig.watched();
+    watched.unanswered = vec!["complete_step"];
+    watched.slow_to_make = Some("complete_step");
+    let watched = Arc::new(watched);
+    let executor = executor_on(Arc::clone(&watched), &rig)
+        .lease_seconds(10)
+        .function("mail", "v1", |mut execution| async move {
+            execution
+                .step("mail", None, |_| async { Ok(b"1".to_vec()) })
+                .await
+        });
+    let run_id = rig.start("mail").await;
+    let served = rig.serve(executor);
+    let ended = ended(served).await;
+    assert_eq!(
+        ended.kind,
+        ErrorKind::Unknown,
+        "the loop ended on the last error"
+    );
+    let first = watched
+        .made_first
+        .lock()
+        .expect("unpoisoned")
+        .expect("a report was made");
+    // The budget, nine seconds, began as the first was made.
+    let budget = first + Duration::from_secs(9);
+    let arrivals = watched.arrivals.all();
+    assert!(
+        arrivals.len() > 1 && arrivals.iter().all(|at| *at < budget),
+        "no report was sent once the budget was spent: {:?}",
+        arrivals
+            .iter()
+            .map(|at| at.duration_since(first))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        rig.journal(&run_id).await,
+        [
+            "created",
+            "claimed 1",
+            "1 began 1 mail",
+            "1 completed 1: 1",
+            "released 1",
+        ]
+    );
+    drop(watched);
+    rig.shut().await;
+}
+
 /// Calls `$then!` with every scenario, so the binary and its tests run one list.
 macro_rules! each_scenario {
     ($then:ident) => {
@@ -2497,6 +2581,7 @@ macro_rules! each_scenario {
             does_not_resume_work_past_its_deadline,
             retries_a_body_whose_own_call_is_unavailable,
             retries_a_body_whose_error_message_is_unreportable,
+            sends_no_report_once_its_budget_is_spent,
             stops_when_a_later_claim_takes_the_run,
             stops_when_a_step_times_out,
             forwards_pieces_only_while_it_holds_the_run,

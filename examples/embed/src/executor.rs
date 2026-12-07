@@ -77,24 +77,33 @@ where
     let wait = for_at_most / 3;
     let mut last: Option<OpError> = None;
     loop {
-        let left = until.saturating_duration_since(tokio::time::Instant::now());
-        // No call starts past the budget, whatever the pause took: the last error is the answer.
-        if let (true, Some(error)) = (left.is_zero(), last.take()) {
-            return Err(error);
-        }
-        let answer = match tokio::time::timeout(wait.min(left), send()).await {
-            Ok(answer) => answer,
+        let resent = last.is_some();
+        let mut call = std::pin::pin!(send());
+        // The budget is read as the call is first polled, after its request is made, so no
+        // call starts past it, however long the loop took to get there: the last error is
+        // the answer.
+        let mut first = true;
+        let attempt = std::future::poll_fn(|cx| {
+            if std::mem::take(&mut first) && resent && tokio::time::Instant::now() >= until {
+                return Poll::Ready(None);
+            }
+            call.as_mut().poll(cx).map(Some)
+        });
+        let ends = (tokio::time::Instant::now() + wait).min(until);
+        let answer = match tokio::time::timeout_at(ends, attempt).await {
+            Ok(Some(answer)) => answer,
+            Ok(None) => return Err(last.expect("a resend follows an error")),
             Err(_) => Err(OpError {
                 kind: ErrorKind::Unknown,
-                message: format!("no answer within {:?}", wait.min(left)),
+                message: format!("no answer within {wait:?}"),
                 hint: None,
                 reason: None,
             }),
         };
         match answer {
             Err(error) if matches!(error.kind, ErrorKind::Unknown | ErrorKind::Unavailable) => {
-                let left = until.saturating_duration_since(tokio::time::Instant::now());
-                tokio::time::sleep(RESEND_PAUSE.min(left)).await;
+                let pause = (tokio::time::Instant::now() + RESEND_PAUSE).min(until);
+                tokio::time::sleep_until(pause).await;
                 last = Some(error);
             }
             answer => return answer,
