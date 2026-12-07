@@ -87,22 +87,26 @@ where
             }),
         };
         match answer {
-            Err(error)
-                if matches!(error.kind, ErrorKind::Unknown | ErrorKind::Unavailable)
-                    && tokio::time::Instant::now() < until =>
-            {
+            Err(error) if matches!(error.kind, ErrorKind::Unknown | ErrorKind::Unavailable) => {
                 let left = until.saturating_duration_since(tokio::time::Instant::now());
                 tokio::time::sleep(RESEND_PAUSE.min(left)).await;
+                // No call starts past the budget: the last error is the answer.
+                if tokio::time::Instant::now() >= until {
+                    return Err(error);
+                }
             }
             answer => return answer,
         }
     }
 }
 
-/// Whether a lease call's error is [`resend`]'s giving up: no answer came through for about the
-/// lease's length, so what the engine did is not known.
-fn unanswered(error: &OpError) -> bool {
-    matches!(error.kind, ErrorKind::Unknown | ErrorKind::Unavailable)
+/// A step's lease call's answer, after [`resend`]: an error it gave up on is
+/// [`Stop::Unanswered`], any other as [`Stop`]'s `From` has it.
+fn lease_call<T>(answer: Result<T, OpError>) -> Result<T, Stop> {
+    answer.map_err(|error| match error.kind {
+        ErrorKind::Unknown | ErrorKind::Unavailable => Stop::Unanswered(error),
+        _ => error.into(),
+    })
 }
 
 /// The time an engine's own clock reads: the system's.
@@ -170,6 +174,9 @@ pub enum Stop {
     Over(Over),
     /// A call failed for another reason: reported as a body failure, so the run is retried.
     Error(OpError),
+    /// A step's lease call went without an answer for about the lease's length: what the engine
+    /// did is not known, so the run is handed back, with no attempt charged, and the loop ends.
+    Unanswered(OpError),
 }
 
 impl From<OpError> for Stop {
@@ -327,7 +334,7 @@ impl<O: Operations + 'static> Executor<O> {
             }
             Err(Stop::Failed(failure)) => self.fail_body(resend_for, lease.clone(), failure).await,
             // Not the body's failure: the run is handed back below, with no attempt charged.
-            Err(Stop::Error(error)) if unanswered(&error) => Err(error),
+            Err(Stop::Unanswered(error)) => Err(error),
             Err(Stop::Error(error)) => {
                 let failure = Failure::retryable(format!("a call failed: {error}"));
                 self.fail_body(resend_for, lease.clone(), failure).await
@@ -470,7 +477,7 @@ impl<O: Operations + 'static> Execution<O> {
                 let message = format!("the engine refused the step's output: {refused}");
                 self.fail_step(position, Failure::retryable(message)).await
             }
-            Err(error) => Err(error.into()),
+            Err(error) => lease_call(Err(error)),
         }
     }
 
@@ -517,7 +524,7 @@ impl<O: Operations + 'static> Execution<O> {
         request.lease.clone_from(&self.lease);
         request.position = position;
         let send = || self.ops.begin_step(&self.call, request.clone());
-        let begun = match resend(self.resend_for(), send).await? {
+        let begun = match lease_call(resend(self.resend_for(), send).await)? {
             BeginStepResponse::Ended(end) => return Err(Stop::Over(Over::Ended(end))),
             BeginStepResponse::Sleeping { due_at } => return Err(Stop::Over(Over::Slept(due_at))),
             BeginStepResponse::Run {
@@ -596,21 +603,32 @@ impl<O: Operations + 'static> Execution<O> {
                 return std::future::pending().await;
             };
             loop {
-                let left = at.as_millis() - (self.now)().as_millis();
-                if left <= 0 {
+                let now = (self.now)();
+                if now >= at {
                     return;
                 }
-                let left = Duration::from_millis(u64::try_from(left).unwrap_or(u64::MAX));
+                let left = Duration::from_millis(at.as_millis().abs_diff(now.as_millis()));
                 tokio::time::sleep(left.min(CLOCK_CHECK)).await;
             }
         };
+        let past = || deadline.is_some_and(|at| (self.now)() >= at);
+        // The clock is read before each poll of the work and once it is done, so work never
+        // goes on, nor counts, past the deadline; `reached` wakes work that waits.
+        let mut work = std::pin::pin!(work);
+        let timed = std::future::poll_fn(|cx| {
+            if past() {
+                return Poll::Ready(None);
+            }
+            let done = std::task::ready!(work.as_mut().poll(cx));
+            Poll::Ready(if past() { None } else { Some(done) })
+        });
         // In this order when more than one is ready: a `Conflict` ends the execution, and a
         // deadline reached stops the work even if it is done.
         tokio::select! {
             biased;
             over = renewals => Err(Stop::Over(Over::Conflict(over))),
             () = reached => Ok(None),
-            done = work => Ok(Some(done)),
+            done = timed => Ok(done),
         }
     }
 
@@ -624,7 +642,7 @@ impl<O: Operations + 'static> Execution<O> {
             retry_after_seconds: None,
         };
         let send = || self.ops.fail_step(&self.call, request.clone());
-        match resend(self.resend_for(), send).await? {
+        match lease_call(resend(self.resend_for(), send).await)? {
             FailStepResponse::Retry { due_at } => Err(Stop::Over(Over::Retry(due_at))),
             FailStepResponse::Failed { error } => Err(Stop::StepFailed { position, error }),
             FailStepResponse::Completed { output } => Ok(output),

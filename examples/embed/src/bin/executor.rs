@@ -2056,7 +2056,8 @@ async fn fails_a_step_whose_output_is_refused() {
 async fn stops_a_step_at_its_deadline() {
     let rig = Rig::open().await;
     rig.put(PutFunctionRequest {
-        step_timeout_seconds: Some(30),
+        // Off the renewals' three-second beat, which also wakes the loop to read the clock.
+        step_timeout_seconds: Some(31),
         ..function("simmer")
     })
     .await;
@@ -2086,7 +2087,7 @@ async fn stops_a_step_at_its_deadline() {
     let noted = renewals(&watched);
     assert_eq!(
         noted[noted.len() - 1],
-        "fail_step at 30001",
+        "fail_step at 31001",
         "the work was stopped at its deadline: {noted:?}"
     );
     assert!(
@@ -2217,19 +2218,18 @@ async fn hands_back_a_run_whose_reports_go_unanswered() {
         again.is_some_and(|at| (3_250..=3_252).contains(&at)),
         "the unanswered report was sent again: {noted:?}"
     );
-    let last = noted
-        .iter()
-        .rev()
-        .find(|n| n.starts_with("release_run at"))
-        .expect("released");
-    let at: i64 = last
-        .rsplit_once(' ')
-        .expect("a time")
-        .1
-        .parse()
-        .expect("a number");
+    let times = |what: &str| -> Vec<i64> {
+        noted
+            .iter()
+            .filter_map(|n| n.strip_prefix(what)?.parse().ok())
+            .collect()
+    };
     assert!(
-        (9_000..9_500).contains(&at),
+        times("complete_step at ").iter().all(|at| *at < 9_000),
+        "no report was sent past the budget: {noted:?}"
+    );
+    assert!(
+        matches!(times("release_run at ")[..], [9_000..=9_002]),
         "the report was given up after about a lease's length: {noted:?}"
     );
     let ended = ended(served).await;
@@ -2332,6 +2332,94 @@ async fn skips_the_work_of_a_step_whose_deadline_passed() {
     rig.close(served).await;
 }
 
+/// Work that finishes once its deadline has passed on the engine's clock does not count: the
+/// loop reads the clock as the work ends, and fails the attempt.
+async fn stops_work_that_finishes_past_its_deadline() {
+    deadline_passes_in_the_work("dash", false).await;
+}
+
+/// Work waiting when its deadline passes on the engine's clock is not resumed: the loop reads
+/// the clock before each poll of the work.
+async fn does_not_resume_work_past_its_deadline() {
+    deadline_passes_in_the_work("nap", true).await;
+}
+
+/// A step's work that moves the engine's clock past its deadline, with no timeout fired, then,
+/// if `waits`, yields and notes that it resumed; and checks the attempt failed for its deadline.
+async fn deadline_passes_in_the_work(name: &'static str, waits: bool) {
+    let rig = Rig::open().await;
+    rig.put(PutFunctionRequest {
+        step_timeout_seconds: Some(1),
+        ..function(name)
+    })
+    .await;
+    let resumed = Log::new();
+    let (hands, resuming) = (rig.hands(), resumed.clone());
+    let executor = executor(&rig).function(name, "v1", move |mut execution| {
+        let (hands, resuming) = (hands.clone(), resuming.clone());
+        async move {
+            execution
+                .step(name, None, |_| async move {
+                    // Within the second the loop waits between its own reads of the clock.
+                    hands.clock.step(1_500);
+                    if waits {
+                        tokio::task::yield_now().await;
+                        resuming.push(());
+                    }
+                    Ok(b"1".to_vec())
+                })
+                .await
+        }
+    });
+    let served = rig.serve(executor);
+    let run_id = rig.start(name).await;
+    rig.until(&run_id, "retry_delay").await;
+    assert!(
+        resumed.all().is_empty(),
+        "the work did not go on past its deadline"
+    );
+    assert_eq!(
+        rig.journal(&run_id).await,
+        [
+            "created".to_owned(),
+            "claimed 1".to_owned(),
+            format!("1 began 1 {name} with a deadline"),
+            "1 failed 1, attempt 1, retried: step_deadline_passed".to_owned(),
+        ],
+        "the work's output past its deadline did not count"
+    );
+    rig.close(served).await;
+}
+
+/// A body's own call that fails `Unavailable` is the body's failure, retried under the policy:
+/// only a lease call left without an answer hands the run back and ends the loop.
+async fn retries_a_body_whose_own_call_is_unavailable() {
+    let rig = Rig::open().await;
+    rig.put(function("fetch")).await;
+    let executor = executor(&rig).function("fetch", "v1", |_| async {
+        Err(Stop::Error(OpError {
+            kind: ErrorKind::Unavailable,
+            message: "the app's store is down".to_owned(),
+            hint: None,
+            reason: None,
+        }))
+    });
+    let served = rig.serve(executor);
+    let run_id = rig.start("fetch").await;
+    rig.until(&run_id, "retry_delay").await;
+    assert!(!served.is_finished(), "the loop went on serving");
+    assert_eq!(
+        rig.journal(&run_id).await,
+        [
+            "created",
+            "claimed 1",
+            "1 failed the body, attempt 1: a call failed: Unavailable: the app's store is down",
+        ],
+        "the body's failure was charged, and the run not handed back"
+    );
+    rig.close(served).await;
+}
+
 /// Calls `$then!` with every scenario, so the binary and its tests run one list.
 macro_rules! each_scenario {
     ($then:ident) => {
@@ -2353,6 +2441,9 @@ macro_rules! each_scenario {
             hands_back_a_run_whose_reports_go_unanswered,
             keeps_working_while_the_engines_clock_stands,
             skips_the_work_of_a_step_whose_deadline_passed,
+            stops_work_that_finishes_past_its_deadline,
+            does_not_resume_work_past_its_deadline,
+            retries_a_body_whose_own_call_is_unavailable,
             stops_when_a_later_claim_takes_the_run,
             stops_when_a_step_times_out,
             forwards_pieces_only_while_it_holds_the_run,
