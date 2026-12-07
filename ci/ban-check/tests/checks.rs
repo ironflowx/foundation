@@ -1152,6 +1152,25 @@ fn an_item_s_docs_are_rustdoc_s_whatever_its_head() {
             "#[macro_export]\nmacro_rules! generate { () => { pub struct Example; } }\n/// Generated types.\ncrate::r#generate! {}\n/// ```\npub fn f() {\n    //! Self::key();\n    //! ```\n}\n",
             "lib.rs:7:     //! Self::key();\n",
         ),
+        // A type a macro names is no macro call...
+        (
+            "macro_rules! ty { () => { W } }\npub struct W;\n/// ```\nimpl ty!() {\n    //! Self::key();\n    //! ```\n}\n",
+            "lib.rs:5:     //! Self::key();\n",
+        ),
+        (
+            "pub unsafe trait Tr {}\nmacro_rules! ty { () => { W } }\npub struct W;\n/// ```\nunsafe impl Tr for ty!() {\n    //! Self::key();\n    //! ```\n}\n",
+            "lib.rs:6:     //! Self::key();\n",
+        ),
+        // ...a raw name's braces are a macro's too...
+        (
+            "macro_rules! ty { () => { u8 } }\n/// ```\npub fn f() -> r#ty! {} {\n    //! Self::key();\n    //! ```\n    0\n}\n",
+            "lib.rs:4:     //! Self::key();\n",
+        ),
+        // ...nor is a call by a path from the crate root.
+        (
+            "/// Thread state.\n::std::thread_local! {}\n/// ```\npub fn f() {\n    //! Self::key();\n    //! ```\n}\n",
+            "lib.rs:5:     //! Self::key();\n",
+        ),
         // ...nor are a macro's braces the body.
         (
             "macro_rules! ty { ($e:expr) => { u8 } }\n/// ```\npub fn f() -> ty! {1 < 2} {\n    //! Self::key();\n    //! ```\n    0\n}\n",
@@ -1336,10 +1355,24 @@ fn doc_text_is_read_as_rustdoc_cleans_and_parses_it() {
             "#[cfg_attr(alt, doc = \"```text\")]\n#[cfg_attr(r#not(r#alt), doc = \"```text\")]\n/// ```\n/// Self::key();\npub fn f() {}\n",
             "",
         ),
-        // An escaped line end skips spaces, tabs and line ends only, not a U+00A0...
+        // A line an escaped line end opens starts past a line of spaces or of tabs...
+        (
+            "#[doc = \"```rust\n\\\n \nSelf::key();\n```\"]\npub fn f() {}\n",
+            "lib.rs:4: Self::key();\n",
+        ),
+        (
+            "#[doc = \"```rust\n\\\n\t\nSelf::key();\n```\"]\npub fn f() {}\n",
+            "lib.rs:4: Self::key();\n",
+        ),
+        // ...and spaces, tabs and line ends only, not a U+00A0...
         (
             "#[doc = \"```rust\nlet _ = 0; \\\n\u{a0}\nSelf::key();\n```\"]\npub fn f() {}\n",
             "lib.rs:4: Self::key();\n",
+        ),
+        // ...an escaped `\\r` in a cfg value stays...
+        (
+            "#[cfg_attr(flavor = \"a\\r\\nb\", doc = \"```text\")]\n#[cfg_attr(not(flavor = \"a\\nb\"), doc = \"```text\")]\n/// ```\n/// Self::key();\n/// ```\npub fn f() {}\n",
+            "lib.rs:4: /// Self::key();\n",
         ),
         // ...a raw string's line end in a cfg value is `\\n`...
         (
@@ -1608,6 +1641,29 @@ fn a_module_another_crate_loads_has_no_allowance() {
     assert_eq!(
         String::from_utf8(out.stdout).unwrap(),
         "./crates/ironflowx-events/tests/rules.rs:1: pub fn helper() { from_event_clock(); }\n"
+    );
+}
+
+#[test]
+fn an_exemption_is_a_crate_s() {
+    let dir = tempfile::tempdir().unwrap();
+    // The engine-event rule exempts `docs` as prose: a build script's `mod docs;` is code.
+    fs::write(
+        dir.path().join("build.rs"),
+        "mod docs;\nfn main() { docs::exercise(); }\n",
+    )
+    .unwrap();
+    fs::create_dir_all(dir.path().join("docs")).unwrap();
+    fs::write(
+        dir.path().join("docs/mod.rs"),
+        "pub fn engine_event() {}\npub fn exercise() { engine_event(); }\n",
+    )
+    .unwrap();
+    let out = check(dir.path(), &["engine-event", "."]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "./docs/mod.rs:1: pub fn engine_event() {}\n./docs/mod.rs:2: pub fn exercise() { engine_event(); }\n"
     );
 }
 

@@ -590,14 +590,20 @@ enum Cfg {
 impl Cfg {
     fn parse(tokens: &[Token<'_>]) -> Cfg {
         let bare = |t: &Token<'_>| t.text.strip_prefix("r#").unwrap_or(t.text).to_owned();
+        // A string is read by its value, from its source with each line end `\n` alone, as rustc
+        // reads it, before escapes (`"a\r\nb"` keeps its `\r`). An identifier is read as
+        // spelled, not in NFC, so `café` spelled two ways is two atoms (`ci/README.md`).
+        let value = |t: &Token<'_>| {
+            let folded = Token {
+                text: &t.text.replace("\r\n", "\n"),
+                ..*t
+            };
+            string_value(&folded).map(|v| format!("{v:?}"))
+        };
         let text = || {
             tokens
                 .iter()
-                // rustc reads a line end in the source as `\n` alone.
-                .map(|t| {
-                    string_value(t)
-                        .map_or_else(|| bare(t), |v| format!("{:?}", v.replace("\r\n", "\n")))
-                })
+                .map(|t| value(t).unwrap_or_else(|| bare(t)))
                 .collect::<Vec<_>>()
                 .join(" ")
         };
@@ -846,20 +852,17 @@ fn inner_body(tokens: &[Token<'_>], at: usize) -> Option<usize> {
     // type's length, or in generics, as a const argument's braces. A `<` or `>` in a group is no
     // generic's (`{ 1 < 2 }`, `ty!(1 < 2)`), and `->` closes nothing. A macro's braces
     // (`-> ty! { u8 }`) are a group too.
-    // A macro call (`generate! {}`, `macro_rules! m {}`) has no body rustdoc reads docs in.
-    let path = tokens[at..]
-        .iter()
-        .take_while(|t| {
-            matches!(
-                t.kind,
-                TokenKind::Ident | TokenKind::RawIdent | TokenKind::Colon
-            )
-        })
-        .count();
-    if tokens
-        .get(at + path)
-        .is_some_and(|t| t.kind == TokenKind::Bang)
-    {
+    // A macro call (`generate! {}`, `crate::m! {}`, `macro_rules! m {}`) has no body rustdoc
+    // reads docs in: a path, names joined by `::`, then `!`. Two names side by side
+    // (`impl ty!()`) are no path; an item opens with a name, so what `::` joins is one.
+    let kind = |k: usize| tokens.get(at + k).map(|t| t.kind);
+    let joint =
+        |k: usize| kind(k) == Some(TokenKind::Colon) && kind(k + 1) == Some(TokenKind::Colon);
+    let mut k = if joint(0) { 2 } else { 0 };
+    while joint(k + 1) {
+        k += 3;
+    }
+    if kind(k + 1) == Some(TokenKind::Bang) {
         return None;
     }
     let mut groups = 0usize;

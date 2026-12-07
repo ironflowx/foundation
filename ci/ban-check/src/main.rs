@@ -280,7 +280,9 @@ impl Scan {
                 found = true;
                 // A walked file's `mod` file the walk reads, or skips as its own crate's exempt
                 // file where it lies, by no link, is the walk's; one past a directory link, or in
-                // a directory the walk prunes (the fixtures), is loaded.
+                // a directory the walk prunes (the fixtures), is loaded. An exemption outside
+                // `crates/` (`docs`) is for prose, not a crate's code; one inside a crate's
+                // directory, whose name has a `-`, no `mod` name reaches from another crate.
                 let spelled = self.root.join(&path);
                 let Some(canonical) = readable(&path) else {
                     unreadable = true;
@@ -289,7 +291,8 @@ impl Scan {
                 let real = canonical.strip_prefix(&self.cwd).unwrap_or(&canonical);
                 let exempt = spelled
                     .strip_prefix(&self.root)
-                    .is_ok_and(|spelled| spelled == real && rule.exempt(real));
+                    .is_ok_and(|spelled| spelled == real && rule.exempt(real))
+                    && real.starts_with("crates");
                 if walked && (exempt || self.walked.contains(&spelled)) {
                     continue;
                 }
