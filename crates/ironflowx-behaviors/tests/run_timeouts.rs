@@ -389,11 +389,10 @@ async fn a_fire_while_the_engine_drains_is_refused() {
 }
 
 /// TMR-8: the 0.5 release's `Client` decodes a journal and an event page that hold fired entries,
-/// and reads their maker as `embedder:engine`.
+/// and reads their maker as `embedder:engine`. It runs in a process of its own, `ci/client-05`,
+/// since the 0.5 release pins another `serde_json` than this checkout's (D187).
 #[tokio::test]
 async fn a_05_client_reads_fired_entries() {
-    use ironflowx_proto_05::Operations as _;
-
     let o = open().await;
     let (held, _, queued) = two_runs(&o).await;
     o.clock.set(Timestamp::from_millis(DEADLINE));
@@ -407,38 +406,24 @@ async fn a_05_client_reads_fired_entries() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(axum::serve(listener, router(slot.clone())).into_future());
-    let old = ironflowx_proto_05::Client::new(&url).unwrap();
-    let admin = ironflowx_proto_05::Call::with_key(ironflowx_core_05::Secret::new(key));
-    for run in [held, queued] {
-        let journal = ironflowx_proto_05::GetRunJournalRequest {
-            run_id: run.to_string(),
-            ..Default::default()
-        };
-        let journal = old.get_run_journal(&admin, journal).await.unwrap();
-        let ends: Vec<_> = journal
-            .entries
-            .iter()
-            .filter(|e| matches!(e.kind, ironflowx_proto_05::JournalKind::Failed { .. }))
-            .collect();
-        assert_eq!(ends.len(), 1, "0.5 reads one end of {run}");
-        assert_eq!(ends[0].by.to_string(), "embedder:engine");
-        let ironflowx_proto_05::JournalKind::Failed { error, .. } = &ends[0].kind else {
-            unreachable!()
-        };
-        assert_eq!(error.code.as_deref(), Some(TIMED_OUT));
-    }
-    let page = ironflowx_proto_05::ListEventsRequest {
-        name: Some("ironflowx.run.failed".into()),
-        ..Default::default()
-    };
-    let page = old.list_events(&admin, page).await.unwrap();
-    assert_eq!(page.events.len(), 2);
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let mut client = std::process::Command::new(cargo);
+    // A target directory of its own, so the build does not wait on the lock of the one running
+    // this test.
+    client
+        .env("CARGO_TARGET_DIR", format!("{root}/target/client-05"))
+        .args(["run", "--quiet", "--locked", "--manifest-path"])
+        .arg(format!("{root}/ci/client-05/Cargo.toml"))
+        .args(["--", &url, &key, &held.to_string(), &queued.to_string()]);
+    let ran = tokio::task::spawn_blocking(move || client.output())
+        .await
+        .unwrap()
+        .unwrap();
     assert!(
-        page.events
-            .iter()
-            .all(|e| e.emitted_by.to_string() == "embedder:engine"),
-        "{:?}",
-        page.events
+        ran.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
     );
     server.abort();
     assert!(server.await.unwrap_err().is_cancelled());

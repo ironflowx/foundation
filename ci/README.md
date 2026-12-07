@@ -184,6 +184,12 @@ Some crates in `fixtures/` build against the workspace's crates from outside the
 its lint. Each of its patterns must be in exactly one line of the output, its own: where one name
 starts another, write enough of the line to tell them apart.
 
+`client-05/` is the 0.5 release's `Client`, built from the `v0.5.0` tag with a lock of its own.
+`crates/ironflowx-behaviors/tests/run_timeouts.rs` serves an engine and runs it, so TMR-8's check
+of what 0.5 decodes runs in a process of its own: the 0.5 release pins `serde_json` exactly, to
+another version than the workspace's, and one graph holds one (D187). It is in no job's graph of
+its own, `deny` included: it ships nothing.
+
 ## Tools
 
 `ci/tools.env` pins every tool version; CI reads it, and `ci/install-tools.sh` installs the nightly,
