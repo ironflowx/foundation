@@ -75,6 +75,8 @@ struct Scan {
     // Each file read as loaded: the file, the directory it is reached in (a link elsewhere loads
     // its `mod` files there), and the name its `mod` files sit under.
     visited: HashSet<(PathBuf, PathBuf, Option<String>)>,
+    // Each file the walk reads, as spelled from its root.
+    walked: HashSet<PathBuf>,
     // Each finding printed, by file, so a file read twice reports it once.
     printed: HashSet<(PathBuf, usize, String)>,
     // The report, written once the scan is complete.
@@ -106,6 +108,7 @@ fn scan(rule: Rule, roots: &[PathBuf], output: &mut impl Write) -> Result<bool> 
     let mut scan = Scan {
         rule,
         cwd: cwd.canonicalize()?,
+        walked: files.iter().map(|f| lexical(f)).collect(),
         visited: HashSet::new(),
         printed: HashSet::new(),
         report: String::new(),
@@ -132,12 +135,11 @@ fn readable(path: &Path) -> Option<PathBuf> {
         .then_some(canonical)
 }
 
-/// Whether a `mod` file found from `dir` lies past a directory link, which the walk does not
-/// follow.
-fn past_link(dir: &Path, path: &Path) -> Result<bool> {
-    let parent = path.parent().unwrap_or(dir);
-    let rest = parent.strip_prefix(dir).unwrap_or(Path::new(""));
-    Ok(parent.canonicalize()? != dir.canonicalize()?.join(rest))
+/// A path without its `.` components, as the walk and a load may each spell it.
+fn lexical(path: &Path) -> PathBuf {
+    path.components()
+        .filter(|c| *c != Component::CurDir)
+        .collect()
 }
 
 /// The directory, and the name `mod` files sit under, inside the inline modules `frames` of a
@@ -216,23 +218,30 @@ impl Scan {
         // The walk cannot tell a file's module, whatever its name or place: it may own its
         // directory, as a crate root, a `mod.rs` or a `#[path]` file does, or be loaded by `mod`,
         // its `mod` files then sitting under its name. Both count.
-        let relatives = loaded.clone().map_or_else(
+        let (loads, owns) = if rust_file {
+            rust::loads(&source)
+        } else {
+            (Vec::new(), None)
+        };
+        let mut relatives = loaded.clone().map_or_else(
             || {
                 let stem = path.file_stem().and_then(|s| s.to_str());
                 vec![None, stem.map(str::to_owned)]
             },
             |relative| vec![relative],
         );
+        // A file-level `#![path]` makes a file own its directory, as rustc reads it; in some
+        // builds only, both readings count.
+        match owns {
+            Some(true) => relatives = vec![None],
+            Some(false) => relatives.insert(0, None),
+            None => {}
+        }
         // A loaded file passes where it is a Rust file the walk could read, and is checked after
         // this one; anything else is refused. The walk reads a `mod` file where it lies, as its
         // own crate's, unless an inline module's `#[path]` moves it.
         let mut refused = Vec::new();
         let mut next = Vec::new();
-        let loads = if rust_file {
-            rust::loads(&source)
-        } else {
-            Vec::new()
-        };
         for load in loads {
             let natural = load
                 .frames
@@ -255,16 +264,21 @@ impl Scan {
             let mut found = false;
             let mut unreadable = false;
             for (path, relative) in candidates {
-                // A lookup that fails is an incomplete scan, not a missing file.
-                if !path
-                    .try_exists()
-                    .map_err(|e| format!("{}: {e}", path.display()))?
-                {
-                    continue;
+                // A lookup that fails is an incomplete scan, not a missing file; a file where a
+                // directory would be holds no module.
+                match path.try_exists() {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(e) if e.kind() == io::ErrorKind::NotADirectory => continue,
+                    Err(e) => return Err(format!("{}: {e}", path.display()).into()),
                 }
                 found = true;
-                // The walk reads a walked file's `mod` files itself, but past a directory link.
-                if walked && !past_link(dir, &path)? {
+                // A walked file's `mod` file the walk reads, or skips as its own crate's exempt
+                // file, is the walk's; one past a directory link, or in a directory the walk
+                // prunes (the fixtures), is loaded.
+                let spelled = lexical(&path);
+                let exempt = rule.exempt(spelled.strip_prefix(&self.cwd).unwrap_or(&spelled));
+                if walked && (exempt || self.walked.contains(&spelled)) {
                     continue;
                 }
                 match readable(&path) {
@@ -303,10 +317,7 @@ impl Scan {
         // An allowance is for a file the walk reads where it lies, by no link: as spelled and as
         // its link leads, its path is the one allowed.
         let spelled = path.strip_prefix(&self.cwd).unwrap_or(path);
-        let spelled: PathBuf = spelled
-            .components()
-            .filter(|c| *c != Component::CurDir)
-            .collect();
+        let spelled = lexical(spelled);
         let real = canonical.strip_prefix(&self.cwd).unwrap_or(&canonical);
         let relative = (spelled == real).then_some(real);
         let walked = loaded.is_none();

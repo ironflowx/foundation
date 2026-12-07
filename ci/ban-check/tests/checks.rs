@@ -303,6 +303,20 @@ fn doc_reading_rules_refuse_a_doc_value_they_cannot_read() {
             "{rule}"
         );
     }
+    // A fragment cleaning leaves no line is still refused at its attribute.
+    let source = format!(
+        "#[cfg_attr(p0, doc = \"\\n\")]\n{}pub fn f() {{}}\n",
+        (1..11)
+            .map(|i| format!("#[cfg_attr(p{i}, doc = \"x\")]\n"))
+            .collect::<String>()
+    );
+    fs::write(dir.path().join("lib.rs"), source).unwrap();
+    let out = check(dir.path(), &["key-attribution", "lib.rs"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "lib.rs:1: a doc value this check cannot read, so it refuses it: #[cfg_attr(p0, doc = \"\\n\")]\n"
+    );
 }
 
 #[test]
@@ -331,6 +345,7 @@ include!("cases.rs",);
 let _ = include as u8;
 #[must_use = include!("reason.inc")]
 include!["cases.rs"];
+#[must_use = r#include!("reason.inc")]
 "#;
     fs::write(dir.path().join("lib.rs"), source).unwrap();
     // The walk reads `cases.rs` and `nested/cases.rs`, not `hidden/.rs`, which has no extension.
@@ -339,7 +354,7 @@ include!["cases.rs"];
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(file, "fn included() {}\n").unwrap();
     }
-    let refused = [2, 3, 6, 8, 9, 11, 13, 14, 15, 16, 17, 18, 19, 22];
+    let refused = [2, 3, 6, 8, 9, 11, 13, 14, 15, 16, 17, 18, 19, 22, 24];
     for rule in [
         "event-clock",
         "key-attribution",
@@ -1079,6 +1094,11 @@ fn an_item_s_docs_are_rustdoc_s_whatever_its_head() {
             "/// ```rust\npub fn demo() -> [u8; { 1 }] {\n    //! Self::key();\n    //! ```\n    [0]\n}\n",
             "lib.rs:3:     //! Self::key();\n",
         ),
+        // A comparison in a macro's parentheses is no generic's bracket.
+        (
+            "macro_rules! ty { ($e:expr) => { u8 } }\n/// ```\npub fn f(_: ty!(1 < 2)) {\n    //! Self::key();\n    //! ```\n}\n",
+            "lib.rs:4:     //! Self::key();\n",
+        ),
     ] {
         fs::write(dir.path().join("lib.rs"), source).unwrap();
         let out = check(dir.path(), &["key-attribution", "lib.rs"]);
@@ -1176,6 +1196,51 @@ fn doc_text_is_read_as_rustdoc_cleans_and_parses_it() {
         (
             "#[doc = r\"```rust\nlet _ = '\\n';\nSelf::key();\n```\"]\npub fn demo() {}\n",
             "lib.rs:3: Self::key();\n",
+        ),
+        // Complementary predicates: one fence opens in every build, so the marker is prose.
+        (
+            "#[cfg_attr(alt, doc = \"```text\")]\n#[cfg_attr(not(alt), doc = \"```text\")]\n/// ```\n/// Self::key();\npub fn f() {}\n",
+            "",
+        ),
+        // A `\\x0a` escape breaks a line too...
+        (
+            "#[doc = \"```rust\\x0a# let _ = ();\nSelf::key();\n```\"]\npub fn f() {}\n",
+            "lib.rs:2: Self::key();\n",
+        ),
+        // ...as does `\\u{a}`...
+        (
+            "#[doc = \"```rust\\u{a}# let _ = ();\nSelf::key();\n```\"]\npub fn f() {}\n",
+            "lib.rs:2: Self::key();\n",
+        ),
+        // ...and an escaped line end joins past blank lines.
+        (
+            "#[doc = \"```rust\nlet _ = 0; \\\n\n    0;\nSelf::key();\n```\"]\npub fn f() {}\n",
+            "lib.rs:5: Self::key();\n",
+        ),
+        // A tab after a block quote's `>` splits a line into two text events.
+        (
+            "/// > ```\n/// >\tlet _a = ();\n/// >\tSelf::key();\n/// > ```\npub fn f() {}\n",
+            "lib.rs:3: /// >\tSelf::key();\n",
+        ),
+        // A fence that opens only where an atom does not hold is read in that build.
+        (
+            "#[cfg_attr(not(any(alt)), doc = \"```rust\")]\n/// Self::key();\n/// ```\npub fn f() {}\n",
+            "lib.rs:2: /// Self::key();\n",
+        ),
+        // `all` of an atom and its negation never holds, nested `any` and all...
+        (
+            "#[cfg_attr(all(alt, any(not(alt), not(alt))), doc = \"```rust\")]\n/// Self::key();\n/// ```\npub fn f() {}\n",
+            "",
+        ),
+        // ...`any` of them always does...
+        (
+            "#[cfg_attr(any(alt, not(alt)), doc = \"```text\")]\n/// ```rust\n/// Self::key();\n/// ```\npub fn f() {}\n",
+            "",
+        ),
+        // ...and `not` takes a trailing comma.
+        (
+            "#[cfg_attr(alt, doc = \"```text\")]\n#[cfg_attr(not(alt,), doc = \"```text\")]\n/// ```\n/// Self::key();\npub fn f() {}\n",
+            "",
         ),
     ] {
         fs::write(dir.path().join("lib.rs"), source).unwrap();
@@ -1339,6 +1404,136 @@ fn a_module_the_walk_does_not_read_is_checked() {
         String::from_utf8(out.stdout).unwrap(),
         "./shared/mod.rs:1: pub fn engine_event() {}\n./ci/fixtures/moved/inner.rs:1: pub fn engine_event() {}\n"
     );
+    // Nor one in a directory it prunes.
+    fs::write(dir.path().join("ci/lib.rs"), "pub mod fixtures;\n").unwrap();
+    fs::write(
+        dir.path().join("ci/fixtures/mod.rs"),
+        "pub fn engine_event() {}\n",
+    )
+    .unwrap();
+    let out = check(dir.path(), &["engine-event", "."]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "./ci/fixtures/mod.rs:1: pub fn engine_event() {}\n./shared/mod.rs:1: pub fn engine_event() {}\n./ci/fixtures/moved/inner.rs:1: pub fn engine_event() {}\n"
+    );
+}
+
+#[test]
+fn a_module_the_walk_reads_is_read_in_its_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    for (file, source) in [
+        ("a.rs", "mod z;\n"),
+        ("m.rs", "pub fn engine_event() {}\n"),
+        ("z.rs", "pub fn engine_event() {}\n"),
+    ] {
+        fs::write(dir.path().join(file), source).unwrap();
+    }
+    // `a.rs`'s `mod z;` is the walk's, so `z.rs` reports after `m.rs`, not after `a.rs`.
+    let out = check(dir.path(), &["engine-event", "."]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "./m.rs:1: pub fn engine_event() {}\n./z.rs:1: pub fn engine_event() {}\n"
+    );
+}
+
+#[test]
+fn a_module_spelled_past_its_crate_has_no_allowance() {
+    let dir = tempfile::tempdir().unwrap();
+    for (file, source) in [
+        // An inline module's `#[path]`, and a file a `#[path]` loads, may spell a `mod` file
+        // through an exempt crate with `..`: the file lies outside it, in the pruned fixtures.
+        (
+            "lib.rs",
+            "#[path = \"crates/ironflowx-events/../../ci/fixtures\"]\nmod m {\n    mod inner;\n}\n#[path = \"crates/ironflowx-events/../../ci/fixtures/x.rs\"]\nmod x;\n",
+        ),
+        ("ci/fixtures/inner.rs", "pub fn engine_event() {}\n"),
+        ("ci/fixtures/x.rs", "mod deep;\n"),
+        ("ci/fixtures/deep.rs", "pub fn engine_event() {}\n"),
+    ] {
+        let file = dir.path().join(file);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, source).unwrap();
+    }
+    fs::create_dir_all(dir.path().join("crates/ironflowx-events")).unwrap();
+    let out = check(dir.path(), &["engine-event", "."]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "./crates/ironflowx-events/../../ci/fixtures/inner.rs:1: pub fn engine_event() {}\n./crates/ironflowx-events/../../ci/fixtures/deep.rs:1: pub fn engine_event() {}\n"
+    );
+}
+
+#[test]
+fn a_module_is_found_where_rustc_finds_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |file: &str, source: &str| {
+        let file = dir.path().join(file);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, source).unwrap();
+    };
+    // A file-level `#![path]` makes a `mod` file own its directory (rustc reads `part.rs`
+    // beside it, and without the attribute looks in `outer/`); a conditional one may, so both
+    // count.
+    write(
+        "lib.rs",
+        "#[path = \"ci/fixtures/entry.rs\"]\npub mod entry;\n",
+    );
+    write(
+        "ci/fixtures/entry.rs",
+        "pub mod outer;\npub mod maybe;\npub mod inl;\n",
+    );
+    write(
+        "ci/fixtures/outer.rs",
+        "#![path = \"moved\"]\npub mod part;\n",
+    );
+    write("ci/fixtures/part.rs", "pub fn engine_event() {}\n");
+    write("ci/fixtures/outer/part.rs", "pub fn engine_event() {}\n");
+    write(
+        "ci/fixtures/maybe.rs",
+        "#![cfg_attr(alt, path = \"moved\")]\npub mod half;\n",
+    );
+    write("ci/fixtures/half.rs", "pub fn engine_event() {}\n");
+    write("ci/fixtures/maybe/half.rs", "pub fn engine_event() {}\n");
+    // An inline module's `#![path]` moves that module only, not the file's directory.
+    write(
+        "ci/fixtures/inl.rs",
+        "mod back {\n    #![path = \"b\"]\n}\npub mod x;\n",
+    );
+    write("ci/fixtures/x.rs", "pub fn engine_event() {}\n");
+    write("ci/fixtures/inl/x.rs", "pub fn engine_event() {}\n");
+    // A file where a module's directory would be (`rustc main.rs` leaves `main`) holds none.
+    write("main.rs", "mod helper;\nfn main() {}\n");
+    write("helper.rs", "pub fn f() {}\n");
+    write("main", "");
+    write("helper", "");
+    // rustc names a module's file by its NFC name, which this check cannot form, so a non-ASCII
+    // name is refused.
+    write(
+        "ci/fixtures/names.rs",
+        "pub mod cafe\u{301} {\n    pub mod part;\n}\npub mod caf\u{e9};\n",
+    );
+    let out = check(dir.path(), &["engine-event", "."]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "./ci/fixtures/part.rs:1: pub fn engine_event() {}\n\
+         ./ci/fixtures/half.rs:1: pub fn engine_event() {}\n\
+         ./ci/fixtures/maybe/half.rs:1: pub fn engine_event() {}\n\
+         ./ci/fixtures/inl/x.rs:1: pub fn engine_event() {}\n"
+    );
+    write(
+        "lib.rs",
+        "#[path = \"ci/fixtures/names.rs\"]\npub mod names;\n",
+    );
+    let out = check(dir.path(), &["engine-event", "lib.rs"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "./ci/fixtures/names.rs:2: a mod this check cannot read, so it refuses it:     pub mod part;\n\
+         ./ci/fixtures/names.rs:4: a mod this check cannot read, so it refuses it: pub mod caf\u{e9};\n"
+    );
 }
 
 #[test]
@@ -1352,4 +1547,13 @@ fn a_markdown_example_reports_each_line() {
         String::from_utf8(out.stdout).unwrap(),
         "guide.md:2: mod first;\nguide.md:3: fn engine_event() {}\nguide.md:4: mod last;\n"
     );
+    // rustdoc reads `rust2018` as an edition in item docs, and as an unknown tag in a Markdown
+    // file it tests (`rustdoc --test guide.md`).
+    fs::write(
+        dir.path().join("guide.md"),
+        "~~~rust2018\nfn engine_event() {}\n~~~\n",
+    )
+    .unwrap();
+    let out = check(dir.path(), &["engine-event", "guide.md"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
 }
