@@ -435,8 +435,9 @@ impl Drop for Reaped {
 /// (TEN-3), and waits up to a minute for it: its exit status and what it wrote to stderr, read as
 /// it runs so a long diagnostic cannot fill the pipe and stall it.
 fn client_05(url: &str, key: &str, runs: &[String]) -> (ExitStatus, String) {
+    let (client, built) = client_05_built();
     let mut child = Reaped(
-        Command::new(client_05_built())
+        Command::new(client)
             .arg(url)
             .args(runs)
             .stdin(Stdio::piped())
@@ -445,6 +446,8 @@ fn client_05(url: &str, key: &str, runs: &[String]) -> (ExitStatus, String) {
             .spawn()
             .unwrap(),
     );
+    // Started: another run may build over the executable now.
+    drop(built);
     let mut pipe = child.0.stderr.take().unwrap();
     let stderr = std::thread::spawn(move || {
         let mut text = String::new();
@@ -475,19 +478,22 @@ fn client_05(url: &str, key: &str, runs: &[String]) -> (ExitStatus, String) {
 /// release's build script rewrites a file it reads, so Cargo builds it again every time, in
 /// seconds: a caller that runs the test many times, as `ci/stable.sh` does, builds it once and
 /// names it (`ci/README.md`). The build has a target directory of its own under the test target's
-/// (`CARGO_TARGET_TMPDIR`), so it does not wait on the lock of the build running this test. An
-/// offline run fetches its dependencies first.
-fn client_05_built() -> PathBuf {
+/// (`CARGO_TARGET_TMPDIR`), so it does not wait on the lock of the build running this test. Runs
+/// of the test share that directory and so the executable's path: the file lock returned, held
+/// from before the build until the client has started, keeps another run's build from replacing
+/// it in between. An offline run fetches its dependencies first.
+fn client_05_built() -> (PathBuf, Option<std::fs::File>) {
     if let Some(named) = std::env::var_os("IRONFLOWX_CLIENT_05") {
-        return PathBuf::from(named);
+        return (PathBuf::from(named), None);
     }
+    let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("client-05");
+    std::fs::create_dir_all(&target).unwrap();
+    let lock = std::fs::File::create(target.join("lock")).unwrap();
+    lock.lock().unwrap();
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ci/client-05/Cargo.toml");
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let built = Command::new(cargo)
-        .env(
-            "CARGO_TARGET_DIR",
-            Path::new(env!("CARGO_TARGET_TMPDIR")).join("client-05"),
-        )
+        .env("CARGO_TARGET_DIR", &target)
         .args(["build", "--quiet", "--locked"])
         // Diagnostics rendered to stderr, which the test shows; artifacts as JSON on stdout.
         .arg("--message-format=json-render-diagnostics")
@@ -501,12 +507,13 @@ fn client_05_built() -> PathBuf {
         "ci/client-05 did not build: {}",
         built.status
     );
-    String::from_utf8(built.stdout)
+    let executable = String::from_utf8(built.stdout)
         .unwrap()
         .lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
         .find_map(|m| m["executable"].as_str().map(PathBuf::from))
-        .expect("Cargo reports client-05's executable")
+        .expect("Cargo reports client-05's executable");
+    (executable, Some(lock))
 }
 
 /// A claim may take a queued run whose deadline has passed and not fired: explain says so first,
