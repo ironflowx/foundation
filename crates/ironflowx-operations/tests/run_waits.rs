@@ -220,13 +220,10 @@ async fn a_key_revoked_or_expired_mid_wait_is_not_answered_the_run() {
             reason: None,
         };
         assert_eq!(read, Err(refused), "{case}: refused as any invalid key");
+        // Between `committed` and the fold only a read that polls could answer, and the idle
+        // read shows it does not (`an_idle_waiting_read_appends_nothing_and_does_not_poll`).
         assert!(at >= committed, "{case}: answered before the commit");
-        assert!(
-            at - committed < Duration::from_secs(4),
-            "{case}: {:?}",
-            at - committed
-        );
-        // Not answered at its 20 s wait's end, however late the commit.
+        // Woken by the commit, made just after the call: not answered at its 20 s wait's end.
         assert!(
             took < Duration::from_secs(4),
             "{case}: answered in {took:?}"
@@ -265,7 +262,6 @@ async fn a_fork_wakes_a_read_waiting_on_its_ended_source() {
     // The plain read; then the wait's admission, its read and the admission after it: it found
     // the ended run unchanged and waits.
     receive(&readings, 3);
-    let forked = Instant::now();
     let embedder = f.engine.embedder_call("test").unwrap();
     let req = ForkRunRequest {
         run_id: run_id.clone(),
@@ -273,7 +269,7 @@ async fn a_fork_wakes_a_read_waiting_on_its_ended_source() {
         ..ForkRunRequest::default()
     };
     f.engine.fork_run(&embedder, req).await.unwrap();
-    let (read, at, took) = tokio::time::timeout(Duration::from_secs(30), read)
+    let (read, _, took) = tokio::time::timeout(Duration::from_secs(30), read)
         .await
         .expect("the read answers")
         .unwrap();
@@ -287,8 +283,7 @@ async fn a_fork_wakes_a_read_waiting_on_its_ended_source() {
         }),
         "the source, one entry longer"
     );
-    assert!(at - forked < Duration::from_secs(4), "{:?}", at - forked);
-    // Not answered at its 20 s wait's end, however late the fork.
+    // Woken by the fork, made just after the call: not answered at its 20 s wait's end.
     assert!(took < Duration::from_secs(4), "answered in {took:?}");
     f.close().await;
 }
