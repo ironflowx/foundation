@@ -202,7 +202,7 @@ impl Engine {
     /// `Unavailable`. A drain first seen after the sample causes another read. A busy blocking
     /// pool or a fold holding the read store can stretch a read.
     /// A waiting `GetRun` answers at once, with the run as a read made after the drain was seen
-    /// found it (D185). Not an operation: it takes no key (TEN-1). Every other operation is served
+    /// found it (D186). Not an operation: it takes no key (TEN-1). Every other operation is served
     /// as before.
     pub fn begin_drain(&self) {
         self.drain.send_replace(true);
@@ -609,7 +609,7 @@ impl Operations for Engine {
     /// reads, admits the key again, and while the length is the one seen, waits for the first of a
     /// commit, the end of the wait or [`Engine::begin_drain`], then reads again. Whichever ends
     /// the wait, it answers the run as its last read found it, a read made once the end was seen,
-    /// and it appends nothing (D185).
+    /// and it appends nothing (D186).
     ///
     /// # Errors
     ///

@@ -1,4 +1,4 @@
-//! The waiting read of a run (D185): `GetRun` with `wait_seconds` appends nothing and reaches no
+//! The waiting read of a run (D186): `GetRun` with `wait_seconds` appends nothing and reaches no
 //! writer while it waits; a commit of another run leaves it waiting, and a fired timeout wakes
 //! it; a drain ends its wait with the run as it is, and a commit before a drain or the wait's end
 //! is in the answer; a key revoked or expired mid-wait is not answered the run, nor a ledger
