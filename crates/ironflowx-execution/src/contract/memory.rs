@@ -292,8 +292,10 @@ impl ExecutionView for MemoryTables {
     }
 
     fn journal_length(&self, run: RunId) -> Result<u32, String> {
-        let rows = self.journals.get(&run.to_string());
-        Ok(rows.and_then(|r| r.last()).map_or(0, |row| row.number))
+        let id = run.to_string();
+        let rows = self.journals.get(&id);
+        let last = rows.and_then(|r| r.last()).map(|row| row.number);
+        last.ok_or_else(|| format!("the journal of {id} is lost"))
     }
 
     fn deadlines(&self, limit: u32) -> Result<Vec<(RunId, Timestamp)>, String> {

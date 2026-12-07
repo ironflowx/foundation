@@ -654,6 +654,8 @@ impl Operations for Engine {
             if run.journal_length != wait.seen || ended {
                 return Ok(run);
             }
+            // Not held while it waits: a run can carry its input and output whole.
+            drop(run);
             // A drain or the wait's end found here wakes it at once, for the read that answers.
             let left = limit.saturating_sub(started.elapsed());
             unless_drained(&mut drain, changed_or_slept(&mut changes, left)).await;

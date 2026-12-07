@@ -1093,7 +1093,8 @@ pub trait ExecutionView {
     /// `fork_from`, `released`, `relabelled`, `body_failed`, or a `step_failed` with a due time.
     /// A run that has none has a lost journal, and the store has failed.
     fn queued_because(&self, run: RunId) -> Result<QueuedBecause, Self::Error>;
-    /// The number of the run's last journal entry; 0 for a run with none.
+    /// The number of the run's last journal entry. A run that has none has a lost journal, and
+    /// the store has failed.
     fn journal_length(&self, run: RunId) -> Result<u32, Self::Error>;
     /// What the run's journal rows numbered `through` and below say: the latest claim's
     /// execution, the body failures, and the failures of each step at `positions`, by code.

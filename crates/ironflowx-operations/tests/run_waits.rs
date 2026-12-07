@@ -2,7 +2,7 @@
 //! writer while it waits; a commit of another run leaves it waiting, and a fired timeout wakes
 //! it; a drain ends its wait with the run as it is, and a commit before a drain or the wait's end
 //! is in the answer; a key revoked or expired mid-wait is not answered the run, nor a ledger
-//! fault; a ledger fault ends it as `Unavailable`.
+//! fault; a ledger fault ends it as `Unavailable`; a fork wakes a read on its ended source.
 //!
 //! The barriers are readings of the engine's clock off the writer's thread: admission reads it
 //! once (`lookup_key`), and a waiting read admits its key before its first read and after each
@@ -18,7 +18,7 @@ use claiming::{Fixture, Probe, T, fixture, log, receive};
 use ironflowx_core::{ErrorKind, Scope, Secret, Timestamp};
 use ironflowx_operations::FireLimit;
 use ironflowx_proto::{
-    Call, CreateKeyRequest, GetRunRequest, OpError, Operations, PutFunctionRequest,
+    Call, CreateKeyRequest, ForkRunRequest, GetRunRequest, OpError, Operations, PutFunctionRequest,
     RelabelRunRequest, RevokeKeyRequest, Run, RunStatus, StartRunRequest,
 };
 
@@ -167,10 +167,11 @@ async fn a_commit_before_the_end_of_a_wait_is_in_its_answer() {
 }
 
 /// A key revoked, or expired, while its read waits is not answered the run when a commit wakes
-/// the read: the key is admitted again after each read, and refused.
+/// the read, whether the commit leaves its run unchanged or changes it: the key is admitted again
+/// after each read, and refused, at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_key_revoked_or_expired_mid_wait_is_not_answered_the_run() {
-    for revoked in [true, false] {
+    for (revoked, relabelled) in [(true, false), (false, false), (true, true), (false, true)] {
         let clock = Probe::at(T);
         let f = fixture(clock.clone()).await;
         let run_id = f.start().await;
@@ -184,13 +185,79 @@ async fn a_key_revoked_or_expired_mid_wait_is_not_answered_the_run() {
         } else {
             clock.set(T + 3_600_000);
         }
-        // A commit of another run's: it wakes the read, which finds its run unchanged.
-        f.start().await;
-        let (read, _) = read.await.unwrap();
+        let committed = Instant::now();
+        if relabelled {
+            // Its own run changes, under another credential.
+            let embedder = f.engine.embedder_call("test").unwrap();
+            let req = RelabelRunRequest {
+                run_id: run_id.clone(),
+                code: "v2".into(),
+                ..RelabelRunRequest::default()
+            };
+            f.engine.relabel_run(&embedder, req).await.unwrap();
+        } else {
+            // A commit of another run's: it wakes the read, which finds its run unchanged.
+            f.start().await;
+        }
+        let (read, at) = read.await.unwrap();
         let e = read.unwrap_err();
-        assert_eq!(e.kind, ErrorKind::Unauthenticated, "revoked: {revoked}");
+        let case = format!("revoked: {revoked}, relabelled: {relabelled}");
+        assert_eq!(e.kind, ErrorKind::Unauthenticated, "{case}");
+        assert!(
+            at - committed < Duration::from_secs(4),
+            "{case}: {:?}",
+            at - committed
+        );
         f.close().await;
     }
+}
+
+/// A read that waits on an ended run waits too, since a fork still adds an entry to its journal:
+/// it answers the source one entry longer, at the fork's commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fork_wakes_a_read_waiting_on_its_ended_source() {
+    let clock = Probe::at(T);
+    let f = fixture(clock.clone()).await;
+    let put = PutFunctionRequest {
+        name: "timed".into(),
+        code: "v1".into(),
+        run_timeout_seconds: Some(60),
+        ..PutFunctionRequest::default()
+    };
+    f.engine.put_function(&f.admin, put).await.unwrap();
+    let req = StartRunRequest {
+        function: "timed".into(),
+        ..StartRunRequest::default()
+    };
+    let started = f.engine.start_run(&f.admin, req).await.unwrap();
+    let run_id = started.run_id.to_string();
+    clock.set(T + 60_000);
+    let fired = f.engine.fire_due(FireLimit::MAX).await.unwrap();
+    assert_eq!(fired.fired, 1, "{fired:?}");
+    let (reader, _) = f.reader().await;
+    let before = f.read(&run_id).await;
+    assert_eq!(before.status, RunStatus::Failed);
+    let readings = clock.tell_others();
+    let read = f.spawn_read(&reader, &run_id, 20).await;
+    // The plain read; then the wait's admission, its read and the admission after it: it found
+    // the ended run unchanged and waits.
+    receive(&readings, 3);
+    let forked = Instant::now();
+    let embedder = f.engine.embedder_call("test").unwrap();
+    let req = ForkRunRequest {
+        run_id: run_id.clone(),
+        from_step: 1,
+        ..ForkRunRequest::default()
+    };
+    f.engine.fork_run(&embedder, req).await.unwrap();
+    let (read, at) = read.await.unwrap();
+    let run = read.unwrap();
+    assert_eq!(
+        (run.status, run.journal_length),
+        (RunStatus::Failed, before.journal_length + 1)
+    );
+    assert!(at - forked < Duration::from_secs(4), "{:?}", at - forked);
+    f.close().await;
 }
 
 /// A ledger fault ends a waiting read as `Unavailable` within 1 s; for a key revoked while it
@@ -252,6 +319,7 @@ async fn a_commit_of_another_run_leaves_the_read_waiting() {
     // Armed before the read is sent, since a reading is told before it counts down: the plain
     // read's admission, the wait's and the one after its first read pass; the reader's next stops.
     let (reached, go) = clock.stop_other(3);
+    let sent = Instant::now();
     let read = f.spawn_read(&reader, &run_id, 20).await;
     receive(&readings, 3);
     let other = StartRunRequest {
@@ -286,6 +354,8 @@ async fn a_commit_of_another_run_leaves_the_read_waiting() {
         "{:?}",
         at - released
     );
+    // And well before its 20 s wait ends, however long the barrier held it.
+    assert!(at - sent < Duration::from_secs(10), "{:?}", at - sent);
     f.close().await;
 }
 

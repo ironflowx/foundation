@@ -2055,7 +2055,8 @@ impl ExecutionView for ReadStore<'_> {
     }
 
     fn journal_length(&self, run: RunId) -> Result<u32, StoreError> {
-        let sql = "SELECT COALESCE(MAX(number), 0) FROM journal WHERE run_id = ?1";
+        let sql = "SELECT number FROM journal WHERE run_id = ?1 ORDER BY number DESC LIMIT 1";
+        // No row: a run's journal is lost, so the read store has failed.
         store_err(self.0.query_row(sql, [run.to_string()], |r| r.get(0)))
     }
 }
