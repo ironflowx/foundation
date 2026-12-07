@@ -249,7 +249,8 @@ done
       "attribution-included-file/lib.rs:6: an include! this check cannot read" \
       "attribution-included-file/lib.rs:8: an include! this check cannot read" \
       "attribution-included-file/lib.rs:10: a #[path] this check cannot read" \
-      "attribution-included-file/lib.rs:12: an include! this check cannot read" -- \
+      "attribution-included-file/lib.rs:12: an include! this check cannot read" \
+      "attribution-included-file/lib.rs:13: a #[path] this check cannot read" -- \
       "ci/$check.sh" ci/fixtures/attribution-included-file
   done
   ci/must-reject.sh \

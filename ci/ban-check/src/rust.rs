@@ -1,6 +1,6 @@
 use super::{Result, Rule};
 use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
-use ra_ap_rustc_lexer::{FrontmatterAllowed, TokenKind, tokenize};
+use ra_ap_rustc_lexer::{DocStyle, FrontmatterAllowed, TokenKind, tokenize};
 use std::ops::Range;
 use std::path::Path;
 
@@ -97,23 +97,33 @@ fn rust_block(kind: &CodeBlockKind<'_>) -> bool {
             flags.push(ch);
         }
     }
-    let mut explicit = false;
-    let mut other_language = false;
-    for flag in flags.split([',', ' ', '\t']).filter(|s| !s.is_empty()) {
+    // As rustdoc's LangString: an unknown tag makes the block another language's, unless a Rust
+    // tag came before it (`no_run,example` is Rust, `example,no_run` is not) or `rust` anywhere.
+    // A tag may be quoted.
+    let mut rust = false;
+    let mut other = false;
+    for flag in flags
+        .split([',', ' ', '\t'])
+        .map(|s| s.trim_matches('"'))
+        .filter(|s| !s.is_empty())
+    {
         match flag {
             "custom" => return false,
-            "rust" => explicit = true,
+            "rust" => rust = true,
             "ignore" | "no_run" | "should_panic" | "compile_fail" | "test_harness"
             | "standalone_crate" | "edition2015" | "edition2018" | "edition2021"
-            | "edition2024" => {}
-            s if s.starts_with("ignore-") => {}
+            | "edition2024" => rust |= !other,
+            s if s.starts_with("ignore-") => rust |= !other,
             s if s.len() == 5
                 && s.starts_with('E')
-                && s[1..].bytes().all(|b| b.is_ascii_digit()) => {}
-            _ => other_language = true,
+                && s[1..].bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                rust |= !other
+            }
+            _ => other = true,
         }
     }
-    explicit || !other_language
+    rust || !other
 }
 
 // The maker rule reads doc text raw, with no model of how rustdoc builds an example from it:
@@ -239,83 +249,160 @@ fn examples(source: &str, mut each: impl FnMut(&str, &[usize])) {
     }
 }
 
-/// Each match in a Rust example, and each `include!` there, whose path no walk resolves.
+/// Each match in a Rust example, and each file the example loads (an `include!`, a `#[path]` or a
+/// `mod` file), which no walk resolves.
 fn markdown(rule: Rule, source: &str, mut found: impl FnMut(usize)) {
     examples(source, |code, locations| {
-        identifiers(rule, code, |n| found(locations[n]));
-        for (line, _) in includes(code) {
-            found(locations[line - 1]);
+        if rule != Rule::Maker {
+            identifiers(rule, code, |n| found(locations[n]));
+        }
+        for load in loads(code) {
+            found(locations[load.line - 1]);
         }
     });
 }
 
+/// How many cfg_attr doc fragments one item's docs may hold: each is read both present and
+/// absent, so the check reads 2^n texts. More is refused as a doc value it cannot read.
+const MAX_OPTIONAL: usize = 10;
+
+/// One doc attribute's text, as rustc hands it to rustdoc: a doc comment's (sugared) or a
+/// `doc =` value's.
+struct Fragment {
+    sugared: bool,
+    lines: Vec<String>,
+    // For the maker rule, a block doc's lines with their leading `*` kept.
+    kept: Vec<String>,
+    source: Vec<usize>,
+    optional: bool,
+}
+
 #[derive(Default)]
 struct Docs {
-    markdown: String,
-    source_lines: Vec<usize>,
+    fragments: Vec<Fragment>,
     unreadable: Vec<usize>,
-    // The byte ranges of `markdown` a cfg_attr contributes, and how many cfg_attrs enclose the
-    // attribute being read.
-    optional: Vec<Range<usize>>,
+    // How many cfg_attrs enclose the attribute being read.
     in_cfg: usize,
-    // For the maker rule, the same text with a block doc's line-leading `*` kept, and its ranges.
-    kept: String,
-    kept_optional: Vec<Range<usize>>,
+    // Whether an inner doc was read since the last item's docs ended.
+    inner: bool,
+}
+
+/// One reading of an item's docs as rustdoc unindents them: by the least indent of a non-blank
+/// line, a `doc =` value's counted one more where both kinds mix. With each line's source line.
+fn render(fragments: &[&Fragment]) -> (String, Vec<usize>) {
+    let add = usize::from(fragments.windows(2).any(|w| w[0].sugared != w[1].sugared));
+    let blank = |line: &str| line.chars().all(char::is_whitespace);
+    let min = fragments
+        .iter()
+        .flat_map(|f| {
+            f.lines.iter().filter(|l| !blank(l)).map(|l| {
+                l.chars().take_while(|c| matches!(c, ' ' | '\t')).count()
+                    + if f.sugared { 0 } else { add }
+            })
+        })
+        .min()
+        .unwrap_or(0);
+    let mut text = String::new();
+    let mut source = Vec::new();
+    for fragment in fragments {
+        let indent = if !fragment.sugared && min > 0 {
+            min - add
+        } else {
+            min
+        };
+        for (line, at) in fragment.lines.iter().zip(&fragment.source) {
+            text.push_str(if blank(line) { line } else { &line[indent..] });
+            text.push('\n');
+            source.push(*at);
+        }
+    }
+    (text, source)
 }
 
 impl Docs {
-    fn append(&mut self, text: &str, line: usize, source_height: usize) {
-        self.append_as(text, text, line, source_height);
+    // `kept` has as many lines as `text`.
+    fn append(&mut self, sugared: bool, text: &str, kept: &str, line: usize, height: usize) {
+        let lines: Vec<_> = text.split('\n').map(str::to_owned).collect();
+        self.fragments.push(Fragment {
+            sugared,
+            source: (0..lines.len()).map(|i| line + i.min(height)).collect(),
+            lines,
+            kept: kept.split('\n').map(str::to_owned).collect(),
+            optional: self.in_cfg > 0,
+        });
     }
 
-    // `kept` has as many lines as `text`.
-    fn append_as(&mut self, text: &str, kept: &str, line: usize, source_height: usize) {
-        let (start, kept_start) = (self.markdown.len(), self.kept.len());
-        for (i, chunk) in text.split('\n').enumerate() {
-            self.markdown.push_str(chunk);
-            self.markdown.push('\n');
-            self.source_lines.push(line + i.min(source_height));
+    /// An outer doc after an inner one starts the next item's docs.
+    fn style(&mut self, rule: Rule, inner: bool, found: &mut Vec<usize>) {
+        if !inner && self.inner {
+            self.finish(rule, found);
         }
-        for chunk in kept.split('\n') {
-            self.kept.push_str(chunk);
-            self.kept.push('\n');
-        }
-        if self.in_cfg > 0 {
-            self.optional.push(start..self.markdown.len());
-            self.kept_optional.push(kept_start..self.kept.len());
-        }
+        self.inner |= inner;
     }
 
     fn finish(&mut self, rule: Rule, found: &mut Vec<usize>) {
+        let fragments = std::mem::take(&mut self.fragments);
+        self.inner = false;
         if rule == Rule::Maker {
-            // Both readings of a block doc's `*`, the more of the two counts per line.
-            let mut counts = std::collections::BTreeMap::<usize, (usize, usize)>::new();
-            raw_paths(&self.markdown, &self.optional, |n| {
-                counts.entry(n).or_default().0 += 1;
-            });
-            raw_paths(&self.kept, &self.kept_optional, |n| {
-                counts.entry(n).or_default().1 += 1;
-            });
-            for (n, (stripped, kept)) in counts {
-                found.extend(std::iter::repeat_n(
-                    self.source_lines[n],
-                    stripped.max(kept),
-                ));
-            }
-            // An `include!` in a Rust example loads a file no walk resolves.
-            examples(&self.markdown, |code, locations| {
-                for (line, _) in includes(code) {
-                    found.push(self.source_lines[locations[line - 1]]);
-                }
-            });
-        } else {
-            markdown(rule, &self.markdown, |n| found.push(self.source_lines[n]));
+            maker_paths(&fragments, found);
         }
-        self.markdown.clear();
-        self.source_lines.clear();
-        self.optional.clear();
-        self.kept.clear();
-        self.kept_optional.clear();
+        let optional: Vec<_> = (0..fragments.len())
+            .filter(|&i| fragments[i].optional)
+            .collect();
+        if optional.len() > MAX_OPTIONAL {
+            self.unreadable.push(fragments[optional[0]].source[0]);
+            return;
+        }
+        // Each cfg_attr fragment may be there or not, so each combination is a text rustdoc may
+        // read; a match in any counts.
+        let mut lines = std::collections::BTreeSet::new();
+        for mask in 0..1usize << optional.len() {
+            let chosen: Vec<_> = fragments
+                .iter()
+                .enumerate()
+                .filter(|(i, f)| {
+                    !f.optional || mask & 1 << optional.iter().position(|o| o == i).unwrap() != 0
+                })
+                .map(|(_, f)| f)
+                .collect();
+            let (text, source) = render(&chosen);
+            markdown(rule, &text, |n| {
+                lines.insert(source[n]);
+            });
+        }
+        found.extend(lines);
+    }
+}
+
+/// The maker rule's raw reading of one item's docs (`raw_paths`), both readings of a block doc's
+/// `*`, the more of the two counting per line.
+fn maker_paths(fragments: &[Fragment], found: &mut Vec<usize>) {
+    let mut text = String::new();
+    let mut kept = String::new();
+    let mut optional = Vec::new();
+    let mut kept_optional = Vec::new();
+    let mut source: Vec<usize> = Vec::new();
+    for fragment in fragments {
+        let (start, kept_start) = (text.len(), kept.len());
+        for (line, kept_line) in fragment.lines.iter().zip(&fragment.kept) {
+            text.push_str(line);
+            text.push('\n');
+            kept.push_str(kept_line);
+            kept.push('\n');
+        }
+        source.extend(&fragment.source);
+        if fragment.optional {
+            optional.push(start..text.len());
+            kept_optional.push(kept_start..kept.len());
+        }
+    }
+    let mut counts = std::collections::BTreeMap::<usize, (usize, usize)>::new();
+    raw_paths(&text, &optional, |n| counts.entry(n).or_default().0 += 1);
+    raw_paths(&kept, &kept_optional, |n| {
+        counts.entry(n).or_default().1 += 1
+    });
+    for (n, (stripped, kept)) in counts {
+        found.extend(std::iter::repeat_n(source[n], stripped.max(kept)));
     }
 }
 
@@ -338,7 +425,7 @@ fn attribute(docs: &mut Docs, attr: &[Token<'_>]) -> Result<()> {
             _ => None,
         };
         match text {
-            Some((text, lit)) => docs.append(&text, lit.line, lit.height),
+            Some((text, lit)) => docs.append(false, &text, &text, lit.line, lit.height),
             None => docs.unreadable.push(name.line),
         }
     }
@@ -373,11 +460,44 @@ fn attribute(docs: &mut Docs, attr: &[Token<'_>]) -> Result<()> {
     Ok(())
 }
 
+/// Where an item's body starts, if the item at `at` has a body that opens with inner docs, as an
+/// inline `mod`'s may: rustdoc joins them to the item's outer docs.
+fn inner_body(tokens: &[Token<'_>], at: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, token) in tokens.iter().enumerate().skip(at) {
+        match token.kind {
+            TokenKind::OpenParen | TokenKind::OpenBracket => depth += 1,
+            TokenKind::CloseParen | TokenKind::CloseBracket => depth = depth.checked_sub(1)?,
+            TokenKind::OpenBrace if depth == 0 => {
+                let inner = match tokens.get(i + 1).map(|t| t.kind) {
+                    Some(
+                        TokenKind::LineComment {
+                            doc_style: Some(style),
+                        }
+                        | TokenKind::BlockComment {
+                            doc_style: Some(style),
+                            ..
+                        },
+                    ) => style == DocStyle::Inner,
+                    Some(TokenKind::Pound) => {
+                        tokens.get(i + 2).is_some_and(|t| t.kind == TokenKind::Bang)
+                    }
+                    _ => false,
+                };
+                return inner.then_some(i + 1);
+            }
+            TokenKind::Semi | TokenKind::CloseBrace if depth == 0 => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Pushes each match in a doc example to `found`, and returns the lines of `doc =` values it cannot
 /// read.
 fn doc_examples(rule: Rule, source: &str, found: &mut Vec<usize>) -> Result<Vec<usize>> {
     let mut docs = Docs::default();
-    let mut tokens = tokens(source)
+    let tokens: Vec<_> = tokens(source)
         .filter(|t| {
             !matches!(
                 t.kind,
@@ -389,37 +509,47 @@ fn doc_examples(rule: Rule, source: &str, found: &mut Vec<usize>) -> Result<Vec<
                     }
             )
         })
-        .peekable();
-    while let Some(Token {
+        .collect();
+    let mut i = 0;
+    while let Some(&Token {
         kind,
         text,
         line: first,
         height,
-    }) = tokens.next()
+    }) = tokens.get(i)
     {
+        i += 1;
         match kind {
-            TokenKind::LineComment { doc_style: Some(_) } => {
-                let content = &text[3..];
-                docs.append(content.strip_prefix(' ').unwrap_or(content), first, height);
+            TokenKind::LineComment {
+                doc_style: Some(style),
+            } => {
+                docs.style(rule, style == DocStyle::Inner, found);
+                docs.append(true, &text[3..], &text[3..], first, height);
             }
             TokenKind::BlockComment {
-                doc_style: Some(_),
+                doc_style: Some(style),
                 terminated: true,
             } => {
-                for (i, line) in text[3..text.len() - 2].split('\n').enumerate() {
-                    let s = line.trim_start().strip_prefix('*').unwrap_or(line);
-                    docs.append_as(s.strip_prefix(' ').unwrap_or(s), line, first + i, 0);
-                }
+                docs.style(rule, style == DocStyle::Inner, found);
+                let body = &text[3..text.len() - 2];
+                let stripped: Vec<_> = body
+                    .split('\n')
+                    .map(|line| line.trim_start().strip_prefix('*').unwrap_or(line))
+                    .collect();
+                docs.append(true, &stripped.join("\n"), body, first, height);
             }
             TokenKind::Pound => {
-                tokens.next_if(|t| t.kind == TokenKind::Bang);
+                let inner = tokens.get(i).is_some_and(|t| t.kind == TokenKind::Bang);
+                i += usize::from(inner);
                 if tokens
-                    .next_if(|t| t.kind == TokenKind::OpenBracket)
-                    .is_some()
+                    .get(i)
+                    .is_some_and(|t| t.kind == TokenKind::OpenBracket)
                 {
+                    i += 1;
                     let mut attr = Vec::new();
                     let mut depth = 1;
-                    for token in tokens.by_ref() {
+                    while let Some(&token) = tokens.get(i) {
+                        i += 1;
                         match token.kind {
                             TokenKind::OpenBracket => depth += 1,
                             TokenKind::CloseBracket => depth -= 1,
@@ -430,14 +560,16 @@ fn doc_examples(rule: Rule, source: &str, found: &mut Vec<usize>) -> Result<Vec<
                         }
                         attr.push(token);
                     }
+                    docs.style(rule, inner, found);
                     attribute(&mut docs, &attr)?;
-                } else if rule != Rule::Maker {
+                } else {
                     docs.finish(rule, found);
                 }
             }
-            // The maker rule reads a file's docs as one text, since rustdoc joins an item's outer
-            // and inner docs.
-            _ if rule != Rule::Maker && !docs.markdown.is_empty() => docs.finish(rule, found),
+            _ if !docs.fragments.is_empty() => match inner_body(&tokens, i - 1) {
+                Some(body) => i = body,
+                None => docs.finish(rule, found),
+            },
             _ => {}
         }
     }
@@ -484,70 +616,6 @@ fn string_value(token: &Token<'_>) -> Option<String> {
         .then(|| syn::parse_str::<syn::LitStr>(token.text).ok())
         .flatten()
         .map(|s| s.value())
-}
-
-/// Each `include!` with what it loads: the path of one string literal, which the caller checks
-/// against the files its walk reads, or `None` for anything else, which it cannot read, but
-/// exactly `concat!(env!("OUT_DIR"), "<...>.rs")`, a build script's generated code, which is
-/// left out. An off feature hides an included file from clippy.
-pub(super) fn includes(source: &str) -> Vec<(usize, Option<String>)> {
-    let mut tokens = code_tokens(source).peekable();
-    let mut found = Vec::new();
-    while let Some(token) = tokens.next() {
-        if !(matches!(token.kind, TokenKind::Ident | TokenKind::RawIdent)
-            && token.text.strip_prefix("r#").unwrap_or(token.text) == "include")
-        {
-            continue;
-        }
-        // `use std::include as inc;` renames the macro past this check.
-        if tokens.next_if(|t| t.text == "as").is_some() {
-            found.push((token.line, None));
-            continue;
-        }
-        if tokens.next_if(|t| t.kind == TokenKind::Bang).is_none() {
-            continue;
-        }
-        let open = tokens.next_if(|t| {
-            matches!(
-                t.kind,
-                TokenKind::OpenParen | TokenKind::OpenBrace | TokenKind::OpenBracket
-            )
-        });
-        if open.is_none() {
-            found.push((token.line, None));
-            continue;
-        }
-        let mut args = Vec::new();
-        let mut depth = 1;
-        for t in tokens.by_ref() {
-            match t.kind {
-                TokenKind::OpenParen | TokenKind::OpenBrace | TokenKind::OpenBracket => depth += 1,
-                TokenKind::CloseParen | TokenKind::CloseBrace | TokenKind::CloseBracket => {
-                    depth -= 1
-                }
-                _ => {}
-            }
-            if depth == 0 {
-                break;
-            }
-            args.push(t);
-        }
-        let generated = |args: &[Token<'_>]| {
-            let [head @ .., file, close] = args else {
-                return false;
-            };
-            head.iter().map(|t| t.text).collect::<String>() == r#"concat!(env!("OUT_DIR"),"#
-                && string_value(file)
-                    .is_some_and(|s| Path::new(&s).extension() == Some("rs".as_ref()))
-                && close.text == ")"
-        };
-        match args.as_slice() {
-            [file] => found.push((token.line, string_value(file))),
-            args if generated(args) => {}
-            _ => found.push((token.line, None)),
-        }
-    }
-    found
 }
 
 /// Each attribute, `#[..]` or `#![..]`, with its line and the tokens inside its brackets; a `#`
@@ -619,41 +687,275 @@ fn fragments<'a, 't>(body: &'a [Token<'t>]) -> Vec<&'a [Token<'t>]> {
     parts.into_iter().skip(1).flat_map(fragments).collect()
 }
 
+/// Whether an attribute's tokens are what a macro variable supplies whole (`$meta`), not a
+/// matcher's binding (`$meta:meta`), which takes an attribute and puts it nowhere by itself.
+fn forwards(fragment: &[Token<'_>]) -> bool {
+    let binding = matches!(fragment, [_, _, colon, _] if colon.kind == TokenKind::Colon);
+    fragment
+        .first()
+        .is_some_and(|t| t.kind == TokenKind::Dollar)
+        && !binding
+}
+
 /// The lines of each attribute a macro variable supplies whole (`#[$meta]`, `#![$m]`,
 /// `#[cfg_attr(x, $m)]`, `# $attr`): a macro may forward a doc value through it, which no
 /// `doc =` here shows.
 pub(super) fn macro_attributes(source: &str) -> Vec<usize> {
     let mut lines = Vec::new();
     for (line, body) in attributes(source) {
-        let forwarded = fragments(&body)
-            .iter()
-            .any(|f| f.first().is_some_and(|t| t.kind == TokenKind::Dollar));
-        if forwarded && lines.last() != Some(&line) {
+        if fragments(&body).iter().any(|f| forwards(f)) {
             lines.push(line);
         }
     }
     lines
 }
 
-/// Each `#[path]` attribute, `cfg_attr`'s included, with the path of its one string literal, which
-/// the caller checks as an `include!`'s, or `None` for any other value. A module it loads behind
-/// an off feature is one clippy does not lint.
-pub(super) fn paths(source: &str) -> Vec<(usize, Option<String>)> {
+/// A `#[path]`'s file, `None` for any value but one string literal (`path = "<file>"`), or
+/// `None` again (outside) for any other attribute.
+fn path_value(fragment: &[Token<'_>]) -> Option<Option<String>> {
+    let [first, rest @ ..] = fragment else {
+        return None;
+    };
+    (first.text.strip_prefix("r#").unwrap_or(first.text) == "path").then(|| match rest {
+        [_, lit] => string_value(lit),
+        _ => None,
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum Load {
+    Include,
+    Path,
+    Module,
+}
+
+/// An inline module a load sits in: by name, by a `#[path]` naming its directory, or by an
+/// attribute a macro fills in, which may be a `#[path]`.
+#[derive(Clone, PartialEq, Debug)]
+pub(super) enum Frame {
+    Name(String),
+    Dir(String),
+    Unknown,
+}
+
+/// A file a Rust file loads: `include!`'s path, `#[path]`'s or a `mod`'s name, or `None` where
+/// the check cannot read it; and the inline modules around it, outermost first.
+#[derive(Debug)]
+pub(super) struct Loaded {
+    pub(super) line: usize,
+    pub(super) load: Load,
+    pub(super) file: Option<String>,
+    pub(super) frames: Vec<Frame>,
+}
+
+/// Each file `source` loads. An `include!` gives the path of its one string literal (a trailing
+/// comma allowed), or `None` for anything else, but exactly `concat!(env!("OUT_DIR"), "<...>.rs")`,
+/// a build script's generated code, which is left out; `use std::include as other` renames the
+/// macro past this check, so gives `None`. A `mod NAME;` gives each `#[path]` on it (`cfg_attr`'s
+/// included: an off feature hides the module from clippy), or `None` where a macro fills in an
+/// attribute there, or else its name.
+pub(super) fn loads(source: &str) -> Vec<Loaded> {
+    let tokens: Vec<_> = code_tokens(source).collect();
     let mut found = Vec::new();
-    for (line, body) in attributes(source) {
-        for fragment in fragments(&body) {
-            let Some(name) = fragment.first() else {
-                continue;
-            };
-            if name.text.strip_prefix("r#").unwrap_or(name.text) != "path" {
-                continue;
+    // One entry per open brace: an inline module's frame, or `None`.
+    let mut braces: Vec<Option<Frame>> = Vec::new();
+    // The `#[path]`s and the attribute a macro fills in on the item being read.
+    let mut paths: Vec<(usize, Option<String>)> = Vec::new();
+    let mut forwarded = None;
+    let mut in_use = false;
+    let ident = |t: &Token<'_>| matches!(t.kind, TokenKind::Ident | TokenKind::RawIdent);
+    let delimiter = |t: &Token<'_>| {
+        matches!(
+            t.kind,
+            TokenKind::OpenParen | TokenKind::OpenBrace | TokenKind::OpenBracket
+        )
+    };
+    let mut i = 0;
+    while let Some(&token) = tokens.get(i) {
+        i += 1;
+        let frames = || braces.iter().flatten().cloned().collect::<Vec<_>>();
+        let name = token.text.strip_prefix("r#").unwrap_or(token.text);
+        match token.kind {
+            TokenKind::Pound => {
+                let inner = tokens.get(i).is_some_and(|t| t.kind == TokenKind::Bang);
+                i += usize::from(inner);
+                if tokens.get(i).is_some_and(|t| t.kind == TokenKind::Dollar) {
+                    // `# $attr`
+                    i += 1;
+                    forwarded = Some(token.line);
+                    continue;
+                }
+                if tokens
+                    .get(i)
+                    .is_none_or(|t| t.kind != TokenKind::OpenBracket)
+                {
+                    continue;
+                }
+                i += 1;
+                let mut body = Vec::new();
+                let mut depth = 1;
+                while let Some(&t) = tokens.get(i) {
+                    i += 1;
+                    match t.kind {
+                        TokenKind::OpenBracket => depth += 1,
+                        TokenKind::CloseBracket => depth -= 1,
+                        _ => {}
+                    }
+                    if depth == 0 {
+                        break;
+                    }
+                    body.push(t);
+                }
+                // An inline module's inner `#![path]` names its directory; with an outer one too, or
+                // one a macro may fill in, it is unknown.
+                if inner {
+                    if let Some(Some(frame)) = braces.last_mut() {
+                        for fragment in fragments(&body) {
+                            let path = path_value(fragment);
+                            if forwards(fragment) || path.is_some() {
+                                *frame = match (&*frame, path) {
+                                    (Frame::Name(_), Some(Some(dir))) => Frame::Dir(dir),
+                                    _ => Frame::Unknown,
+                                };
+                            }
+                        }
+                    }
+                    continue;
+                }
+                for fragment in fragments(&body) {
+                    if forwards(fragment) {
+                        forwarded = Some(token.line);
+                    } else if let Some(file) = path_value(fragment) {
+                        paths.push((token.line, file));
+                    }
+                }
             }
-            // `path = "<file>"` is the one form with three tokens.
-            let file = match fragment {
-                [_, _, lit] => string_value(lit),
-                _ => None,
-            };
-            found.push((line, file));
+            TokenKind::Semi => {
+                paths.clear();
+                forwarded = None;
+                in_use = false;
+            }
+            TokenKind::OpenBrace => {
+                braces.push(None);
+                paths.clear();
+                forwarded = None;
+            }
+            TokenKind::CloseBrace => {
+                braces.pop();
+            }
+            TokenKind::Ident if token.text == "use" => in_use = true,
+            TokenKind::Ident if token.text == "mod" => {
+                // `mod NAME;` or `mod NAME {`, NAME perhaps a macro variable.
+                let (module, after) = match (tokens.get(i), tokens.get(i + 1)) {
+                    (Some(n), _) if ident(n) => {
+                        (Some(n.text.strip_prefix("r#").unwrap_or(n.text)), i + 1)
+                    }
+                    (Some(d), Some(n)) if d.kind == TokenKind::Dollar && ident(n) => (None, i + 2),
+                    _ => continue,
+                };
+                match tokens.get(after).map(|t| t.kind) {
+                    Some(TokenKind::Semi) => {
+                        let frames = frames();
+                        if let Some(line) = forwarded {
+                            found.push(Loaded {
+                                line,
+                                load: Load::Path,
+                                file: None,
+                                frames,
+                            });
+                        } else if paths.is_empty() {
+                            found.push(Loaded {
+                                line: token.line,
+                                load: Load::Module,
+                                file: module.map(str::to_owned),
+                                frames,
+                            });
+                        } else {
+                            for (line, file) in paths.drain(..) {
+                                found.push(Loaded {
+                                    line,
+                                    load: Load::Path,
+                                    file,
+                                    frames: frames.clone(),
+                                });
+                            }
+                        }
+                    }
+                    Some(TokenKind::OpenBrace) => {
+                        let frame = match (forwarded, paths.as_slice(), module) {
+                            (None, [], Some(module)) => Frame::Name(module.to_owned()),
+                            (None, [(_, Some(dir))], _) => Frame::Dir(dir.clone()),
+                            _ => Frame::Unknown,
+                        };
+                        braces.push(Some(frame));
+                    }
+                    _ => continue,
+                }
+                i = after + 1;
+                paths.clear();
+                forwarded = None;
+            }
+            TokenKind::Ident | TokenKind::RawIdent if name == "include" => {
+                let mut push = |file| {
+                    found.push(Loaded {
+                        line: token.line,
+                        load: Load::Include,
+                        file,
+                        frames: Vec::new(),
+                    })
+                };
+                // `use std::include as inc;` renames the macro; outside a `use` it is a cast.
+                if tokens.get(i).is_some_and(|t| t.text == "as") {
+                    if in_use {
+                        push(None);
+                    }
+                    continue;
+                }
+                if tokens.get(i).is_none_or(|t| t.kind != TokenKind::Bang) {
+                    continue;
+                }
+                i += 1;
+                if tokens.get(i).is_none_or(|t| !delimiter(t)) {
+                    push(None);
+                    continue;
+                }
+                i += 1;
+                let mut args = Vec::new();
+                let mut depth = 1;
+                while let Some(&t) = tokens.get(i) {
+                    i += 1;
+                    if delimiter(&t) {
+                        depth += 1;
+                    } else if matches!(
+                        t.kind,
+                        TokenKind::CloseParen | TokenKind::CloseBrace | TokenKind::CloseBracket
+                    ) {
+                        depth -= 1;
+                    }
+                    if depth == 0 {
+                        break;
+                    }
+                    args.push(t);
+                }
+                if args.last().is_some_and(|t| t.kind == TokenKind::Comma) {
+                    args.pop();
+                }
+                let generated = |args: &[Token<'_>]| {
+                    let [head @ .., file, close] = args else {
+                        return false;
+                    };
+                    head.iter().map(|t| t.text).collect::<String>() == r#"concat!(env!("OUT_DIR"),"#
+                        && string_value(file)
+                            .is_some_and(|s| Path::new(&s).extension() == Some("rs".as_ref()))
+                        && close.text == ")"
+                };
+                match args.as_slice() {
+                    [file] => push(string_value(file)),
+                    args if generated(args) => {}
+                    _ => push(None),
+                }
+            }
+            _ => {}
         }
     }
     found

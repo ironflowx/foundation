@@ -69,9 +69,18 @@ fn read(path: &Path) -> Result<String> {
     fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()).into())
 }
 
+struct Scan<'w, W> {
+    rule: Rule,
+    cwd: PathBuf,
+    // Each file read as loaded, with the name its `mod` files sit under.
+    visited: HashSet<(PathBuf, Option<String>)>,
+    // Each finding printed, by file, so a file read twice reports it once.
+    printed: HashSet<(PathBuf, usize, String)>,
+    output: &'w mut W,
+}
+
 fn scan(rule: Rule, roots: &[PathBuf], output: &mut impl Write) -> Result<bool> {
     let cwd = env::current_dir()?;
-    let mut failed = false;
     let mut files = Vec::new();
     for root in roots {
         let entries = WalkDir::new(root)
@@ -92,138 +101,258 @@ fn scan(rule: Rule, roots: &[PathBuf], output: &mut impl Write) -> Result<bool> 
             }
         }
     }
-    let mut seen: HashSet<_> = files.iter().filter_map(|p| p.canonicalize().ok()).collect();
+    let mut scan = Scan {
+        rule,
+        cwd: cwd.canonicalize()?,
+        visited: HashSet::new(),
+        printed: HashSet::new(),
+        output,
+    };
+    let mut failed = false;
     for path in &files {
-        failed |= check_file(rule, path, &cwd, &mut seen, output)?;
+        failed |= scan.check(path, None)?;
     }
     Ok(failed)
 }
 
-/// Where a file an `include!` or `#[path]` names lies, from the file that names it: `None` when
-/// the walk cannot read it there (missing, not `.rs`, or under `target` or `.git`).
-fn loaded(dir: &Path, file: &str) -> Option<(PathBuf, PathBuf)> {
-    let path = dir.join(file);
+/// The canonical path of a file a load names, `None` when the walk cannot read it there (not
+/// `.rs`, or under `target` or `.git`).
+fn readable(path: &Path) -> Option<PathBuf> {
     let canonical = path.canonicalize().ok()?;
     let skipped = canonical
         .components()
         .any(|c| c.as_os_str() == "target" || c.as_os_str() == ".git");
     (canonical.is_file() && canonical.extension().is_some_and(|e| e == "rs") && !skipped)
-        .then_some((path, canonical))
+        .then_some(canonical)
 }
 
-/// Checks one file, and then each file it loads that no walk of this rule reads (an exempt
-/// crate's, say), under this rule, since it is compiled where the file that loads it is. `seen`
-/// holds the files read so far.
-fn check_file(
-    rule: Rule,
-    path: &Path,
-    cwd: &Path,
-    seen: &mut HashSet<PathBuf>,
-    output: &mut impl Write,
-) -> Result<bool> {
-    let mut failed = false;
-    let source = read(path)?;
-    let (mut lines, unreadable) = rust::matches(rule, path, &source)?;
-    let rust_file = path.extension().is_some_and(|e| e == "rs");
-    let dir = path.parent().unwrap_or(Path::new("."));
-    // An included or path-loaded file passes where a walk of this rule reads it, and is checked
-    // after this one where it does not; anything else is refused.
-    let mut unread_includes = Vec::new();
-    let mut unread_paths = Vec::new();
-    let mut load = Vec::new();
-    if rust_file {
-        for (loads, unread) in [
-            (rust::includes(&source), &mut unread_includes),
-            (rust::paths(&source), &mut unread_paths),
-        ] {
-            for (line, file) in loads {
-                match file.as_deref().and_then(|f| loaded(dir, f)) {
-                    Some((path, canonical)) => {
-                        if seen.insert(canonical) {
-                            load.push(path);
-                        }
-                    }
-                    None => unread.push(line),
-                }
+/// The directory, and the name `mod` files sit under, inside the inline modules `frames` of a
+/// file in `dir` whose `mod` files sit under `relative`.
+fn inline_dir(
+    dir: &Path,
+    relative: Option<String>,
+    frames: &[rust::Frame],
+) -> Option<(PathBuf, Option<String>)> {
+    let mut dir = dir.to_owned();
+    let mut relative = relative;
+    for frame in frames {
+        match frame {
+            rust::Frame::Dir(path) => {
+                dir.push(path);
+                relative = None;
+            }
+            rust::Frame::Name(name) => {
+                dir.extend(relative.take());
+                dir.push(name);
+            }
+            rust::Frame::Unknown => return None,
+        }
+    }
+    Some((dir, relative))
+}
+
+/// The files a load may name, from a file in `dir` read with each of `relatives`, each with the
+/// name its own `mod` files then sit under: `None` where an inline module's directory is unknown.
+/// As rustc, a file loaded by `include!` or `#[path]` owns its directory, as a `mod.rs` does.
+fn candidates(
+    load: &rust::Loaded,
+    file: &str,
+    dir: &Path,
+    relatives: &[Option<String>],
+) -> Option<Vec<(PathBuf, Option<String>)>> {
+    let mut found = Vec::new();
+    for relative in relatives {
+        let (inline, relative) = inline_dir(dir, relative.clone(), &load.frames)?;
+        match load.load {
+            rust::Load::Include => found.push((dir.join(file), None)),
+            rust::Load::Path => found.push((inline.join(file), None)),
+            rust::Load::Module => {
+                let base = inline.join(relative.unwrap_or_default());
+                found.push((base.join(format!("{file}.rs")), Some(file.to_owned())));
+                found.push((base.join(file).join("mod.rs"), None));
             }
         }
     }
-    // Fail closed: what the check cannot read, a doc value, an attribute a macro fills in or a
-    // file it cannot load, may hold the banned call.
-    let refusals = [
-        (rule.reads_docs(), unreadable, "a doc value"),
-        (
-            rule.reads_docs() && rust_file,
-            rust::macro_attributes(&source),
-            "an attribute a macro fills in, which",
-        ),
-        (true, unread_includes, "an include!"),
-        (true, unread_paths, "a #[path]"),
-    ];
-    let mut findings = Vec::new();
-    for (applies, refused, what) in refusals {
-        for line in refused.into_iter().filter(|_| applies) {
+    Some(found)
+}
+
+impl<W: Write> Scan<'_, W> {
+    /// Checks one file, as the walk reads it (`loaded` is `None`) or as another file loads it,
+    /// with the name its `mod` files sit under, and then each file it loads under this rule,
+    /// since it is compiled where the file that loads it is. A loaded file has no path allowance:
+    /// that is for its own crate.
+    fn check(&mut self, path: &Path, loaded: Option<Option<String>>) -> Result<bool> {
+        let rule = self.rule;
+        let source = read(path)?;
+        let canonical = path.canonicalize()?;
+        if let Some(relative) = &loaded
+            && !self.visited.insert((canonical.clone(), relative.clone()))
+        {
+            return Ok(false);
+        }
+        let (mut lines, unreadable) = rust::matches(rule, path, &source)?;
+        let rust_file = path.extension().is_some_and(|e| e == "rs");
+        let dir = path.parent().unwrap_or(Path::new("."));
+        // The walk cannot tell a file's module: a crate root or `mod.rs` owns its directory, any
+        // other file may be loaded by `mod` (its `mod` files sit under its name) or by `#[path]`,
+        // and both count.
+        let relatives = loaded.clone().map_or_else(
+            || {
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default();
+                let parent = dir.file_name().and_then(|s| s.to_str());
+                let root = matches!(stem, "lib" | "main" | "mod" | "build")
+                    || matches!(parent, Some("tests" | "examples" | "benches" | "bin"));
+                let mut relatives = vec![None];
+                if !root {
+                    relatives.push(Some(stem.to_owned()));
+                }
+                relatives
+            },
+            |relative| vec![relative],
+        );
+        // A loaded file passes where it is a Rust file the walk could read, and is checked after
+        // this one; anything else is refused. The walk reads a `mod` file where it lies, as its
+        // own crate's, unless an inline module's `#[path]` moves it.
+        let mut refused = Vec::new();
+        let mut next = Vec::new();
+        let loads = if rust_file {
+            rust::loads(&source)
+        } else {
+            Vec::new()
+        };
+        for load in loads {
+            let natural = load
+                .frames
+                .iter()
+                .all(|f| matches!(f, rust::Frame::Name(_)));
+            if loaded.is_none() && load.load == rust::Load::Module && natural {
+                continue;
+            }
+            let what = match load.load {
+                rust::Load::Include => "an include!",
+                rust::Load::Path => "a #[path]",
+                rust::Load::Module => "a mod",
+            };
+            let Some(candidates) = load
+                .file
+                .as_deref()
+                .and_then(|file| candidates(&load, file, dir, &relatives))
+            else {
+                refused.push((load.line, what));
+                continue;
+            };
+            let mut found = false;
+            let mut unreadable = false;
+            for (path, relative) in candidates {
+                if !path.exists() {
+                    continue;
+                }
+                found = true;
+                match readable(&path) {
+                    Some(_) => next.push((path, relative)),
+                    None => unreadable = true,
+                }
+            }
+            // A missing `mod` file is one no build compiles.
+            if unreadable || (!found && load.load != rust::Load::Module) {
+                refused.push((load.line, what));
+            }
+        }
+        // Fail closed: what the check cannot read, a doc value, an attribute a macro fills in or a
+        // file it cannot load, may hold the banned call.
+        let mut findings = Vec::new();
+        let mut refuse = |line: usize, what: &str| {
             let text = source.lines().nth(line - 1).unwrap_or_default();
             findings.push((
                 line,
                 format!("{what} this check cannot read, so it refuses it: {text}"),
             ));
-        }
-    }
-    let relative = path.strip_prefix(cwd).unwrap_or(path);
-    let relative = relative.strip_prefix(".").unwrap_or(relative);
-    // Core's who.rs may name the engine's maker once in its docs, and use it in no code.
-    if rule == Rule::Maker && relative == Path::new("crates/ironflowx-core/src/who.rs") {
-        let code = rust::code(rule, &source);
-        if code.is_empty() && lines.len() > 1 {
-            writeln!(
-                output,
-                "{}: {} uses in its docs, beyond its one",
-                path.display(),
-                lines.len()
-            )?;
-            failed = true;
-        }
-        lines = code;
-    }
-    let capped = rule == Rule::Clock
-        && [
-            "crates/ironflowx-events/tests/rules.rs",
-            "crates/ironflowx-execution/tests/rules.rs",
-        ]
-        .iter()
-        .any(|p| relative == Path::new(p));
-    if capped {
-        if lines.len() > 1 {
-            writeln!(
-                output,
-                "{}: {} uses, beyond its one helper",
-                path.display(),
-                lines.len()
-            )?;
-            failed = true;
-        }
-    } else {
-        // Keep the original source line in diagnostics, including for doctests.
-        let mut hits = lines.into_iter().peekable();
-        for (index, text) in source.lines().enumerate() {
-            let line = index + 1;
-            if hits.next_if_eq(&line).is_some() {
-                findings.push((line, text.to_owned()));
-                while hits.next_if_eq(&line).is_some() {}
+        };
+        if rule.reads_docs() {
+            for line in unreadable {
+                refuse(line, "a doc value");
+            }
+            if rust_file {
+                for line in rust::macro_attributes(&source) {
+                    refuse(line, "an attribute a macro fills in, which");
+                }
             }
         }
+        for (line, what) in refused {
+            refuse(line, what);
+        }
+        // An allowance is by the file, however a load spells its path.
+        let relative = canonical.strip_prefix(&self.cwd).unwrap_or(&canonical);
+        let walked = loaded.is_none();
+        let mut failed = false;
+        // Core's who.rs may name the engine's maker once in its docs, and use it in no code.
+        if walked
+            && rule == Rule::Maker
+            && relative == Path::new("crates/ironflowx-core/src/who.rs")
+        {
+            let code = rust::code(rule, &source);
+            if code.is_empty() && lines.len() > 1 {
+                let text = format!("{} uses in its docs, beyond its one", lines.len());
+                failed |= self.print(path, &canonical, None, text)?;
+            }
+            lines = code;
+        }
+        let capped = walked
+            && rule == Rule::Clock
+            && [
+                "crates/ironflowx-events/tests/rules.rs",
+                "crates/ironflowx-execution/tests/rules.rs",
+            ]
+            .iter()
+            .any(|p| relative == Path::new(p));
+        if capped {
+            if lines.len() > 1 {
+                let text = format!("{} uses, beyond its one helper", lines.len());
+                failed |= self.print(path, &canonical, None, text)?;
+            }
+        } else {
+            // Keep the original source line in diagnostics, including for doctests.
+            let mut hits = lines.into_iter().peekable();
+            for (index, text) in source.lines().enumerate() {
+                let line = index + 1;
+                if hits.next_if_eq(&line).is_some() {
+                    findings.push((line, text.to_owned()));
+                    while hits.next_if_eq(&line).is_some() {}
+                }
+            }
+        }
+        // In line order; a refusal before a match on the same line.
+        findings.sort_by_key(|(line, _)| *line);
+        for (line, text) in findings {
+            failed |= self.print(path, &canonical, Some(line), text)?;
+        }
+        for (path, relative) in next {
+            failed |= self.check(&path, Some(relative))?;
+        }
+        Ok(failed)
     }
-    // In line order; a refusal before a match on the same line.
-    findings.sort_by_key(|(line, _)| *line);
-    for (line, text) in findings {
-        writeln!(output, "{}:{line}: {text}", path.display())?;
-        failed = true;
+
+    /// Prints a finding unless this file printed it before; whether it did.
+    fn print(
+        &mut self,
+        path: &Path,
+        canonical: &Path,
+        line: Option<usize>,
+        text: String,
+    ) -> Result<bool> {
+        let key = (canonical.to_owned(), line.unwrap_or(0), text);
+        if !self.printed.insert(key.clone()) {
+            return Ok(false);
+        }
+        match line {
+            Some(line) => writeln!(self.output, "{}:{line}: {}", path.display(), key.2)?,
+            None => writeln!(self.output, "{}: {}", path.display(), key.2)?,
+        }
+        Ok(true)
     }
-    for path in load {
-        failed |= check_file(rule, &path, cwd, seen, output)?;
-    }
-    Ok(failed)
 }
 
 fn run() -> Result<bool> {

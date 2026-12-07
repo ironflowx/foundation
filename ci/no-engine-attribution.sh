@@ -4,8 +4,9 @@
 # whose own path does not resolve, behind an off feature, and in doc text, in every Rust file
 # outside the engine crate and the fixtures. Core's who.rs may name it once in its docs, and use
 # it in no code.
-# Code is read as tokens. A file's doc text (`///`, `//!`, `/** */`, and a `doc =` string literal,
-# `r#doc` and cfg_attr's included) is read raw as one text, prose included, and a block doc twice,
+# Code is read as tokens. Each item's doc text (`///`, `//!`, `/** */`, and a `doc =` string
+# literal, `r#doc` and cfg_attr's included; a module's outer and inner docs joined) is read raw as
+# one text, prose included, and a block doc twice,
 # with and without its line-leading `*`, the larger count per line kept: an `engine` after `::`
 # counts, with whitespace, `#`, `>`, `*` (anywhere, not only at a line's start) and comments
 # between them skipped. It refuses what it cannot read: a cfg_attr fragment that a walk from a
@@ -25,8 +26,9 @@
 # in code it lints, not in a doctest. Nor a `::` in a `mod x;` declaration's outer docs whose
 # `engine` is in `x.rs`'s inner docs, since each file is read alone (a fence there with the whole
 # call in `x.rs` is caught); no `mod x;` here carries doc text.
-# What it cannot read and refuses, and how it follows an `include!` or a `#[path]` into a file
-# its walk skips, is in ci/README.md, "Source ban checks" (D184), with the limits there.
+# What it cannot read and refuses, and how it follows an `include!`, a `#[path]` or a loaded
+# file's `mod` into a file its walk skips, is in ci/README.md, "Source ban checks" (D184), with
+# the limits there.
 # shortcut: names, not paths. It refuses another type's or module's `engine` (`Harness::engine()`,
 # `use base64::engine;`, `use codec::engine::{A, B};`, `use codec::engine::*;`), in code or docs;
 # a path going on with a macro variable (`codec::engine::$name`); tokens used as data

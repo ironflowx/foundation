@@ -277,7 +277,12 @@ fn clippy_copies_preserve_all_settings_and_ban_multiplicities() {
 #[test]
 fn doc_reading_rules_refuse_a_doc_value_they_cannot_read() {
     let dir = tempfile::tempdir().unwrap();
-    let source = "/// Keys are attributed with [`SubmitAs::key`].\n#[doc = include_str!(\"guide.md\")]\nfn a() {}\n#[cfg_attr(docsrs, doc = concat!(\"x\"))]\nfn b() {}\n#[doc = \"read\"]\nfn c() {}";
+    // Past ten cfg_attr fragments, an item's docs are more texts than the check reads.
+    let source = format!(
+        "/// Keys are attributed with [`SubmitAs::key`].\n#[doc = include_str!(\"guide.md\")]\nfn a() {{}}\n#[cfg_attr(docsrs, doc = concat!(\"x\"))]\nfn b() {{}}\n#[doc = \"read\"]\nfn c() {{}}\n{}fn d() {{}}\n{}fn e() {{}}\n",
+        "#[cfg_attr(docsrs, doc = \"x\")]\n".repeat(11),
+        "#[cfg_attr(docsrs, doc = \"x\")]\n".repeat(10),
+    );
     fs::write(dir.path().join("lib.rs"), source).unwrap();
     for rule in ["key-attribution", "engine-event", "engine-attribution"] {
         let out = check(dir.path(), &[rule, "lib.rs"]);
@@ -285,7 +290,8 @@ fn doc_reading_rules_refuse_a_doc_value_they_cannot_read() {
         assert_eq!(
             String::from_utf8(out.stdout).unwrap(),
             "lib.rs:2: a doc value this check cannot read, so it refuses it: #[doc = include_str!(\"guide.md\")]\n\
-             lib.rs:4: a doc value this check cannot read, so it refuses it: #[cfg_attr(docsrs, doc = concat!(\"x\"))]\n",
+             lib.rs:4: a doc value this check cannot read, so it refuses it: #[cfg_attr(docsrs, doc = concat!(\"x\"))]\n\
+             lib.rs:8: a doc value this check cannot read, so it refuses it: #[cfg_attr(docsrs, doc = \"x\")]\n",
             "{rule}"
         );
     }
@@ -313,6 +319,8 @@ include!("hidden/.rs");
 include!("missing.rs");
 use std::include as inc;
 use core::{include as other};
+include!("cases.rs",);
+let _ = include as u8;
 "#;
     fs::write(dir.path().join("lib.rs"), source).unwrap();
     // The walk reads `cases.rs` and `nested/cases.rs`, not `hidden/.rs`, which has no extension.
@@ -359,6 +367,7 @@ macro_rules! supplied { ($attr:tt) => { # $attr fn s() {} }; }
 macro_rules! lone { ($n:ident) => { # (); let $n = [0]; }; }
 macro_rules! harmless { ($f:literal, $n:literal) => { #[cfg(feature = $f)] #[serde(rename = $n)] #[cfg_attr($p, allow(dead_code))] #[cfg_attr(all(), cfg(any(feature = "a", $f)))] fn x() {} }; }
 macro_rules! twice { ($m:meta) => { #[cfg_attr(all(), cfg_attr(all(), $m))] fn t() {} }; }
+macro_rules! named { ($n:ident) => { #[$n = "x"] fn n() {} }; }
 "#;
     fs::write(dir.path().join("lib.rs"), source).unwrap();
     let message = |n: usize| {
@@ -370,7 +379,7 @@ macro_rules! twice { ($m:meta) => { #[cfg_attr(all(), cfg_attr(all(), $m))] fn t
     for rule in ["key-attribution", "engine-event", "engine-attribution"] {
         let out = check(dir.path(), &[rule, "lib.rs"]);
         assert_eq!(out.status.code(), Some(1), "{rule}: {out:?}");
-        let expected = [1, 3, 4, 8, 9, 12].map(message).concat();
+        let expected = [1, 3, 4, 8, 9, 12, 13].map(message).concat();
         assert_eq!(String::from_utf8(out.stdout).unwrap(), expected, "{rule}");
     }
     for rule in ["event-clock", "digest-codec"] {
@@ -406,12 +415,17 @@ fn a_file_the_walk_skips_is_checked_where_it_is_included() {
             "fn g(id: KeyId) { SubmitAs::key(id); }\n",
         ),
         ("crates/ironflowx-doors/src/sibling.rs", "fn s() {}\n"),
+        (
+            "crates/ironflowx-authz/src/paths.rs",
+            "fn p(id: KeyId) { SubmitAs::key(id); }\n",
+        ),
+        ("crates/ironflowx-doors/.git/helper.rs", "fn clean() {}\n"),
     ] {
         let file = dir.path().join(file);
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(file, source).unwrap();
     }
-    let source = "#[cfg(feature = \"off\")]\ninclude!(\"../../ironflowx-authz/src/helpers.rs\");\ninclude!(\"../target/gen.rs\");\ninclude!(\"sibling.rs\");\n#[path = \"../../ironflowx-authz/src/clean.rs\"]\nmod clean;\n#[path = \"../../ironflowx-authz/src/helpers.rs\"]\nmod again;\ninclude!(\"../../ironflowx-authz/src/folder.rs\");\n";
+    let source = "#[cfg(feature = \"off\")]\ninclude!(\"../../ironflowx-authz/src/helpers.rs\");\ninclude!(\"../target/gen.rs\");\ninclude!(\"sibling.rs\");\n#[path = \"../../ironflowx-authz/src/clean.rs\"]\nmod clean;\n#[path = \"../../ironflowx-authz/src/paths.rs\"]\nmod again;\ninclude!(\"../../ironflowx-authz/src/folder.rs\");\n#[path = \"../.git/helper.rs\"]\nmod git;\n";
     fs::write(doors.join("src/lib.rs"), source).unwrap();
     // A directory the walk skips, named as a Rust file.
     fs::create_dir(dir.path().join("crates/ironflowx-authz/src/folder.rs")).unwrap();
@@ -422,7 +436,9 @@ fn a_file_the_walk_skips_is_checked_where_it_is_included() {
         String::from_utf8(out.stdout).unwrap(),
         "crates/ironflowx-doors/src/lib.rs:3: an include! this check cannot read, so it refuses it: include!(\"../target/gen.rs\");\n\
          crates/ironflowx-doors/src/lib.rs:9: an include! this check cannot read, so it refuses it: include!(\"../../ironflowx-authz/src/folder.rs\");\n\
-         crates/ironflowx-doors/src/../../ironflowx-authz/src/helpers.rs:1: fn h(id: KeyId) { SubmitAs::key(id); }\n"
+         crates/ironflowx-doors/src/lib.rs:10: a #[path] this check cannot read, so it refuses it: #[path = \"../.git/helper.rs\"]\n\
+         crates/ironflowx-doors/src/../../ironflowx-authz/src/helpers.rs:1: fn h(id: KeyId) { SubmitAs::key(id); }\n\
+         crates/ironflowx-doors/src/../../ironflowx-authz/src/paths.rs:1: fn p(id: KeyId) { SubmitAs::key(id); }\n"
     );
 }
 
@@ -440,6 +456,10 @@ mod missing;
 mod forwarded;
 macro_rules! hash { () => { # }; }
 #[cfg_attr(feature = "x", path = "missing2.rs")] mod m2;
+#[path = "sub"] mod external { mod ok; }
+#[path = "./lib.rs"] mod itself;
+#[path = "gone.rs"] use std::fmt; mod after_use;
+#[path = "gone.rs"] fn f() { mod in_body; }
 "#;
     fs::write(dir.path().join("lib.rs"), source).unwrap();
     fs::create_dir(dir.path().join("sub")).unwrap();
@@ -467,16 +487,18 @@ macro_rules! hash { () => { # }; }
 }
 
 #[test]
-fn an_include_in_a_doc_example_counts() {
+fn a_load_in_a_doc_example_counts() {
     let dir = tempfile::tempdir().unwrap();
-    let source = "/// Mentions `include!(\"cases.inc\")` in prose.\n/// ```\n/// include!(\"cases.inc\");\n/// ```\nfn a() {}\n";
+    let source = "/// Mentions `include!(\"cases.inc\")` in prose.\n/// ```\n/// include!(\"cases.inc\");\n/// #[path = \"cases.inc\"] mod cases;\n/// mod other;\n/// mod inline {}\n/// ```\nfn a() {}\n";
     fs::write(dir.path().join("lib.rs"), source).unwrap();
     for rule in ["key-attribution", "engine-event", "engine-attribution"] {
         let out = check(dir.path(), &[rule, "lib.rs"]);
         assert_eq!(out.status.code(), Some(1), "{rule}: {out:?}");
         assert_eq!(
             String::from_utf8(out.stdout).unwrap(),
-            "lib.rs:3: /// include!(\"cases.inc\");\n",
+            "lib.rs:3: /// include!(\"cases.inc\");\n\
+             lib.rs:4: /// #[path = \"cases.inc\"] mod cases;\n\
+             lib.rs:5: /// mod other;\n",
             "{rule}"
         );
     }
@@ -495,4 +517,337 @@ fn findings_print_in_line_order() {
          lib.rs:5: fn d() { Self::key(); }\n\
          lib.rs:9: a doc value this check cannot read, so it refuses it: #[doc = concat!(\"x\")]\n"
     );
+}
+
+#[test]
+fn key_and_event_checks_read_examples_as_rustdoc_builds_them() {
+    let dir = tempfile::tempdir().unwrap();
+    // Quoted and trailing tags, a common indent with an unmatched quote, exclusive cfg_attr
+    // fences, outer and inner module docs joined, an item's docs after a module's, a `doc =`
+    // indented past prose, an item's docs kept from the next module's, an indented block, a Rust
+    // tag after another, prose under a `doc =`'s indent, outer docs inside a module's body kept
+    // from its own, a function's inner docs joined, and an attribute's docs after inner ones.
+    let source = r##"/// ```"rust"
+/// Self::key(); engine_event();
+/// ```
+pub fn a() {}
+/// ```no_run,example
+/// Self::key(); engine_event();
+/// ```
+pub fn b() {}
+/// ```example,no_run
+/// Self::key(); engine_event();
+/// ```
+pub fn c() {}
+#[doc = r#"
+    Prose with a "quote.
+    ```rust
+    Self::key(); engine_event();
+    ```
+"#]
+pub fn d() {}
+#[cfg_attr(any(), doc = "```text")]
+#[cfg_attr(all(), doc = "```rust")]
+/// Self::key(); engine_event();
+/// ```
+pub fn e() {}
+/// ```rust
+pub mod f {
+    //! Self::key(); engine_event();
+    //! ```
+}
+pub mod g {
+    //! ```text
+    /// ```
+    /// Self::key(); engine_event();
+    /// ```
+    pub fn h() {}
+}
+/// Prose.
+#[doc = "    ```
+    Self::key(); engine_event();
+    ```"]
+pub fn i() {}
+/// ```rust
+pub struct S;
+pub mod j {
+    //! Self::key(); engine_event();
+    //! ```
+}
+/// ```rust
+pub mod k {
+    #![doc = "Self::key(); engine_event();"]
+    //! ```
+}
+/// Prose.
+///
+///     Self::key(); engine_event();
+pub fn l() {}
+/// ```example,rust
+/// Self::key(); engine_event();
+/// ```
+pub fn m() {}
+#[doc = "Prose."]
+///
+///    Self::key(); engine_event();
+pub fn n() {}
+///Prose.
+#[doc = "x"]
+pub fn o() {}
+/// ```rust
+pub mod p {
+    /// Self::key(); engine_event();
+    /// ```
+    pub fn q() {}
+}
+/// ```rust
+pub mod r {
+    #[doc = "Self::key(); engine_event();"]
+    /// ```
+    pub fn s() {}
+}
+/// ```rust
+pub fn u(_: [u8; 1]) {
+    //! Self::key(); engine_event();
+    //! ```
+}
+pub mod v {
+    #![doc = "```text"]
+    #[doc = "```"]
+    #[doc = "Self::key(); engine_event();"]
+    #[doc = "```"]
+    pub fn w() {}
+}"##;
+    fs::write(dir.path().join("lib.rs"), source).unwrap();
+    for rule in ["key-attribution", "engine-event"] {
+        let out = check(dir.path(), &[rule, "lib.rs"]);
+        assert_eq!(out.status.code(), Some(1), "{rule}: {out:?}");
+        // rustdoc tests each but lines 10, 39, 45, 63, 70 and 76.
+        let expected: String = [2, 6, 16, 22, 27, 33, 50, 55, 58, 82, 88]
+            .iter()
+            .map(|n| format!("lib.rs:{n}: {}\n", source.lines().nth(n - 1).unwrap()))
+            .collect();
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), expected, "{rule}");
+    }
+}
+
+#[test]
+fn a_loaded_file_s_modules_are_checked_where_rustc_finds_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = "fn k(id: KeyId) { SubmitAs::key(id); }\n";
+    let support = "crates/ironflowx-authz/src/support";
+    let mod_rs = "pub mod child;\nmod inner {\n    fn f() {}\n    #[path = \"helper.rs\"]\n    mod helper;\n}\nmod gone;\npub mod nested;\n#[path = \"elsewhere\"]\nmod moved {\n    mod m;\n}\nmod quiet {\n    #![path = \"loud\"]\n    mod q;\n}\ninclude!(\"more/inc.rs\");\nmod target;\nmacro_rules! named { ($n:ident) => { mod $n; }; }\n#[path = \"elsewhere\"]\nmod twice {\n    #![path = \"loud\"]\n    mod q;\n}\n";
+    let child = format!(
+        "{key}mod deep {{\n    #[path = \"d.rs\"]\n    mod d;\n}}\n#[path = \"far\"]\nmod far {{\n    mod f;\n}}\nmod grand;\n"
+    );
+    fs::create_dir_all(dir.path().join("crates/ironflowx-doors/src")).unwrap();
+    fs::write(
+        dir.path().join("crates/ironflowx-doors/src/lib.rs"),
+        "#[path = \"../../ironflowx-authz/src/support/mod.rs\"]\nmod support;\n",
+    )
+    .unwrap();
+    // rustc compiles each of these from the support module the doors crate loads, and neither
+    // `helper.rs` nor `far/../f.rs` beside the files that name them.
+    for (file, source) in [
+        ("mod.rs", mod_rs),
+        ("child.rs", &child),
+        ("child/deep/d.rs", key),
+        ("far/f.rs", key),
+        ("child/grand.rs", key),
+        ("helper.rs", "fn decoy(id: KeyId) { SubmitAs::key(id); }\n"),
+        ("inner/helper.rs", key),
+        ("nested/mod.rs", &format!("{key}mod leaf;\n")),
+        ("nested/leaf.rs", key),
+        ("elsewhere/m.rs", key),
+        ("loud/q.rs", key),
+        ("more/inc.rs", "mod sub;\n"),
+        ("more/sub.rs", key),
+        ("target/mod.rs", "fn t() {}\n"),
+    ] {
+        let file = dir.path().join(support).join(file);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, source).unwrap();
+    }
+    let out = check(dir.path(), &["key-attribution", "crates"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let loaded = "crates/ironflowx-doors/src/../../ironflowx-authz/src/support";
+    let expected: String = [
+        "mod.rs:18: a mod this check cannot read, so it refuses it: mod target;",
+        "mod.rs:19: a mod this check cannot read, so it refuses it: macro_rules! named { ($n:ident) => { mod $n; }; }",
+        "mod.rs:23: a mod this check cannot read, so it refuses it:     mod q;",
+        "child.rs:1",
+        "child/deep/d.rs:1",
+        "far/f.rs:1",
+        "child/grand.rs:1",
+        "inner/helper.rs:1",
+        "nested/mod.rs:1",
+        "nested/leaf.rs:1",
+        "elsewhere/m.rs:1",
+        "loud/q.rs:1",
+        "more/sub.rs:1",
+    ]
+    .iter()
+    .map(|f| {
+        let tail = if f.contains(": ") {
+            ""
+        } else {
+            ": fn k(id: KeyId) { SubmitAs::key(id); }"
+        };
+        format!("{loaded}/{f}{tail}\n")
+    })
+    .collect();
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), expected);
+}
+
+#[test]
+fn a_path_in_an_inline_module_resolves_as_rustc_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let doors = dir.path().join("crates/ironflowx-doors");
+    let inline = |file: &str| format!("mod inner {{\n    #[path = \"{file}\"]\n    mod x;\n}}\n");
+    // A crate root and a file in `tests` own their directory; any other file's inline modules sit
+    // under its name, or beside it where a `#[path]` loads it. Each link to a text file, named
+    // as a Rust file, is refused where a load reads it.
+    for (file, source) in [
+        (
+            "src/lib.rs",
+            Some(inline("y.rs") + "#[path = \"foo.rs\"]\nmod again;\n"),
+        ),
+        ("src/inner/y.rs", Some(String::new())),
+        ("src/lib/inner/y.rs", None),
+        ("tests/t.rs", Some(inline("z.rs"))),
+        ("tests/inner/z.rs", Some(String::new())),
+        ("tests/t/inner/z.rs", None),
+        ("src/foo.rs", Some(inline("w.rs"))),
+        ("src/foo/inner/w.rs", Some(String::new())),
+        ("src/bar.rs", Some(inline("v.rs"))),
+        ("src/bar/inner/v.rs", Some(String::new())),
+    ] {
+        let file = doors.join(file);
+        match source {
+            Some(source) => {
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(file, source).unwrap();
+            }
+            None => {
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::os::unix::fs::symlink(dir.path().join("notes.txt"), file).unwrap();
+            }
+        }
+    }
+    fs::write(dir.path().join("notes.txt"), "").unwrap();
+    let out = check(
+        dir.path(),
+        &[
+            "key-attribution",
+            "crates/ironflowx-doors/src",
+            "crates/ironflowx-doors/tests/t.rs",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "crates/ironflowx-doors/src/foo.rs:2: a #[path] this check cannot read, so it refuses it:     #[path = \"w.rs\"]\n"
+    );
+}
+
+#[test]
+fn a_path_allowance_stays_in_its_own_crate() {
+    let dir = tempfile::tempdir().unwrap();
+    for (file, source) in [
+        (
+            "crates/ironflowx-events/tests/rules.rs",
+            "pub fn helper() { from_event_clock(); }\n",
+        ),
+        (
+            "crates/ironflowx-store/tests/shared.rs",
+            "#[path = \"../../ironflowx-events/tests/rules.rs\"]\nmod rules;\n",
+        ),
+        (
+            "crates/ironflowx-core/src/who.rs",
+            "/// ```\n/// Maker::engine();\n/// ```\npub struct Who;\nfn k(id: KeyId) { SubmitAs::key(id); }\n",
+        ),
+        ("crates/ironflowx-core/src/lib.rs", "mod who;\n"),
+        (
+            "crates/ironflowx-doors/src/lib.rs",
+            "#[path = \"../../ironflowx-core/src/who.rs\"]\nmod who;\n",
+        ),
+    ] {
+        let file = dir.path().join(file);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, source).unwrap();
+    }
+    for (rule, expected) in [
+        (
+            "event-clock",
+            "crates/ironflowx-store/tests/../../ironflowx-events/tests/rules.rs:1: pub fn helper() { from_event_clock(); }\n",
+        ),
+        (
+            "engine-attribution",
+            "crates/ironflowx-doors/src/../../ironflowx-core/src/who.rs:2: /// Maker::engine();\n",
+        ),
+        // Core's own `mod who;` is the walk's, under core's allowance.
+        (
+            "key-attribution",
+            "crates/ironflowx-doors/src/../../ironflowx-core/src/who.rs:5: fn k(id: KeyId) { SubmitAs::key(id); }\n",
+        ),
+    ] {
+        let out = check(dir.path(), &[rule, "crates"]);
+        assert_eq!(out.status.code(), Some(1), "{rule}: {out:?}");
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), expected, "{rule}");
+    }
+}
+
+#[test]
+fn every_rule_refuses_a_mod_whose_path_a_macro_fills_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = r#"macro_rules! module { ($m:meta) => { #[$m] mod helper; }; }
+macro_rules! discard { ($(#[$m:meta])*) => {}; }
+macro_rules! outer { ($m:meta) => { #[$m] mod outer { mod inner; } }; }
+macro_rules! inner { ($m:meta) => { mod m { #![$m] mod child; } }; }
+macro_rules! later { ($m:meta) => { #[$m] use x; mod a; #[$m] fn g() { mod b; } }; }
+macro_rules! hashed { ($a:tt) => { # $a mod h; }; }
+"#;
+    fs::write(dir.path().join("lib.rs"), source).unwrap();
+    let line = |n: usize, what: &str| {
+        format!(
+            "./lib.rs:{n}: {what} this check cannot read, so it refuses it: {}\n",
+            source.lines().nth(n - 1).unwrap()
+        )
+    };
+    let forwarded = "an attribute a macro fills in, which";
+    for rule in [
+        "event-clock",
+        "key-attribution",
+        "digest-codec",
+        "engine-event",
+        "engine-attribution",
+    ] {
+        let out = check(dir.path(), &[rule, "."]);
+        assert_eq!(out.status.code(), Some(1), "{rule}: {out:?}");
+        // The doc-reading rules also refuse the attribute itself; the matcher's binding forwards
+        // nothing.
+        let expected = if matches!(rule, "event-clock" | "digest-codec") {
+            [
+                line(1, "a #[path]"),
+                line(3, "a mod"),
+                line(4, "a mod"),
+                line(6, "a #[path]"),
+            ]
+            .concat()
+        } else {
+            [
+                line(1, forwarded),
+                line(1, "a #[path]"),
+                line(3, forwarded),
+                line(3, "a mod"),
+                line(4, forwarded),
+                line(4, "a mod"),
+                line(5, forwarded),
+                line(6, forwarded),
+                line(6, "a #[path]"),
+            ]
+            .concat()
+        };
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), expected, "{rule}");
+    }
 }
