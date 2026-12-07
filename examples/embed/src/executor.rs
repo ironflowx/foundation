@@ -14,7 +14,8 @@
 //! - every `BeginStep` answer: run the work, replay a recorded output or failure, stop on an
 //!   ended run or a sleep;
 //! - renewing the lease every `renew_after_seconds` while a step's work runs;
-//! - reporting each step and the run;
+//! - reporting each step and the run, and ending the run with a report the engine refuses as
+//!   invalid, or else handing it back, so it does not wait out its lease;
 //! - stopping work on a run at the first `Conflict`: superseded, relabelled or timed out;
 //! - ending when a claim is refused, which is how a drain shows: the run in hand is finished
 //!   first, since a drain ends only claims.
@@ -33,11 +34,13 @@ use ironflowx::core::{ErrorKind, Timestamp};
 use ironflowx::proto::{
     BeginStepRequest, BeginStepResponse, Call, Claim, ClaimRunRequest, CompleteRunRequest,
     CompleteStepRequest, CompleteStepResponse, FailRunRequest, FailStepRequest, FailStepResponse,
-    GetRunRequest, HeartbeatRequest, OpError, Operations, RunEnd, RunError, RunStatus,
+    GetRunRequest, HeartbeatRequest, OpError, Operations, ReleaseRunRequest, RunEnd, RunError,
+    RunStatus,
 };
 
 /// The code `sleep` fails a step with when the engine answers a sleep with `run`: an engine
-/// before 0.6 ignores the sleep fields, and the wait must not pass as done (T14).
+/// before 0.6 ignores the sleep fields, or the position was begun as work by another code label.
+/// The wait must not pass as done (T14).
 pub const SLEEP_UNSUPPORTED: &str = "sleep_unsupported";
 
 /// A failure the app reports, of a step's work or of the body.
@@ -166,8 +169,10 @@ impl<O: Operations + 'static> Executor<O> {
 
     /// Claims and runs one run at a time until a claim is refused, and answers that refusal:
     /// `Unavailable` once the engine drains. A run in hand is finished before the next claim.
-    /// Through the proto client a lost connection answers `Unavailable` too, and ends it: an app
-    /// that wants to ride one out calls `serve` again.
+    /// It also ends, answering the report's refusal, when a run can be neither finished nor
+    /// handed back, so the run waits out its lease. Through the proto client a lost connection
+    /// answers `Unavailable` too, and ends it: an app that wants to ride one out calls `serve`
+    /// again.
     pub async fn serve(&self) -> OpError {
         let functions: Vec<String> = self.bodies.keys().cloned().collect();
         loop {
@@ -177,15 +182,20 @@ impl<O: Operations + 'static> Executor<O> {
                 wait_seconds: self.wait_seconds,
             };
             match self.ops.claim_run(&self.call, request).await {
-                Ok(Some(claim)) => self.execute(claim).await,
+                Ok(Some(claim)) => {
+                    if let Err(unfinished) = self.execute(claim).await {
+                        return unfinished;
+                    }
+                }
                 Ok(None) => {}
                 Err(refused) => return refused,
             }
         }
     }
 
-    /// Runs one claimed run's body and reports how it stopped.
-    async fn execute(&self, claim: Claim) {
+    /// Runs one claimed run's body and reports how it stopped. Answers a refusal that left the
+    /// run neither finished nor handed back.
+    async fn execute(&self, claim: Claim) -> Result<(), OpError> {
         let body = &self.bodies[&format!("{}@{}", claim.function, claim.code)];
         let steps = Arc::new(AtomicU32::new(0));
         let lease = claim.lease.to_string();
@@ -199,12 +209,10 @@ impl<O: Operations + 'static> Executor<O> {
         };
         let stopped = body(execution).await;
         let call = &self.call;
-        // What these answer needs no action: the run ended, was retried, or this execution is
-        // over. A refusal for any other reason leaves the run to its lease.
-        let _ = match stopped {
+        let reported = match stopped {
             Ok(output) => {
                 let request = CompleteRunRequest {
-                    lease,
+                    lease: lease.clone(),
                     steps: steps.load(Ordering::SeqCst),
                     output: Some(output),
                 };
@@ -212,19 +220,44 @@ impl<O: Operations + 'static> Executor<O> {
             }
             Err(Stop::StepFailed { position, .. }) => {
                 let request = FailRunRequest {
-                    lease,
+                    lease: lease.clone(),
                     failed_step: Some(position),
                     ..FailRunRequest::default()
                 };
                 self.ops.fail_run(call, request).await.map(|_| ())
             }
-            Err(Stop::Failed(failure)) => self.fail_body(lease, failure).await,
+            Err(Stop::Failed(failure)) => self.fail_body(lease.clone(), failure).await,
             Err(Stop::Error(error)) => {
                 let failure = Failure::retryable(format!("a call failed: {error}"));
-                self.fail_body(lease, failure).await
+                self.fail_body(lease.clone(), failure).await
             }
             Err(Stop::Over(_)) => Ok(()),
         };
+        // `Conflict`: the run ended, or this execution is over; nothing is left to do.
+        let refused = match reported {
+            Err(error) if error.kind != ErrorKind::Conflict => error,
+            _ => return Ok(()),
+        };
+        // The same body would make the same report: end the run with the refusal instead.
+        if refused.kind == ErrorKind::Invalid {
+            let message = format!("the engine refused the run's report: {refused}");
+            match self
+                .fail_body(lease.clone(), Failure::final_failure(message))
+                .await
+            {
+                Err(error) if error.kind != ErrorKind::Conflict => {}
+                _ => return Ok(()),
+            }
+        }
+        // Hand the run back, so another claim takes it now; failing that, it waits out the lease.
+        match self
+            .ops
+            .release_run(call, ReleaseRunRequest { lease })
+            .await
+        {
+            Err(error) if error.kind != ErrorKind::Conflict => Err(refused),
+            _ => Ok(()),
+        }
     }
 
     async fn fail_body(&self, lease: String, failure: Failure) -> Result<(), OpError> {
@@ -304,9 +337,9 @@ impl<O: Operations + 'static> Execution<O> {
         }
     }
 
-    /// The next step, a sleep of `seconds`, within a sleep's range. The first time, the engine queues
-    /// the run until the sleep is due and this execution is over; the execution that claims it
-    /// then finds the sleep completed.
+    /// The next step, a sleep of `seconds`, within a sleep's range. The first time, the engine
+    /// queues the run until the sleep is due and this execution is over; the execution that
+    /// claims it then finds the sleep completed.
     ///
     /// # Errors
     ///
@@ -320,12 +353,15 @@ impl<O: Operations + 'static> Execution<O> {
         };
         match self.begin(request).await? {
             Begun::Recorded(recorded) => recorded.map(|_| ()),
-            // An engine before 0.6 ignored the sleep and asks for work: fail the step for good, so
-            // the run stops visibly instead of skipping its wait.
+            // The engine asks for work: it ignored the sleep, as an engine before 0.6 does, or the
+            // position was begun as work by another code label. Fail the step for good, so the
+            // run stops visibly instead of skipping its wait.
             Begun::Run { position, .. } => {
                 let failure = Failure {
                     code: Some(SLEEP_UNSUPPORTED.to_owned()),
-                    message: "the engine does not support sleeps".to_owned(),
+                    message: "the engine answered a sleep with run: it predates sleeps, or the \
+                              position was begun as work"
+                        .to_owned(),
                     final_failure: true,
                 };
                 self.fail_step(position, failure).await.map(|_| ())
@@ -364,25 +400,30 @@ impl<O: Operations + 'static> Execution<O> {
         Ok(begun)
     }
 
-    /// Runs `work`, renewing the lease every `renew_after`. A renewal refused `Conflict` drops
-    /// the work: the execution is over, and nothing it reports would count. Any other refusal,
-    /// such as a lost connection through the proto client, leaves the lease to the next renewal.
+    /// Runs `work`, renewing the lease every `renew_after`. The renewals run beside the work, so
+    /// a renewal still waiting for its answer does not hold back work that is done. A renewal
+    /// refused `Conflict` drops the work: the execution is over, and nothing it reports would
+    /// count. Any other refusal, such as a lost connection through the proto client, leaves the
+    /// lease to the next renewal.
     async fn renewing<T>(&self, work: impl Future<Output = T>) -> Result<T, Stop> {
-        let mut work = std::pin::pin!(work);
-        loop {
-            tokio::select! {
-                done = &mut work => return Ok(done),
-                () = tokio::time::sleep(self.renew_after) => {
-                    let request = HeartbeatRequest { leases: vec![self.lease.clone()] };
-                    let refused = match self.ops.heartbeat(&self.call, request).await {
-                        Ok(mut answer) => answer.results.pop().and_then(Result::err),
-                        Err(error) => Some(error),
-                    };
-                    if let Some(over) = refused.filter(|e| e.kind == ErrorKind::Conflict) {
-                        return Err(Stop::Over(Over::Conflict(over)));
-                    }
+        let renewals = async {
+            loop {
+                tokio::time::sleep(self.renew_after).await;
+                let request = HeartbeatRequest {
+                    leases: vec![self.lease.clone()],
+                };
+                let refused = match self.ops.heartbeat(&self.call, request).await {
+                    Ok(mut answer) => answer.results.pop().and_then(Result::err),
+                    Err(error) => Some(error),
+                };
+                if let Some(over) = refused.filter(|e| e.kind == ErrorKind::Conflict) {
+                    return over;
                 }
             }
+        };
+        tokio::select! {
+            done = work => Ok(done),
+            over = renewals => Err(Stop::Over(Over::Conflict(over))),
         }
     }
 

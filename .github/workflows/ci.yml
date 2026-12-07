@@ -216,7 +216,7 @@ jobs:
       - working-directory: examples/embed
         run: |
           cargo fmt --check
-          cargo clippy --locked -- -D warnings
+          cargo clippy --all-targets --locked -- -D warnings
           cargo run --locked
           cargo run --locked --bin executor
       - working-directory: examples/coffee-shop

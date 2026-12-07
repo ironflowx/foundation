@@ -1,16 +1,19 @@
 //! Runs `embed::executor`'s loop in process, on an engine with a manual clock, and makes each case
-//! it handles happen: a waiting claim, every `BeginStep` answer, a renewal during a long step, a
-//! retried step, `Conflict` from a later claim, a relabel and a step timeout, the fence check
-//! before forwarding a piece, and a drain. Each case asserts what the run's journal recorded, and
-//! panics when it differs (#385).
+//! it handles happen: a waiting claim, every `BeginStep` answer, renewals during a long step and
+//! one left unanswered, a retried step, a refused report, `Conflict` from a later claim, a relabel
+//! and a step timeout, the fence check before forwarding a piece, a sleep answered with `run`, and
+//! a drain. Each case asserts what the body was answered, the run's journal and how the run
+//! stands, and panics when one differs (#385). `tests/executor.rs` runs each as a test, for
+//! `ci/stable.sh`.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use embed::executor::{Executor, Failure, Over, Stop};
+use embed::executor::{Executor, Failure, Over, SLEEP_UNSUPPORTED, Stop};
 use ironflowx::cell::{ManualClock, new_env_ref};
+use ironflowx::core::limits::MAX_DATA_BYTES;
 use ironflowx::core::{ErrorKind, Timestamp};
 use ironflowx::operations::{Engine, FireLimit};
 use ironflowx::proto::{
@@ -90,6 +93,17 @@ impl Rig {
         explained.expect("the run is explained")
     }
 
+    /// How the run stands: its status, and its output, or its error's code or else message.
+    async fn outcome(&self, run_id: &str) -> (RunStatus, Option<String>) {
+        let run = self.run(run_id).await;
+        let ended = match (run.output, run.error) {
+            (Some(output), _) => Some(text(&output).to_owned()),
+            (None, Some(e)) => Some(error(e.code.as_ref(), &e.message)),
+            (None, None) => None,
+        };
+        (run.status, ended)
+    }
+
     /// Waits until the run is explained by `reason`.
     async fn until(&self, run_id: &str, reason: &str) {
         let deadline = tokio::time::Instant::now() + PATIENCE;
@@ -123,8 +137,20 @@ impl Rig {
             .collect()
     }
 
+    /// The engine, watched: see [`watched::Watched`].
+    fn watched(&self, hold_heartbeats: bool) -> Arc<watched::Watched> {
+        Arc::new(watched::Watched {
+            engine: Arc::clone(&self.engine),
+            seen: Log::new(),
+            hold_heartbeats,
+        })
+    }
+
     /// Serves `executor` on a task of its own.
-    fn serve(&self, executor: Executor<Engine>) -> tokio::task::JoinHandle<OpError> {
+    fn serve<O: Operations + 'static>(
+        &self,
+        executor: Executor<O>,
+    ) -> tokio::task::JoinHandle<OpError> {
         tokio::spawn(async move { executor.serve().await })
     }
 
@@ -181,11 +207,13 @@ fn function(name: &str) -> PutFunctionRequest {
 /// An executor for the scenario's engine, whose claims wait at most a second, so a due time the
 /// manual clock reaches is seen within one.
 fn executor(rig: &Rig) -> Executor<Engine> {
-    Executor::new(
-        Arc::clone(&rig.engine),
-        rig.engine.embedder_call("embed").expect("a valid name"),
-    )
-    .wait_seconds(1)
+    executor_on(Arc::clone(&rig.engine), rig)
+}
+
+/// An executor as [`executor`]'s, calling `ops` in place of the engine.
+fn executor_on<O: Operations + 'static>(ops: Arc<O>, rig: &Rig) -> Executor<O> {
+    let call = rig.engine.embedder_call("embed").expect("a valid name");
+    Executor::new(ops, call).wait_seconds(1)
 }
 
 fn text(json: &[u8]) -> &str {
@@ -267,6 +295,81 @@ fn line(kind: &JournalKind) -> String {
         ),
         other => format!("{other:?}"),
     }
+}
+
+/// An engine the scenario watches between the loop and the engine.
+mod watched {
+    use std::any::Any;
+    use std::future::Future;
+    use std::sync::Arc;
+
+    use ironflowx::core::Timestamp;
+    use ironflowx::operations::Engine;
+    use ironflowx::proto::*;
+
+    use super::Log;
+
+    /// Passes every call on to the engine, and notes each claim sent, with its wait, each claim
+    /// answered and each heartbeat answered.
+    pub(super) struct Watched {
+        pub(super) engine: Arc<Engine>,
+        pub(super) seen: Log<String>,
+        /// The engine answers each heartbeat, and the answer never reaches the loop.
+        pub(super) hold_heartbeats: bool,
+    }
+
+    impl Watched {
+        fn sent(&self, request: &(dyn Any + Send + Sync)) {
+            if let Some(claim) = request.downcast_ref::<ClaimRunRequest>() {
+                let wait = claim.wait_seconds;
+                self.seen.push(format!("claim, waiting {wait:?}"));
+            }
+        }
+
+        async fn answered(&self, answer: &(dyn Any + Send + Sync)) {
+            if let Some(claimed) = answer.downcast_ref::<Result<Option<Claim>, OpError>>() {
+                let what = match claimed {
+                    Ok(Some(_)) => "claimed",
+                    Ok(None) => "claimed none",
+                    Err(_) => "claim refused",
+                };
+                self.seen.push(what.to_owned());
+            }
+            if answer.is::<Result<HeartbeatResponse, OpError>>() {
+                self.seen.push("heartbeat answered".to_owned());
+                if self.hold_heartbeats {
+                    std::future::pending::<()>().await;
+                }
+            }
+        }
+    }
+
+    macro_rules! watched {
+        ($($service:ident {
+            $($method:ident $variant:ident: $request:ty | wire::$wire_request:ident
+                => $answer:ty | $wire_answer:ident,
+                scope $scope:ident, $effect:ident;)*
+        })*) => {
+            impl Operations for Watched {
+                $($(
+                    fn $method(
+                        &self,
+                        call: &Call,
+                        request: $request,
+                    ) -> impl Future<Output = Result<$answer, OpError>> + Send {
+                        async move {
+                            self.sent(&request);
+                            let answer = self.engine.$method(call, request).await;
+                            self.answered(&answer).await;
+                            answer
+                        }
+                    }
+                )*)*
+            }
+        };
+    }
+
+    for_each_operation!(watched);
 }
 
 /// Counts how often a step's work runs.
@@ -357,23 +460,25 @@ impl Hands {
     }
 }
 
-/// A waiting claim takes a run started after it; a sleep ends the execution; the next replays
-/// the recorded output and the recorded failure without doing their work again, and completes
+/// A sleep ends the execution; the next replays the recorded output and the recorded failure
+/// without doing their work again, answers the body with them as the first did, and completes
 /// the sleep and the run.
 async fn replays_recorded_steps_across_a_sleep() {
     let rig = Rig::open().await;
     rig.put(function("order")).await;
-    let (reserved, charged) = (Count::default(), Count::default());
-    let (r, c) = (reserved.clone(), charged.clone());
+    let (reserved, charged, answers) = (Count::default(), Count::default(), Log::new());
+    let (r, c, a) = (reserved.clone(), charged.clone(), answers.clone());
     let executor = executor(&rig).function("order", "v1", move |mut execution| {
-        let (reserved, charged) = (r.clone(), c.clone());
+        let (reserved, charged, answered) = (r.clone(), c.clone(), a.clone());
+        let number = execution.claim().lease.execution;
         async move {
-            execution
+            let table = execution
                 .step("reserve", None, |_| async move {
                     reserved.add();
                     Ok(br#""table 4""#.to_vec())
                 })
                 .await?;
+            answered.push(format!("{number} reserve: {}", text(&table)));
             let paid = execution
                 .step("charge", None, |_| async move {
                     charged.add();
@@ -381,7 +486,11 @@ async fn replays_recorded_steps_across_a_sleep() {
                 })
                 .await;
             let paid = match paid {
-                Err(Stop::StepFailed { .. }) => "at the counter",
+                Err(Stop::StepFailed { position, error }) => {
+                    let failed = format!("{position} {}", error.message);
+                    answered.push(format!("{number} charge failed: {failed}"));
+                    "at the counter"
+                }
                 Ok(_) => "by card",
                 Err(other) => return Err(other),
             };
@@ -415,6 +524,67 @@ async fn replays_recorded_steps_across_a_sleep() {
             r#"2 completed the run: "pay at the counter""#,
         ]
     );
+    assert_eq!(
+        answers.all(),
+        [
+            r#"1 reserve: "table 4""#,
+            "1 charge failed: 2 card declined",
+            r#"2 reserve: "table 4""#,
+            "2 charge failed: 2 card declined",
+        ],
+        "the replay answered the body as the first execution was answered"
+    );
+    assert_eq!(
+        rig.outcome(&run_id).await,
+        (
+            RunStatus::Completed,
+            Some(r#""pay at the counter""#.to_owned())
+        )
+    );
+    rig.close(served).await;
+}
+
+/// A claim waits for a due run: sent before the run is started, it takes the run when it starts,
+/// and the loop's next claim waits in turn.
+async fn takes_a_run_started_while_its_claim_waits() {
+    let rig = Rig::open().await;
+    rig.put(function("greet")).await;
+    let watched = rig.watched(false);
+    let executor = executor_on(Arc::clone(&watched), &rig)
+        .wait_seconds(20)
+        .function("greet", "v1", |mut execution| async move {
+            execution
+                .step("hello", None, |_| async { Ok(br#""hi""#.to_vec()) })
+                .await
+        });
+    let served = rig.serve(executor);
+    assert_eq!(watched.seen.wait(1).await, ["claim, waiting Some(20)"]);
+    let run_id = rig.start("greet").await;
+    rig.until(&run_id, "completed").await;
+    assert_eq!(
+        watched.seen.wait(3).await,
+        [
+            "claim, waiting Some(20)",
+            "claimed",
+            "claim, waiting Some(20)"
+        ],
+        "the waiting claim took the run"
+    );
+    assert_eq!(
+        rig.journal(&run_id).await,
+        [
+            "created",
+            "claimed 1",
+            "1 began 1 hello",
+            r#"1 completed 1: "hi""#,
+            r#"1 completed the run: "hi""#,
+        ]
+    );
+    assert_eq!(
+        rig.outcome(&run_id).await,
+        (RunStatus::Completed, Some(r#""hi""#.to_owned()))
+    );
+    drop(watched);
     rig.close(served).await;
 }
 
@@ -427,12 +597,12 @@ async fn retries_a_failed_step() {
         ..function("brew")
     })
     .await;
-    let attempts = Log::new();
-    let seen = attempts.clone();
+    let (attempts, answers) = (Log::new(), Log::new());
+    let (seen, answered) = (attempts.clone(), answers.clone());
     let executor = executor(&rig).function("brew", "v1", move |mut execution| {
-        let seen = seen.clone();
+        let (seen, answered) = (seen.clone(), answered.clone());
         async move {
-            execution
+            let answer = execution
                 .step("heat", None, |attempt| async move {
                     seen.push(attempt.number);
                     match attempt.number {
@@ -440,12 +610,15 @@ async fn retries_a_failed_step() {
                         _ => Ok(br#""hot""#.to_vec()),
                     }
                 })
-                .await
+                .await;
+            answered.push(answer.clone());
+            answer
         }
     });
     let served = rig.serve(executor);
     let run_id = rig.start("brew").await;
     rig.until(&run_id, "retry_delay").await;
+    let due_at = rig.run(&run_id).await.due_at.expect("a retry is due");
     // The delay is a second, give or take a tenth.
     rig.clock.step(1_100);
     rig.until(&run_id, "completed").await;
@@ -463,6 +636,18 @@ async fn retries_a_failed_step() {
         ]
     );
     assert_eq!(attempts.all(), [1, 2]);
+    assert_eq!(
+        answers.all(),
+        [
+            Err(Stop::Over(Over::Retry(due_at))),
+            Ok(br#""hot""#.to_vec())
+        ],
+        "the failed attempt was answered with its retry"
+    );
+    assert_eq!(
+        rig.outcome(&run_id).await,
+        (RunStatus::Completed, Some(r#""hot""#.to_owned()))
+    );
     rig.close(served).await;
 }
 
@@ -471,7 +656,7 @@ async fn retries_a_failed_step() {
 /// `Conflict` is reported as a body failure, so the policy retries the run.
 async fn reports_how_a_body_fails() {
     let rig = Rig::open().await;
-    for name in ["charge", "pick", "label"] {
+    for name in ["charge", "pick", "label", "export"] {
         rig.put(function(name)).await;
     }
     let executor = executor(&rig)
@@ -490,16 +675,22 @@ async fn reports_how_a_body_fails() {
             execution
                 .step("", None, |_| async { Ok(b"null".to_vec()) })
                 .await
+        })
+        .function("export", "v1", |_| async {
+            // A JSON string one byte over the limit: `CompleteRun` is refused `Invalid`.
+            Ok(format!(r#""{}""#, "a".repeat(MAX_DATA_BYTES - 1)).into_bytes())
         });
     let served = rig.serve(executor);
-    let (charge, pick, label) = (
+    let (charge, pick, label, export) = (
         rig.start("charge").await,
         rig.start("pick").await,
         rig.start("label").await,
+        rig.start("export").await,
     );
     rig.until(&charge, "failed").await;
     rig.until(&pick, "failed").await;
     rig.until(&label, "retry_delay").await;
+    rig.until(&export, "failed").await;
     assert_eq!(
         rig.journal(&charge).await,
         [
@@ -532,29 +723,72 @@ async fn reports_how_a_body_fails() {
              bytes with no control character",
         ]
     );
+    let refused = format!(
+        "the engine refused the run's report: Invalid: run output exceeds {MAX_DATA_BYTES} bytes"
+    );
+    assert_eq!(
+        rig.journal(&export).await,
+        [
+            "created".to_owned(),
+            "claimed 1".to_owned(),
+            format!("1 failed the run: {refused}"),
+        ],
+        "the refused report ended the run"
+    );
+    assert_eq!(
+        [
+            rig.outcome(&charge).await,
+            rig.outcome(&pick).await,
+            rig.outcome(&label).await,
+            rig.outcome(&export).await,
+        ],
+        [
+            (RunStatus::Failed, Some("card declined".to_owned())),
+            (RunStatus::Failed, Some("out of stock".to_owned())),
+            (
+                RunStatus::Queued,
+                Some(
+                    "a call failed: Invalid: a step name is 1 to 256 bytes with no control \
+                     character"
+                        .to_owned()
+                )
+            ),
+            (RunStatus::Failed, Some(refused)),
+        ]
+    );
     rig.close(served).await;
 }
 
-/// The loop renews the lease while a long step's work runs: the work waits for the renewal, and
-/// the run completes in the execution that claimed it.
+/// The loop renews the lease while a long step's work runs, each time before the lease lapses.
+/// The loop's timer runs on real time, so here the engine's clock follows real time while the
+/// work waits for two renewals; the run completes in the execution that claimed it.
 async fn renews_the_lease_during_a_long_step() {
     let rig = Rig::open().await;
     rig.put(function("long")).await;
-    let hands = rig.hands();
+    let (hands, leases) = (rig.hands(), Log::new());
+    let held = leases.clone();
     let executor = executor(&rig)
         .lease_seconds(10)
         .function("long", "v1", move |mut execution| {
-            let hands = hands.clone();
+            let (hands, held) = (hands.clone(), held.clone());
             let run_id = execution.claim().lease.run.to_string();
             async move {
                 execution
                     .step("long", None, |_| async move {
-                        let claimed = hands.run(&run_id).await.lease_until;
-                        // Within the lease, so a renewal moves its deadline. The loop renews
-                        // after a third of the lease's length, three seconds.
-                        hands.clock.step(5_000);
-                        while hands.run(&run_id).await.lease_until == claimed {
+                        // The loop renews after a third of the lease's length, three seconds.
+                        let begun = tokio::time::Instant::now();
+                        let mut last = hands.run(&run_id).await.lease_until;
+                        held.push(last);
+                        while held.all().len() < 3 {
                             tokio::time::sleep(Duration::from_millis(10)).await;
+                            let elapsed = i64::try_from(begun.elapsed().as_millis());
+                            let elapsed = elapsed.expect("a scenario lasts minutes");
+                            hands.clock.set(Timestamp::from_millis(START + elapsed));
+                            let now = hands.run(&run_id).await.lease_until;
+                            if now != last {
+                                held.push(now);
+                                last = now;
+                            }
                         }
                         Ok(br#""done""#.to_vec())
                     })
@@ -564,6 +798,20 @@ async fn renews_the_lease_during_a_long_step() {
     let served = rig.serve(executor);
     let run_id = rig.start("long").await;
     rig.until(&run_id, "completed").await;
+    let leases: Vec<i64> = leases
+        .all()
+        .into_iter()
+        .map(|lease| lease.expect("a running run's lease").as_millis())
+        .collect();
+    assert_eq!(leases[0], START + 10_000, "the claim's lease");
+    for pair in leases.windows(2) {
+        // A renewal moves the lease to its time plus the lease's length.
+        let renewed_at = pair[1] - 10_000;
+        assert!(
+            pair[0] - 10_000 < renewed_at && renewed_at <= pair[0],
+            "each renewal came before the lease lapsed: {leases:?}"
+        );
+    }
     assert_eq!(
         rig.journal(&run_id).await,
         [
@@ -573,6 +821,54 @@ async fn renews_the_lease_during_a_long_step() {
             r#"1 completed 1: "done""#,
             r#"1 completed the run: "done""#,
         ]
+    );
+    assert_eq!(
+        rig.outcome(&run_id).await,
+        (RunStatus::Completed, Some(r#""done""#.to_owned()))
+    );
+    rig.close(served).await;
+}
+
+/// A renewal whose answer never comes does not hold back a step's work that is done: the engine
+/// renewed the lease, and the loop reports the step and the run while the answer is still out.
+async fn finishes_a_step_while_a_renewal_is_unanswered() {
+    let rig = Rig::open().await;
+    rig.put(function("hold")).await;
+    let watched = rig.watched(true);
+    let seen = watched.seen.clone();
+    let executor = executor_on(Arc::clone(&watched), &rig)
+        .lease_seconds(10)
+        .function("hold", "v1", move |mut execution| {
+            let seen = seen.clone();
+            async move {
+                execution
+                    .step("hold", None, |_| async move {
+                        // The loop renews after three seconds; its answer is held back.
+                        while !seen.all().iter().any(|s| s == "heartbeat answered") {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        Ok(br#""held""#.to_vec())
+                    })
+                    .await
+            }
+        });
+    drop(watched);
+    let served = rig.serve(executor);
+    let run_id = rig.start("hold").await;
+    rig.until(&run_id, "completed").await;
+    assert_eq!(
+        rig.journal(&run_id).await,
+        [
+            "created",
+            "claimed 1",
+            "1 began 1 hold",
+            r#"1 completed 1: "held""#,
+            r#"1 completed the run: "held""#,
+        ]
+    );
+    assert_eq!(
+        rig.outcome(&run_id).await,
+        (RunStatus::Completed, Some(r#""held""#.to_owned()))
     );
     rig.close(served).await;
 }
@@ -677,6 +973,10 @@ async fn stops_when_a_later_claim_takes_the_run() {
             r#"2 completed the run: "rival""#,
         ]
     );
+    assert_eq!(
+        rig.outcome(&run_id).await,
+        (RunStatus::Completed, Some(r#""rival""#.to_owned()))
+    );
     rig.close(served).await;
 }
 
@@ -740,6 +1040,10 @@ async fn stops_when_a_step_times_out() {
             r#"2 completed 1: "attempt 2""#,
             r#"2 completed the run: "attempt 2""#,
         ]
+    );
+    assert_eq!(
+        rig.outcome(&run_id).await,
+        (RunStatus::Completed, Some(r#""attempt 2""#.to_owned()))
     );
     rig.close(served).await;
 }
@@ -806,8 +1110,63 @@ async fn forwards_pieces_only_while_it_holds_the_run() {
             "relabelled v1 to v2, ending Some(1)",
         ]
     );
-    let run = rig.run(&run_id).await;
-    assert_eq!((run.status, run.code.as_str()), (RunStatus::Queued, "v2"));
+    assert_eq!(rig.outcome(&run_id).await, (RunStatus::Queued, None));
+    assert_eq!(rig.run(&run_id).await.code, "v2");
+    rig.close(served).await;
+}
+
+/// A sleep the engine answers with `run` fails its step for good with `sleep_unsupported`, and
+/// the body passing that on fails the run. Here the position was begun as work under `v1`, and
+/// the run relabelled to `v2` sleeps there.
+async fn fails_a_sleep_answered_with_run() {
+    let rig = Rig::open().await;
+    rig.put(function("nap")).await;
+    let hands = rig.hands();
+    let executor = executor(&rig)
+        .function("nap", "v1", move |mut execution| {
+            let hands = hands.clone();
+            let run_id = execution.claim().lease.run.to_string();
+            async move {
+                execution
+                    .step("wait", None, |_| async move {
+                        let request = RelabelRunRequest {
+                            run_id,
+                            code: "v2".to_owned(),
+                            if_unheld: false,
+                        };
+                        let relabelled = hands.engine.relabel_run(&hands.call, request).await;
+                        relabelled.expect("moved");
+                        Ok(b"null".to_vec())
+                    })
+                    .await
+            }
+        })
+        .function("nap", "v2", |mut execution| async move {
+            execution.sleep("wait", 60).await?;
+            Ok(b"null".to_vec())
+        });
+    let served = rig.serve(executor);
+    let run_id = rig.start("nap").await;
+    rig.until(&run_id, "failed").await;
+    assert_eq!(
+        rig.journal(&run_id).await,
+        [
+            "created".to_owned(),
+            "claimed 1".to_owned(),
+            "1 began 1 wait".to_owned(),
+            "relabelled v1 to v2, ending Some(1)".to_owned(),
+            "claimed 2".to_owned(),
+            // Begun as work, as the step `v1` began.
+            "2 began 1 wait".to_owned(),
+            format!("2 failed 1, attempt 1, final: {SLEEP_UNSUPPORTED}"),
+            format!("2 failed the run: {SLEEP_UNSUPPORTED}"),
+        ],
+        "the sleep answered with run failed its step"
+    );
+    assert_eq!(
+        rig.outcome(&run_id).await,
+        (RunStatus::Failed, Some(SLEEP_UNSUPPORTED.to_owned()))
+    );
     rig.close(served).await;
 }
 
@@ -875,6 +1234,13 @@ async fn stops_when_the_run_has_ended() {
             "1 failed the run: ironflowx.run_timed_out",
         ]
     );
+    assert_eq!(
+        rig.outcome(&run_id).await,
+        (
+            RunStatus::Failed,
+            Some("ironflowx.run_timed_out".to_owned())
+        )
+    );
     rig.close(served).await;
 }
 
@@ -908,36 +1274,71 @@ async fn finishes_its_run_when_the_engine_drains() {
             r#"1 completed the run: "served""#,
         ]
     );
+    assert_eq!(
+        rig.outcome(&run_id).await,
+        (RunStatus::Completed, Some(r#""served""#.to_owned()))
+    );
     rig.shut().await;
 }
 
-fn main() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
+/// Calls `$then!` with every scenario, so the binary and its tests run one list.
+macro_rules! each_scenario {
+    ($then:ident) => {
+        $then! {
+            replays_recorded_steps_across_a_sleep,
+            takes_a_run_started_while_its_claim_waits,
+            retries_a_failed_step,
+            reports_how_a_body_fails,
+            renews_the_lease_during_a_long_step,
+            finishes_a_step_while_a_renewal_is_unanswered,
+            stops_when_a_later_claim_takes_the_run,
+            stops_when_a_step_times_out,
+            forwards_pieces_only_while_it_holds_the_run,
+            fails_a_sleep_answered_with_run,
+            stops_when_the_run_has_ended,
+            finishes_its_run_when_the_engine_drains,
+        }
+    };
+}
+
+/// The runtime a scenario runs on.
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
-        .expect("a runtime");
+        .expect("a runtime")
+}
+
+fn main() {
     // Names given on the command line run those scenarios alone.
     let only: Vec<String> = std::env::args().skip(1).collect();
-    let chosen = |name: &str| only.is_empty() || only.iter().any(|o| o == name);
-    runtime.block_on(async {
-        macro_rules! scenarios {
-            ($($name:ident),* $(,)?) => {$(
+    macro_rules! chosen {
+        ($($name:ident),* $(,)?) => {
+            let names = [$(stringify!($name)),*];
+            for name in &only {
+                assert!(names.contains(&name.as_str()), "no scenario is named {name}");
+            }
+            let chosen = |name: &str| only.is_empty() || only.iter().any(|o| o == name);
+            runtime().block_on(async {$(
                 if chosen(stringify!($name)) {
                     $name().await;
                     println!("executor: {}", stringify!($name));
                 }
-            )*};
-        }
-        scenarios![
-            replays_recorded_steps_across_a_sleep,
-            retries_a_failed_step,
-            reports_how_a_body_fails,
-            renews_the_lease_during_a_long_step,
-            stops_when_a_later_claim_takes_the_run,
-            stops_when_a_step_times_out,
-            forwards_pieces_only_while_it_holds_the_run,
-            stops_when_the_run_has_ended,
-            finishes_its_run_when_the_engine_drains,
-        ];
-    });
+            )*});
+        };
+    }
+    each_scenario!(chosen);
+}
+
+#[cfg(test)]
+mod tests {
+    macro_rules! tests {
+        ($($name:ident),* $(,)?) => {$(
+            #[test]
+            fn $name() {
+                super::runtime().block_on(super::$name());
+            }
+        )*};
+    }
+    each_scenario!(tests);
 }
