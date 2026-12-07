@@ -851,3 +851,201 @@ macro_rules! hashed { ($a:tt) => { # $a mod h; }; }
         assert_eq!(String::from_utf8(out.stdout).unwrap(), expected, "{rule}");
     }
 }
+
+#[test]
+fn fence_tags_read_as_rustdoc_reads_them() {
+    let dir = tempfile::tempdir().unwrap();
+    // Whether rustdoc 1.100 tests each, from `cargo test --doc -- --list`.
+    let tags = [
+        ("E0123", false),
+        ("compile_fail,E0123", true),
+        ("E0123,example", false),
+        ("edition2018", true),
+        ("edition2018,example", false),
+        ("\"example rust\"", false),
+        ("\"rust\" example", true),
+        ("\" rust \"", false),
+        ("\"\"", false),
+        ("example,ignore", false),
+        ("ignore,example", true),
+        ("ignore-foo,example", true),
+        ("custom,rust", false),
+        ("rust example", true),
+        ("{.x} example", false),
+        ("(rust) example", false),
+        ("rust,(x", false),
+    ];
+    let source: String = tags
+        .iter()
+        .enumerate()
+        .map(|(i, (tag, _))| {
+            format!("/// ```{tag}\n/// Self::key();\n/// ```\npub fn f{i}() {{}}\n")
+        })
+        .collect();
+    fs::write(dir.path().join("lib.rs"), &source).unwrap();
+    let out = check(dir.path(), &["key-attribution", "lib.rs"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let expected: String = tags
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, test))| *test)
+        .map(|(i, _)| format!("lib.rs:{}: /// Self::key();\n", 4 * i + 2))
+        .collect();
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), expected);
+}
+
+#[test]
+fn an_item_s_docs_are_rustdoc_s_whatever_its_head() {
+    let dir = tempfile::tempdir().unwrap();
+    // rustdoc joins a function's outer docs to its body's inner docs past a const argument's
+    // braces, and a crate's inner docs stay its own: the function's prose is no example.
+    for (source, expected) in [
+        (
+            "pub struct Count<const N: usize>;\n/// ```rust\npub fn sample() -> Count<{ 1 + 1 }> {\n    //! Self::key();\n    //! ```\n    Count\n}\n",
+            "lib.rs:4:     //! Self::key();\n",
+        ),
+        (
+            "//! ```rust\npub fn guide() {\n    //! Prose may name Self::key();\n}\n",
+            "",
+        ),
+        (
+            "/// ```rust\npub trait Tr<F: Fn() -> u8, const N: usize = { 1 }> {\n    //! Self::key();\n    //! ```\n}\n",
+            "lib.rs:3:     //! Self::key();\n",
+        ),
+    ] {
+        fs::write(dir.path().join("lib.rs"), source).unwrap();
+        let out = check(dir.path(), &["key-attribution", "lib.rs"]);
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), expected, "{source}");
+    }
+}
+
+#[test]
+fn a_conditional_path_keeps_the_module_it_replaces() {
+    let dir = tempfile::tempdir().unwrap();
+    for (file, source) in [
+        ("lib.rs", "#[path = \"support/entry.rs\"]\nmod support;\n"),
+        (
+            "support/entry.rs",
+            "#[cfg_attr(feature = \"alt\", path = \"alt.rs\")]\npub mod backend;\n#[cfg_attr(feature = \"alt\", path = \"moved\")]\nmod inline {\n    mod n;\n}\n#[path = \"gone.rs\"]\nuse std::fmt;\n#[cfg_attr(feature = \"alt\", path = \"alt.rs\")]\nmod after_use;\n#[path = \"gone.rs\"]\nfn f() {\n    #[cfg_attr(feature = \"alt\", path = \"alt.rs\")]\n    mod in_body;\n}\n",
+        ),
+        ("support/backend.rs", "fn f() { from_event_clock(); }\n"),
+        ("support/alt.rs", "fn g() { from_event_clock(); }\n"),
+        ("support/after_use.rs", "fn u() { from_event_clock(); }\n"),
+        ("support/in_body.rs", "fn b() { from_event_clock(); }\n"),
+    ] {
+        let file = dir.path().join(file);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, source).unwrap();
+    }
+    // rustc loads `backend.rs` with the feature off and `alt.rs` with it on; an inline module a
+    // cfg_attr may move has no one directory.
+    let out = check(dir.path(), &["event-clock", "lib.rs"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "./support/entry.rs:5: a mod this check cannot read, so it refuses it:     mod n;\n\
+         ./support/backend.rs:1: fn f() { from_event_clock(); }\n\
+         ./support/alt.rs:1: fn g() { from_event_clock(); }\n\
+         ./support/after_use.rs:1: fn u() { from_event_clock(); }\n\
+         ./support/in_body.rs:1: fn b() { from_event_clock(); }\n"
+    );
+}
+
+#[test]
+fn a_link_is_read_where_it_is_named() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    for (file, source) in [
+        (
+            "lib.rs",
+            "#[path = \"a/shared.rs\"]\npub mod a;\n#[path = \"b/shared.rs\"]\npub mod b;\ninclude!(\"body.inc\");\ninclude!(\"data.rs\");\n",
+        ),
+        ("a/shared.rs", "pub mod child;\n"),
+        ("a/child.rs", "pub const V: u8 = 1;\n"),
+        ("b/child.rs", "fn f() { from_event_clock(); }\n"),
+        ("body.rs", "pub const W: u8 = 1;\n"),
+    ] {
+        let file = dir.path().join(file);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, source).unwrap();
+    }
+    // rustc loads `b/shared.rs`'s child from `b`, and refuses nothing by extension, but the
+    // check reads only a file named `.rs`.
+    symlink("../a/shared.rs", dir.path().join("b/shared.rs")).unwrap();
+    symlink("body.rs", dir.path().join("body.inc")).unwrap();
+    fs::write(dir.path().join("data.txt"), "").unwrap();
+    symlink("data.txt", dir.path().join("data.rs")).unwrap();
+    let out = check(dir.path(), &["event-clock", "lib.rs"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "lib.rs:5: an include! this check cannot read, so it refuses it: include!(\"body.inc\");\n\
+         lib.rs:6: an include! this check cannot read, so it refuses it: include!(\"data.rs\");\n\
+         ./b/child.rs:1: fn f() { from_event_clock(); }\n"
+    );
+}
+
+#[test]
+fn a_loaded_file_that_cannot_be_read_stops_the_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("lib.rs"),
+        "#[path = \"entry.rs\"]\npub mod entry;\n",
+    )
+    .unwrap();
+    // A link to itself fails every lookup through it, as root too.
+    std::os::unix::fs::symlink("nested", dir.path().join("nested")).unwrap();
+    for (entry, message) in [
+        (&b"\xff"[..], "entry.rs: stream did not contain valid UTF-8"),
+        (
+            &b"pub mod nested;\n"[..],
+            "nested/mod.rs: Too many levels of symbolic links",
+        ),
+    ] {
+        fs::write(dir.path().join("entry.rs"), entry).unwrap();
+        let out = check(dir.path(), &["event-clock", "lib.rs"]);
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(stderr.contains(message), "{stderr}");
+    }
+}
+
+#[test]
+fn a_module_named_build_is_no_build_script() {
+    let dir = tempfile::tempdir().unwrap();
+    for (file, source) in [
+        ("lib.rs", "pub mod build;\n"),
+        (
+            "build.rs",
+            "pub mod implementation {\n    #[path = \"details.rs\"]\n    pub mod details;\n}\n",
+        ),
+        ("build/implementation/details.rs", "pub const V: u8 = 1;\n"),
+    ] {
+        let file = dir.path().join(file);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, source).unwrap();
+    }
+    let out = check(dir.path(), &["event-clock", "."]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    // Beside a manifest it is the build script, which owns its directory.
+    fs::write(dir.path().join("Cargo.toml"), "").unwrap();
+    let out = check(dir.path(), &["event-clock", "."]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "./build.rs:2: a #[path] this check cannot read, so it refuses it:     #[path = \"details.rs\"]\n"
+    );
+}
+
+#[test]
+fn a_markdown_example_reports_each_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = "```rust\nmod first;\nfn engine_event() {}\nmod last;\n```\n";
+    fs::write(dir.path().join("guide.md"), source).unwrap();
+    let out = check(dir.path(), &["engine-event", "guide.md"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "guide.md:2: mod first;\nguide.md:3: fn engine_event() {}\nguide.md:4: mod last;\n"
+    );
+}

@@ -72,8 +72,9 @@ fn read(path: &Path) -> Result<String> {
 struct Scan<'w, W> {
     rule: Rule,
     cwd: PathBuf,
-    // Each file read as loaded, with the name its `mod` files sit under.
-    visited: HashSet<(PathBuf, Option<String>)>,
+    // Each file read as loaded: the file, the directory it is reached in (a link elsewhere loads
+    // its `mod` files there), and the name its `mod` files sit under.
+    visited: HashSet<(PathBuf, PathBuf, Option<String>)>,
     // Each finding printed, by file, so a file read twice reports it once.
     printed: HashSet<(PathBuf, usize, String)>,
     output: &'w mut W,
@@ -116,8 +117,11 @@ fn scan(rule: Rule, roots: &[PathBuf], output: &mut impl Write) -> Result<bool> 
 }
 
 /// The canonical path of a file a load names, `None` when the walk cannot read it there (not
-/// `.rs`, or under `target` or `.git`).
+/// `.rs` as named or where a link leads, or under `target` or `.git`).
 fn readable(path: &Path) -> Option<PathBuf> {
+    if path.extension().is_none_or(|e| e != "rs") {
+        return None;
+    }
     let canonical = path.canonicalize().ok()?;
     let skipped = canonical
         .components()
@@ -185,14 +189,20 @@ impl<W: Write> Scan<'_, W> {
         let rule = self.rule;
         let source = read(path)?;
         let canonical = path.canonicalize()?;
+        // A bare file name's parent is empty, which names no directory.
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
         if let Some(relative) = &loaded
-            && !self.visited.insert((canonical.clone(), relative.clone()))
+            && !self
+                .visited
+                .insert((canonical.clone(), dir.canonicalize()?, relative.clone()))
         {
             return Ok(false);
         }
-        let (mut lines, unreadable) = rust::matches(rule, path, &source)?;
+        let (mut lines, unreadable) = rust::matches(rule, path, &source);
         let rust_file = path.extension().is_some_and(|e| e == "rs");
-        let dir = path.parent().unwrap_or(Path::new("."));
         // The walk cannot tell a file's module: a crate root or `mod.rs` owns its directory, any
         // other file may be loaded by `mod` (its `mod` files sit under its name) or by `#[path]`,
         // and both count.
@@ -203,7 +213,10 @@ impl<W: Write> Scan<'_, W> {
                     .and_then(|s| s.to_str())
                     .unwrap_or_default();
                 let parent = dir.file_name().and_then(|s| s.to_str());
-                let root = matches!(stem, "lib" | "main" | "mod" | "build")
+                // `build.rs` is a build script beside its manifest, and a module elsewhere.
+                let script = stem == "build" && dir.join("Cargo.toml").is_file();
+                let root = matches!(stem, "lib" | "main" | "mod")
+                    || script
                     || matches!(parent, Some("tests" | "examples" | "benches" | "bin"));
                 let mut relatives = vec![None];
                 if !root {
@@ -247,7 +260,11 @@ impl<W: Write> Scan<'_, W> {
             let mut found = false;
             let mut unreadable = false;
             for (path, relative) in candidates {
-                if !path.exists() {
+                // A lookup that fails is an incomplete scan, not a missing file.
+                if !path
+                    .try_exists()
+                    .map_err(|e| format!("{}: {e}", path.display()))?
+                {
                     continue;
                 }
                 found = true;

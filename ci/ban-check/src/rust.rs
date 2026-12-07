@@ -1,4 +1,4 @@
-use super::{Result, Rule};
+use super::Rule;
 use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
 use ra_ap_rustc_lexer::{DocStyle, FrontmatterAllowed, TokenKind, tokenize};
 use std::ops::Range;
@@ -82,44 +82,47 @@ fn rust_block(kind: &CodeBlockKind<'_>) -> bool {
     let CodeBlockKind::Fenced(info) = kind else {
         return true;
     };
-    // rustdoc permits parenthesized explanations and CSS classes in braces.
-    let mut flags = String::new();
-    let mut end = None;
-    for ch in info.chars() {
-        if let Some(close) = end {
-            if close == ch {
-                end = None;
+    // As rustdoc 1.100's LangString: tags split on `,`, spaces and tabs; a quoted tag is one tag,
+    // spaces and all; parenthesized explanations and CSS classes in braces are no tags, and an
+    // unclosed one makes the block no test.
+    let mut tags = Vec::new();
+    let mut tag = String::new();
+    let mut chars = info.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                tags.push(chars.by_ref().take_while(|c| *c != '"').collect());
             }
-        } else if ch == '(' || ch == '{' {
-            end = Some(if ch == '(' { ')' } else { '}' });
-            flags.push(' ');
-        } else {
-            flags.push(ch);
+            '(' | '{' => {
+                let close = if ch == '(' { ')' } else { '}' };
+                if !chars.by_ref().any(|c| c == close) {
+                    return false;
+                }
+            }
+            ',' | ' ' | '\t' => {
+                if !tag.is_empty() {
+                    tags.push(std::mem::take(&mut tag));
+                }
+            }
+            _ => tag.push(ch),
         }
     }
-    // As rustdoc's LangString: an unknown tag makes the block another language's, unless a Rust
-    // tag came before it (`no_run,example` is Rust, `example,no_run` is not) or `rust` anywhere.
-    // A tag may be quoted.
+    if !tag.is_empty() {
+        tags.push(tag);
+    }
+    // An unknown tag makes the block another language's, unless `rust` anywhere, or a Rust tag
+    // before it, says Rust (`no_run,example` is Rust, `example,no_run` is not). An edition says
+    // neither. An error code is unknown, which matters only before a Rust tag.
     let mut rust = false;
     let mut other = false;
-    for flag in flags
-        .split([',', ' ', '\t'])
-        .map(|s| s.trim_matches('"'))
-        .filter(|s| !s.is_empty())
-    {
-        match flag {
+    for tag in &tags {
+        match tag.as_str() {
             "custom" => return false,
             "rust" => rust = true,
+            "edition2015" | "edition2018" | "edition2021" | "edition2024" => {}
             "ignore" | "no_run" | "should_panic" | "compile_fail" | "test_harness"
-            | "standalone_crate" | "edition2015" | "edition2018" | "edition2021"
-            | "edition2024" => rust |= !other,
+            | "standalone_crate" => rust |= !other,
             s if s.starts_with("ignore-") => rust |= !other,
-            s if s.len() == 5
-                && s.starts_with('E')
-                && s[1..].bytes().all(|b| b.is_ascii_digit()) =>
-            {
-                rust |= !other
-            }
             _ => other = true,
         }
     }
@@ -409,7 +412,7 @@ fn maker_paths(fragments: &[Fragment], found: &mut Vec<usize>) {
 // cfg_attr(predicate, attr, ...) can contribute doc attributes even in a disabled feature.
 // A `doc =` value other than one string literal (a macro, a parameter, another literal) is not
 // read: its line goes to `unreadable`, which a rule may refuse.
-fn attribute(docs: &mut Docs, attr: &[Token<'_>]) -> Result<()> {
+fn attribute(docs: &mut Docs, attr: &[Token<'_>]) {
     // `r#doc` and `r#cfg_attr` name the same attributes.
     let bare = |t: &Token<'_>| t.text.strip_prefix("r#").unwrap_or(t.text) == "doc";
     if let [name, eq, value @ ..] = attr
@@ -445,7 +448,7 @@ fn attribute(docs: &mut Docs, attr: &[Token<'_>]) -> Result<()> {
                 }
                 TokenKind::Comma if depth == 0 => {
                     if let Some(start) = start {
-                        attribute(docs, &args[start..i])?;
+                        attribute(docs, &args[start..i]);
                     }
                     start = Some(i + 1);
                 }
@@ -453,11 +456,10 @@ fn attribute(docs: &mut Docs, attr: &[Token<'_>]) -> Result<()> {
             }
         }
         if let Some(start) = start {
-            attribute(docs, &args[start..])?;
+            attribute(docs, &args[start..]);
         }
         docs.in_cfg -= 1;
     }
-    Ok(())
 }
 
 /// Where an item's body starts, if the item at `at` has a body that opens with inner docs, as an
@@ -465,9 +467,13 @@ fn attribute(docs: &mut Docs, attr: &[Token<'_>]) -> Result<()> {
 fn inner_body(tokens: &[Token<'_>], at: usize) -> Option<usize> {
     let mut depth = 0usize;
     for (i, token) in tokens.iter().enumerate().skip(at) {
+        // In an item's head a `;` or `{` that is not its end is in an array type's brackets or in
+        // generics, as a const argument's braces; `->` closes nothing.
+        let arrow = i > 0 && tokens[i - 1].kind == TokenKind::Minus;
         match token.kind {
-            TokenKind::OpenParen | TokenKind::OpenBracket => depth += 1,
-            TokenKind::CloseParen | TokenKind::CloseBracket => depth = depth.checked_sub(1)?,
+            TokenKind::OpenBracket | TokenKind::Lt => depth += 1,
+            TokenKind::Gt if arrow => {}
+            TokenKind::CloseBracket | TokenKind::Gt => depth = depth.saturating_sub(1),
             TokenKind::OpenBrace if depth == 0 => {
                 let inner = match tokens.get(i + 1).map(|t| t.kind) {
                     Some(
@@ -495,7 +501,7 @@ fn inner_body(tokens: &[Token<'_>], at: usize) -> Option<usize> {
 
 /// Pushes each match in a doc example to `found`, and returns the lines of `doc =` values it cannot
 /// read.
-fn doc_examples(rule: Rule, source: &str, found: &mut Vec<usize>) -> Result<Vec<usize>> {
+fn doc_examples(rule: Rule, source: &str, found: &mut Vec<usize>) -> Vec<usize> {
     let mut docs = Docs::default();
     let tokens: Vec<_> = tokens(source)
         .filter(|t| {
@@ -561,20 +567,23 @@ fn doc_examples(rule: Rule, source: &str, found: &mut Vec<usize>) -> Result<Vec<
                         attr.push(token);
                     }
                     docs.style(rule, inner, found);
-                    attribute(&mut docs, &attr)?;
+                    attribute(&mut docs, &attr);
                 } else {
                     docs.finish(rule, found);
                 }
             }
-            _ if !docs.fragments.is_empty() => match inner_body(&tokens, i - 1) {
-                Some(body) => i = body,
-                None => docs.finish(rule, found),
-            },
+            // Only an item's outer docs join the inner docs that open its body.
+            _ if !docs.fragments.is_empty() => {
+                match (!docs.inner).then(|| inner_body(&tokens, i - 1)).flatten() {
+                    Some(body) => i = body,
+                    None => docs.finish(rule, found),
+                }
+            }
             _ => {}
         }
     }
     docs.finish(rule, found);
-    Ok(docs.unreadable)
+    docs.unreadable
 }
 
 /// The lines of a Rust file's matches in code alone, outside its doc examples.
@@ -585,7 +594,7 @@ pub(super) fn code(rule: Rule, source: &str) -> Vec<usize> {
 }
 
 /// The lines of a file's matches, and of the `doc =` values it cannot read.
-pub(super) fn matches(rule: Rule, path: &Path, source: &str) -> Result<(Vec<usize>, Vec<usize>)> {
+pub(super) fn matches(rule: Rule, path: &Path, source: &str) -> (Vec<usize>, Vec<usize>) {
     let mut lines = Vec::new();
     let mut unreadable = Vec::new();
     if path.extension().is_some_and(|s| s == "md") {
@@ -593,11 +602,11 @@ pub(super) fn matches(rule: Rule, path: &Path, source: &str) -> Result<(Vec<usiz
     } else {
         identifiers(rule, source, |line| lines.push(line + 1));
         if rule.reads_docs() {
-            unreadable = doc_examples(rule, source, &mut lines)?;
-            lines.sort_unstable();
+            unreadable = doc_examples(rule, source, &mut lines);
         }
     }
-    Ok((lines, unreadable))
+    lines.sort_unstable();
+    (lines, unreadable)
 }
 
 /// A file's tokens without whitespace and comments, docs included.
@@ -762,6 +771,8 @@ pub(super) fn loads(source: &str) -> Vec<Loaded> {
     // The `#[path]`s and the attribute a macro fills in on the item being read.
     let mut paths: Vec<(usize, Option<String>)> = Vec::new();
     let mut forwarded = None;
+    // Whether a `#[path]` on that item is there in every build.
+    let mut always = false;
     let mut in_use = false;
     let ident = |t: &Token<'_>| matches!(t.kind, TokenKind::Ident | TokenKind::RawIdent);
     let delimiter = |t: &Token<'_>| {
@@ -822,22 +833,30 @@ pub(super) fn loads(source: &str) -> Vec<Loaded> {
                     }
                     continue;
                 }
+                // A `#[path]` a cfg_attr supplies may be absent, and the module then loads as its
+                // name says.
+                let conditional = body
+                    .first()
+                    .is_some_and(|t| t.text.strip_prefix("r#").unwrap_or(t.text) == "cfg_attr");
                 for fragment in fragments(&body) {
                     if forwards(fragment) {
                         forwarded = Some(token.line);
                     } else if let Some(file) = path_value(fragment) {
                         paths.push((token.line, file));
+                        always |= !conditional;
                     }
                 }
             }
             TokenKind::Semi => {
                 paths.clear();
+                always = false;
                 forwarded = None;
                 in_use = false;
             }
             TokenKind::OpenBrace => {
                 braces.push(None);
                 paths.clear();
+                always = false;
                 forwarded = None;
             }
             TokenKind::CloseBrace => {
@@ -863,14 +882,15 @@ pub(super) fn loads(source: &str) -> Vec<Loaded> {
                                 file: None,
                                 frames,
                             });
-                        } else if paths.is_empty() {
-                            found.push(Loaded {
-                                line: token.line,
-                                load: Load::Module,
-                                file: module.map(str::to_owned),
-                                frames,
-                            });
                         } else {
+                            if !always {
+                                found.push(Loaded {
+                                    line: token.line,
+                                    load: Load::Module,
+                                    file: module.map(str::to_owned),
+                                    frames: frames.clone(),
+                                });
+                            }
                             for (line, file) in paths.drain(..) {
                                 found.push(Loaded {
                                     line,
@@ -884,7 +904,7 @@ pub(super) fn loads(source: &str) -> Vec<Loaded> {
                     Some(TokenKind::OpenBrace) => {
                         let frame = match (forwarded, paths.as_slice(), module) {
                             (None, [], Some(module)) => Frame::Name(module.to_owned()),
-                            (None, [(_, Some(dir))], _) => Frame::Dir(dir.clone()),
+                            (None, [(_, Some(dir))], _) if always => Frame::Dir(dir.clone()),
                             _ => Frame::Unknown,
                         };
                         braces.push(Some(frame));
@@ -893,6 +913,7 @@ pub(super) fn loads(source: &str) -> Vec<Loaded> {
                 }
                 i = after + 1;
                 paths.clear();
+                always = false;
                 forwarded = None;
             }
             TokenKind::Ident | TokenKind::RawIdent if name == "include" => {
