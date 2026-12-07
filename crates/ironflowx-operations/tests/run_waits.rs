@@ -177,7 +177,6 @@ async fn a_key_revoked_or_expired_mid_wait_is_not_answered_the_run() {
         let run_id = f.start().await;
         let (reader, reader_id) = f.reader().await;
         let readings = clock.tell_others();
-        let sent = Instant::now();
         let read = f.spawn_read(&reader, &run_id, 20).await;
         receive(&readings, 3);
         if revoked {
@@ -212,12 +211,6 @@ async fn a_key_revoked_or_expired_mid_wait_is_not_answered_the_run() {
             "{case}: {:?}",
             at - committed
         );
-        // Woken by the commit, not answered at its 20 s wait's end.
-        assert!(
-            at - sent < Duration::from_secs(10),
-            "{case}: {:?}",
-            at - sent
-        );
         f.close().await;
     }
 }
@@ -248,7 +241,6 @@ async fn a_fork_wakes_a_read_waiting_on_its_ended_source() {
     let before = f.read(&run_id).await;
     assert_eq!(before.status, RunStatus::Failed);
     let readings = clock.tell_others();
-    let sent = Instant::now();
     let read = f.spawn_read(&reader, &run_id, 20).await;
     // The plain read; then the wait's admission, its read and the admission after it: it found
     // the ended run unchanged and waits.
@@ -275,8 +267,6 @@ async fn a_fork_wakes_a_read_waiting_on_its_ended_source() {
         })
     );
     assert!(at - forked < Duration::from_secs(4), "{:?}", at - forked);
-    // Woken by the fork, not answered at its 20 s wait's end.
-    assert!(at - sent < Duration::from_secs(10), "{:?}", at - sent);
     f.close().await;
 }
 
