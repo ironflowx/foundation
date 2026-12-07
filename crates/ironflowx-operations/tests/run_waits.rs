@@ -1,8 +1,8 @@
 //! The waiting read of a run (D185): `GetRun` with `wait_seconds` appends nothing and reaches no
 //! writer while it waits; a commit of another run leaves it waiting, and a fired timeout wakes
 //! it; a drain ends its wait with the run as it is, and a commit before a drain or the wait's end
-//! is in the answer; a key revoked or expired mid-wait is not answered the run; a ledger fault
-//! ends it as `Unavailable`.
+//! is in the answer; a key revoked or expired mid-wait is not answered the run, nor a ledger
+//! fault; a ledger fault ends it as `Unavailable`.
 //!
 //! The barriers are readings of the engine's clock off the writer's thread: admission reads it
 //! once (`lookup_key`), and a waiting read admits its key before its first read and after each
@@ -97,7 +97,7 @@ async fn an_idle_waiting_read_appends_nothing_and_does_not_poll() {
 }
 
 /// A drain ends a waiting read at once with the run as it is, not `Unavailable`; a read that waits
-/// sent after the drain answers at once.
+/// sent after the drain reads once and answers at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_drain_ends_a_waiting_read_with_the_run() {
     let clock = Probe::at(T);
@@ -115,10 +115,13 @@ async fn a_drain_ends_a_waiting_read_with_the_run() {
     let (read, at) = read.await.unwrap();
     assert_eq!(read, Ok(run.clone()));
     assert!(at - drained < Duration::from_secs(1), "{:?}", at - drained);
+    let readings = clock.tell_others();
     let sent = Instant::now();
     let (read, at) = f.spawn_read(&reader, &run_id, 20).await.await.unwrap();
     assert_eq!(read, Ok(run));
     assert!(at - sent < Duration::from_secs(1), "{:?}", at - sent);
+    // The plain read's admission, then the wait's, and one after its one read.
+    assert_eq!(readings.try_iter().count(), 1 + 1 + 1);
     f.close().await;
 }
 
@@ -134,9 +137,10 @@ async fn a_commit_before_the_end_of_a_wait_is_in_its_answer() {
         let before = f.read(&run_id).await;
         // The plain read's admission and the wait's pass; the admission after its read stops.
         let (reached, go) = clock.stop_other(2);
-        let sent = Instant::now();
         let read = f.spawn_read(&reader, &run_id, 1).await;
-        reached.recv().unwrap();
+        reached.recv_timeout(Duration::from_secs(10)).unwrap();
+        // The wait began before the barrier, so a whole wait from here is past its end.
+        let held = Instant::now();
         let req = RelabelRunRequest {
             run_id: run_id.clone(),
             code: "v2".into(),
@@ -148,7 +152,7 @@ async fn a_commit_before_the_end_of_a_wait_is_in_its_answer() {
         if drained {
             f.engine.begin_drain();
         } else {
-            tokio::time::sleep(Duration::from_secs(1).saturating_sub(sent.elapsed())).await;
+            tokio::time::sleep(Duration::from_secs(1).saturating_sub(held.elapsed())).await;
         }
         go.send(()).unwrap();
         let (read, _) = read.await.unwrap();
@@ -189,59 +193,81 @@ async fn a_key_revoked_or_expired_mid_wait_is_not_answered_the_run() {
     }
 }
 
-/// A ledger fault ends a waiting read as `Unavailable` within 1 s.
+/// A ledger fault ends a waiting read as `Unavailable` within 1 s; for a key revoked while it
+/// waited, as `Unauthenticated`, since the key is admitted again before the read's error answers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_ledger_fault_ends_a_waiting_read() {
-    let clock = Probe::at(T);
-    let f = fixture(clock.clone()).await;
-    let run_id = f.start().await;
-    let (reader, _) = f.reader().await;
-    let readings = clock.tell_others();
-    let read = f.spawn_read(&reader, &run_id, 20).await;
-    receive(&readings, 3);
-    f.fail_next_start().await;
-    let faulted = f.engine.faulted();
-    let req = StartRunRequest {
-        function: "charge".into(),
-        ..StartRunRequest::default()
-    };
-    // Acknowledged, then its fold fails.
-    f.engine.start_run(&f.admin, req).await.unwrap();
-    faulted.await;
-    let at_fault = Instant::now();
-    let (read, at) = read.await.unwrap();
-    let kind = read.map_err(|e| e.kind);
-    assert_eq!(kind.map(|_| ()), Err(ErrorKind::Unavailable));
-    assert!(
-        at - at_fault < Duration::from_secs(1),
-        "{:?}",
-        at - at_fault
-    );
-    f.close().await;
+    for revoked in [false, true] {
+        let clock = Probe::at(T);
+        let f = fixture(clock.clone()).await;
+        let run_id = f.start().await;
+        let (reader, reader_id) = f.reader().await;
+        let readings = clock.tell_others();
+        let read = f.spawn_read(&reader, &run_id, 20).await;
+        receive(&readings, 3);
+        if revoked {
+            let req = RevokeKeyRequest { key_id: reader_id };
+            f.engine.revoke_key(&f.admin, req).await.unwrap();
+        }
+        f.fail_next_start().await;
+        let faulted = f.engine.faulted();
+        let req = StartRunRequest {
+            function: "charge".into(),
+            ..StartRunRequest::default()
+        };
+        // Acknowledged, then its fold fails.
+        f.engine.start_run(&f.admin, req).await.unwrap();
+        faulted.await;
+        let at_fault = Instant::now();
+        let (read, at) = read.await.unwrap();
+        let kind = read.map(|_| ()).map_err(|e| e.kind);
+        let expected = if revoked {
+            ErrorKind::Unauthenticated
+        } else {
+            ErrorKind::Unavailable
+        };
+        assert_eq!(kind, Err(expected), "revoked: {revoked}");
+        assert!(
+            at - at_fault < Duration::from_secs(1),
+            "{:?}",
+            at - at_fault
+        );
+        f.close().await;
+    }
 }
 
-/// A commit of another run wakes a waiting read, which reads, admits its key again, finds its run
-/// unchanged and waits on: a drain then answers the run as it was.
+/// A commit of another run wakes a waiting read, which reads, finds its run unchanged and waits
+/// on: held at the admission after that read while its own run is relabelled, it then answers the
+/// relabelled run, not the unchanged one it read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_commit_of_another_run_leaves_the_read_waiting() {
     let clock = Probe::at(T);
     let f = fixture(clock.clone()).await;
     let run_id = f.start().await;
     let (reader, _) = f.reader().await;
-    let run = f.read(&run_id).await;
+    let before = f.read(&run_id).await;
     let readings = clock.tell_others();
     let read = f.spawn_read(&reader, &run_id, 20).await;
     receive(&readings, 3);
+    // The start's admission passes; the read's after the read the commit woke stops.
+    let (reached, go) = clock.stop_other(1);
     f.start().await;
-    // The start's admission, then the read's after the read the commit woke, long before its
-    // wait ends.
-    for _ in 0..2 {
-        readings.recv_timeout(Duration::from_secs(5)).unwrap();
-    }
-    assert!(!read.is_finished(), "the read waits on");
-    f.engine.begin_drain();
+    reached.recv_timeout(Duration::from_secs(10)).unwrap();
+    let req = RelabelRunRequest {
+        run_id: run_id.clone(),
+        code: "v2".into(),
+        ..RelabelRunRequest::default()
+    };
+    // As the embedder, which admits with no key and so reads no clock.
+    let embedder = f.engine.embedder_call("test").unwrap();
+    f.engine.relabel_run(&embedder, req).await.unwrap();
+    go.send(()).unwrap();
     let (read, _) = read.await.unwrap();
-    assert_eq!(read, Ok(run));
+    let run = read.unwrap();
+    assert_eq!(
+        (run.code.as_str(), run.journal_length),
+        ("v2", before.journal_length + 1)
+    );
     f.close().await;
 }
 

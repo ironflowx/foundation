@@ -646,9 +646,11 @@ impl Operations for Engine {
             // Taken before the read, so a fold after its snapshot wakes the wait. A failed ledger
             // wakes it too, and the read then answers `Unavailable`.
             let mut changes = self.ledger(&a).changes();
-            let run = read(&a).await?;
-            // So a key revoked or expired during the wait is not answered the run.
+            let run = read(&a).await;
+            // So a key revoked or expired during the wait is not answered the run, nor its read's
+            // error.
             a = self.admit(cx, op).await?;
+            let run = run?;
             if run.journal_length != wait.seen || ended {
                 return Ok(run);
             }
