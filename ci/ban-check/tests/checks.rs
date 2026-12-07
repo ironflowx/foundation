@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::{fs, process::Command};
 
@@ -277,11 +278,18 @@ fn clippy_copies_preserve_all_settings_and_ban_multiplicities() {
 #[test]
 fn doc_reading_rules_refuse_a_doc_value_they_cannot_read() {
     let dir = tempfile::tempdir().unwrap();
-    // Past ten cfg_attr fragments, an item's docs are more texts than the check reads.
+    // Past ten cfg_attr predicates, an item's docs are more texts than the check reads; one
+    // predicate holds or not for all the fragments it guards.
+    let guarded = |n: usize| -> String {
+        (0..n)
+            .map(|i| format!("#[cfg_attr(f{i}, doc = \"x\")]\n"))
+            .collect()
+    };
     let source = format!(
-        "/// Keys are attributed with [`SubmitAs::key`].\n#[doc = include_str!(\"guide.md\")]\nfn a() {{}}\n#[cfg_attr(docsrs, doc = concat!(\"x\"))]\nfn b() {{}}\n#[doc = \"read\"]\nfn c() {{}}\n{}fn d() {{}}\n{}fn e() {{}}\n",
-        "#[cfg_attr(docsrs, doc = \"x\")]\n".repeat(11),
-        "#[cfg_attr(docsrs, doc = \"x\")]\n".repeat(10),
+        "/// Keys are attributed with [`SubmitAs::key`].\n#[doc = include_str!(\"guide.md\")]\nfn a() {{}}\n#[cfg_attr(docsrs, doc = concat!(\"x\"))]\nfn b() {{}}\n#[doc = \"read\"]\nfn c() {{}}\n{}fn d() {{}}\n{}{}fn e() {{}}\n",
+        guarded(11),
+        guarded(10),
+        "#[cfg_attr(f0, doc = \"x\")]\n".repeat(5),
     );
     fs::write(dir.path().join("lib.rs"), source).unwrap();
     for rule in ["key-attribution", "engine-event", "engine-attribution"] {
@@ -291,7 +299,7 @@ fn doc_reading_rules_refuse_a_doc_value_they_cannot_read() {
             String::from_utf8(out.stdout).unwrap(),
             "lib.rs:2: a doc value this check cannot read, so it refuses it: #[doc = include_str!(\"guide.md\")]\n\
              lib.rs:4: a doc value this check cannot read, so it refuses it: #[cfg_attr(docsrs, doc = concat!(\"x\"))]\n\
-             lib.rs:8: a doc value this check cannot read, so it refuses it: #[cfg_attr(docsrs, doc = \"x\")]\n",
+             lib.rs:8: a doc value this check cannot read, so it refuses it: #[cfg_attr(f0, doc = \"x\")]\n",
             "{rule}"
         );
     }
@@ -321,6 +329,8 @@ use std::include as inc;
 use core::{include as other};
 include!("cases.rs",);
 let _ = include as u8;
+#[must_use = include!("reason.inc")]
+include!["cases.rs"];
 "#;
     fs::write(dir.path().join("lib.rs"), source).unwrap();
     // The walk reads `cases.rs` and `nested/cases.rs`, not `hidden/.rs`, which has no extension.
@@ -329,7 +339,7 @@ let _ = include as u8;
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(file, "fn included() {}\n").unwrap();
     }
-    let refused = [2, 3, 6, 8, 9, 11, 13, 14, 15, 16, 17, 18, 19];
+    let refused = [2, 3, 6, 8, 9, 11, 13, 14, 15, 16, 17, 18, 19, 22];
     for rule in [
         "event-clock",
         "key-attribution",
@@ -704,9 +714,10 @@ fn a_path_in_an_inline_module_resolves_as_rustc_does() {
     let dir = tempfile::tempdir().unwrap();
     let doors = dir.path().join("crates/ironflowx-doors");
     let inline = |file: &str| format!("mod inner {{\n    #[path = \"{file}\"]\n    mod x;\n}}\n");
-    // A crate root and a file in `tests` own their directory; any other file's inline modules sit
-    // under its name, or beside it where a `#[path]` loads it. Each link to a text file, named
-    // as a Rust file, is refused where a load reads it.
+    // The walk cannot tell a crate root from a module by its name or place, so a file's inline
+    // modules may sit beside it, as a crate root's or a `#[path]` file's do, or under its name, as
+    // a `mod` file's do: each link to a text file, named as a Rust file, is refused where a load
+    // may read it.
     for (file, source) in [
         (
             "src/lib.rs",
@@ -746,7 +757,9 @@ fn a_path_in_an_inline_module_resolves_as_rustc_does() {
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert_eq!(
         String::from_utf8(out.stdout).unwrap(),
-        "crates/ironflowx-doors/src/foo.rs:2: a #[path] this check cannot read, so it refuses it:     #[path = \"w.rs\"]\n"
+        "crates/ironflowx-doors/src/lib.rs:2: a #[path] this check cannot read, so it refuses it:     #[path = \"y.rs\"]\n\
+         crates/ironflowx-doors/src/foo.rs:2: a #[path] this check cannot read, so it refuses it:     #[path = \"w.rs\"]\n\
+         crates/ironflowx-doors/tests/t.rs:2: a #[path] this check cannot read, so it refuses it:     #[path = \"z.rs\"]\n"
     );
 }
 
@@ -792,6 +805,51 @@ fn a_path_allowance_stays_in_its_own_crate() {
         ),
     ] {
         let out = check(dir.path(), &[rule, "crates"]);
+        assert_eq!(out.status.code(), Some(1), "{rule}: {out:?}");
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), expected, "{rule}");
+    }
+    // A crate root the walk reads by a link has no allowance where the link leads.
+    fs::create_dir_all(dir.path().join("crates/client/src")).unwrap();
+    std::os::unix::fs::symlink(
+        "../../ironflowx-events/tests/rules.rs",
+        dir.path().join("crates/client/src/lib.rs"),
+    )
+    .unwrap();
+    // The finding prints once, where the walk first reads it.
+    let out = check(dir.path(), &["event-clock", "crates"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "crates/client/src/lib.rs:1: pub fn helper() { from_event_clock(); }\n"
+    );
+    fs::remove_file(dir.path().join("crates/client/src/lib.rs")).unwrap();
+    // The walk's own spelling from `./` keeps the allowance...
+    let out = check(dir.path(), &["event-clock", "./crates/ironflowx-events"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    // ...and a load spelled where the file lies still loads it without.
+    for (file, source) in [
+        (
+            "crates/ironflowx-events/tests/other.rs",
+            "#[path = \"rules.rs\"]\nmod rules;\n",
+        ),
+        (
+            "crates/ironflowx-core/src/extra.rs",
+            "#[path = \"who.rs\"]\nmod again;\n",
+        ),
+    ] {
+        fs::write(dir.path().join(file), source).unwrap();
+    }
+    for (rule, expected) in [
+        (
+            "event-clock",
+            "./crates/ironflowx-events/tests/rules.rs:1: pub fn helper() { from_event_clock(); }\n",
+        ),
+        (
+            "engine-attribution",
+            "./crates/ironflowx-core/src/who.rs:2: /// Maker::engine();\n",
+        ),
+    ] {
+        let out = check(dir.path(), &[rule, "."]);
         assert_eq!(out.status.code(), Some(1), "{rule}: {out:?}");
         assert_eq!(String::from_utf8(out.stdout).unwrap(), expected, "{rule}");
     }
@@ -874,6 +932,96 @@ fn fence_tags_read_as_rustdoc_reads_them() {
         ("{.x} example", false),
         ("(rust) example", false),
         ("rust,(x", false),
+        ("rust(note)foo", true),
+        ("rust{class=\"a}b\"}", true),
+        ("rust,example,no_run", false),
+        ("rust,\"unfinished", false),
+        ("rust,{invalid}", false),
+        ("no_run(note)foo", true),
+        ("rust(foo)bar (explanation)", true),
+        ("{class=\"a}b\"}", true),
+        ("rust\"example\"", false),
+        ("no_run, {invalid}", false),
+        ("no_run,example,should_panic", false),
+        ("compile_fail,example,ignore", false),
+        ("rust,example,ignore", false),
+        ("compile_fail,E0001,ignore", false),
+        ("rust (example (works))", false),
+        ("text\"rust\"", false),
+        ("unknown,rust,should_panic", false),
+        ("rust {class=\"}\"} custom", false),
+        ("rust2018", true),
+        ("example,rust2018", false),
+        ("editionfoo", true),
+        ("example,editionfoo", false),
+        ("rust,example", true),
+        ("example,rust", true),
+        ("no_run,example", true),
+        ("example,no_run", false),
+        ("example,compile_fail", false),
+        ("compile_fail,example", true),
+        ("example,rust,no_run", false),
+        ("rust,ignore-x86,example", true),
+        ("example,test_harness", false),
+        ("rust,test_harness,example,no_run", false),
+        ("\"rust\"", true),
+        ("\"rust\",example", true),
+        ("\"\"", false),
+        ("\" rust \"", false),
+        ("rust{.cls}", true),
+        ("rust {.cls}", true),
+        ("{.cls}", true),
+        ("{.cls rust}", false),
+        ("rust {.}", false),
+        ("rust{key=v}", true),
+        ("rust {class=v}", true),
+        ("rust (", false),
+        ("rust,(note", false),
+        ("rust, (note) ,no_run", true),
+        ("rust,custom", false),
+        ("custom", false),
+        ("rust,\"a b\"", true),
+        ("rust)", false),
+        ("rust=x", false),
+        ("rust é", false),
+        ("é", false),
+        ("rust.x", false),
+        ("rust:x", false),
+        ("-rust", false),
+        ("rust,", true),
+        (",,rust,,", true),
+        ("rust ignore", true),
+        ("ignore", true),
+        ("should_panic,text", true),
+        ("text,should_panic", false),
+        ("E0001", false),
+        ("compile_fail,E0001", true),
+        ("rust,E0001", true),
+        ("rustfuture", true),
+        ("rust2027", false),
+        ("edition", true),
+        ("RUST", false),
+        ("rust,example,ignore-x86", false),
+        ("rust,example,should_panic", false),
+        ("rust,example,compile_fail", true),
+        ("ignore,-x", true),
+        ("ignore,a.b", true),
+        ("ignore\tx", true),
+        ("{.a\"b\"=c}", false),
+        ("{\"\"=x}", false),
+        ("{k=(}", false),
+        ("{k=\"\"}", false),
+        ("{k=v\"x\"=y}", false),
+        ("{(}", false),
+        ("{ab\"=c\"}", false),
+        ("{ab c}", false),
+        ("eedition\"\"", false),
+        ("\"rust\"edition", false),
+        ("(x)", true),
+        ("ignore,.x", false),
+        ("example,standalone_crate", false),
+        ("rust,example,standalone_crate", true),
+        ("rust,example,test_harness", true),
     ];
     let source: String = tags
         .iter()
@@ -912,6 +1060,123 @@ fn an_item_s_docs_are_rustdoc_s_whatever_its_head() {
             "/// ```rust\npub trait Tr<F: Fn() -> u8, const N: usize = { 1 }> {\n    //! Self::key();\n    //! ```\n}\n",
             "lib.rs:3:     //! Self::key();\n",
         ),
+        // A comparison in a const argument is no generic's bracket.
+        (
+            "pub struct B<const V: bool, const W: bool>;\n/// ```rust\npub fn demo() -> B<{ 2 > 1 }, { 1 < 2 }> {\n    //! Self::key();\n    //! ```\n    B\n}\n",
+            "lib.rs:4:     //! Self::key();\n",
+        ),
+        (
+            "pub struct C<const V: bool>;\n/// ```rust\npub fn demo() -> C<{ 1 < 2 }> {\n    //! Self::key();\n    //! ```\n    C\n}\n",
+            "lib.rs:4:     //! Self::key();\n",
+        ),
+        // A field's docs end at the struct's closing brace.
+        (
+            "pub struct S {\n    /// ```\n    /// Self::key();\n    /// ```\n    pub x: u8,\n}\n",
+            "lib.rs:3:     /// Self::key();\n",
+        ),
+        // Nor is a brace in an array type's length.
+        (
+            "/// ```rust\npub fn demo() -> [u8; { 1 }] {\n    //! Self::key();\n    //! ```\n    [0]\n}\n",
+            "lib.rs:3:     //! Self::key();\n",
+        ),
+    ] {
+        fs::write(dir.path().join("lib.rs"), source).unwrap();
+        let out = check(dir.path(), &["key-attribution", "lib.rs"]);
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), expected, "{source}");
+    }
+}
+
+#[test]
+fn doc_text_is_read_as_rustdoc_cleans_and_parses_it() {
+    let dir = tempfile::tempdir().unwrap();
+    // Whether rustdoc 1.100 compiles the marker, from `rustdoc --test` with an undefined name in
+    // its place, with and without `--cfg alt`.
+    for (source, expected) in [
+        // A footnote's example is a test.
+        (
+            "/// See this[^1].\n///\n/// [^1]:\n///     ```rust\n///     Self::key();\n///     ```\npub fn demo() {}\n",
+            "lib.rs:5: ///     Self::key();\n",
+        ),
+        // A block doc keeps a `*` that not every line opens with, so the indent is a code block's.
+        (
+            "/**\n Example:\n \n     *&mut { Self::key(); 0 } = 1;\n Other prose.\n*/\npub fn demo() {}\n",
+            "lib.rs:4:      *&mut { Self::key(); 0 } = 1;\n",
+        ),
+        // ...and drops the column of `*` every line opens with.
+        (
+            "/**\n * ```\n * Self::key();\n * ```\n */\npub fn demo() {}\n",
+            "lib.rs:3:  * Self::key();\n",
+        ),
+        // A doc value's `*` column goes with only the blanks before it: a list of empty examples.
+        (
+            "#[doc = \"  * ```\n  * Self::key();\n  * ```\"]\npub fn demo() {}\n",
+            "",
+        ),
+        // One cfg_attr's docs are all there or all not: the marker is prose either way.
+        (
+            "#[cfg_attr(alt, doc = \"```text\", doc = \"example\", doc = \"```\")]\n/// Self::key();\npub fn demo() {}\n",
+            "",
+        ),
+        // A `\\n` escape breaks a doc value's line where it stands.
+        (
+            "#[doc = \"```rust\n# let _ = 0;\\nSelf::key();\n```\"]\npub fn demo() {}\n",
+            "lib.rs:2: # let _ = 0;\\nSelf::key();\n",
+        ),
+        // A first line of stars goes.
+        (
+            "/*!**\n * ```\n * Self::key();\n * ```\n */\npub fn demo() {}\n",
+            "lib.rs:3:  * Self::key();\n",
+        ),
+        // So does a last line of stars.
+        (
+            "/**\n * ```\n * Self::key();\n * ```\n**/\npub fn demo() {}\n",
+            "lib.rs:3:  * Self::key();\n",
+        ),
+        // The first line, unless a `*` opens it, is no part of the star column.
+        (
+            "/** Example\n * ```\n * Self::key();\n * ```\n */\npub fn demo() {}\n",
+            "lib.rs:3:  * Self::key();\n",
+        ),
+        // Nor are blank lines at either end.
+        (
+            "/**\n\n\n * ```\n * Self::key();\n * ```\n */\npub fn demo() {}\n",
+            "lib.rs:5:  * Self::key();\n",
+        ),
+        // A blank line deeper than the column keeps the stars...
+        (
+            "/**\n * ```\n * Self::key();\n     \n * ```\n */\npub fn demo() {}\n",
+            "",
+        ),
+        // ...as does a misplaced `*`...
+        (
+            "/**\n  * ```\n * Self::key();\n  * ```\n */\npub fn demo() {}\n",
+            "",
+        ),
+        // ...or an empty line.
+        (
+            "/**\n * ```\n\n * Self::key();\n * ```\n */\npub fn demo() {}\n",
+            "",
+        ),
+        // A lone `*` goes.
+        (
+            "/**\n * Example\n *\n *     Self::key();\n */\npub fn demo() {}\n",
+            "lib.rs:4:  *     Self::key();\n",
+        ),
+        // Of `**`, one `*` goes, which leaves a list item's code.
+        (
+            "/**\n **     Self::key();\n */\npub fn demo() {}\n",
+            "lib.rs:2:  **     Self::key();\n",
+        ),
+        // An escaped newline joins two source lines in one line of a value.
+        (
+            "#[doc = \"```rust\nlet _ = 0; \\\n0;\nSelf::key();\n```\"]\npub fn demo() {}\n",
+            "lib.rs:4: Self::key();\n",
+        ),
+        // A raw string has no escapes.
+        (
+            "#[doc = r\"```rust\nlet _ = '\\n';\nSelf::key();\n```\"]\npub fn demo() {}\n",
+            "lib.rs:3: Self::key();\n",
+        ),
     ] {
         fs::write(dir.path().join("lib.rs"), source).unwrap();
         let out = check(dir.path(), &["key-attribution", "lib.rs"]);
@@ -926,7 +1191,7 @@ fn a_conditional_path_keeps_the_module_it_replaces() {
         ("lib.rs", "#[path = \"support/entry.rs\"]\nmod support;\n"),
         (
             "support/entry.rs",
-            "#[cfg_attr(feature = \"alt\", path = \"alt.rs\")]\npub mod backend;\n#[cfg_attr(feature = \"alt\", path = \"moved\")]\nmod inline {\n    mod n;\n}\n#[path = \"gone.rs\"]\nuse std::fmt;\n#[cfg_attr(feature = \"alt\", path = \"alt.rs\")]\nmod after_use;\n#[path = \"gone.rs\"]\nfn f() {\n    #[cfg_attr(feature = \"alt\", path = \"alt.rs\")]\n    mod in_body;\n}\n",
+            "#[cfg_attr(feature = \"alt\", path = \"alt.rs\")]\npub mod backend;\n#[cfg_attr(feature = \"alt\", path = \"moved\")]\nmod inline {\n    mod n;\n}\n#[path = \"gone.rs\"]\nuse std::fmt;\n#[cfg_attr(feature = \"alt\", path = \"alt.rs\")]\nmod after_use;\n#[path = \"gone.rs\"]\nfn f() {\n    #[cfg_attr(feature = \"alt\", path = \"alt.rs\")]\n    mod in_body;\n}\nmod back {\n    #![cfg_attr(feature = \"alt\", path = \"alt\")]\n    mod part;\n}\n",
         ),
         ("support/backend.rs", "fn f() { from_event_clock(); }\n"),
         ("support/alt.rs", "fn g() { from_event_clock(); }\n"),
@@ -938,12 +1203,13 @@ fn a_conditional_path_keeps_the_module_it_replaces() {
         fs::write(file, source).unwrap();
     }
     // rustc loads `backend.rs` with the feature off and `alt.rs` with it on; an inline module a
-    // cfg_attr may move has no one directory.
+    // cfg_attr may move, from outside or inside, has no one directory.
     let out = check(dir.path(), &["event-clock", "lib.rs"]);
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert_eq!(
         String::from_utf8(out.stdout).unwrap(),
         "./support/entry.rs:5: a mod this check cannot read, so it refuses it:     mod n;\n\
+         ./support/entry.rs:18: a mod this check cannot read, so it refuses it:     mod part;\n\
          ./support/backend.rs:1: fn f() { from_event_clock(); }\n\
          ./support/alt.rs:1: fn g() { from_event_clock(); }\n\
          ./support/after_use.rs:1: fn u() { from_event_clock(); }\n\
@@ -1011,29 +1277,67 @@ fn a_loaded_file_that_cannot_be_read_stops_the_scan() {
 }
 
 #[test]
-fn a_module_named_build_is_no_build_script() {
-    let dir = tempfile::tempdir().unwrap();
-    for (file, source) in [
-        ("lib.rs", "pub mod build;\n"),
-        (
-            "build.rs",
-            "pub mod implementation {\n    #[path = \"details.rs\"]\n    pub mod details;\n}\n",
-        ),
-        ("build/implementation/details.rs", "pub const V: u8 = 1;\n"),
+fn a_file_s_name_does_not_make_it_a_crate_root() {
+    // Each compiles with cargo 1.100 (`build = false` keeps `build.rs` a module).
+    for (outer, module) in [
+        ("lib.rs", "build"),
+        ("outer/mod.rs", "main"),
+        ("outer/mod.rs", "lib"),
+        ("outer/tests/mod.rs", "helper"),
     ] {
-        let file = dir.path().join(file);
-        fs::create_dir_all(file.parent().unwrap()).unwrap();
-        fs::write(file, source).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let base = Path::new(outer).parent().unwrap();
+        for (file, source) in [
+            (
+                "Cargo.toml".to_owned(),
+                "[package]\nbuild = false\n".to_owned(),
+            ),
+            (outer.to_owned(), format!("pub mod {module};\n")),
+            (
+                base.join(format!("{module}.rs")).display().to_string(),
+                "pub mod implementation {\n    #[path = \"details.rs\"]\n    pub mod details;\n}\n"
+                    .to_owned(),
+            ),
+            (
+                base.join(module)
+                    .join("implementation/details.rs")
+                    .display()
+                    .to_string(),
+                "pub const V: u8 = 1;\n".to_owned(),
+            ),
+        ] {
+            let file = dir.path().join(file);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, source).unwrap();
+        }
+        let out = check(dir.path(), &["event-clock", "."]);
+        assert_eq!(out.status.code(), Some(0), "{module}: {out:?}");
     }
-    let out = check(dir.path(), &["event-clock", "."]);
-    assert_eq!(out.status.code(), Some(0), "{out:?}");
-    // Beside a manifest it is the build script, which owns its directory.
-    fs::write(dir.path().join("Cargo.toml"), "").unwrap();
-    let out = check(dir.path(), &["event-clock", "."]);
+}
+
+#[test]
+fn a_module_the_walk_does_not_read_is_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("lib.rs"), "pub mod shared;\n").unwrap();
+    let real = dir.path().join("ci/fixtures/real");
+    fs::create_dir_all(&real).unwrap();
+    fs::write(real.join("mod.rs"), "pub fn engine_event() {}\n").unwrap();
+    // rustc loads `shared/mod.rs` through the link, which the walk does not follow.
+    std::os::unix::fs::symlink("ci/fixtures/real", dir.path().join("shared")).unwrap();
+    // Nor does it read a module an inline module's `#[path]` moves out of its reach.
+    fs::write(
+        dir.path().join("lib.rs"),
+        "pub mod shared;\n#[path = \"ci/fixtures/moved\"]\nmod m {\n    mod inner;\n}\n",
+    )
+    .unwrap();
+    let moved = dir.path().join("ci/fixtures/moved");
+    fs::create_dir_all(&moved).unwrap();
+    fs::write(moved.join("inner.rs"), "pub fn engine_event() {}\n").unwrap();
+    let out = check(dir.path(), &["engine-event", "."]);
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert_eq!(
         String::from_utf8(out.stdout).unwrap(),
-        "./build.rs:2: a #[path] this check cannot read, so it refuses it:     #[path = \"details.rs\"]\n"
+        "./shared/mod.rs:1: pub fn engine_event() {}\n./ci/fixtures/moved/inner.rs:1: pub fn engine_event() {}\n"
     );
 }
 

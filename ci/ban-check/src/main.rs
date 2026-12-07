@@ -3,7 +3,7 @@ use std::env;
 use std::error::Error;
 use std::fs;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use walkdir::WalkDir;
 
 mod config;
@@ -69,7 +69,7 @@ fn read(path: &Path) -> Result<String> {
     fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()).into())
 }
 
-struct Scan<'w, W> {
+struct Scan {
     rule: Rule,
     cwd: PathBuf,
     // Each file read as loaded: the file, the directory it is reached in (a link elsewhere loads
@@ -77,7 +77,8 @@ struct Scan<'w, W> {
     visited: HashSet<(PathBuf, PathBuf, Option<String>)>,
     // Each finding printed, by file, so a file read twice reports it once.
     printed: HashSet<(PathBuf, usize, String)>,
-    output: &'w mut W,
+    // The report, written once the scan is complete.
+    report: String,
 }
 
 fn scan(rule: Rule, roots: &[PathBuf], output: &mut impl Write) -> Result<bool> {
@@ -107,12 +108,13 @@ fn scan(rule: Rule, roots: &[PathBuf], output: &mut impl Write) -> Result<bool> 
         cwd: cwd.canonicalize()?,
         visited: HashSet::new(),
         printed: HashSet::new(),
-        output,
+        report: String::new(),
     };
     let mut failed = false;
     for path in &files {
         failed |= scan.check(path, None)?;
     }
+    output.write_all(scan.report.as_bytes())?;
     Ok(failed)
 }
 
@@ -128,6 +130,14 @@ fn readable(path: &Path) -> Option<PathBuf> {
         .any(|c| c.as_os_str() == "target" || c.as_os_str() == ".git");
     (canonical.is_file() && canonical.extension().is_some_and(|e| e == "rs") && !skipped)
         .then_some(canonical)
+}
+
+/// Whether a `mod` file found from `dir` lies past a directory link, which the walk does not
+/// follow.
+fn past_link(dir: &Path, path: &Path) -> Result<bool> {
+    let parent = path.parent().unwrap_or(dir);
+    let rest = parent.strip_prefix(dir).unwrap_or(Path::new(""));
+    Ok(parent.canonicalize()? != dir.canonicalize()?.join(rest))
 }
 
 /// The directory, and the name `mod` files sit under, inside the inline modules `frames` of a
@@ -180,7 +190,7 @@ fn candidates(
     Some(found)
 }
 
-impl<W: Write> Scan<'_, W> {
+impl Scan {
     /// Checks one file, as the walk reads it (`loaded` is `None`) or as another file loads it,
     /// with the name its `mod` files sit under, and then each file it loads under this rule,
     /// since it is compiled where the file that loads it is. A loaded file has no path allowance:
@@ -203,26 +213,13 @@ impl<W: Write> Scan<'_, W> {
         }
         let (mut lines, unreadable) = rust::matches(rule, path, &source);
         let rust_file = path.extension().is_some_and(|e| e == "rs");
-        // The walk cannot tell a file's module: a crate root or `mod.rs` owns its directory, any
-        // other file may be loaded by `mod` (its `mod` files sit under its name) or by `#[path]`,
-        // and both count.
+        // The walk cannot tell a file's module, whatever its name or place: it may own its
+        // directory, as a crate root, a `mod.rs` or a `#[path]` file does, or be loaded by `mod`,
+        // its `mod` files then sitting under its name. Both count.
         let relatives = loaded.clone().map_or_else(
             || {
-                let stem = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or_default();
-                let parent = dir.file_name().and_then(|s| s.to_str());
-                // `build.rs` is a build script beside its manifest, and a module elsewhere.
-                let script = stem == "build" && dir.join("Cargo.toml").is_file();
-                let root = matches!(stem, "lib" | "main" | "mod")
-                    || script
-                    || matches!(parent, Some("tests" | "examples" | "benches" | "bin"));
-                let mut relatives = vec![None];
-                if !root {
-                    relatives.push(Some(stem.to_owned()));
-                }
-                relatives
+                let stem = path.file_stem().and_then(|s| s.to_str());
+                vec![None, stem.map(str::to_owned)]
             },
             |relative| vec![relative],
         );
@@ -241,9 +238,7 @@ impl<W: Write> Scan<'_, W> {
                 .frames
                 .iter()
                 .all(|f| matches!(f, rust::Frame::Name(_)));
-            if loaded.is_none() && load.load == rust::Load::Module && natural {
-                continue;
-            }
+            let walked = loaded.is_none() && load.load == rust::Load::Module && natural;
             let what = match load.load {
                 rust::Load::Include => "an include!",
                 rust::Load::Path => "a #[path]",
@@ -268,6 +263,10 @@ impl<W: Write> Scan<'_, W> {
                     continue;
                 }
                 found = true;
+                // The walk reads a walked file's `mod` files itself, but past a directory link.
+                if walked && !past_link(dir, &path)? {
+                    continue;
+                }
                 match readable(&path) {
                     Some(_) => next.push((path, relative)),
                     None => unreadable = true,
@@ -301,19 +300,26 @@ impl<W: Write> Scan<'_, W> {
         for (line, what) in refused {
             refuse(line, what);
         }
-        // An allowance is by the file, however a load spells its path.
-        let relative = canonical.strip_prefix(&self.cwd).unwrap_or(&canonical);
+        // An allowance is for a file the walk reads where it lies, by no link: as spelled and as
+        // its link leads, its path is the one allowed.
+        let spelled = path.strip_prefix(&self.cwd).unwrap_or(path);
+        let spelled: PathBuf = spelled
+            .components()
+            .filter(|c| *c != Component::CurDir)
+            .collect();
+        let real = canonical.strip_prefix(&self.cwd).unwrap_or(&canonical);
+        let relative = (spelled == real).then_some(real);
         let walked = loaded.is_none();
         let mut failed = false;
         // Core's who.rs may name the engine's maker once in its docs, and use it in no code.
         if walked
             && rule == Rule::Maker
-            && relative == Path::new("crates/ironflowx-core/src/who.rs")
+            && relative == Some(Path::new("crates/ironflowx-core/src/who.rs"))
         {
             let code = rust::code(rule, &source);
             if code.is_empty() && lines.len() > 1 {
                 let text = format!("{} uses in its docs, beyond its one", lines.len());
-                failed |= self.print(path, &canonical, None, text)?;
+                failed |= self.print(path, &canonical, None, text);
             }
             lines = code;
         }
@@ -324,11 +330,11 @@ impl<W: Write> Scan<'_, W> {
                 "crates/ironflowx-execution/tests/rules.rs",
             ]
             .iter()
-            .any(|p| relative == Path::new(p));
+            .any(|p| relative == Some(Path::new(p)));
         if capped {
             if lines.len() > 1 {
                 let text = format!("{} uses, beyond its one helper", lines.len());
-                failed |= self.print(path, &canonical, None, text)?;
+                failed |= self.print(path, &canonical, None, text);
             }
         } else {
             // Keep the original source line in diagnostics, including for doctests.
@@ -344,7 +350,7 @@ impl<W: Write> Scan<'_, W> {
         // In line order; a refusal before a match on the same line.
         findings.sort_by_key(|(line, _)| *line);
         for (line, text) in findings {
-            failed |= self.print(path, &canonical, Some(line), text)?;
+            failed |= self.print(path, &canonical, Some(line), text);
         }
         for (path, relative) in next {
             failed |= self.check(&path, Some(relative))?;
@@ -352,23 +358,17 @@ impl<W: Write> Scan<'_, W> {
         Ok(failed)
     }
 
-    /// Prints a finding unless this file printed it before; whether it did.
-    fn print(
-        &mut self,
-        path: &Path,
-        canonical: &Path,
-        line: Option<usize>,
-        text: String,
-    ) -> Result<bool> {
-        let key = (canonical.to_owned(), line.unwrap_or(0), text);
-        if !self.printed.insert(key.clone()) {
-            return Ok(false);
+    /// Reports a finding unless this file reported it before; whether it did.
+    fn print(&mut self, path: &Path, canonical: &Path, line: Option<usize>, text: String) -> bool {
+        let at = line.map_or_else(String::new, |line| format!(":{line}"));
+        let entry = format!("{}{at}: {text}\n", path.display());
+        let fresh = self
+            .printed
+            .insert((canonical.to_owned(), line.unwrap_or(0), text));
+        if fresh {
+            self.report.push_str(&entry);
         }
-        match line {
-            Some(line) => writeln!(self.output, "{}:{line}: {}", path.display(), key.2)?,
-            None => writeln!(self.output, "{}: {}", path.display(), key.2)?,
-        }
-        Ok(true)
+        fresh
     }
 }
 
@@ -407,5 +407,37 @@ fn main() -> std::process::ExitCode {
             let _ = writeln!(io::stderr(), "ban-check: {err}");
             2.into()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A writer whose first write fails and whose later ones succeed, so no later flush reports
+    /// the failure.
+    struct FailsOnce(bool);
+
+    impl Write for FailsOnce {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if std::mem::replace(&mut self.0, true) {
+                Ok(buf.len())
+            } else {
+                Err(io::Error::other("one failed write"))
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_failed_write_fails_the_scan_though_later_ones_succeed() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("lib.rs");
+        fs::write(&file, "fn engine_event() {}\n").unwrap();
+        let result = scan(Rule::Engine, &[file], &mut FailsOnce(false));
+        assert_eq!(result.unwrap_err().to_string(), "one failed write");
     }
 }

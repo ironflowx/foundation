@@ -1,5 +1,5 @@
 use super::Rule;
-use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use ra_ap_rustc_lexer::{DocStyle, FrontmatterAllowed, TokenKind, tokenize};
 use std::ops::Range;
 use std::path::Path;
@@ -82,51 +82,154 @@ fn rust_block(kind: &CodeBlockKind<'_>) -> bool {
     let CodeBlockKind::Fenced(info) = kind else {
         return true;
     };
-    // As rustdoc 1.100's LangString: tags split on `,`, spaces and tabs; a quoted tag is one tag,
-    // spaces and all; parenthesized explanations and CSS classes in braces are no tags, and an
-    // unclosed one makes the block no test.
-    let mut tags = Vec::new();
-    let mut tag = String::new();
-    let mut chars = info.chars();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' => {
-                tags.push(chars.by_ref().take_while(|c| *c != '"').collect());
-            }
-            '(' | '{' => {
-                let close = if ch == '(' { ')' } else { '}' };
-                if !chars.by_ref().any(|c| c == close) {
-                    return false;
-                }
-            }
-            ',' | ' ' | '\t' => {
-                if !tag.is_empty() {
-                    tags.push(std::mem::take(&mut tag));
-                }
-            }
-            _ => tag.push(ch),
-        }
-    }
-    if !tag.is_empty() {
-        tags.push(tag);
-    }
-    // An unknown tag makes the block another language's, unless `rust` anywhere, or a Rust tag
-    // before it, says Rust (`no_run,example` is Rust, `example,no_run` is not). An edition says
-    // neither. An error code is unknown, which matters only before a Rust tag.
+    // A tag string rustdoc cannot parse makes the block no test.
+    let Some(tags) = lang_tokens(info) else {
+        return false;
+    };
+    // As rustdoc 1.100's `LangString::parse`: an unknown tag makes the block another language's,
+    // unless `rust` says Rust, or a Rust tag after it does (`no_run` only with no unknown tag
+    // before it, `compile_fail` whatever came before); `custom` makes it no test; an edition, as
+    // `edition…` or `rust2018`, says neither. An error code is unknown on a stable toolchain.
     let mut rust = false;
     let mut other = false;
-    for tag in &tags {
-        match tag.as_str() {
-            "custom" => return false,
+    let mut custom = false;
+    for tag in tags {
+        match tag {
+            "should_panic" | "no_run" | "ignore" => rust = !other,
+            s if s.starts_with("ignore-") => rust = !other,
             "rust" => rust = true,
-            "edition2015" | "edition2018" | "edition2021" | "edition2024" => {}
-            "ignore" | "no_run" | "should_panic" | "compile_fail" | "test_harness"
-            | "standalone_crate" => rust |= !other,
-            s if s.starts_with("ignore-") => rust |= !other,
+            "custom" => custom = true,
+            "test_harness" | "compile_fail" | "standalone_crate" => rust |= !other,
+            s if s.starts_with("edition") => {}
+            s if s
+                .strip_prefix("rust")
+                .is_some_and(|e| matches!(e, "2015" | "2018" | "2021" | "2024" | "future")) => {}
             _ => other = true,
         }
     }
-    rust || !other
+    !custom && (!other || rust)
+}
+
+/// A fence's language tags, as rustdoc 1.100's `TagIterator` reads them, or `None` where it
+/// reports an error. Tags split on `,`, spaces and tabs; a quoted tag is one tag; a parenthesized
+/// note ends the tag before it; a `{..}` block of classes and `key=value`s drops the tag before it.
+fn lang_tokens(data: &str) -> Option<Vec<&str>> {
+    let leading = |c: char| matches!(c, '_' | '-' | ':') || c.is_ascii_alphanumeric();
+    let bare = |c: char| leading(c) || ".!#$%&*+/;<>?@^|~".contains(c);
+    let separator = |c: char| matches!(c, ' ' | ',' | '\t');
+    let mut chars = data.char_indices().peekable();
+    // A quoted string's end, past its closing quote.
+    let string = |chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>| {
+        chars.find(|(_, c)| *c == '"').map(|(pos, _)| pos)
+    };
+    // A bare token's end; reaching the end of the tags is an error.
+    let token = |chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>| loop {
+        match chars.peek() {
+            Some(&(pos, c)) if !bare(c) => return Some(pos),
+            Some(_) => {
+                chars.next();
+            }
+            None => return None,
+        }
+    };
+    // What may follow a class or a value.
+    let after = |chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>| match chars.peek() {
+        Some(&(_, c)) => (c == '}' || separator(c) || c == '(').then_some(()),
+        None => Some(()),
+    };
+    let mut tokens = Vec::new();
+    let mut in_block = false;
+    loop {
+        while chars.next_if(|(_, c)| separator(*c)).is_some() {}
+        let Some(&(start, _)) = chars.peek() else {
+            return (!in_block).then_some(tokens);
+        };
+        if in_block {
+            let (pos, c) = chars.next()?;
+            if c == '}' {
+                in_block = false;
+            } else if c == '.' {
+                let end = token_or_end(&mut chars, bare, data.len());
+                if end == pos + 1 {
+                    return None;
+                }
+                after(&mut chars)?;
+            } else if c == '"' || leading(c) {
+                let key_end = if c == '"' {
+                    string(&mut chars)?
+                } else {
+                    token(&mut chars)?
+                };
+                if key_end == pos + usize::from(c == '"') {
+                    return None;
+                }
+                if chars.next()?.1 != '=' {
+                    return None;
+                }
+                let (value, c) = chars.next()?;
+                let value_end = match c {
+                    '"' => string(&mut chars)?,
+                    c if bare(c) => token(&mut chars)?,
+                    _ => return None,
+                };
+                if value_end == value + usize::from(c == '"') {
+                    return None;
+                }
+                after(&mut chars)?;
+            } else {
+                return None;
+            }
+            continue;
+        }
+        loop {
+            let Some((pos, c)) = chars.next() else {
+                tokens.push(&data[start..]);
+                break;
+            };
+            if c == '"' {
+                if pos != start {
+                    return None;
+                }
+                let end = string(&mut chars)?;
+                if chars
+                    .peek()
+                    .is_some_and(|&(_, c)| c != '{' && !separator(c) && c != '(')
+                {
+                    return None;
+                }
+                tokens.push(&data[start + 1..end]);
+            } else if c == '{' {
+                in_block = true;
+            } else if separator(c) || c == '(' {
+                if c == '(' {
+                    chars.find(|(_, c)| *c == ')')?;
+                }
+                if pos != start {
+                    tokens.push(&data[start..pos]);
+                }
+            } else if (pos == start && leading(c)) || (pos != start && bare(c)) {
+                continue;
+            } else {
+                return None;
+            }
+            break;
+        }
+    }
+}
+
+/// A class name's end: the first character past `chars` that is no bare one, or `end`.
+fn token_or_end(
+    chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>,
+    bare: impl Fn(char) -> bool,
+    end: usize,
+) -> usize {
+    while let Some(&(pos, c)) = chars.peek() {
+        if !bare(c) {
+            return pos;
+        }
+        chars.next();
+    }
+    end
 }
 
 // The maker rule reads doc text raw, with no model of how rustdoc builds an example from it:
@@ -222,6 +325,16 @@ fn unhide(line: &str) -> &str {
     }
 }
 
+/// The Markdown extensions rustdoc 1.100 parses docs with (`main_body_opts`); a footnote's
+/// examples are tests too.
+fn rustdoc_options() -> Options {
+    Options::ENABLE_TABLES
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_SMART_PUNCTUATION
+}
+
 // CommonMark supplies both the example text (without list/quote prefixes) and its source range.
 // `each` gets a Rust example's code, as rustdoc compiles it, and each of its lines' source line.
 fn examples(source: &str, mut each: impl FnMut(&str, &[usize])) {
@@ -229,7 +342,7 @@ fn examples(source: &str, mut each: impl FnMut(&str, &[usize])) {
     let mut code = String::new();
     let mut locations = Vec::new();
     let mut active = false;
-    for (event, range) in Parser::new(source).into_offset_iter() {
+    for (event, range) in Parser::new_ext(source, rustdoc_options()).into_offset_iter() {
         match event {
             Event::Start(Tag::CodeBlock(kind)) => active = rust_block(&kind),
             Event::Text(text) if active => {
@@ -274,18 +387,19 @@ const MAX_OPTIONAL: usize = 10;
 struct Fragment {
     sugared: bool,
     lines: Vec<String>,
-    // For the maker rule, a block doc's lines with their leading `*` kept.
-    kept: Vec<String>,
     source: Vec<usize>,
-    optional: bool,
+    // The predicates of the cfg_attrs it sits in, outermost first; it is there where all hold.
+    conditions: Vec<String>,
+    // For the maker rule, each source line raw: with a block doc's leading `*` stripped and kept.
+    raw: Vec<(String, String, usize)>,
 }
 
 #[derive(Default)]
 struct Docs {
     fragments: Vec<Fragment>,
     unreadable: Vec<usize>,
-    // How many cfg_attrs enclose the attribute being read.
-    in_cfg: usize,
+    // The predicates of the cfg_attrs that enclose the attribute being read.
+    conditions: Vec<String>,
     // Whether an inner doc was read since the last item's docs ended.
     inner: bool,
 }
@@ -322,16 +436,135 @@ fn render(fragments: &[&Fragment]) -> (String, Vec<usize>) {
     (text, source)
 }
 
+/// A doc string as rustc's `beautify_doc_string` hands it to rustdoc, line by line, each with
+/// its index among `data`'s lines: a first line of stars, or none, and a last of stars go; where
+/// every line's first non-blank is a `*` in one column, the blanks before it go, and for a block
+/// doc a lone `*`, or one before a space or a `*`, too.
+fn beautify(data: &str, block: bool) -> Vec<(&str, usize)> {
+    if !data.contains('\n') {
+        return vec![(data, 0)];
+    }
+    let all: Vec<_> = data.lines().collect();
+    let stars = |l: &str| l.chars().all(|c| c == '*');
+    let start = usize::from(all.first().is_some_and(|l| stars(l)));
+    let mut end = all.len();
+    if end > start && !all[end - 1].is_empty() && stars(all[end - 1]) {
+        end -= 1;
+    }
+    let lines = &all[start..end];
+    // The horizontal trim reads a block doc's lines past its blank ends, and past its first
+    // line unless that starts with a `*`.
+    let read = if block {
+        let mut i = lines
+            .first()
+            .map_or(0, |l| usize::from(!l.trim_start().starts_with('*')));
+        let mut j = lines.len();
+        while i < j && lines[i].trim().is_empty() {
+            i += 1;
+        }
+        while j > i && lines[j - 1].trim().is_empty() {
+            j -= 1;
+        }
+        &lines[i..j]
+    } else {
+        lines
+    };
+    let horizontal = (|| {
+        let mut column = usize::MAX;
+        for line in read {
+            for (j, c) in line.chars().enumerate() {
+                if j > column || !"* \t".contains(c) {
+                    return None;
+                }
+                if c == '*' {
+                    if column == usize::MAX {
+                        column = j;
+                    } else if column != j {
+                        return None;
+                    }
+                    break;
+                }
+            }
+            if column >= line.len() {
+                return None;
+            }
+        }
+        Some(&read.first()?[..column])
+    })();
+    lines
+        .iter()
+        .enumerate()
+        .map(|(i, &line)| {
+            let mut line = line;
+            if let Some(tmp) = horizontal.and_then(|h| line.strip_prefix(h)) {
+                line = tmp;
+                if block && (line == "*" || line.starts_with("* ") || line.starts_with("**")) {
+                    line = &line[1..];
+                }
+            }
+            (line, start + i)
+        })
+        .collect()
+}
+
+/// The source line of each line of a string literal's value, from the literal's first line: a
+/// `\n` escape breaks a line where it stands, and an escaped newline joins two.
+fn value_lines(literal: &str, line: usize) -> Vec<usize> {
+    let mut at = line;
+    let mut lines = vec![line];
+    let raw = literal.starts_with('r');
+    let mut chars = literal.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if !raw => match chars.next() {
+                Some('n') => lines.push(at),
+                Some('\n') => at += 1,
+                _ => {}
+            },
+            '\n' => {
+                at += 1;
+                lines.push(at);
+            }
+            _ => {}
+        }
+    }
+    lines
+}
+
 impl Docs {
-    // `kept` has as many lines as `text`.
-    fn append(&mut self, sugared: bool, text: &str, kept: &str, line: usize, height: usize) {
-        let lines: Vec<_> = text.split('\n').map(str::to_owned).collect();
+    /// One doc fragment: its string `data`, whose lines sit at `source`; a block doc's `body` is
+    /// the comment as written, for the maker rule.
+    fn append(&mut self, sugared: bool, block: Option<&str>, data: &str, source: &[usize]) {
+        let at = |i: usize| source[i.min(source.len() - 1)];
+        let (lines, at_lines): (Vec<_>, Vec<_>) = if data.is_empty() {
+            (vec![String::new()], vec![at(0)])
+        } else {
+            beautify(data, block.is_some())
+                .into_iter()
+                .map(|(l, i)| (l.to_owned(), at(i)))
+                .unzip()
+        };
+        let raw = match block {
+            Some(body) => body
+                .split('\n')
+                .enumerate()
+                .map(|(i, l)| {
+                    let stripped = l.trim_start().strip_prefix('*').unwrap_or(l);
+                    (stripped.to_owned(), l.to_owned(), at(i))
+                })
+                .collect(),
+            None => data
+                .split('\n')
+                .enumerate()
+                .map(|(i, l)| (l.to_owned(), l.to_owned(), at(i)))
+                .collect(),
+        };
         self.fragments.push(Fragment {
             sugared,
-            source: (0..lines.len()).map(|i| line + i.min(height)).collect(),
             lines,
-            kept: kept.split('\n').map(str::to_owned).collect(),
-            optional: self.in_cfg > 0,
+            source: at_lines,
+            conditions: self.conditions.clone(),
+            raw,
         });
     }
 
@@ -349,24 +582,22 @@ impl Docs {
         if rule == Rule::Maker {
             maker_paths(&fragments, found);
         }
-        let optional: Vec<_> = (0..fragments.len())
-            .filter(|&i| fragments[i].optional)
-            .collect();
-        if optional.len() > MAX_OPTIONAL {
-            self.unreadable.push(fragments[optional[0]].source[0]);
+        // A predicate holds or not in a build, for every fragment it guards.
+        let mut predicates: Vec<&String> = fragments.iter().flat_map(|f| &f.conditions).collect();
+        predicates.sort();
+        predicates.dedup();
+        if predicates.len() > MAX_OPTIONAL {
+            let first = fragments.iter().find(|f| !f.conditions.is_empty());
+            self.unreadable.extend(first.map(|f| f.source[0]));
             return;
         }
-        // Each cfg_attr fragment may be there or not, so each combination is a text rustdoc may
-        // read; a match in any counts.
+        // Each combination of predicates is a text rustdoc may read; a match in any counts.
         let mut lines = std::collections::BTreeSet::new();
-        for mask in 0..1usize << optional.len() {
+        for mask in 0..1usize << predicates.len() {
+            let holds = |p: &String| mask & 1 << predicates.binary_search(&p).unwrap() != 0;
             let chosen: Vec<_> = fragments
                 .iter()
-                .enumerate()
-                .filter(|(i, f)| {
-                    !f.optional || mask & 1 << optional.iter().position(|o| o == i).unwrap() != 0
-                })
-                .map(|(_, f)| f)
+                .filter(|f| f.conditions.iter().all(holds))
                 .collect();
             let (text, source) = render(&chosen);
             markdown(rule, &text, |n| {
@@ -387,14 +618,14 @@ fn maker_paths(fragments: &[Fragment], found: &mut Vec<usize>) {
     let mut source: Vec<usize> = Vec::new();
     for fragment in fragments {
         let (start, kept_start) = (text.len(), kept.len());
-        for (line, kept_line) in fragment.lines.iter().zip(&fragment.kept) {
+        for (line, kept_line, at) in &fragment.raw {
             text.push_str(line);
             text.push('\n');
             kept.push_str(kept_line);
             kept.push('\n');
+            source.push(*at);
         }
-        source.extend(&fragment.source);
-        if fragment.optional {
+        if !fragment.conditions.is_empty() {
             optional.push(start..text.len());
             kept_optional.push(kept_start..kept.len());
         }
@@ -428,7 +659,7 @@ fn attribute(docs: &mut Docs, attr: &[Token<'_>]) {
             _ => None,
         };
         match text {
-            Some((text, lit)) => docs.append(false, &text, &text, lit.line, lit.height),
+            Some((text, lit)) => docs.append(false, None, &text, &value_lines(lit.text, lit.line)),
             None => docs.unreadable.push(name.line),
         }
     }
@@ -439,7 +670,6 @@ fn attribute(docs: &mut Docs, attr: &[Token<'_>]) {
     {
         let mut depth = 0;
         let mut start = None;
-        docs.in_cfg += 1;
         for (i, token) in args.iter().enumerate() {
             match token.kind {
                 TokenKind::OpenParen | TokenKind::OpenBrace | TokenKind::OpenBracket => depth += 1,
@@ -447,8 +677,15 @@ fn attribute(docs: &mut Docs, attr: &[Token<'_>]) {
                     depth -= 1
                 }
                 TokenKind::Comma if depth == 0 => {
-                    if let Some(start) = start {
-                        attribute(docs, &args[start..i]);
+                    match start {
+                        Some(start) => attribute(docs, &args[start..i]),
+                        None => docs.conditions.push(
+                            args[..i]
+                                .iter()
+                                .map(|t| t.text)
+                                .collect::<Vec<_>>()
+                                .join(" "),
+                        ),
                     }
                     start = Some(i + 1);
                 }
@@ -457,24 +694,23 @@ fn attribute(docs: &mut Docs, attr: &[Token<'_>]) {
         }
         if let Some(start) = start {
             attribute(docs, &args[start..]);
+            docs.conditions.pop();
         }
-        docs.in_cfg -= 1;
     }
 }
 
 /// Where an item's body starts, if the item at `at` has a body that opens with inner docs, as an
 /// inline `mod`'s may: rustdoc joins them to the item's outer docs.
 fn inner_body(tokens: &[Token<'_>], at: usize) -> Option<usize> {
-    let mut depth = 0usize;
+    // In an item's head a `;` or `{` that is not its end sits in brackets, as an array type's
+    // length, or in generics, as a const argument's braces. A `<` or `>` in brackets or braces is
+    // no generic's (`{ 1 < 2 }`), and `->` closes nothing; parentheses hold only whole generics.
+    let mut groups = 0usize;
+    let mut generics = 0usize;
     for (i, token) in tokens.iter().enumerate().skip(at) {
-        // In an item's head a `;` or `{` that is not its end is in an array type's brackets or in
-        // generics, as a const argument's braces; `->` closes nothing.
         let arrow = i > 0 && tokens[i - 1].kind == TokenKind::Minus;
         match token.kind {
-            TokenKind::OpenBracket | TokenKind::Lt => depth += 1,
-            TokenKind::Gt if arrow => {}
-            TokenKind::CloseBracket | TokenKind::Gt => depth = depth.saturating_sub(1),
-            TokenKind::OpenBrace if depth == 0 => {
+            TokenKind::OpenBrace if groups == 0 && generics == 0 => {
                 let inner = match tokens.get(i + 1).map(|t| t.kind) {
                     Some(
                         TokenKind::LineComment {
@@ -492,7 +728,11 @@ fn inner_body(tokens: &[Token<'_>], at: usize) -> Option<usize> {
                 };
                 return inner.then_some(i + 1);
             }
-            TokenKind::Semi | TokenKind::CloseBrace if depth == 0 => return None,
+            TokenKind::OpenBracket | TokenKind::OpenBrace => groups += 1,
+            TokenKind::CloseBracket | TokenKind::CloseBrace if groups > 0 => groups -= 1,
+            TokenKind::Lt if groups == 0 => generics += 1,
+            TokenKind::Gt if groups == 0 && !arrow => generics = generics.saturating_sub(1),
+            TokenKind::Semi | TokenKind::CloseBrace if groups == 0 && generics == 0 => return None,
             _ => {}
         }
     }
@@ -530,7 +770,7 @@ fn doc_examples(rule: Rule, source: &str, found: &mut Vec<usize>) -> Vec<usize> 
                 doc_style: Some(style),
             } => {
                 docs.style(rule, style == DocStyle::Inner, found);
-                docs.append(true, &text[3..], &text[3..], first, height);
+                docs.append(true, None, &text[3..], &[first]);
             }
             TokenKind::BlockComment {
                 doc_style: Some(style),
@@ -538,11 +778,8 @@ fn doc_examples(rule: Rule, source: &str, found: &mut Vec<usize>) -> Vec<usize> 
             } => {
                 docs.style(rule, style == DocStyle::Inner, found);
                 let body = &text[3..text.len() - 2];
-                let stripped: Vec<_> = body
-                    .split('\n')
-                    .map(|line| line.trim_start().strip_prefix('*').unwrap_or(line))
-                    .collect();
-                docs.append(true, &stripped.join("\n"), body, first, height);
+                let source: Vec<_> = (first..=first + height).collect();
+                docs.append(true, Some(body), body, &source);
             }
             TokenKind::Pound => {
                 let inner = tokens.get(i).is_some_and(|t| t.kind == TokenKind::Bang);
@@ -763,6 +1000,63 @@ pub(super) struct Loaded {
 /// macro past this check, so gives `None`. A `mod NAME;` gives each `#[path]` on it (`cfg_attr`'s
 /// included: an off feature hides the module from clippy), or `None` where a macro fills in an
 /// attribute there, or else its name.
+/// The `include` at `tokens[i - 1]`: where reading goes on, and the load it makes, if any: its
+/// file, or `None` where the check cannot read it.
+fn include(tokens: &[Token<'_>], mut i: usize, in_use: bool) -> (usize, Option<Option<String>>) {
+    let delimiter = |t: &Token<'_>| {
+        matches!(
+            t.kind,
+            TokenKind::OpenParen | TokenKind::OpenBrace | TokenKind::OpenBracket
+        )
+    };
+    // `use std::include as inc;` renames the macro; outside a `use` it is a cast.
+    if tokens.get(i).is_some_and(|t| t.text == "as") {
+        return (i, in_use.then_some(None));
+    }
+    if tokens.get(i).is_none_or(|t| t.kind != TokenKind::Bang) {
+        return (i, None);
+    }
+    i += 1;
+    if tokens.get(i).is_none_or(|t| !delimiter(t)) {
+        return (i, Some(None));
+    }
+    i += 1;
+    let mut args = Vec::new();
+    let mut depth = 1;
+    while let Some(&t) = tokens.get(i) {
+        i += 1;
+        if delimiter(&t) {
+            depth += 1;
+        } else if matches!(
+            t.kind,
+            TokenKind::CloseParen | TokenKind::CloseBrace | TokenKind::CloseBracket
+        ) {
+            depth -= 1;
+        }
+        if depth == 0 {
+            break;
+        }
+        args.push(t);
+    }
+    if args.last().is_some_and(|t| t.kind == TokenKind::Comma) {
+        args.pop();
+    }
+    let generated = |args: &[Token<'_>]| {
+        let [head @ .., file, close] = args else {
+            return false;
+        };
+        head.iter().map(|t| t.text).collect::<String>() == r#"concat!(env!("OUT_DIR"),"#
+            && string_value(file).is_some_and(|s| Path::new(&s).extension() == Some("rs".as_ref()))
+            && close.text == ")"
+    };
+    let file = match args.as_slice() {
+        [file] => Some(string_value(file)),
+        args if generated(args) => None,
+        _ => Some(None),
+    };
+    (i, file)
+}
+
 pub(super) fn loads(source: &str) -> Vec<Loaded> {
     let tokens: Vec<_> = code_tokens(source).collect();
     let mut found = Vec::new();
@@ -775,12 +1069,6 @@ pub(super) fn loads(source: &str) -> Vec<Loaded> {
     let mut always = false;
     let mut in_use = false;
     let ident = |t: &Token<'_>| matches!(t.kind, TokenKind::Ident | TokenKind::RawIdent);
-    let delimiter = |t: &Token<'_>| {
-        matches!(
-            t.kind,
-            TokenKind::OpenParen | TokenKind::OpenBrace | TokenKind::OpenBracket
-        )
-    };
     let mut i = 0;
     while let Some(&token) = tokens.get(i) {
         i += 1;
@@ -817,15 +1105,40 @@ pub(super) fn loads(source: &str) -> Vec<Loaded> {
                     }
                     body.push(t);
                 }
-                // An inline module's inner `#![path]` names its directory; with an outer one too, or
-                // one a macro may fill in, it is unknown.
+                // An attribute's value may hold an `include!` (`#[doc = include!("x")]`).
+                let mut k = 0;
+                while let Some(t) = body.get(k) {
+                    k += 1;
+                    if matches!(t.kind, TokenKind::Ident | TokenKind::RawIdent)
+                        && t.text.strip_prefix("r#").unwrap_or(t.text) == "include"
+                    {
+                        let (_, file) = include(&body, k, false);
+                        if let Some(file) = file {
+                            found.push(Loaded {
+                                line: t.line,
+                                load: Load::Include,
+                                file,
+                                frames: Vec::new(),
+                            });
+                        }
+                    }
+                }
+                // A `#[path]` a cfg_attr supplies may be absent, and the module then loads as its
+                // name says.
+                let conditional = body
+                    .first()
+                    .is_some_and(|t| t.text.strip_prefix("r#").unwrap_or(t.text) == "cfg_attr");
+                // An inline module's inner `#![path]` names its directory; with an outer one too, a
+                // conditional one, or one a macro may fill in, it is unknown.
                 if inner {
                     if let Some(Some(frame)) = braces.last_mut() {
                         for fragment in fragments(&body) {
                             let path = path_value(fragment);
                             if forwards(fragment) || path.is_some() {
                                 *frame = match (&*frame, path) {
-                                    (Frame::Name(_), Some(Some(dir))) => Frame::Dir(dir),
+                                    (Frame::Name(_), Some(Some(dir))) if !conditional => {
+                                        Frame::Dir(dir)
+                                    }
                                     _ => Frame::Unknown,
                                 };
                             }
@@ -833,11 +1146,6 @@ pub(super) fn loads(source: &str) -> Vec<Loaded> {
                     }
                     continue;
                 }
-                // A `#[path]` a cfg_attr supplies may be absent, and the module then loads as its
-                // name says.
-                let conditional = body
-                    .first()
-                    .is_some_and(|t| t.text.strip_prefix("r#").unwrap_or(t.text) == "cfg_attr");
                 for fragment in fragments(&body) {
                     if forwards(fragment) {
                         forwarded = Some(token.line);
@@ -917,63 +1225,15 @@ pub(super) fn loads(source: &str) -> Vec<Loaded> {
                 forwarded = None;
             }
             TokenKind::Ident | TokenKind::RawIdent if name == "include" => {
-                let mut push = |file| {
+                let (next, file) = include(&tokens, i, in_use);
+                i = next;
+                if let Some(file) = file {
                     found.push(Loaded {
                         line: token.line,
                         load: Load::Include,
                         file,
                         frames: Vec::new(),
-                    })
-                };
-                // `use std::include as inc;` renames the macro; outside a `use` it is a cast.
-                if tokens.get(i).is_some_and(|t| t.text == "as") {
-                    if in_use {
-                        push(None);
-                    }
-                    continue;
-                }
-                if tokens.get(i).is_none_or(|t| t.kind != TokenKind::Bang) {
-                    continue;
-                }
-                i += 1;
-                if tokens.get(i).is_none_or(|t| !delimiter(t)) {
-                    push(None);
-                    continue;
-                }
-                i += 1;
-                let mut args = Vec::new();
-                let mut depth = 1;
-                while let Some(&t) = tokens.get(i) {
-                    i += 1;
-                    if delimiter(&t) {
-                        depth += 1;
-                    } else if matches!(
-                        t.kind,
-                        TokenKind::CloseParen | TokenKind::CloseBrace | TokenKind::CloseBracket
-                    ) {
-                        depth -= 1;
-                    }
-                    if depth == 0 {
-                        break;
-                    }
-                    args.push(t);
-                }
-                if args.last().is_some_and(|t| t.kind == TokenKind::Comma) {
-                    args.pop();
-                }
-                let generated = |args: &[Token<'_>]| {
-                    let [head @ .., file, close] = args else {
-                        return false;
-                    };
-                    head.iter().map(|t| t.text).collect::<String>() == r#"concat!(env!("OUT_DIR"),"#
-                        && string_value(file)
-                            .is_some_and(|s| Path::new(&s).extension() == Some("rs".as_ref()))
-                        && close.text == ")"
-                };
-                match args.as_slice() {
-                    [file] => push(string_value(file)),
-                    args if generated(args) => {}
-                    _ => push(None),
+                    });
                 }
             }
             _ => {}
