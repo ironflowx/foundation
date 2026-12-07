@@ -235,8 +235,9 @@ message GetRunRequest {
   string run_id = 1 [json_name = "run_id"];
   // The run's journal_length as the caller last read it. A wait needs it.
   optional uint32 seen_journal_length = 2 [json_name = "seen_journal_length"];
-  // 0 to 20. Absent or 0: answer at once. How long to wait, appending nothing, for the run's
-  // journal_length to differ from seen_journal_length; the run is answered as it is either way.
+  // In ClaimRunRequest.wait_seconds' range. Absent or 0: answer at once. How long to wait,
+  // appending nothing, for the run's journal_length to differ from seen_journal_length; the run is
+  // answered as it is either way.
   optional uint32 wait_seconds = 3 [json_name = "wait_seconds"];
 }
 

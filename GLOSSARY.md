@@ -265,7 +265,7 @@ The checks every call that names a lease meets, in the decision that writes: the
 A claim that found no due run and waits, up to `wait_seconds`, for a commit, a due time or 5 s, then reads again; it submits only once a run is due, so it appends nothing while it waits.
 
 **Waiting read**:
-A `GetRun` that names the journal length its caller last saw and waits, up to `wait_seconds`, for the run's to differ, reading again at each commit; it answers the run as it is when the length differs, the wait ends or the engine drains, and it appends nothing.
+A `GetRun` that names the journal length its caller last saw and waits, up to `wait_seconds`, for the run's to differ, reading again at each commit and on no tick; it answers the run as it is when the length differs, the wait ends or the engine drains, never `Unavailable` for a drain, and a waiting read sent after the drain began reads once and answers. It appends nothing, and the engine keeps no record of who waits on which run.
 _Avoid_: watch, subscription, long poll
 
 **Drain** (of claims):

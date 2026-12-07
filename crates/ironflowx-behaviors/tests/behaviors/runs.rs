@@ -49,7 +49,7 @@ pub const FUNCTION_RUNS: (usize, usize) = (46, 46);
 pub const FUNCTION_PENDING: (usize, usize) = (0, 0);
 pub const EXECUTION_RUNS: (usize, usize) = (83, 69);
 pub const EXECUTION_PENDING: (usize, usize) = (0, 0);
-pub const JOURNAL_RUNS: (usize, usize) = (27, 25);
+pub const JOURNAL_RUNS: (usize, usize) = (28, 26);
 pub const JOURNAL_PENDING: (usize, usize) = (0, 0);
 /// `relabel.feature`.
 pub const RELABEL_RUNS: (usize, usize) = (15, 14);

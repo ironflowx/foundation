@@ -1,6 +1,7 @@
 //! The waiting read of a run (D185): `GetRun` with `wait_seconds` appends nothing and reaches no
-//! writer while it waits; a drain ends its wait with the run as it is; a key revoked or expired
-//! mid-wait is not answered the run; a ledger fault ends it as `Unavailable`.
+//! writer while it waits; a commit of another run leaves it waiting, and a fired timeout wakes
+//! it; a drain ends its wait with the run as it is; a key revoked or expired mid-wait is not
+//! answered the run; a ledger fault ends it as `Unavailable`.
 //!
 //! The barriers are readings of the engine's clock off the writer's thread: admission reads it
 //! once (`lookup_key`), and a waiting read admits its key before its first read and after each
@@ -14,9 +15,10 @@ use std::time::{Duration, Instant};
 
 use claiming::{Fixture, Probe, T, fixture, log, receive};
 use ironflowx_core::{ErrorKind, Scope, Secret, Timestamp};
+use ironflowx_operations::FireLimit;
 use ironflowx_proto::{
-    Call, CreateKeyRequest, GetRunRequest, OpError, Operations, RevokeKeyRequest, Run,
-    StartRunRequest,
+    Call, CreateKeyRequest, GetRunRequest, OpError, Operations, PutFunctionRequest,
+    RevokeKeyRequest, Run, RunStatus, StartRunRequest,
 };
 
 type Read = Result<Run, OpError>;
@@ -174,5 +176,64 @@ async fn a_ledger_fault_ends_a_waiting_read() {
         "{:?}",
         at - at_fault
     );
+    f.close().await;
+}
+
+/// A commit of another run wakes a waiting read, which finds its run unchanged and waits on: it
+/// answers the run as it was at the end of its wait, not at the commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_commit_of_another_run_leaves_the_read_waiting() {
+    let clock = Probe::at(T);
+    let f = fixture(clock.clone()).await;
+    let run_id = f.start().await;
+    let (reader, _) = f.reader().await;
+    let run = f.read(&run_id).await;
+    let readings = clock.tell_others();
+    let sent = Instant::now();
+    let read = f.spawn_read(&reader, &run_id, 2).await;
+    receive(&readings, 3);
+    f.start().await;
+    let (read, at) = read.await.unwrap();
+    assert_eq!(read, Ok(run));
+    let waited = at - sent;
+    assert!(Duration::from_secs(2) <= waited, "{waited:?}");
+    f.close().await;
+}
+
+/// A run timeout the engine fires, with no executor acting, wakes a read waiting on the run: it
+/// answers the failed run, its journal one entry longer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fired_run_timeout_wakes_a_waiting_read() {
+    let clock = Probe::at(T);
+    let f = fixture(clock.clone()).await;
+    let put = PutFunctionRequest {
+        name: "timed".into(),
+        code: "v1".into(),
+        run_timeout_seconds: Some(60),
+        ..PutFunctionRequest::default()
+    };
+    f.engine.put_function(&f.admin, put).await.unwrap();
+    let req = StartRunRequest {
+        function: "timed".into(),
+        ..StartRunRequest::default()
+    };
+    let started = f.engine.start_run(&f.admin, req).await.unwrap();
+    let run_id = started.run_id.to_string();
+    let (reader, _) = f.reader().await;
+    let before = f.read(&run_id).await;
+    let readings = clock.tell_others();
+    let sent = Instant::now();
+    let read = f.spawn_read(&reader, &run_id, 20).await;
+    receive(&readings, 3);
+    clock.set(T + 60_000);
+    let fired = f.engine.fire_due(FireLimit::MAX).await.unwrap();
+    assert_eq!(fired.fired, 1, "{fired:?}");
+    let (read, at) = read.await.unwrap();
+    let run = read.unwrap();
+    assert_eq!(
+        (run.status, run.journal_length),
+        (RunStatus::Failed, before.journal_length + 1)
+    );
+    assert!(at - sent < Duration::from_secs(4), "{:?}", at - sent);
     f.close().await;
 }

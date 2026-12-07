@@ -2192,13 +2192,13 @@ pub struct RunWait {
 }
 
 /// The wait a read of a run asks for, or why it is outside the rules: `None` answers at once,
-/// for no `wait_seconds` or 0. A wait is 0 to 20 seconds, as a claim's, and needs the journal
-/// length the caller last saw.
+/// for no `wait_seconds` or 0, whatever `seen_journal_length` says. A wait takes a claim's range
+/// of seconds, and one that waits needs the journal length the caller last saw.
 ///
 /// # Errors
 ///
-/// `Invalid` for a wait over 20 seconds, and with reason `wait_without_seen_journal_length` for
-/// a wait that names no journal length.
+/// `Invalid` for a wait outside a claim's range, and with reason
+/// `wait_without_seen_journal_length` for one that waits and names no journal length.
 pub fn run_wait(
     seen_journal_length: Option<u32>,
     wait_seconds: Option<u32>,
@@ -2209,6 +2209,9 @@ pub fn run_wait(
     if !WAIT_SECONDS.contains(&seconds) {
         return Err(Refusal::invalid(wait_range()));
     }
+    if seconds == 0 {
+        return Ok(None);
+    }
     let Some(seen) = seen_journal_length else {
         return Err(
             Refusal::invalid("a wait needs the journal length the caller last saw")
@@ -2216,7 +2219,7 @@ pub fn run_wait(
                 .with_hint("read the run, then wait from its journal_length"),
         );
     };
-    Ok((seconds > 0).then_some(RunWait { seen, seconds }))
+    Ok(Some(RunWait { seen, seconds }))
 }
 
 /// A claim's `name@code` pairs: 1 to [`MAX_PAIRS`], none repeated.

@@ -196,10 +196,15 @@ Feature: Reading what a run did
     Then the read answers the run with a journal length of 4, without waiting for the end
 
   @JRN-022 @release-0.7
-  Scenario: A read with no wait answers at once, as before
+  Scenario Outline: A read with no wait answers at once, as before
     Given an execution began step 1 "pay"
-    When the operator reads the run, having seen a journal length of 3, with no wait
+    When the operator reads the run, <asking>
     Then the read answers the run with a journal length of 3, without waiting
+
+    Examples:
+      | asking                                                 |
+      | having seen a journal length of 3, with no wait        |
+      | waiting up to 0 seconds, having seen no journal length |
 
   @JRN-023 @release-0.7
   Scenario Outline: A wait outside the rules is refused

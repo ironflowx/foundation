@@ -804,9 +804,9 @@ pub struct GetRunRequest {
     pub run_id: String,
     /// The run's [`Run::journal_length`] as the caller last read it. A wait needs it.
     pub seen_journal_length: Option<u32>,
-    /// 0 to 20. `None` or 0: answer at once. How long to wait, appending nothing, for the run's
-    /// journal length to differ from `seen_journal_length`; the run is answered as it is either
-    /// way.
+    /// In a claim's range of seconds ([`ClaimRunRequest::wait_seconds`]). `None` or 0: answer at
+    /// once. How long to wait, appending nothing, for the run's journal length to differ from
+    /// `seen_journal_length`; the run is answered as it is either way.
     pub wait_seconds: Option<u32>,
 }
 

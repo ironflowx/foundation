@@ -611,8 +611,8 @@ impl Operations for Engine {
     /// # Errors
     ///
     /// As [`Engine::get_function`], of a run ID, at the first admission or a later one; `Invalid`
-    /// for a wait over 20 seconds, and with reason `wait_without_seen_journal_length` for a wait
-    /// that names no journal length.
+    /// for a wait outside a claim's range, and with reason `wait_without_seen_journal_length` for
+    /// one that waits and names no journal length.
     ///
     /// # Panics
     ///
