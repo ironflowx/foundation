@@ -549,7 +549,8 @@ fn value_lines(literal: &str, line: usize) -> Vec<usize> {
                         chars.next_if_eq(&'\n');
                     }
                     at += 1;
-                    while let Some(c) = chars.next_if(|c| c.is_whitespace()) {
+                    // Rust skips these four, and no other whitespace (a U+00A0 stays).
+                    while let Some(c) = chars.next_if(|c| matches!(c, ' ' | '\t' | '\n' | '\r')) {
                         at += usize::from(c == '\n');
                     }
                     if fresh {
@@ -592,7 +593,11 @@ impl Cfg {
         let text = || {
             tokens
                 .iter()
-                .map(|t| string_value(t).map_or_else(|| bare(t), |v| format!("{v:?}")))
+                // rustc reads a line end in the source as `\n` alone.
+                .map(|t| {
+                    string_value(t)
+                        .map_or_else(|| bare(t), |v| format!("{:?}", v.replace("\r\n", "\n")))
+                })
                 .collect::<Vec<_>>()
                 .join(" ")
         };
@@ -841,11 +846,29 @@ fn inner_body(tokens: &[Token<'_>], at: usize) -> Option<usize> {
     // type's length, or in generics, as a const argument's braces. A `<` or `>` in a group is no
     // generic's (`{ 1 < 2 }`, `ty!(1 < 2)`), and `->` closes nothing. A macro's braces
     // (`-> ty! { u8 }`) are a group too.
+    // A macro call (`generate! {}`, `macro_rules! m {}`) has no body rustdoc reads docs in.
+    let path = tokens[at..]
+        .iter()
+        .take_while(|t| {
+            matches!(
+                t.kind,
+                TokenKind::Ident | TokenKind::RawIdent | TokenKind::Colon
+            )
+        })
+        .count();
+    if tokens
+        .get(at + path)
+        .is_some_and(|t| t.kind == TokenKind::Bang)
+    {
+        return None;
+    }
     let mut groups = 0usize;
     let mut generics = 0usize;
     for (i, token) in tokens.iter().enumerate().skip(at) {
         let arrow = i > 0 && tokens[i - 1].kind == TokenKind::Minus;
-        let invoked = i > 0 && tokens[i - 1].kind == TokenKind::Bang;
+        let invoked = i > 1
+            && tokens[i - 1].kind == TokenKind::Bang
+            && matches!(tokens[i - 2].kind, TokenKind::Ident | TokenKind::RawIdent);
         match token.kind {
             TokenKind::OpenBrace if groups == 0 && generics == 0 && !invoked => {
                 let inner = match tokens.get(i + 1).map(|t| t.kind) {
@@ -1202,6 +1225,9 @@ fn include(tokens: &[Token<'_>], mut i: usize, in_use: bool) -> (usize, Option<O
 /// Each file `source` loads, and whether a file-level `#![path]` makes the file own its
 /// directory, as rustc reads one: `Some(true)` in every build, `Some(false)` in some.
 pub(super) fn loads(source: &str) -> (Vec<Loaded>, Option<bool>) {
+    // rustc reads a file past a byte order mark and a shebang line, neither of which is an item.
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let source = &source[ra_ap_rustc_lexer::strip_shebang(source).unwrap_or(0)..];
     let tokens: Vec<_> = code_tokens(source).collect();
     let mut found = Vec::new();
     // One entry per open brace: an inline module's frame, or `None`.
@@ -1214,14 +1240,15 @@ pub(super) fn loads(source: &str) -> (Vec<Loaded>, Option<bool>) {
     let mut in_use = false;
     let ident = |t: &Token<'_>| matches!(t.kind, TokenKind::Ident | TokenKind::RawIdent);
     let mut owns = None;
-    // Whether only attributes have been read: a file's own inner ones are there, and none after
-    // its first item or in a macro's input (`stringify!(#![path = "x"])`) is the file's.
-    let mut file_start = true;
+    // Whether only attributes have been read since the file or an inline module's body began: its
+    // own inner ones are there, and none after its first item or in a macro's input
+    // (`stringify!(#![path = "x"])`) is its.
+    let mut start = true;
     let mut i = 0;
     while let Some(&token) = tokens.get(i) {
         i += 1;
         let frames = || braces.iter().flatten().cloned().collect::<Vec<_>>();
-        file_start &= token.kind == TokenKind::Pound;
+        start &= token.kind == TokenKind::Pound;
         let name = token.text.strip_prefix("r#").unwrap_or(token.text);
         match token.kind {
             TokenKind::Pound => {
@@ -1280,10 +1307,13 @@ pub(super) fn loads(source: &str) -> (Vec<Loaded>, Option<bool>) {
                 // An inline module's inner `#![path]` names its directory; with an outer one too, a
                 // conditional one, or one a macro may fill in, it is unknown.
                 if inner {
-                    if file_start && fragments(&body).iter().any(|f| path_value(f).is_some()) {
+                    if start
+                        && braces.is_empty()
+                        && fragments(&body).iter().any(|f| path_value(f).is_some())
+                    {
                         owns = Some(owns.unwrap_or(false) || !conditional);
                     }
-                    if let Some(Some(frame)) = braces.last_mut() {
+                    if let Some(Some(frame)) = braces.last_mut().filter(|_| start) {
                         for fragment in fragments(&body) {
                             let path = path_value(fragment);
                             if forwards(fragment) || path.is_some() {
@@ -1371,6 +1401,7 @@ pub(super) fn loads(source: &str) -> (Vec<Loaded>, Option<bool>) {
                             _ => Frame::Unknown,
                         };
                         braces.push(Some(frame));
+                        start = true;
                     }
                     _ => continue,
                 }

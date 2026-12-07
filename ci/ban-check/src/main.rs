@@ -242,13 +242,17 @@ impl Scan {
             None => {}
         }
         // A loaded file passes where it is a Rust file the walk could read, and is checked after
-        // this one; anything else is refused. A `mod` file has one of the two names its `mod`
-        // files sit under that the walk reads every file with, wherever its frames or the file
-        // that loads it put it; an `include!`d or a `#[path]` file is read here.
+        // this one; anything else is refused. A walked file's `mod` file the walk reads is its, in
+        // its own crate; one an inline module's `#[path]` moves, or a loaded file's, may be in
+        // another crate's tree, which compiles it without that crate's exemption or allowance.
         let mut refused = Vec::new();
         let mut next = Vec::new();
         for load in loads {
-            let walked = load.load == rust::Load::Module;
+            let natural = load
+                .frames
+                .iter()
+                .all(|f| matches!(f, rust::Frame::Name(_)));
+            let walked = loaded.is_none() && load.load == rust::Load::Module && natural;
             let what = match load.load {
                 rust::Load::Include => "an include!",
                 rust::Load::Path => "a #[path]",

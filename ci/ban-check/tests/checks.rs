@@ -1142,6 +1142,16 @@ fn an_item_s_docs_are_rustdoc_s_whatever_its_head() {
             "macro_rules! ty { ($e:expr) => { u8 } }\n/// ```\npub fn f(_: ty!(1 < 2)) {\n    //! Self::key();\n    //! ```\n}\n",
             "lib.rs:4:     //! Self::key();\n",
         ),
+        // A function that never returns has its body after `!`...
+        (
+            "/// ```\npub fn diverge() -> ! {\n    //! Self::key();\n    //! ```\n    loop {}\n}\n",
+            "lib.rs:3:     //! Self::key();\n",
+        ),
+        // ...and a macro call's docs end with it.
+        (
+            "#[macro_export]\nmacro_rules! generate { () => { pub struct Example; } }\n/// Generated types.\ncrate::r#generate! {}\n/// ```\npub fn f() {\n    //! Self::key();\n    //! ```\n}\n",
+            "lib.rs:7:     //! Self::key();\n",
+        ),
         // ...nor are a macro's braces the body.
         (
             "macro_rules! ty { ($e:expr) => { u8 } }\n/// ```\npub fn f() -> ty! {1 < 2} {\n    //! Self::key();\n    //! ```\n    0\n}\n",
@@ -1324,6 +1334,16 @@ fn doc_text_is_read_as_rustdoc_cleans_and_parses_it() {
         // ...and so is an operator.
         (
             "#[cfg_attr(alt, doc = \"```text\")]\n#[cfg_attr(r#not(r#alt), doc = \"```text\")]\n/// ```\n/// Self::key();\npub fn f() {}\n",
+            "",
+        ),
+        // An escaped line end skips spaces, tabs and line ends only, not a U+00A0...
+        (
+            "#[doc = \"```rust\nlet _ = 0; \\\n\u{a0}\nSelf::key();\n```\"]\npub fn f() {}\n",
+            "lib.rs:4: Self::key();\n",
+        ),
+        // ...a raw string's line end in a cfg value is `\\n`...
+        (
+            "#[cfg_attr(feature = \"one\\ntwo\", doc = \"```text\")]\n#[cfg_attr(not(feature = r\"one\r\ntwo\"), doc = \"```text\")]\n/// ```\n/// Self::key();\npub fn f() {}\n",
             "",
         ),
         // An escaped newline's digits may hold `_`...
@@ -1545,6 +1565,53 @@ fn a_module_the_walk_does_not_read_is_checked() {
 }
 
 #[test]
+fn a_module_another_crate_loads_has_no_allowance() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |file: &str, source: &str| {
+        let file = dir.path().join(file);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, source).unwrap();
+    };
+    // Through a file another crate loads by `#[path]`, or an inline module its `#[path]` moves,
+    // an exempt crate's `mod` file is compiled in the crate that loads it.
+    write(
+        "lib.rs",
+        "#[path = \"crates/ironflowx-events/src/shared.rs\"]\npub mod shared;\n#[path = \"crates/ironflowx-events/src\"]\nmod inline {\n    mod moved;\n}\n",
+    );
+    write("crates/ironflowx-events/src/shared.rs", "pub mod child;\n");
+    write(
+        "crates/ironflowx-events/src/child.rs",
+        "pub fn engine_event() {}\n",
+    );
+    write(
+        "crates/ironflowx-events/src/moved.rs",
+        "pub fn engine_event() {}\n",
+    );
+    let out = check(dir.path(), &["engine-event", "."]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "./crates/ironflowx-events/src/child.rs:1: pub fn engine_event() {}\n./crates/ironflowx-events/src/moved.rs:1: pub fn engine_event() {}\n"
+    );
+    // A clock helper the walk reads under its allowance has none in the crate that loads it.
+    write(
+        "lib.rs",
+        "#[path = \"crates/ironflowx-events/tests/common.rs\"]\nmod common;\n",
+    );
+    write("crates/ironflowx-events/tests/common.rs", "mod rules;\n");
+    write(
+        "crates/ironflowx-events/tests/rules.rs",
+        "pub fn helper() { from_event_clock(); }\n",
+    );
+    let out = check(dir.path(), &["event-clock", "."]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "./crates/ironflowx-events/tests/rules.rs:1: pub fn helper() { from_event_clock(); }\n"
+    );
+}
+
+#[test]
 fn a_module_the_walk_reads_is_read_in_its_turn() {
     let dir = tempfile::tempdir().unwrap();
     for (file, source) in [
@@ -1607,7 +1674,7 @@ fn a_module_is_found_where_rustc_finds_it() {
     );
     write(
         "ci/fixtures/entry.rs",
-        "pub mod outer;\npub mod maybe;\npub mod inl;\npub mod mac;\n",
+        "pub mod outer;\npub mod maybe;\npub mod inl;\npub mod mac;\npub mod bom;\npub mod she;\npub mod outer2 {\n    pub const S: &str = stringify!(#![path = \"moved\"]);\n    pub mod c3;\n}\n",
     );
     write(
         "ci/fixtures/outer.rs",
@@ -1635,6 +1702,20 @@ fn a_module_is_found_where_rustc_finds_it() {
     );
     write("ci/fixtures/y.rs", "pub fn engine_event() {}\n");
     write("ci/fixtures/mac/y.rs", "pub fn engine_event() {}\n");
+    // A byte order mark or a shebang line comes before the file's own attributes.
+    write(
+        "ci/fixtures/bom.rs",
+        "\u{feff}#![path = \"moved\"]\npub mod c1;\n",
+    );
+    write("ci/fixtures/c1.rs", "pub fn engine_event() {}\n");
+    write("ci/fixtures/bom/c1.rs", "pub fn engine_event() {}\n");
+    write(
+        "ci/fixtures/she.rs",
+        "#!/usr/bin/env rust-script\n#![path = \"moved\"]\npub mod c2;\n",
+    );
+    write("ci/fixtures/c2.rs", "pub fn engine_event() {}\n");
+    write("ci/fixtures/she/c2.rs", "pub fn engine_event() {}\n");
+    write("ci/fixtures/outer2/c3.rs", "pub fn engine_event() {}\n");
     // A file where a module's directory would be (`rustc main.rs` leaves `main`) holds none.
     write("main.rs", "mod helper;\nfn main() {}\n");
     write("helper.rs", "pub fn f() {}\n");
@@ -1654,7 +1735,10 @@ fn a_module_is_found_where_rustc_finds_it() {
          ./ci/fixtures/half.rs:1: pub fn engine_event() {}\n\
          ./ci/fixtures/maybe/half.rs:1: pub fn engine_event() {}\n\
          ./ci/fixtures/inl/x.rs:1: pub fn engine_event() {}\n\
-         ./ci/fixtures/mac/y.rs:1: pub fn engine_event() {}\n"
+         ./ci/fixtures/mac/y.rs:1: pub fn engine_event() {}\n\
+         ./ci/fixtures/c1.rs:1: pub fn engine_event() {}\n\
+         ./ci/fixtures/c2.rs:1: pub fn engine_event() {}\n\
+         ./ci/fixtures/outer2/c3.rs:1: pub fn engine_event() {}\n"
     );
     write(
         "lib.rs",
