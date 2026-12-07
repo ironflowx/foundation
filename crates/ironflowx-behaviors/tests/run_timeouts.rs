@@ -11,7 +11,6 @@
 #[path = "support/log.rs"]
 mod ledger_log;
 
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -471,52 +470,29 @@ fn client_05(url: &str, key: &str, runs: &[String]) -> (ExitStatus, String) {
     (status, stderr)
 }
 
-/// `ci/client-05`'s executable, built once for each content of its sources and each build setting
-/// that reaches its build, under the test target's own directory (`CARGO_TARGET_TMPDIR`). The 0.5
-/// release's build script rewrites a file it reads, so Cargo builds it again every time: a build
-/// per run would take seconds and queue every parallel run on one lock. Each key gets a target
-/// directory of its own, and a lock held from the look to the record of the executable Cargo
-/// reports, so no key's executable is another's. The lock file pins its dependencies, so its
-/// content stands for theirs. An offline run fetches them first (`ci/README.md`).
+/// `ci/client-05`'s executable: the one `IRONFLOWX_CLIENT_05` names, else one built now, every
+/// run, so it is always the client of this checkout's sources and this run's settings. The 0.5
+/// release's build script rewrites a file it reads, so Cargo builds it again every time, in
+/// seconds: a caller that runs the test many times, as `ci/stable.sh` does, builds it once and
+/// names it (`ci/README.md`). The build has a target directory of its own under the test target's
+/// (`CARGO_TARGET_TMPDIR`), so it does not wait on the lock of the build running this test. An
+/// offline run fetches its dependencies first.
 fn client_05_built() -> PathBuf {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let source = root.join("ci/client-05");
-    let mut hasher = DefaultHasher::new();
-    for file in ["Cargo.toml", "Cargo.lock", "src/main.rs"] {
-        std::fs::read(source.join(file)).unwrap().hash(&mut hasher);
+    if let Some(named) = std::env::var_os("IRONFLOWX_CLIENT_05") {
+        return PathBuf::from(named);
     }
-    // What else reaches the build: the configuration Cargo reads from the directories above the
-    // one it runs in, and the environment's build settings.
-    for config in [".cargo/config.toml", ".cargo/config"] {
-        std::fs::read(root.join(config)).ok().hash(&mut hasher);
-    }
-    let mut settings: Vec<_> = std::env::vars()
-        .filter(|(name, _)| {
-            name.starts_with("CARGO_BUILD_")
-                || name.starts_with("CARGO_PROFILE_")
-                || name.starts_with("CARGO_TARGET_")
-                || name.contains("RUSTFLAGS")
-                || name == "RUSTC"
-                || name == "RUSTC_WRAPPER"
-        })
-        .collect();
-    settings.sort();
-    settings.hash(&mut hasher);
-    let cache = Path::new(env!("CARGO_TARGET_TMPDIR")).join("client-05");
-    let key = cache.join(format!("{:016x}", hasher.finish()));
-    std::fs::create_dir_all(&key).unwrap();
-    let lock = std::fs::File::create(key.join("lock")).unwrap();
-    lock.lock().unwrap();
-    let record = key.join("executable");
-    if let Ok(path) = std::fs::read_to_string(&record) {
-        return PathBuf::from(path);
-    }
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ci/client-05/Cargo.toml");
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let built = Command::new(cargo)
-        .env("CARGO_TARGET_DIR", key.join("target"))
-        .args(["build", "--quiet", "--locked", "--message-format=json"])
+        .env(
+            "CARGO_TARGET_DIR",
+            Path::new(env!("CARGO_TARGET_TMPDIR")).join("client-05"),
+        )
+        .args(["build", "--quiet", "--locked"])
+        // Diagnostics rendered to stderr, which the test shows; artifacts as JSON on stdout.
+        .arg("--message-format=json-render-diagnostics")
         .arg("--manifest-path")
-        .arg(source.join("Cargo.toml"))
+        .arg(manifest)
         .stderr(Stdio::inherit())
         .output()
         .unwrap();
@@ -525,14 +501,12 @@ fn client_05_built() -> PathBuf {
         "ci/client-05 did not build: {}",
         built.status
     );
-    let executable = String::from_utf8(built.stdout)
+    String::from_utf8(built.stdout)
         .unwrap()
         .lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .find_map(|m| m["executable"].as_str().map(str::to_owned))
-        .expect("Cargo reports client-05's executable");
-    std::fs::write(&record, &executable).unwrap();
-    PathBuf::from(executable)
+        .find_map(|m| m["executable"].as_str().map(PathBuf::from))
+        .expect("Cargo reports client-05's executable")
 }
 
 /// A claim may take a queued run whose deadline has passed and not fired: explain says so first,

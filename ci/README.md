@@ -187,8 +187,10 @@ starts another, write enough of the line to tell them apart.
 `client-05/` is the 0.5 release's `Client`, built from the `v0.5.0` tag with a lock of its own.
 `crates/ironflowx-behaviors/tests/run_timeouts.rs` serves an engine and runs it, so TMR-8's check
 of what 0.5 decodes runs in a process of its own: the 0.5 release pins `serde_json` exactly, to
-another version than the workspace's, and one graph holds one (D187). The test builds it once for
-each content of its sources and build settings, under its test target's `tmp/client-05`; an
+another version than the workspace's, and one graph holds one (D187). The test builds it on every
+run, under its test target's `tmp/client-05`, or runs the one `IRONFLOWX_CLIENT_05` names: build
+it once with `cargo build --locked --manifest-path ci/client-05/Cargo.toml` and name
+`ci/client-05/target/debug/client-05` to run the test many times, as `ci/stable.sh` does. An
 offline run fetches its dependencies first, with `cargo fetch --manifest-path
 ci/client-05/Cargo.toml`, since an outer `--offline` does not reach that build. It is in no job's
 graph of its own, `deny` included: it ships nothing.
