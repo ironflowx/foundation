@@ -7,7 +7,7 @@
 //! `ci/stable.sh`.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -2344,8 +2344,10 @@ async fn does_not_resume_work_past_its_deadline() {
     deadline_passes_in_the_work("nap", true).await;
 }
 
-/// A step's work that moves the engine's clock past its deadline, with no timeout fired, then,
-/// if `waits`, yields and notes that it resumed; and checks the attempt failed for its deadline.
+/// A step's work that moves the loop's reading of the engine's clock past its deadline, with no
+/// timeout fired, then, if `waits`, yields and notes that it resumed; and checks the attempt
+/// failed for its deadline. On the driven clock, which stands still unless driven, so the
+/// loop's own wait between reads of the clock cannot end first.
 async fn deadline_passes_in_the_work(name: &'static str, waits: bool) {
     let rig = Rig::open().await;
     rig.put(PutFunctionRequest {
@@ -2353,27 +2355,37 @@ async fn deadline_passes_in_the_work(name: &'static str, waits: bool) {
         ..function(name)
     })
     .await;
+    let (watched, driven) = following(&rig).await;
+    let watched = Arc::new(watched);
+    let (origin, ahead) = (driven.origin, Arc::new(AtomicI64::new(0)));
     let resumed = Log::new();
-    let (hands, resuming) = (rig.hands(), resumed.clone());
-    let executor = executor(&rig).function(name, "v1", move |mut execution| {
-        let (hands, resuming) = (hands.clone(), resuming.clone());
-        async move {
-            execution
-                .step(name, None, |_| async move {
-                    // Within the second the loop waits between its own reads of the clock.
-                    hands.clock.step(1_500);
-                    if waits {
-                        tokio::task::yield_now().await;
-                        resuming.push(());
-                    }
-                    Ok(b"1".to_vec())
-                })
-                .await
-        }
-    });
-    let served = rig.serve(executor);
+    let (moving, resuming) = (Arc::clone(&ahead), resumed.clone());
+    let executor = executor_on(Arc::clone(&watched), &rig)
+        // The engine's clock as the watched calls set it, read between them too, and as far
+        // ahead as the work moved it.
+        .clock(move || {
+            let ahead = ahead.load(Ordering::SeqCst);
+            Timestamp::from_millis(START + millis(origin.elapsed()) + ahead)
+        })
+        .function(name, "v1", move |mut execution| {
+            let (moving, resuming) = (Arc::clone(&moving), resuming.clone());
+            async move {
+                execution
+                    .step(name, None, |_| async move {
+                        moving.store(1_500, Ordering::SeqCst);
+                        if waits {
+                            tokio::task::yield_now().await;
+                            resuming.push(());
+                        }
+                        Ok(b"1".to_vec())
+                    })
+                    .await
+            }
+        });
+    // Due before the loop claims, so its first claim does not wait.
     let run_id = rig.start(name).await;
-    rig.until(&run_id, "retry_delay").await;
+    let served = rig.serve(executor);
+    drive(&watched, &driven, "fail_step answered").await;
     assert!(
         resumed.all().is_empty(),
         "the work did not go on past its deadline"
@@ -2388,6 +2400,46 @@ async fn deadline_passes_in_the_work(name: &'static str, waits: bool) {
         ],
         "the work's output past its deadline did not count"
     );
+    driven.release();
+    drop(watched);
+    rig.close(served).await;
+}
+
+/// A message the loop makes from a body's error is one the engine takes, however long the
+/// error's, and with a NUL in it: the body's failure is retried, not ended by the report's
+/// refusal.
+async fn retries_a_body_whose_error_message_is_unreportable() {
+    let rig = Rig::open().await;
+    let runs = [
+        ("long", "x".repeat(MAX_DATA_BYTES)),
+        ("nul", "a\0b".to_owned()),
+    ];
+    let mut executor = executor(&rig);
+    for (name, message) in runs.clone() {
+        rig.put(function(name)).await;
+        executor = executor.function(name, "v1", move |_| {
+            let message = message.clone();
+            async move {
+                Err(Stop::Error(OpError {
+                    kind: ErrorKind::Unavailable,
+                    message,
+                    hint: None,
+                    reason: None,
+                }))
+            }
+        });
+    }
+    let served = rig.serve(executor);
+    for (name, _) in runs {
+        let run_id = rig.start(name).await;
+        rig.until(&run_id, "retry_delay").await;
+        let journal = rig.journal(&run_id).await;
+        assert!(
+            journal[2].starts_with("1 failed the body, attempt 1: a call failed: Unavailable: "),
+            "the {name} message's failure was reported, for a retry: {:?}",
+            journal[2].get(..80)
+        );
+    }
     rig.close(served).await;
 }
 
@@ -2444,6 +2496,7 @@ macro_rules! each_scenario {
             stops_work_that_finishes_past_its_deadline,
             does_not_resume_work_past_its_deadline,
             retries_a_body_whose_own_call_is_unavailable,
+            retries_a_body_whose_error_message_is_unreportable,
             stops_when_a_later_claim_takes_the_run,
             stops_when_a_step_times_out,
             forwards_pieces_only_while_it_holds_the_run,

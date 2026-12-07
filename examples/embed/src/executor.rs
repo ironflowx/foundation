@@ -36,7 +36,7 @@ use std::task::Poll;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ironflowx::core::{ErrorKind, Timestamp};
-use ironflowx::proto::limits::MAX_DATA_BYTES;
+use ironflowx::proto::limits::{MAX_DATA_BYTES, MAX_ERROR_MESSAGE_BYTES};
 use ironflowx::proto::{
     BeginStepRequest, BeginStepResponse, Call, Claim, ClaimRunRequest, CompleteRunRequest,
     CompleteStepRequest, CompleteStepResponse, FailRunRequest, FailStepRequest, FailStepResponse,
@@ -75,8 +75,13 @@ where
 {
     let until = tokio::time::Instant::now() + for_at_most;
     let wait = for_at_most / 3;
+    let mut last: Option<OpError> = None;
     loop {
         let left = until.saturating_duration_since(tokio::time::Instant::now());
+        // No call starts past the budget, whatever the pause took: the last error is the answer.
+        if let (true, Some(error)) = (left.is_zero(), last.take()) {
+            return Err(error);
+        }
         let answer = match tokio::time::timeout(wait.min(left), send()).await {
             Ok(answer) => answer,
             Err(_) => Err(OpError {
@@ -90,14 +95,26 @@ where
             Err(error) if matches!(error.kind, ErrorKind::Unknown | ErrorKind::Unavailable) => {
                 let left = until.saturating_duration_since(tokio::time::Instant::now());
                 tokio::time::sleep(RESEND_PAUSE.min(left)).await;
-                // No call starts past the budget: the last error is the answer.
-                if tokio::time::Instant::now() >= until {
-                    return Err(error);
-                }
+                last = Some(error);
             }
             answer => return answer,
         }
     }
+}
+
+/// A message the loop makes from text it did not write, such as an error's, made one the engine
+/// takes: each NUL replaced, and cut to [`MAX_ERROR_MESSAGE_BYTES`] on a character's boundary.
+/// Refused as invalid, it would end the run for good, whatever retries are left.
+fn reportable(message: &str) -> String {
+    let mut message = message.replace('\0', "\u{fffd}");
+    if message.len() > MAX_ERROR_MESSAGE_BYTES {
+        let mut end = MAX_ERROR_MESSAGE_BYTES;
+        while !message.is_char_boundary(end) {
+            end -= 1;
+        }
+        message.truncate(end);
+    }
+    message
 }
 
 /// A step's lease call's answer, after [`resend`]: an error it gave up on is
@@ -175,7 +192,9 @@ pub enum Stop {
     /// A call failed for another reason: reported as a body failure, so the run is retried.
     Error(OpError),
     /// A step's lease call went without an answer for about the lease's length: what the engine
-    /// did is not known, so the run is handed back, with no attempt charged, and the loop ends.
+    /// did is not known, and a `FailStep` may have charged the step's attempt. The loop asks to
+    /// hand the run back with `ReleaseRun`, which may go unanswered too, charges the body no
+    /// attempt, and ends.
     Unanswered(OpError),
 }
 
@@ -336,7 +355,7 @@ impl<O: Operations + 'static> Executor<O> {
             // Not the body's failure: the run is handed back below, with no attempt charged.
             Err(Stop::Unanswered(error)) => Err(error),
             Err(Stop::Error(error)) => {
-                let failure = Failure::retryable(format!("a call failed: {error}"));
+                let failure = Failure::retryable(reportable(&format!("a call failed: {error}")));
                 self.fail_body(resend_for, lease.clone(), failure).await
             }
             Err(Stop::Over(_)) => Ok(()),
@@ -350,7 +369,7 @@ impl<O: Operations + 'static> Executor<O> {
         // that is refused too, its refusal is the one to answer.
         let mut refused = refused;
         if refused.kind == ErrorKind::Invalid {
-            let message = format!("the engine refused the run's report: {refused}");
+            let message = reportable(&format!("the engine refused the run's report: {refused}"));
             match self
                 .fail_body(resend_for, lease.clone(), Failure::final_failure(message))
                 .await
@@ -404,10 +423,10 @@ impl<O: Operations + 'static> Execution<O> {
     }
 
     /// The next step, named `name`. Its work runs only when the engine answers `run`, with the
-    /// lease renewed while it does, and is stopped at the step's `timeout_at`, which fails the
-    /// attempt with [`STEP_DEADLINE_PASSED`]; a recorded output or failure is replayed without
-    /// it. An output over the limit, or one the engine refuses as invalid, fails the attempt.
-    /// Answers the step's recorded output.
+    /// lease renewed while it does, and is stopped at the step's `timeout_at`, at its next await
+    /// once that has passed, which fails the attempt with [`STEP_DEADLINE_PASSED`]; a recorded
+    /// output or failure is replayed without it. An output over the limit, or one the engine
+    /// refuses as invalid, fails the attempt. Answers the step's recorded output.
     ///
     /// # Errors
     ///
@@ -474,7 +493,8 @@ impl<O: Operations + 'static> Execution<O> {
             Ok(CompleteStepResponse::Failed { error }) => Err(Stop::StepFailed { position, error }),
             // The work's output breaks a rule: the work's failure, as the protocol has it.
             Err(refused) if refused.kind == ErrorKind::Invalid => {
-                let message = format!("the engine refused the step's output: {refused}");
+                let message =
+                    reportable(&format!("the engine refused the step's output: {refused}"));
                 self.fail_step(position, Failure::retryable(message)).await
             }
             Err(error) => lease_call(Err(error)),
@@ -612,8 +632,10 @@ impl<O: Operations + 'static> Execution<O> {
             }
         };
         let past = || deadline.is_some_and(|at| (self.now)() >= at);
-        // The clock is read before each poll of the work and once it is done, so work never
-        // goes on, nor counts, past the deadline; `reached` wakes work that waits.
+        // The clock is read before each poll of the work and once it is done: a poll that starts
+        // past the deadline does not happen, and output from one that ends past it does not
+        // count. A poll begun before it runs on to its next await, as work runs between them;
+        // `reached` wakes work that waits.
         let mut work = std::pin::pin!(work);
         let timed = std::future::poll_fn(|cx| {
             if past() {
