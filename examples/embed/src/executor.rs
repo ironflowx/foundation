@@ -13,10 +13,12 @@
 //! - a waiting claim for the `name@code` pairs it serves;
 //! - every `BeginStep` answer: run the work, replay a recorded output or failure, stop on an
 //!   ended run or a sleep;
-//! - renewing the lease every `renew_after_seconds` while a step's work runs;
-//! - reporting each step and the run: a run's output over the limit, or a report the engine
-//!   refuses as invalid, ends the run with that failure; a report refused for another reason
-//!   hands the run back and ends the loop;
+//! - renewing the lease every `renew_after_seconds` while a step's work runs, and stopping the
+//!   work at the step's `timeout_at`;
+//! - reporting each step and the run, sending a report again whose answer was lost or that met
+//!   `Unavailable`: a step's output over the limit or refused as invalid fails the step; a
+//!   run's, or a run report refused as invalid, fails the run; a report refused for another
+//!   reason hands the run back and ends the loop;
 //! - stopping work on a run at the first `Conflict`: superseded, relabelled or timed out;
 //! - ending when a claim is refused, which is how a drain shows: the run in hand is finished
 //!   first, since a drain ends only claims.
@@ -30,7 +32,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::task::Poll;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ironflowx::core::{ErrorKind, Timestamp};
 use ironflowx::proto::limits::MAX_DATA_BYTES;
@@ -46,9 +48,46 @@ use ironflowx::proto::{
 /// The wait must not pass as done (T14).
 pub const SLEEP_UNSUPPORTED: &str = "sleep_unsupported";
 
+/// The code a step fails with when its work is stopped at its `timeout_at`.
+pub const STEP_DEADLINE_PASSED: &str = "step_deadline_passed";
+
 /// How many renewals of one lease may wait for their answers at once: the engine asks for one
-/// every third of the lease, so a lease's worth. At the limit, a renewal's turn passes.
+/// every third of the lease, so a lease's worth. At the limit, the oldest, out for a lease's
+/// length, is given up for a new one.
 const RENEWALS_IN_FLIGHT: usize = 3;
+
+/// How long the loop waits before it sends a lease call again (see [`resend`]).
+const RESEND_PAUSE: Duration = Duration::from_millis(250);
+
+/// Sends a lease call, then again, unchanged, while it is answered `Unknown`, its answer lost,
+/// which a lease call may repeat without repeating work, or `Unavailable`, nothing having run:
+/// for up to `for_at_most`, about the lease's length, past which the run is another claim's.
+/// Answers the last answer.
+async fn resend<T, Fut>(for_at_most: Duration, send: impl Fn() -> Fut) -> Result<T, OpError>
+where
+    Fut: Future<Output = Result<T, OpError>>,
+{
+    let until = tokio::time::Instant::now() + for_at_most;
+    loop {
+        match send().await {
+            Err(error)
+                if matches!(error.kind, ErrorKind::Unknown | ErrorKind::Unavailable)
+                    && tokio::time::Instant::now() < until =>
+            {
+                tokio::time::sleep(RESEND_PAUSE).await;
+            }
+            answer => return answer,
+        }
+    }
+}
+
+/// The time an engine's own clock reads: the system's.
+fn system_time() -> Timestamp {
+    let since = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    Timestamp::from_millis(i64::try_from(since.as_millis()).unwrap_or(i64::MAX))
+}
 
 /// A failure the app reports, of a step's work or of the body.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,6 +161,7 @@ impl From<OpError> for Stop {
 type BodyFuture = Pin<Box<dyn Future<Output = Result<Vec<u8>, Stop>> + Send>>;
 type Renewal<'a> = Pin<Box<dyn Future<Output = Result<HeartbeatResponse, OpError>> + Send + 'a>>;
 type Body<O> = Box<dyn Fn(Execution<O>) -> BodyFuture + Send + Sync>;
+type Now = Arc<dyn Fn() -> Timestamp + Send + Sync>;
 
 /// Claims runs of the functions it serves and runs their bodies.
 pub struct Executor<O> {
@@ -129,6 +169,7 @@ pub struct Executor<O> {
     call: Arc<Call>,
     lease_seconds: Option<u32>,
     wait_seconds: Option<u32>,
+    now: Now,
     bodies: HashMap<String, Body<O>>,
 }
 
@@ -141,6 +182,7 @@ impl<O: Operations + 'static> Executor<O> {
             call: Arc::new(call),
             lease_seconds: None,
             wait_seconds: None,
+            now: Arc::new(system_time),
             bodies: HashMap::new(),
         }
     }
@@ -172,6 +214,14 @@ impl<O: Operations + 'static> Executor<O> {
     #[must_use]
     pub fn wait_seconds(mut self, seconds: u32) -> Self {
         self.wait_seconds = Some(seconds);
+        self
+    }
+
+    /// The time the engine's clock reads, which a step's `timeout_at` is on; unset, the system's,
+    /// as an engine's own clock is. A test whose engine runs on a set clock passes its reading.
+    #[must_use]
+    pub fn clock(mut self, now: impl Fn() -> Timestamp + Send + Sync + 'static) -> Self {
+        self.now = Arc::new(now);
         self
     }
 
@@ -207,11 +257,14 @@ impl<O: Operations + 'static> Executor<O> {
         let body = &self.bodies[&format!("{}@{}", claim.function, claim.code)];
         let steps = Arc::new(AtomicU32::new(0));
         let lease = claim.lease.to_string();
+        let renew_after = Duration::from_secs(claim.renew_after_seconds.into());
+        let resend_for = renew_after * 3;
         let execution = Execution {
             ops: Arc::clone(&self.ops),
             call: Arc::clone(&self.call),
             lease: lease.clone(),
-            renew_after: Duration::from_secs(claim.renew_after_seconds.into()),
+            renew_after,
+            now: Arc::clone(&self.now),
             claim,
             steps: Arc::clone(&steps),
         };
@@ -225,7 +278,7 @@ impl<O: Operations + 'static> Executor<O> {
                     "the run's output is {} bytes, over the limit of {MAX_DATA_BYTES}",
                     output.len()
                 );
-                self.fail_body(lease.clone(), Failure::final_failure(message))
+                self.fail_body(resend_for, lease.clone(), Failure::final_failure(message))
                     .await
             }
             Ok(output) => {
@@ -234,7 +287,8 @@ impl<O: Operations + 'static> Executor<O> {
                     steps: steps.load(Ordering::SeqCst),
                     output: Some(output),
                 };
-                self.ops.complete_run(call, request).await.map(|_| ())
+                let send = || self.ops.complete_run(call, request.clone());
+                resend(resend_for, send).await.map(|_| ())
             }
             Err(Stop::StepFailed { position, .. }) => {
                 let request = FailRunRequest {
@@ -242,12 +296,13 @@ impl<O: Operations + 'static> Executor<O> {
                     failed_step: Some(position),
                     ..FailRunRequest::default()
                 };
-                self.ops.fail_run(call, request).await.map(|_| ())
+                let send = || self.ops.fail_run(call, request.clone());
+                resend(resend_for, send).await.map(|_| ())
             }
-            Err(Stop::Failed(failure)) => self.fail_body(lease.clone(), failure).await,
+            Err(Stop::Failed(failure)) => self.fail_body(resend_for, lease.clone(), failure).await,
             Err(Stop::Error(error)) => {
                 let failure = Failure::retryable(format!("a call failed: {error}"));
-                self.fail_body(lease.clone(), failure).await
+                self.fail_body(resend_for, lease.clone(), failure).await
             }
             Err(Stop::Over(_)) => Ok(()),
         };
@@ -262,7 +317,7 @@ impl<O: Operations + 'static> Executor<O> {
         if refused.kind == ErrorKind::Invalid {
             let message = format!("the engine refused the run's report: {refused}");
             match self
-                .fail_body(lease.clone(), Failure::final_failure(message))
+                .fail_body(resend_for, lease.clone(), Failure::final_failure(message))
                 .await
             {
                 Err(error) if error.kind != ErrorKind::Conflict => refused = error,
@@ -271,14 +326,17 @@ impl<O: Operations + 'static> Executor<O> {
         }
         // Hand the run back, so another claim takes it now, else it waits out the lease; either
         // way, stop claiming.
-        let _ = self
-            .ops
-            .release_run(call, ReleaseRunRequest { lease })
-            .await;
+        let request = ReleaseRunRequest { lease };
+        let _ = resend(resend_for, || self.ops.release_run(call, request.clone())).await;
         Err(refused)
     }
 
-    async fn fail_body(&self, lease: String, failure: Failure) -> Result<(), OpError> {
+    async fn fail_body(
+        &self,
+        resend_for: Duration,
+        lease: String,
+        failure: Failure,
+    ) -> Result<(), OpError> {
         let request = FailRunRequest {
             lease,
             failed_step: None,
@@ -287,7 +345,8 @@ impl<O: Operations + 'static> Executor<O> {
             final_failure: Some(failure.final_failure),
             retry_after_seconds: None,
         };
-        self.ops.fail_run(&self.call, request).await.map(|_| ())
+        let send = || self.ops.fail_run(&self.call, request.clone());
+        resend(resend_for, send).await.map(|_| ())
     }
 }
 
@@ -297,6 +356,7 @@ pub struct Execution<O> {
     call: Arc<Call>,
     lease: String,
     renew_after: Duration,
+    now: Now,
     claim: Claim,
     /// The positions this execution reached, which `CompleteRun` reports.
     steps: Arc<AtomicU32>,
@@ -309,8 +369,10 @@ impl<O: Operations + 'static> Execution<O> {
     }
 
     /// The next step, named `name`. Its work runs only when the engine answers `run`, with the
-    /// lease renewed while it does; a recorded output or failure is replayed without it. Answers
-    /// the step's recorded output.
+    /// lease renewed while it does, and is stopped at the step's `timeout_at`, which fails the
+    /// attempt with [`STEP_DEADLINE_PASSED`]; a recorded output or failure is replayed without
+    /// it. An output over the limit, or one the engine refuses as invalid, fails the attempt.
+    /// Answers the step's recorded output.
     ///
     /// # Errors
     ///
@@ -335,24 +397,56 @@ impl<O: Operations + 'static> Execution<O> {
             Begun::Run { position, attempt } => (position, attempt),
             Begun::Recorded(recorded) => return recorded,
         };
-        let worked = self.renewing(work(attempt)).await?;
-        let lease = self.lease.clone();
-        match worked {
-            Ok(output) => {
-                let request = CompleteStepRequest {
-                    lease,
-                    position,
-                    output: Some(output),
-                };
-                match self.ops.complete_step(&self.call, request).await? {
-                    CompleteStepResponse::Completed { output } => Ok(output),
-                    CompleteStepResponse::Failed { error } => {
-                        Err(Stop::StepFailed { position, error })
-                    }
-                }
+        let deadline = attempt.timeout_at;
+        // Left until the deadline on the engine's clock, counted on tokio's from now.
+        let left = deadline.map(|at| {
+            let left = at.as_millis() - (self.now)().as_millis();
+            Duration::from_millis(u64::try_from(left).unwrap_or(0))
+        });
+        let Some(worked) = self.renewing(work(attempt), left).await? else {
+            let at = deadline.map_or(0, Timestamp::as_millis);
+            let failure = Failure {
+                code: Some(STEP_DEADLINE_PASSED.to_owned()),
+                message: format!(
+                    "the step's work was stopped at its deadline, {at} ms after the epoch"
+                ),
+                final_failure: false,
+            };
+            return self.fail_step(position, failure).await;
+        };
+        let output = match worked {
+            // Sized before it is sent, as the run's output is.
+            Ok(output) if output.len() > MAX_DATA_BYTES => {
+                let message = format!(
+                    "the step's output is {} bytes, over the limit of {MAX_DATA_BYTES}",
+                    output.len()
+                );
+                return self.fail_step(position, Failure::retryable(message)).await;
             }
-            Err(failure) => self.fail_step(position, failure).await,
+            Ok(output) => output,
+            Err(failure) => return self.fail_step(position, failure).await,
+        };
+        let request = CompleteStepRequest {
+            lease: self.lease.clone(),
+            position,
+            output: Some(output),
+        };
+        let send = || self.ops.complete_step(&self.call, request.clone());
+        match resend(self.resend_for(), send).await {
+            Ok(CompleteStepResponse::Completed { output }) => Ok(output),
+            Ok(CompleteStepResponse::Failed { error }) => Err(Stop::StepFailed { position, error }),
+            // The work's output breaks a rule: the work's failure, as the protocol has it.
+            Err(refused) if refused.kind == ErrorKind::Invalid => {
+                let message = format!("the engine refused the step's output: {refused}");
+                self.fail_step(position, Failure::retryable(message)).await
+            }
+            Err(error) => Err(error.into()),
         }
+    }
+
+    /// How long a lease call is sent again (see [`resend`]): about the lease's length.
+    fn resend_for(&self) -> Duration {
+        self.renew_after * 3
     }
 
     /// The next step, a sleep of `seconds`, within a sleep's range. The first time, the engine
@@ -392,7 +486,8 @@ impl<O: Operations + 'static> Execution<O> {
         let position = self.steps.load(Ordering::SeqCst) + 1;
         request.lease.clone_from(&self.lease);
         request.position = position;
-        let begun = match self.ops.begin_step(&self.call, request).await? {
+        let send = || self.ops.begin_step(&self.call, request.clone());
+        let begun = match resend(self.resend_for(), send).await? {
             BeginStepResponse::Ended(end) => return Err(Stop::Over(Over::Ended(end))),
             BeginStepResponse::Sleeping { due_at } => return Err(Stop::Over(Over::Slept(due_at))),
             BeginStepResponse::Run {
@@ -418,26 +513,31 @@ impl<O: Operations + 'static> Execution<O> {
         Ok(begun)
     }
 
-    /// Runs `work`, renewing the lease every `renew_after`. The renewals run beside the work, so
-    /// a renewal still waiting for its answer does not hold back work that is done, nor the next
-    /// renewal: each is sent on time, and a slow one is not given up, up to
-    /// [`RENEWALS_IN_FLIGHT`]. A renewal refused `Conflict` drops the work: the execution is
-    /// over, and nothing it reports would count. Any other refusal, such as a lost connection
-    /// through the proto client, leaves the lease to the next renewal. Renewals still out when
-    /// the work ends are dropped.
-    async fn renewing<T>(&self, work: impl Future<Output = T>) -> Result<T, Stop> {
+    /// Runs `work`, renewing the lease every `renew_after`, until it is done, or `left` has passed
+    /// (`None`). The renewals run beside the work, so a renewal still waiting for its answer does
+    /// not hold back work that is done, nor the next renewal: each is sent on time, and a slow
+    /// one is not given up until [`RENEWALS_IN_FLIGHT`] are out. A renewal refused `Conflict`
+    /// drops the work: the execution is over, and nothing it reports would count. Any other
+    /// refusal, such as a lost connection through the proto client, leaves the lease to the next
+    /// renewal. Renewals still out when the work ends are dropped.
+    async fn renewing<T>(
+        &self,
+        work: impl Future<Output = T>,
+        left: Option<Duration>,
+    ) -> Result<Option<T>, Stop> {
         let period = self.renew_after;
         let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         let mut out: Vec<Renewal<'_>> = Vec::new();
         // Each renewal sent on its tick, and every one out polled, until one answers `Conflict`.
         let renewals = std::future::poll_fn(|cx| {
             while ticks.poll_tick(cx).is_ready() {
-                if out.len() < RENEWALS_IN_FLIGHT {
-                    let request = HeartbeatRequest {
-                        leases: vec![self.lease.clone()],
-                    };
-                    out.push(Box::pin(self.ops.heartbeat(&self.call, request)));
+                if out.len() == RENEWALS_IN_FLIGHT {
+                    drop(out.remove(0));
                 }
+                let request = HeartbeatRequest {
+                    leases: vec![self.lease.clone()],
+                };
+                out.push(Box::pin(self.ops.heartbeat(&self.call, request)));
             }
             let mut i = 0;
             while i < out.len() {
@@ -445,7 +545,7 @@ impl<O: Operations + 'static> Execution<O> {
                     i += 1;
                     continue;
                 };
-                drop(out.swap_remove(i));
+                drop(out.remove(i));
                 let refused = match answered {
                     Ok(mut answer) => answer.results.pop().and_then(Result::err),
                     Err(error) => Some(error),
@@ -456,9 +556,16 @@ impl<O: Operations + 'static> Execution<O> {
             }
             Poll::Pending
         });
+        let deadline = async {
+            match left {
+                Some(left) => tokio::time::sleep(left).await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
-            done = work => Ok(done),
+            done = work => Ok(Some(done)),
             over = renewals => Err(Stop::Over(Over::Conflict(over))),
+            () = deadline => Ok(None),
         }
     }
 
@@ -471,7 +578,8 @@ impl<O: Operations + 'static> Execution<O> {
             final_failure: failure.final_failure,
             retry_after_seconds: None,
         };
-        match self.ops.fail_step(&self.call, request).await? {
+        let send = || self.ops.fail_step(&self.call, request.clone());
+        match resend(self.resend_for(), send).await? {
             FailStepResponse::Retry { due_at } => Err(Stop::Over(Over::Retry(due_at))),
             FailStepResponse::Failed { error } => Err(Stop::StepFailed { position, error }),
             FailStepResponse::Completed { output } => Ok(output),
@@ -491,7 +599,8 @@ enum Begun<O> {
 pub struct Attempt<O> {
     /// From 1: one plus the failures recorded for the step.
     pub number: u32,
-    /// The step's deadline, when a timeout applies. Work past it may be failed by the engine.
+    /// The step's deadline, when a timeout applies, on the engine's clock: the loop stops the
+    /// work there.
     pub timeout_at: Option<Timestamp>,
     ops: Arc<O>,
     call: Arc<Call>,
