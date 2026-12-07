@@ -16,6 +16,7 @@ pub async fn claim_after_fold(
     if let Some(run_id) = run_id {
         let req = GetRunRequest {
             run_id: run_id.to_owned(),
+            ..GetRunRequest::default()
         };
         ops.get_run(reader, req)
             .await

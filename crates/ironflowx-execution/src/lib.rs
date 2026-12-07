@@ -65,6 +65,7 @@ pub const MAX_LEASE_SECONDS: u32 = 900;
 const LEASE_SECONDS: RangeInclusive<u32> = 10..=MAX_LEASE_SECONDS;
 const DEFAULT_LEASE_SECONDS: u32 = 60;
 const WAIT_SECONDS: RangeInclusive<u32> = 0..=20;
+
 /// The most leases a heartbeat names.
 const MAX_LEASES: usize = 100;
 /// Lost leases in a row without progress that fail a run (D97).
@@ -223,6 +224,9 @@ pub struct Run {
     /// While running, the deadline of the open step its current execution began, if that begin
     /// set one. [`get_run`] reads it from the step: the tables neither keep nor fill it.
     pub step_deadline: Option<Timestamp>,
+    /// The number of the run's last journal entry: every entry raises it, and nothing else does.
+    /// [`get_run`] reads it from the journal: the tables neither keep nor fill it, and leave 0.
+    pub journal_length: u32,
 }
 
 /// A run's error. A code that begins with `ironflowx.` is the engine's own (D111).
@@ -1089,6 +1093,8 @@ pub trait ExecutionView {
     /// `fork_from`, `released`, `relabelled`, `body_failed`, or a `step_failed` with a due time.
     /// A run that has none has a lost journal, and the store has failed.
     fn queued_because(&self, run: RunId) -> Result<QueuedBecause, Self::Error>;
+    /// The number of the run's last journal entry; 0 for a run with none.
+    fn journal_length(&self, run: RunId) -> Result<u32, Self::Error>;
     /// What the run's journal rows numbered `through` and below say: the latest claim's
     /// execution, the body failures, and the failures of each step at `positions`, by code.
     fn journal_before(
@@ -1751,13 +1757,14 @@ fn relabel<V: ExecutionView>(
     label("a code label", code)?;
     let not_found = || refused(Refusal::not_found("run not found"));
     let id: RunId = id.parse().map_err(|_| not_found())?;
-    let run = view.run(id).map_err(Error::Store)?.ok_or_else(not_found)?;
+    let mut run = view.run(id).map_err(Error::Store)?.ok_or_else(not_found)?;
     if matches!(run.status, Status::Completed | Status::Failed) {
         let r = Refusal::conflict("the run has ended")
             .with_hint("this run has ended: fork it")
             .with_reason("run_ended");
         return Err(refused(r));
     }
+    run.journal_length = view.journal_length(id).map_err(Error::Store)?;
     if run.code == code {
         // The run as `GetRun` reads it, the open step's deadline included.
         let step_deadline = open_deadline(view, &run)?;
@@ -1785,9 +1792,11 @@ fn relabel<V: ExecutionView>(
         to: code.to_owned(),
         ended,
     };
+    // As `GetRun` reads it once the relabel's one journal entry is folded.
     let mut after = Run {
         code: code.to_owned(),
         lost_leases: 0,
+        journal_length: run.journal_length + 1,
         ..run
     };
     if ended {
@@ -2163,9 +2172,51 @@ fn check_claim<E>(
         return Err(invalid("a lease is 10 to 900 seconds"));
     }
     if wait_seconds.is_some_and(|w| !WAIT_SECONDS.contains(&w)) {
-        return Err(invalid("a wait is 0 to 20 seconds"));
+        return Err(invalid(wait_range()));
     }
     Ok((pairs, lease_seconds))
+}
+
+/// What a claim's or a read's wait outside [`WAIT_SECONDS`] is told.
+fn wait_range() -> String {
+    let (least, most) = WAIT_SECONDS.into_inner();
+    format!("a wait is {least} to {most} seconds")
+}
+
+/// What a read of a run waits for: its journal length to differ from `seen`, for at most
+/// `seconds`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunWait {
+    pub seen: u32,
+    pub seconds: u32,
+}
+
+/// The wait a read of a run asks for, or why it is outside the rules: `None` answers at once,
+/// for no `wait_seconds` or 0. A wait is 0 to 20 seconds, as a claim's, and needs the journal
+/// length the caller last saw.
+///
+/// # Errors
+///
+/// `Invalid` for a wait over 20 seconds, and with reason `wait_without_seen_journal_length` for
+/// a wait that names no journal length.
+pub fn run_wait(
+    seen_journal_length: Option<u32>,
+    wait_seconds: Option<u32>,
+) -> Result<Option<RunWait>, Refusal> {
+    let Some(seconds) = wait_seconds else {
+        return Ok(None);
+    };
+    if !WAIT_SECONDS.contains(&seconds) {
+        return Err(Refusal::invalid(wait_range()));
+    }
+    let Some(seen) = seen_journal_length else {
+        return Err(
+            Refusal::invalid("a wait needs the journal length the caller last saw")
+                .with_reason("wait_without_seen_journal_length")
+                .with_hint("read the run, then wait from its journal_length"),
+        );
+    };
+    Ok((seconds > 0).then_some(RunWait { seen, seconds }))
 }
 
 /// A claim's `name@code` pairs: 1 to [`MAX_PAIRS`], none repeated.
@@ -3207,6 +3258,7 @@ fn apply<T: ExecutionTables>(
             deadline: None,
             timed_out: false,
             step_deadline: None,
+            journal_length: 0,
         }),
         Entry::Claimed {
             run,
@@ -3377,6 +3429,7 @@ pub fn get_run<V: ExecutionView>(view: &V, id: &str) -> Result<Run, Error<V::Err
     let id = id.parse().map_err(|_| not_found())?;
     let mut run = view.run(id).map_err(Error::Store)?.ok_or_else(not_found)?;
     run.step_deadline = open_deadline(view, &run)?;
+    run.journal_length = view.journal_length(id).map_err(Error::Store)?;
     Ok(run)
 }
 
@@ -3612,7 +3665,12 @@ fn journal_cursor(c: &str, token: IncarnationToken, run: RunId) -> Option<u32> {
 /// and shares no code with [`fold`]'s run tables.
 pub fn replay(run: RunId, entries: impl IntoIterator<Item = JournalEntry>) -> Option<Run> {
     let mut entries = entries.into_iter();
-    let JournalEntry { at, by, kind, .. } = entries.next()?;
+    let JournalEntry {
+        number,
+        at,
+        by,
+        kind,
+    } = entries.next()?;
     let (function, code, origin, forked_from, deadline) = match kind {
         JournalKind::Created {
             function,
@@ -3656,8 +3714,16 @@ pub fn replay(run: RunId, entries: impl IntoIterator<Item = JournalEntry>) -> Op
         deadline,
         timed_out: false,
         step_deadline: None,
+        journal_length: number,
     };
-    for JournalEntry { at, by, kind, .. } in entries {
+    for JournalEntry {
+        number,
+        at,
+        by,
+        kind,
+    } in entries
+    {
+        r.journal_length = number;
         // Only a begin leaves a step deadline that counts, until the next entry that moves the
         // run or resolves its step.
         if !matches!(

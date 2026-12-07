@@ -291,6 +291,11 @@ impl ExecutionView for MemoryTables {
             .ok_or_else(|| format!("the journal of {id} is lost"))
     }
 
+    fn journal_length(&self, run: RunId) -> Result<u32, String> {
+        let rows = self.journals.get(&run.to_string());
+        Ok(rows.and_then(|r| r.last()).map_or(0, |row| row.number))
+    }
+
     fn deadlines(&self, limit: u32) -> Result<Vec<(RunId, Timestamp)>, String> {
         let mut live: Vec<_> = self
             .runs
@@ -463,6 +468,7 @@ impl ExecutionTables for MemoryTables {
             deadline: None,
             timed_out: false,
             step_deadline: None,
+            journal_length: 0,
         })
     }
 

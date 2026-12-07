@@ -602,18 +602,53 @@ impl Operations for Engine {
         Ok(execution::start_answer(outcome))
     }
 
-    /// Reads one run of the key's environment by ID.
+    /// Reads one run of the key's environment by ID. With `wait_seconds`, it waits up to that long
+    /// by a monotonic clock for the run's journal length to differ from `seen_journal_length`: it
+    /// reads, admits the key again, and while the length is the one seen, waits for the first of a
+    /// commit, the end of the wait or [`Engine::begin_drain`], then reads again. Whichever ends
+    /// the wait, it answers the run as its last read found it, and it appends nothing (D185).
     ///
     /// # Errors
     ///
-    /// As [`Engine::get_function`], of a run ID.
+    /// As [`Engine::get_function`], of a run ID, at the first admission or a later one; `Invalid`
+    /// for a wait over 20 seconds, and with reason `wait_without_seen_journal_length` for a wait
+    /// that names no journal length.
+    ///
+    /// # Panics
+    ///
+    /// A read that waits, on a runtime without its timer enabled.
     async fn get_run(&self, cx: &Call, req: GetRunRequest) -> Result<Run, OpError> {
-        let a = self.admit(cx, Operation::GetRun).await?;
-        self.ledger(&a)
-            .get_run(&req.run_id)
-            .await
-            .map(execution::run)
-            .map_err(events::read_error)
+        let op = Operation::GetRun;
+        let mut a = self.admit(cx, op).await?;
+        let wait = ironflowx_execution::run_wait(req.seen_journal_length, req.wait_seconds)
+            .map_err(events::refused)?;
+        let read = |a: &Authorized| {
+            let ledger = self.ledger(a);
+            let run_id = &req.run_id;
+            async move {
+                let run = ledger.get_run(run_id).await;
+                run.map(execution::run).map_err(events::read_error)
+            }
+        };
+        let Some(wait) = wait else {
+            return read(&a).await;
+        };
+        let started = tokio::time::Instant::now();
+        let limit = Duration::from_secs(wait.seconds.into());
+        let mut drain = self.drain.subscribe();
+        loop {
+            // Taken before the read, so a fold after its snapshot wakes the wait. A failed ledger
+            // wakes it too, and the read then answers `Unavailable`.
+            let mut changes = self.ledger(&a).changes();
+            let run = read(&a).await?;
+            // So a key revoked or expired during the wait is not answered the run.
+            a = self.admit(cx, op).await?;
+            let left = limit.saturating_sub(started.elapsed());
+            if run.journal_length != wait.seen || left.is_zero() || *drain.borrow() {
+                return Ok(run);
+            }
+            unless_drained(&mut drain, changed_or_slept(&mut changes, left)).await;
+        }
     }
 
     /// Reads a page of a run's journal, or of one step's entries, oldest first. It appends

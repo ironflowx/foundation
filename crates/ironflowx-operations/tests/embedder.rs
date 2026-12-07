@@ -333,7 +333,16 @@ fn claim() -> ClaimRunRequest {
 }
 
 async fn run_of(engine: &Engine, cx: &Call, run_id: String) -> ironflowx_proto::Run {
-    engine.get_run(cx, GetRunRequest { run_id }).await.unwrap()
+    engine
+        .get_run(
+            cx,
+            GetRunRequest {
+                run_id,
+                ..GetRunRequest::default()
+            },
+        )
+        .await
+        .unwrap()
 }
 
 /// A run of "charge", started by `by` and claimed by `claimant`: its ID and lease.

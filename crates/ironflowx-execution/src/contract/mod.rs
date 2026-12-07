@@ -80,6 +80,7 @@ fn queued(n: u32, due: i64) -> Run {
         deadline: None,
         timed_out: false,
         step_deadline: None,
+        journal_length: 0,
     }
 }
 

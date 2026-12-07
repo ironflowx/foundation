@@ -161,3 +161,53 @@ Feature: Reading what a run did
     When the operator reads the run's journal
     Then its last entry is body_failed, with execution 1, code "bug", attempt 1 and the time the run is due
     And reading the journal for position 1 does not hold it
+
+  # ---- Waiting for a run to change ----
+
+  @JRN-018 @release-0.7
+  Scenario: A run reads with its journal length, which a heartbeat leaves as it was
+    Given an execution began step 1 "pay"
+    Then the run reads with a journal length of 3
+    When the executor sends 5 heartbeats for its lease
+    Then the run reads with a journal length of 3
+
+  @JRN-019 @release-0.7
+  Scenario Outline: A read that names another journal length than the run's answers at once
+    Given an execution began step 1 "pay"
+    When the operator reads the run, having seen a journal length of <seen>, waiting up to 20 seconds
+    Then the read answers the run with a journal length of 3, without waiting
+
+    Examples:
+      | seen |
+      | 1    |
+      | 9    |
+
+  @JRN-020 @release-0.7
+  Scenario: A waiting read answers the run as it is when nothing commits
+    Given an execution began step 1 "pay"
+    When the operator reads the run, having seen a journal length of 3, waiting up to 1 second
+    Then the read answers the run with a journal length of 3, after waiting 1 second
+
+  @JRN-021 @release-0.7
+  Scenario: A waiting read answers once the run changes
+    Given an execution began step 1 "pay"
+    And the operator is waiting on a read of the run, having seen a journal length of 3
+    When the executor completes step 1
+    Then the read answers the run with a journal length of 4, without waiting for the end
+
+  @JRN-022 @release-0.7
+  Scenario: A read with no wait answers at once, as before
+    Given an execution began step 1 "pay"
+    When the operator reads the run, having seen a journal length of 3, with no wait
+    Then the read answers the run with a journal length of 3, without waiting
+
+  @JRN-023 @release-0.7
+  Scenario Outline: A wait outside the rules is refused
+    Given an execution began step 1 "pay"
+    When the operator reads the run, <asking>
+    Then the read of the run is refused as invalid, with <reason> and the message "<message>"
+
+    Examples:
+      | asking                                                      | reason                                      | message                                             |
+      | waiting up to 5 seconds, having seen no journal length      | the reason wait_without_seen_journal_length | a wait needs the journal length the caller last saw |
+      | having seen a journal length of 3, waiting up to 21 seconds | no reason                                   | a wait is 0 to 20 seconds                           |

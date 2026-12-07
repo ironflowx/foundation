@@ -2181,6 +2181,10 @@ impl ExecutionView for Failing<'_> {
         self.fail("queued_because", self.store.queued_because(run))
     }
 
+    fn journal_length(&self, run: RunId) -> Result<u32, String> {
+        self.fail("journal_length", self.store.journal_length(run))
+    }
+
     fn journal_before(
         &self,
         run: RunId,
@@ -2589,6 +2593,12 @@ fn release(lease: &str) -> Command {
 
 fn the_run(s: &Store) -> Run {
     s.runs.values().next().expect("a run").clone()
+}
+
+/// The store's one run as `GetRun` reads it: with its open step's deadline and its journal length,
+/// which the tables do not keep.
+fn the_run_read(s: &Store) -> Run {
+    get_run(&s.tables, &the_run(s).id.to_string()).unwrap()
 }
 
 /// A claim of "charge" by `by`, 10 seconds long: its lease, if it took a run.
@@ -5208,10 +5218,10 @@ fn a_relabel_ends_a_running_execution_whose_calls_change_nothing() {
     assert_eq!(
         outcome,
         Outcome::Relabelled {
-            run: after.clone(),
+            run: the_run_read(&s),
             changed: true
         },
-        "the answer is the run as the store holds it"
+        "the answer is the run as GetRun reads it, its journal length with the relabel's entry"
     );
     assert_eq!(
         after,
@@ -5336,7 +5346,7 @@ fn a_relabel_keeps_a_retry_and_every_attempt_count() {
     assert_eq!(
         outcome,
         Outcome::Relabelled {
-            run: after,
+            run: the_run_read(&s),
             changed: true
         }
     );
@@ -5415,7 +5425,7 @@ fn a_relabel_is_checked_in_its_order() {
             (outcome, entries),
             (
                 Outcome::Relabelled {
-                    run,
+                    run: the_run_read(&s),
                     changed: false
                 },
                 Vec::new()

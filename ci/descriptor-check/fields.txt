@@ -152,6 +152,8 @@
 .ironflowx.v1.GetRunJournalResponse 1 entries repeated message .ironflowx.v1.JournalEntry json="entries"
 .ironflowx.v1.GetRunJournalResponse 2 next optional string json="next" oneof=_next proto3_optional presence
 .ironflowx.v1.GetRunRequest 1 run_id optional string json="run_id"
+.ironflowx.v1.GetRunRequest 2 seen_journal_length optional uint32 json="seen_journal_length" oneof=_seen_journal_length proto3_optional presence
+.ironflowx.v1.GetRunRequest 3 wait_seconds optional uint32 json="wait_seconds" oneof=_wait_seconds proto3_optional presence
 .ironflowx.v1.HeartbeatRequest 1 leases repeated string json="leases"
 .ironflowx.v1.HeartbeatResponse 1 results repeated message .ironflowx.v1.HeartbeatResult json="results"
 .ironflowx.v1.HeartbeatResult 1 renewed optional message .ironflowx.v1.Renewed json="renewed" oneof=result presence
@@ -304,6 +306,7 @@
 .ironflowx.v1.Run 19 forked_from optional message .ironflowx.v1.ForkSource json="forked_from" presence
 .ironflowx.v1.Run 20 deadline optional message .google.protobuf.Timestamp json="deadline" oneof=_deadline proto3_optional presence
 .ironflowx.v1.Run 21 step_deadline optional message .google.protobuf.Timestamp json="step_deadline" oneof=_step_deadline proto3_optional presence
+.ironflowx.v1.Run 22 journal_length optional uint32 json="journal_length"
 .ironflowx.v1.RunEnd 1 run_id optional string json="run_id"
 .ironflowx.v1.RunEnd 2 status optional string json="status"
 .ironflowx.v1.RunEnd 3 error optional message .ironflowx.v1.RunError json="error" presence

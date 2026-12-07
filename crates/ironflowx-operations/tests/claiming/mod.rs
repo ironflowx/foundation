@@ -205,6 +205,7 @@ impl Fixture {
     pub async fn status(&self, run_id: &str) -> RunStatus {
         let req = GetRunRequest {
             run_id: run_id.to_owned(),
+            ..GetRunRequest::default()
         };
         self.engine.get_run(&self.admin, req).await.unwrap().status
     }

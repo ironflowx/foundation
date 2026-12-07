@@ -1,0 +1,178 @@
+//! The waiting read of a run (D185): `GetRun` with `wait_seconds` appends nothing and reaches no
+//! writer while it waits; a drain ends its wait with the run as it is; a key revoked or expired
+//! mid-wait is not answered the run; a ledger fault ends it as `Unavailable`.
+//!
+//! The barriers are readings of the engine's clock off the writer's thread: admission reads it
+//! once (`lookup_key`), and a waiting read admits its key before its first read and after each
+//! read. A test arms the clock after its setup, so it counts only the readings it means.
+
+#[allow(dead_code, reason = "shared with tests/claims.rs, which uses the rest")]
+mod claiming;
+
+use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
+
+use claiming::{Fixture, Probe, T, fixture, log, receive};
+use ironflowx_core::{ErrorKind, Scope, Secret, Timestamp};
+use ironflowx_proto::{
+    Call, CreateKeyRequest, GetRunRequest, OpError, Operations, RevokeKeyRequest, Run,
+    StartRunRequest,
+};
+
+type Read = Result<Run, OpError>;
+
+impl Fixture {
+    /// A key that holds `read` alone and expires an hour after `T`: its text and its ID.
+    async fn reader(&self) -> (String, String) {
+        let req = CreateKeyRequest {
+            scopes: BTreeSet::from([Scope::Read]),
+            expires_at: Some(Timestamp::from_millis(T + 3_600_000)),
+            ..CreateKeyRequest::default()
+        };
+        let created = self.engine.create_key(&self.admin, req).await.unwrap();
+        let key = created.key.expose().to_owned();
+        (key, created.info.key_id.to_string())
+    }
+
+    /// `key`'s read of `run_id`, having seen its journal length now and waiting up to `wait`
+    /// seconds, on a task of its own: its answer, and when it came.
+    async fn spawn_read(
+        &self,
+        key: &str,
+        run_id: &str,
+        wait: u32,
+    ) -> tokio::task::JoinHandle<(Read, Instant)> {
+        let seen = self.read(run_id).await.journal_length;
+        let (engine, cx) = (
+            self.engine.clone(),
+            Call::with_key(Secret::new(key.to_owned())),
+        );
+        let req = GetRunRequest {
+            run_id: run_id.to_owned(),
+            seen_journal_length: Some(seen),
+            wait_seconds: Some(wait),
+        };
+        tokio::spawn(async move { (engine.get_run(&cx, req).await, Instant::now()) })
+    }
+
+    async fn read(&self, run_id: &str) -> Run {
+        let req = GetRunRequest {
+            run_id: run_id.to_owned(),
+            ..GetRunRequest::default()
+        };
+        self.engine.get_run(&self.admin, req).await.unwrap()
+    }
+}
+
+/// A waiting read that nothing changes waits its whole wait: it appends nothing, never reaches the
+/// writer, and reads once at its start and once at its end, not on a tick between. It answers the
+/// run as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_idle_waiting_read_appends_nothing_and_does_not_poll() {
+    let clock = Probe::at(T);
+    let f = fixture(clock.clone()).await;
+    let run_id = f.start().await;
+    let (reader, _) = f.reader().await;
+    let before_run = f.read(&run_id).await;
+    let ledger = f.ledger_dir().await;
+    let (before, writer) = (log(&ledger), clock.writer_readings());
+    let readings = clock.tell_others();
+    let sent = Instant::now();
+    let read = f.spawn_read(&reader, &run_id, 6).await;
+    let (read, at) = read.await.unwrap();
+    assert_eq!(read, Ok(before_run));
+    // It waited 6 s, past a 5 s tick, and no longer.
+    let waited = at - sent;
+    assert!(Duration::from_secs(6) <= waited, "{waited:?}");
+    assert!(waited < Duration::from_secs(7), "{waited:?}");
+    assert_eq!(clock.writer_readings(), writer, "a read reached the writer");
+    // The plain read of the journal length, then the wait's admission, and one admission after
+    // each of its two reads.
+    assert_eq!(readings.try_iter().count(), 1 + 1 + 2);
+    assert!(log(&ledger) == before, "the log changed");
+    f.close().await;
+}
+
+/// A drain ends a waiting read at once with the run as it is, not `Unavailable`; a read that waits
+/// sent after the drain answers at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drain_ends_a_waiting_read_with_the_run() {
+    let clock = Probe::at(T);
+    let f = fixture(clock.clone()).await;
+    let run_id = f.start().await;
+    let (reader, _) = f.reader().await;
+    let run = f.read(&run_id).await;
+    let readings = clock.tell_others();
+    let read = f.spawn_read(&reader, &run_id, 20).await;
+    // The plain read; then the wait's admission, its read and the admission after it: it found
+    // the run unchanged and waits.
+    receive(&readings, 3);
+    let drained = Instant::now();
+    f.engine.begin_drain();
+    let (read, at) = read.await.unwrap();
+    assert_eq!(read, Ok(run.clone()));
+    assert!(at - drained < Duration::from_secs(1), "{:?}", at - drained);
+    let sent = Instant::now();
+    let (read, at) = f.spawn_read(&reader, &run_id, 20).await.await.unwrap();
+    assert_eq!(read, Ok(run));
+    assert!(at - sent < Duration::from_secs(1), "{:?}", at - sent);
+    f.close().await;
+}
+
+/// A key revoked, or expired, while its read waits is not answered the run when a commit wakes
+/// the read: the key is admitted again after each read, and refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_revoked_or_expired_mid_wait_is_not_answered_the_run() {
+    for revoked in [true, false] {
+        let clock = Probe::at(T);
+        let f = fixture(clock.clone()).await;
+        let run_id = f.start().await;
+        let (reader, reader_id) = f.reader().await;
+        let readings = clock.tell_others();
+        let read = f.spawn_read(&reader, &run_id, 20).await;
+        receive(&readings, 3);
+        if revoked {
+            let req = RevokeKeyRequest { key_id: reader_id };
+            f.engine.revoke_key(&f.admin, req).await.unwrap();
+        } else {
+            clock.set(T + 3_600_000);
+        }
+        // A commit of another run's: it wakes the read, which finds its run unchanged.
+        f.start().await;
+        let (read, _) = read.await.unwrap();
+        let e = read.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Unauthenticated, "revoked: {revoked}");
+        f.close().await;
+    }
+}
+
+/// A ledger fault ends a waiting read as `Unavailable` within 1 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_ledger_fault_ends_a_waiting_read() {
+    let clock = Probe::at(T);
+    let f = fixture(clock.clone()).await;
+    let run_id = f.start().await;
+    let (reader, _) = f.reader().await;
+    let readings = clock.tell_others();
+    let read = f.spawn_read(&reader, &run_id, 20).await;
+    receive(&readings, 3);
+    f.fail_next_start().await;
+    let faulted = f.engine.faulted();
+    let req = StartRunRequest {
+        function: "charge".into(),
+        ..StartRunRequest::default()
+    };
+    // Acknowledged, then its fold fails.
+    f.engine.start_run(&f.admin, req).await.unwrap();
+    faulted.await;
+    let at_fault = Instant::now();
+    let (read, at) = read.await.unwrap();
+    let kind = read.map_err(|e| e.kind);
+    assert_eq!(kind.map(|_| ()), Err(ErrorKind::Unavailable));
+    assert!(
+        at - at_fault < Duration::from_secs(1),
+        "{:?}",
+        at - at_fault
+    );
+    f.close().await;
+}

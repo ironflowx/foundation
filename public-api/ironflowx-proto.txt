@@ -653,6 +653,8 @@ pub fn ironflowx_proto::GetRunJournalRequest::fmt(&self, &mut core::fmt::Formatt
 impl core::marker::StructuralPartialEq for ironflowx_proto::GetRunJournalRequest
 pub struct ironflowx_proto::GetRunRequest
 pub ironflowx_proto::GetRunRequest::run_id: alloc::string::String
+pub ironflowx_proto::GetRunRequest::seen_journal_length: core::option::Option<u32>
+pub ironflowx_proto::GetRunRequest::wait_seconds: core::option::Option<u32>
 impl core::clone::Clone for ironflowx_proto::GetRunRequest
 pub fn ironflowx_proto::GetRunRequest::clone(&self) -> Self
 impl core::cmp::Eq for ironflowx_proto::GetRunRequest
@@ -959,6 +961,7 @@ pub ironflowx_proto::Run::execution: u32
 pub ironflowx_proto::Run::forked_from: core::option::Option<ironflowx_proto::ForkSource>
 pub ironflowx_proto::Run::function: alloc::string::String
 pub ironflowx_proto::Run::input: core::option::Option<alloc::vec::Vec<u8>>
+pub ironflowx_proto::Run::journal_length: u32
 pub ironflowx_proto::Run::lease_until: core::option::Option<ironflowx_core::time::Timestamp>
 pub ironflowx_proto::Run::lost_leases: u32
 pub ironflowx_proto::Run::output: core::option::Option<alloc::vec::Vec<u8>>

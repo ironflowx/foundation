@@ -49,7 +49,7 @@ pub const FUNCTION_RUNS: (usize, usize) = (46, 46);
 pub const FUNCTION_PENDING: (usize, usize) = (0, 0);
 pub const EXECUTION_RUNS: (usize, usize) = (83, 69);
 pub const EXECUTION_PENDING: (usize, usize) = (0, 0);
-pub const JOURNAL_RUNS: (usize, usize) = (19, 17);
+pub const JOURNAL_RUNS: (usize, usize) = (27, 25);
 pub const JOURNAL_PENDING: (usize, usize) = (0, 0);
 /// `relabel.feature`.
 pub const RELABEL_RUNS: (usize, usize) = (15, 14);
@@ -157,6 +157,10 @@ pub struct Runs {
     /// The lease a claim asks for, unless its step names one: `timeouts.feature`'s 30 seconds
     /// once its function is put, else the engine's default.
     lease_seconds: Option<u32>,
+    /// What the last read of a run that may wait answered, and the journal length a read is to
+    /// wait from while the next step changes the run.
+    read_run: Option<Result<Run, OpError>>,
+    waiting_read: Option<u32>,
 }
 
 impl Served for Runs {
@@ -276,6 +280,8 @@ impl Runs {
             sleep: sleep::State::default(),
             timeouts: timeouts::State::default(),
             lease_seconds: None,
+            read_run: None,
+            waiting_read: None,
         }
     }
 
@@ -308,7 +314,10 @@ impl Runs {
     async fn run(&self) -> Run {
         let bootstrap = call(self.bootstrap.as_ref().expect("the bootstrap key"));
         let run_id = self.run_id.clone().expect("a run");
-        let req = GetRunRequest { run_id };
+        let req = GetRunRequest {
+            run_id,
+            ..GetRunRequest::default()
+        };
         self.ops().get_run(&bootstrap, req).await.unwrap()
     }
 
@@ -935,6 +944,7 @@ async fn key_calls(w: &mut Runs, operation: String) {
         "get a run" => {
             let req = GetRunRequest {
                 run_id: "0190b5f0-0000-7000-8000-000000000001".into(),
+                ..GetRunRequest::default()
             };
             ops.get_run(&cx, req).await.map(drop)
         }
@@ -2410,6 +2420,7 @@ async fn pages_match(w: &mut Runs) {
     for listed in w.listed.iter().flatten() {
         let req = GetRunRequest {
             run_id: listed.run_id.to_string(),
+            ..GetRunRequest::default()
         };
         let r = w.ops().get_run(&bootstrap, req).await.unwrap();
         let summary = RunSummary {
@@ -2442,6 +2453,7 @@ async fn gets_unknown_run(w: &mut Runs) {
     let builder = w.builder().await;
     let req = GetRunRequest {
         run_id: "0190b5f0-0000-7000-8000-000000000999".into(),
+        ..GetRunRequest::default()
     };
     w.subject = "run";
     w.outcome = Some(w.ops().get_run(&builder, req).await.map(drop));

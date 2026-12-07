@@ -245,6 +245,10 @@ _Avoid_: History, audit log, where the journal is meant
 **Journal page**:
 What one `GetRunJournal` answers: up to its limit of entries, oldest first, stopping before 3 MiB of payload, and a cursor to the next page unless it is the last. With a position, only that step's entries.
 
+**Journal length**:
+The number of a run's last journal entry. Every entry raises it and nothing else does, so it tells a reader that a run changed without saying how.
+_Avoid_: version, revision
+
 **Release**:
 An executor's giving its run back: the run is due now, and nothing is counted against it.
 
@@ -259,6 +263,10 @@ The checks every call that names a lease meets, in the decision that writes: the
 
 **Waiting claim**:
 A claim that found no due run and waits, up to `wait_seconds`, for a commit, a due time or 5 s, then reads again; it submits only once a run is due, so it appends nothing while it waits.
+
+**Waiting read**:
+A `GetRun` that names the journal length its caller last saw and waits, up to `wait_seconds`, for the run's to differ, reading again at each commit; it answers the run as it is when the length differs, the wait ends or the engine drains, and it appends nothing.
+_Avoid_: watch, subscription, long poll
 
 **Drain** (of claims):
 `Engine::begin_drain`, which the host calls first as it stops. A new claim admitted after the drain began answers `Unavailable` with no read. A waiting claim samples the drain before reading and considers any claimable run first. If none is claimable, a sample that saw the drain ends the wait with `Unavailable`. A drain that starts after the sample can cause another read. A claim returns any run the writer gives it. If the writer gives it no run, it continues the wait checks with the same pre-read sample. At the drain check, a drain already sampled ends the claim as `Unavailable`. A drain first seen after the sample causes another read.

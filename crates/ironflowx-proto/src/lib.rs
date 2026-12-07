@@ -802,6 +802,12 @@ pub struct StartRunResponse {
 pub struct GetRunRequest {
     /// The ID as text; one that does not parse is answered `NotFound`.
     pub run_id: String,
+    /// The run's [`Run::journal_length`] as the caller last read it. A wait needs it.
+    pub seen_journal_length: Option<u32>,
+    /// 0 to 20. `None` or 0: answer at once. How long to wait, appending nothing, for the run's
+    /// journal length to differ from `seen_journal_length`; the run is answered as it is either
+    /// way.
+    pub wait_seconds: Option<u32>,
 }
 
 /// Which run's journal to read, and which page of it.
@@ -1156,6 +1162,8 @@ pub struct Run {
     /// and its own. A fire fails the attempt with `ironflowx.step_timed_out` once it, and the
     /// engine's open plus the lease's length too, have passed.
     pub step_deadline: Option<Timestamp>,
+    /// The number of the run's last journal entry: every entry raises it, and nothing else does.
+    pub journal_length: u32,
 }
 
 /// A run's error. A code that begins with `ironflowx.` is the engine's own.

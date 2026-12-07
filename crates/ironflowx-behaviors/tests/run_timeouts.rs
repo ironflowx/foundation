@@ -143,6 +143,7 @@ async fn end_events(o: &Opened) -> Vec<ironflowx_proto::Event> {
 async fn timed_out_once(o: &Opened, run: RunId, execution: u32, ended_at: i64) {
     let read = GetRunRequest {
         run_id: run.to_string(),
+        ..GetRunRequest::default()
     };
     let read = o.engine.get_run(&o.admin, read).await.unwrap();
     let error = read.error.unwrap();
@@ -589,6 +590,7 @@ async fn a_timed_out_runs_fork_sent_as_it_stands_gets_a_fresh_deadline() {
     let deadline = Some(Timestamp::from_millis(forked.as_millis() + 60_000));
     let read = GetRunRequest {
         run_id: fork.run_id.to_string(),
+        ..GetRunRequest::default()
     };
     let read = o.engine.get_run(&o.admin, read).await.unwrap();
     assert_eq!(
