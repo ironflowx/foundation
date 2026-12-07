@@ -500,7 +500,7 @@ If a build turns on `serde_json`'s `arbitrary_precision` feature, which Cargo's 
 
 ### The engine's own events
 
-The engine appends two events of its own, whose names are owned, so `decide` refuses them from every client, in an emit or a batch, as it refuses any owned name (D118): `ironflowx.run.completed` and `ironflowx.run.failed`. `engine_event` makes one from an `EngineEvent` and returns an `EngineEmit`, an opaque value that no client value converts into and nothing else constructs (compile-fail doctests on `EngineEmit`). Clippy `disallowed-methods` bans `engine_event` in every crate but `ironflowx-execution` (RUN-14). `ironflowx-events` carries the ban too, through core's file: its library forbids the lint, so it cannot call `engine_event` itself, and its tests' one helper expects it. `ci/clippy-bans.sh` checks every `clippy.toml` and `.clippy.toml` carries the ban outside a comment; `ci/no-engine-event.sh` backs it up by name in every Rust and Markdown file of the repository outside `ironflowx-events`, `ironflowx-execution` and the docs, doctests, `.rs` files it includes and code behind an off feature included, refusing a `doc =` value it cannot read and following an `include!` or `#[path]` into the file it loads (D185); `ci/purity.sh` proves both on fixtures.
+The engine appends two events of its own, whose names are owned, so `decide` refuses them from every client, in an emit or a batch, as it refuses any owned name (D118): `ironflowx.run.completed` and `ironflowx.run.failed`. `engine_event` makes one from an `EngineEvent` and returns an `EngineEmit`, an opaque value that no client value converts into and nothing else constructs (compile-fail doctests on `EngineEmit`). Clippy `disallowed-methods` bans `engine_event` in every crate but `ironflowx-execution` (RUN-14). `ironflowx-events` carries the ban too, through core's file: its library forbids the lint, so it cannot call `engine_event` itself, and its tests' one helper expects it. `ci/clippy-bans.sh` checks every `clippy.toml` and `.clippy.toml` carries the ban outside a comment; `ci/no-engine-event.sh` backs it up by name in every Rust and Markdown file of the repository outside `ironflowx-events`, `ironflowx-execution` and the docs, doctests, `.rs` files it includes and code behind an off feature included, refusing a `doc =` value it cannot read and following an `include!` or `#[path]` into the file it loads (D186); `ci/purity.sh` proves both on fixtures.
 
 An engine event has version 1, no metadata and no idempotency key. Its data begins with `run_id`, `function` and `code` in that order. These values and the values inside the failure event's error object are JSON strings escaped by `serde_json`. A failed run's event has an error object with `message` and, when present, `code`. It holds no output. Error codes that begin with `ironflowx.` are the engine's own (D111). `sequence` gives engine events the next event sequences after every stored event, in order, one ID from `fresh` each, the sequences a client's events take. Their data meets event data's rules (no NUL, at most 524,288 bytes), or all of them are refused as an emit of that data would be, before anything is read or drawn. Execution rules check the values they put in one: a function name and a code label are `[A-Za-z0-9._-]`, so hold no NUL (LED-3, LED-4, LED-5 extended); this holds whatever they check. For none it reads nothing and draws no ID, and past the last sequence it refuses, as `decide` does. The record's time and attribution are the ledger's, as for an emit. `CompleteRun` appends `ironflowx.run.completed` in the record that completes the run, attributed as that record ([Execution rules](#execution-rules)); A run failure appends `ironflowx.run.failed`, with the run's error and attribution from the record that failed it.
 
@@ -516,7 +516,7 @@ A page holds 20 events unless asked otherwise, at most 200, and stops before its
 
 ## Execution rules
 
-A function is a definition in the ledger; a run is one durable invocation of it; an executor claims a run and asks the engine about each step. The operation table describes the protocol. [Invariants](invariants.md) names the engine and door tests for request limits, repeats after lost replies, and waiting claims that take retries.
+A function is a definition in the ledger; a run is one durable invocation of it; an executor claims a run and asks the engine about each step. The operation table describes the protocol; what a client must do with each answer is in [`protocol.md`](protocol.md). [Invariants](invariants.md) names the engine and door tests for request limits, repeats after lost replies, and waiting claims that take retries.
 
 | Operation | Scope | Does |
 |---|---|---|
@@ -795,7 +795,7 @@ Every entry has `at`, the event-clock time of its record, and `by`, who made it,
 
 ### Partial output
 
-The engine records a step's output once, from `CompleteStep`, and carries nothing before it (D184). An executor that shows a reader pieces of a step's output as they arrive, such as a language model's reply, sends them itself, beside the engine.
+The engine records a step's output once, from `CompleteStep`, and carries nothing before it (D184). An executor that shows a reader pieces of a step's output as they arrive, such as a language model's reply, sends them itself, beside the engine. The executor's process may hand them to as many of its own readers as it likes, all behind the same `GetRun` check, below.
 
 What a reader may take from a piece:
 
@@ -807,7 +807,7 @@ A reader that needs any guarantee waits for the outcome.
 
 **Checking the fence before forwarding.** Before it forwards a piece, or a batch of pieces, the executor reads `GetRun` and forwards only while the run is `running` and its `execution` is the executor's own. Those are the fence's own conditions, less the key, which is the executor's. A run whose lease has lapsed but that no claim has taken still passes, as its calls do. A piece sent within one check of the execution's end may still reach the reader. The check is a read: it appends nothing and needs `read`, which an embedder's call holds. Comparing the lease deadline the executor holds with its clock is not a check: a relabel or a fired timeout ends the execution before its deadline.
 
-Partial output that readers in other processes can follow is [#393](https://github.com/ironflowx/foundation/issues/393).
+The engine carries no piece to a reader in another process, such as a client of a served engine. Through the engine, such a reader sees the open step's name in `GetRun` and its recorded begin and outcome in `GetRunJournal`, but cannot follow its pieces. No reader needs a fenced, unrecorded channel to such readers yet, so [#393](https://github.com/ironflowx/foundation/issues/393) is not planned; it reopens when a client of a served engine has to follow a step's pieces (D184).
 
 <a id="explain"></a>
 
