@@ -217,7 +217,11 @@ impl Scan {
         {
             return Ok(false);
         }
-        let (mut lines, unreadable) = rust::matches(rule, path, &source);
+        let rust::Matches {
+            mut lines,
+            values,
+            heads,
+        } = rust::matches(rule, path, &source);
         let rust_file = path.extension().is_some_and(|e| e == "rs");
         // The walk cannot tell a file's module, whatever its name or place: it may own its
         // directory, as a crate root, a `mod.rs` or a `#[path]` file does, or be loaded by `mod`,
@@ -314,8 +318,11 @@ impl Scan {
             ));
         };
         if rule.reads_docs() {
-            for line in unreadable {
+            for line in values {
                 refuse(line, "a doc value");
+            }
+            for line in heads {
+                refuse(line, "an item head a macro variable opens, which");
             }
             if rust_file {
                 for line in rust::macro_attributes(&source) {

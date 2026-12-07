@@ -1188,20 +1188,64 @@ fn an_item_s_docs_are_rustdoc_s_whatever_its_head() {
             "macro_rules! generate { () => { pub struct Example; } }\nmacro_rules! make { ($m:ident) => {\n/// Generated type.\n$m! {}\n/// ```\npub fn f() {\n    //! Self::key();\n    //! ```\n}\n}; }\nmake!(generate);\n",
             "lib.rs:7:     //! Self::key();\n",
         ),
+        (
+            "extern crate self as api;\n#[macro_export]\nmacro_rules! generate { () => { pub struct Example; } }\nmacro_rules! make { ($root:ident) => {\n/// ```\n::$root::generate! {}\n/// Function docs.\npub fn f() {\n    //! Self::key();\n    //! More prose.\n}\n}; }\nmake!(api);\n",
+            "",
+        ),
         // ...and one before `::` may be a keyword (`impl`), so that head is refused...
         (
-            "extern crate self as api;\n#[macro_export]\nmacro_rules! ty { () => { W } }\npub struct W;\nmacro_rules! make { ($k:tt) => {\n/// ```\n$k ::api::ty!() {\n    //! Self::key();\n    //! ```\n}\n}; }\nmake!(impl);\n",
-            "lib.rs:7: a doc value this check cannot read, so it refuses it: $k ::api::ty!() {\n",
+            "extern crate self as api;\n#[macro_export]\nmacro_rules! ty { () => { W } }\npub struct W;\nmacro_rules! make { ($impl:tt) => {\n/// ```\n$impl ::api::ty!() {\n    //! Self::key();\n    //! ```\n}\n}; }\nmake!(impl);\n",
+            "lib.rs:7: an item head a macro variable opens, which this check cannot read, so it refuses it: $impl ::api::ty!() {\n",
+        ),
+        // ...as it is past the atoms it reads, where it cannot tell whether a build holds them...
+        (
+            "extern crate self as api;\n#[macro_export]\nmacro_rules! ty { () => { W } }\npub struct W;\nmacro_rules! make { ($impl:tt) => {\n#[cfg_attr(all(a, b, c, d, e, f, g, h, i, j, k), doc = \"```\")]\n$impl ::api::ty!() {\n    //! Self::key();\n    //! ```\n}\n}; }\nmake!(impl);\n",
+            "lib.rs:6: a doc value this check cannot read, so it refuses it: #[cfg_attr(all(a, b, c, d, e, f, g, h, i, j, k), doc = \"```\")]\nlib.rs:7: an item head a macro variable opens, which this check cannot read, so it refuses it: $impl ::api::ty!() {\n",
+        ),
+        // ...but not where no build holds the docs, no inner docs follow, or `:` and `::` are
+        // apart (a field's type)...
+        (
+            "extern crate self as api;\n#[macro_export]\nmacro_rules! ty { () => { W } }\npub struct W;\nmacro_rules! make { ($impl:tt) => {\n#[cfg_attr(any(), doc = \"```\")]\n$impl ::api::ty!() {\n    //! Self::key();\n    //! ```\n}\n}; }\nmake!(impl);\n",
+            "",
+        ),
+        (
+            "extern crate self as api;\n#[macro_export]\nmacro_rules! ty { () => { W } }\npub struct W;\nmacro_rules! make { ($impl:tt) => {\n/// Documented type.\n$impl ::api::ty!() {}\n}; }\nmake!(impl);\n",
+            "",
+        ),
+        (
+            "macro_rules! make { ($field:ident) => {\npub struct S {\n    /// Stores the value.\n    $field: ::core::primitive::u8,\n}\n}; }\nmake!(value);\n",
+            "",
+        ),
+        // ...nor does a keyword head before `::` (`unsafe impl ::api::Tr`)...
+        (
+            "extern crate self as api;\npub unsafe trait Tr {}\nmacro_rules! ty { () => { u8 } }\n/// ```\nunsafe impl ::api::Tr for ty!() {\n    //! Self::key();\n    //! ```\n}\n",
+            "lib.rs:6:     //! Self::key();\n",
         ),
         // ...a keyword of a later edition may name a macro in an earlier one...
         (
             "#[macro_export]\nmacro_rules! gen { () => { pub struct Example; } }\n/// Generated type.\ngen! {}\n/// ```\npub fn f() {\n    //! Self::key();\n    //! ```\n}\n",
             "lib.rs:7:     //! Self::key();\n",
         ),
+        (
+            "#[macro_export]\nmacro_rules! async { () => { pub struct Example; } }\n/// Generated type.\nasync! {}\n/// ```\npub fn f() {\n    //! Self::key();\n    //! ```\n}\n",
+            "lib.rs:7:     //! Self::key();\n",
+        ),
+        (
+            "#[macro_export]\nmacro_rules! await { () => { pub struct Example; } }\n/// Generated type.\nawait! {}\n/// ```\npub fn f() {\n    //! Self::key();\n    //! ```\n}\n",
+            "lib.rs:7:     //! Self::key();\n",
+        ),
+        (
+            "#[macro_export]\nmacro_rules! dyn { () => { pub struct Example; } }\n/// Generated type.\ndyn! {}\n/// ```\npub fn f() {\n    //! Self::key();\n    //! ```\n}\n",
+            "lib.rs:7:     //! Self::key();\n",
+        ),
         // ...a name and one `:` open no path (a macro's input)...
         (
-            "pub trait T {}\nmacro_rules! ty { () => { u8 } }\nmacro_rules! impl_for {\n    ($(#[$doc:meta])* $tr:ident: $ty:ty { $($body:tt)* }) => {\n        $(#[$doc])*\n        impl $tr for $ty { $($body)* }\n    };\n}\nimpl_for! {\n    /// ```\n    T: &ty!() {\n        //! Self::key();\n        //! ```\n    }\n}\n",
+            "pub trait T {}\nmacro_rules! ty { () => { u8 } }\nmacro_rules! impl_for {\n    ($(#[$doc:meta])* $tr:ident: $ty:ty { $($body:tt)* }) => {\n        $(#[$doc])*\n        impl $tr for $ty { $($body)* }\n    };\n}\nimpl_for! {\n    /// ```\n    T:&ty!() {\n        //! Self::key();\n        //! ```\n    }\n}\n",
             "lib.rs:5: an attribute a macro fills in, which this check cannot read, so it refuses it:         $(#[$doc])*\nlib.rs:12:         //! Self::key();\n",
+        ),
+        (
+            "extern crate self as api;\npub trait T {}\n#[macro_export]\nmacro_rules! ty { () => { u8 } }\nmacro_rules! impl_for {\n    ($(#[$doc:meta])* $tr:ident: $ty:ty { $($body:tt)* }) => {\n        $(#[$doc])*\n        impl $tr for $ty { $($body)* }\n    };\n}\nmacro_rules! make { ($tr:ident) => {\nimpl_for! {\n    /// ```\n    $tr: ::api::ty!() {\n        //! Self::key();\n        //! ```\n    }\n}\n}; }\nmake!(T);\n",
+            "lib.rs:7: an attribute a macro fills in, which this check cannot read, so it refuses it:         $(#[$doc])*\nlib.rs:15:         //! Self::key();\n",
         ),
         // ...nor is a call by a path from the crate root, or from `$crate`.
         (
