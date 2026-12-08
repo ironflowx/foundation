@@ -72,6 +72,10 @@ const MAX_LEASES: usize = 100;
 const MAX_LOST_LEASES: u32 = 10;
 /// The most runs one claim fails for their lost leases before it stops, empty.
 const MAX_FAILED_BY_CLAIM: u32 = 100;
+/// The journal numbers a caller's call leaves to the engine in a run that stays live (D188): room
+/// for it to end through claims and fires alone. A step timeout's failure and release, then a
+/// claim, one after each lost lease short of [`MAX_LOST_LEASES`], and the failure of the last.
+pub const ENGINE_RESERVE: u32 = MAX_LOST_LEASES + 3;
 /// The engine's error code for a run that keeps losing its executor.
 const EXECUTOR_LOST: &str = "ironflowx.executor_lost";
 /// The engine's error code for code that asked for its steps in another order (D110).
@@ -1258,7 +1262,7 @@ pub fn decide<V: ExecutionView>(
     draws: Draws<'_>,
 ) -> Result<Decision, Error<V::Error>> {
     let now = now.timestamp();
-    match cmd {
+    let decision = match cmd {
         Command::PutFunction(definition) => put_function(view, definition, now, by),
         Command::StartRun {
             function,
@@ -1438,6 +1442,65 @@ pub fn decide<V: ExecutionView>(
             if_unheld,
         } => relabel(view, run, code, *if_unheld, now, opened.timestamp()),
         Command::Fire { limit } => fire(view, now, opened.timestamp(), *limit, draws),
+    }?;
+    // The engine's own calls may take the reserve (D188).
+    let engine = matches!(cmd, Command::Claim { .. } | Command::Fire { .. });
+    check_room(view, &decision.entries, engine)?;
+    Ok(decision)
+}
+
+/// Refuses entries that would number a journal entry past the last journal number in a run that
+/// exists, or, for a caller's call, into the engine's reserve in a run they do not end, which a
+/// claim or a fire may still need to end (D188). It counts each entry [`journal_entry`]
+/// journals; a run the entries create starts its journal, and a fork checks its entry on its
+/// source itself, where it knows whether the source has ended.
+fn check_room<V: ExecutionView>(
+    view: &V,
+    entries: &[Entry],
+    engine: bool,
+) -> Result<(), Error<V::Error>> {
+    let mut counts: Vec<(RunId, u32)> = Vec::new();
+    let mut created = Vec::new();
+    let mut ended = Vec::new();
+    for entry in entries {
+        match entry {
+            Entry::RunForked(RunForked { run, .. }) | Entry::RunCreated { run, .. } => {
+                created.push(*run);
+            }
+            Entry::RunCompleted(RunCompleted { run, .. })
+            | Entry::RunFailed(RunFailed { run, .. }) => ended.push(*run),
+            _ => {}
+        }
+        if let Some((run, _)) = journal_entry(entry, None, None) {
+            match counts.iter_mut().find(|(r, _)| *r == run) {
+                Some((_, count)) => *count += 1,
+                None => counts.push((run, 1)),
+            }
+        }
+    }
+    for (run, count) in counts {
+        if created.contains(&run) {
+            continue;
+        }
+        let length = view.journal_length(run).map_err(Error::Store)?;
+        if !has_room(length, count, !engine && !ended.contains(&run)) {
+            return Err(invalid("journal numbers are used up"));
+        }
+    }
+    Ok(())
+}
+
+/// Whether a journal `length` entries long takes `count` more: up to the last journal number, and
+/// for a run that stays `live` under a caller's call, short of the engine's reserve (D188).
+pub(crate) const fn has_room(length: u32, count: u32, live: bool) -> bool {
+    let last = if live {
+        u32::MAX - ENGINE_RESERVE
+    } else {
+        u32::MAX
+    };
+    match length.checked_add(count) {
+        Some(after) => after <= last,
+        None => false,
     }
 }
 
@@ -1665,6 +1728,11 @@ fn fork_run<V: ExecutionView>(
     }
     if let Some(first) = keyed_run(view, key, &source.function)? {
         return duplicate(first);
+    }
+    // The fork's entry on its source, which needs no reserve once it has ended (D188).
+    let live = !matches!(source.status, Status::Completed | Status::Failed);
+    if !has_room(source.journal_length, 1, live) {
+        return Err(invalid("journal numbers are used up"));
     }
     let function = view
         .function(&source.function)
