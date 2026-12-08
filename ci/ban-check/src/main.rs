@@ -322,7 +322,7 @@ impl Scan {
                 refuse(line, "a doc value");
             }
             for line in heads {
-                refuse(line, "docs a macro variable or repetition follows, which");
+                refuse(line, "docs whose item a macro hides, which");
             }
             if rust_file {
                 for line in rust::macro_attributes(&source) {

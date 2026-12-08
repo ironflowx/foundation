@@ -866,7 +866,7 @@ enum Body {
     /// A head a macro variable opens before `::`, which may be a keyword (`$k` as `impl`: its
     /// body's inner docs, a macro may supply them, join the outer ones) or a path's first name
     /// (`$m` as a crate's: a macro call, whose docs end with it), or a macro repetition opens
-    /// or ends.
+    /// or a `)` or `]` closes.
     /// The check does not tell an item's head from a field's, a match arm's or a macro matcher's.
     Unread,
 }
@@ -904,27 +904,9 @@ fn inner_body(tokens: &[Token<'_>], at: usize) -> Body {
     };
     let head = &tokens[at];
     // So is a repetition (`$(#[allow($l)])? $k ::api::W $body`): what it holds, an attribute
-    // before the head or the item itself, the check does not read. So are docs a repetition's
-    // `)` ends (`$(/// ..\n#[allow($l)])? $k ::api::W $body`), a `$(` read as one wherever it
-    // is (`stringify!($(/// ..))`). Docs another group's end closes have no item
-    // (`stringify!(/// ..)`): no body after the group joins them. A `}` ends the search below.
-    if head.kind == TokenKind::CloseParen {
-        let mut depth = 0usize;
-        for j in (0..at).rev() {
-            match tokens[j].kind {
-                TokenKind::CloseParen => depth += 1,
-                TokenKind::OpenParen if depth > 0 => depth -= 1,
-                TokenKind::OpenParen if j > 0 && tokens[j - 1].kind == TokenKind::Dollar => {
-                    return Body::Unread;
-                }
-                TokenKind::OpenParen => break,
-                _ => {}
-            }
-        }
-    }
-    if matches!(head.kind, TokenKind::CloseParen | TokenKind::CloseBracket) {
-        return Body::None;
-    }
+    // before the head or the item itself, the check does not read. So are docs a `)` or `]`
+    // closes before a body (`$(/// ..\n#[allow($l)])?`, `[$(#[doc = $d])*] fn f()`, or
+    // `stringify!(/// ..)`), as a macro may put them before any item; a `}` ends a field's.
     if head.kind == TokenKind::Dollar
         && tokens
             .get(at + 1)
@@ -975,6 +957,7 @@ fn inner_body(tokens: &[Token<'_>], at: usize) -> Body {
                 };
             }
             TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace => groups += 1,
+            TokenKind::CloseParen | TokenKind::CloseBracket if groups == 0 => return Body::Unread,
             TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace
                 if groups > 0 =>
             {

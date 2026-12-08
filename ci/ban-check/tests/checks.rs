@@ -444,7 +444,7 @@ $b ::api::ty!() {}
     fs::write(dir.path().join("lib.rs"), source).unwrap();
     let message = |n: usize| {
         format!(
-            "lib.rs:{n}: docs a macro variable or repetition follows, which this check cannot read, so it refuses it: {}\n",
+            "lib.rs:{n}: docs whose item a macro hides, which this check cannot read, so it refuses it: {}\n",
             source.lines().nth(n - 1).unwrap()
         )
     };
@@ -1228,82 +1228,94 @@ fn an_item_s_docs_are_rustdoc_s_whatever_its_head() {
         // ...and one before `::` may be a keyword (`impl`), so that head is refused...
         (
             "extern crate self as api;\n#[macro_export]\nmacro_rules! ty { () => { W } }\npub struct W;\nmacro_rules! make { ($impl:tt) => {\n/// ```\n$impl ::api::ty!() {\n    //! Self::key();\n    //! ```\n}\n}; }\nmake!(impl);\n",
-            "lib.rs:7: docs a macro variable or repetition follows, which this check cannot read, so it refuses it: $impl ::api::ty!() {\n",
+            "lib.rs:7: docs whose item a macro hides, which this check cannot read, so it refuses it: $impl ::api::ty!() {\n",
         ),
         // ...whatever its body holds and whether a build holds its docs: a macro may supply the
         // body, and the check does not ask (a listed limit)...
         (
             "extern crate self as api;\npub struct W;\nmacro_rules! make {\n    ($k:tt, $body:tt) => {\n        /// ```\n        $k ::api::W $body\n    };\n}\nmake!(impl, {\n    //! Self::key();\n    //! ```\n});\n",
-            "lib.rs:6: docs a macro variable or repetition follows, which this check cannot read, so it refuses it:         $k ::api::W $body\n",
+            "lib.rs:6: docs whose item a macro hides, which this check cannot read, so it refuses it:         $k ::api::W $body\n",
         ),
         (
             "extern crate self as api;\n#[macro_export]\nmacro_rules! ty { () => { W } }\npub struct W;\nmacro_rules! make { ($impl:tt) => {\n#[cfg_attr(all(a, b, c, d, e, f, g, h, i, j, k), doc = \"```\")]\n$impl ::api::ty!() {\n    //! Self::key();\n    //! ```\n}\n}; }\nmake!(impl);\n",
-            "lib.rs:6: a doc value this check cannot read, so it refuses it: #[cfg_attr(all(a, b, c, d, e, f, g, h, i, j, k), doc = \"```\")]\nlib.rs:7: docs a macro variable or repetition follows, which this check cannot read, so it refuses it: $impl ::api::ty!() {\n",
+            "lib.rs:6: a doc value this check cannot read, so it refuses it: #[cfg_attr(all(a, b, c, d, e, f, g, h, i, j, k), doc = \"```\")]\nlib.rs:7: docs whose item a macro hides, which this check cannot read, so it refuses it: $impl ::api::ty!() {\n",
         ),
         (
             "extern crate self as api;\n#[macro_export]\nmacro_rules! ty { () => { W } }\npub struct W;\nmacro_rules! make { ($impl:tt) => {\n#[cfg_attr(any(), doc = \"```\")]\n$impl ::api::ty!() {\n    //! Self::key();\n    //! ```\n}\n}; }\nmake!(impl);\n",
-            "lib.rs:7: docs a macro variable or repetition follows, which this check cannot read, so it refuses it: $impl ::api::ty!() {\n",
+            "lib.rs:7: docs whose item a macro hides, which this check cannot read, so it refuses it: $impl ::api::ty!() {\n",
         ),
         (
             "extern crate self as api;\n#[macro_export]\nmacro_rules! ty { () => { W } }\npub struct W;\nmacro_rules! make { ($impl:tt) => {\n/// Documented type.\n$impl ::api::ty!() {}\n}; }\nmake!(impl);\n",
-            "lib.rs:7: docs a macro variable or repetition follows, which this check cannot read, so it refuses it: $impl ::api::ty!() {}\n",
+            "lib.rs:7: docs whose item a macro hides, which this check cannot read, so it refuses it: $impl ::api::ty!() {}\n",
         ),
         // ...as is a repetition after the docs, which may hold an attribute before the head...
         (
             "extern crate self as api;\npub struct W;\nmacro_rules! make { ($($lint:ident)?; $k:tt, $body:tt) => {\n/// ```\n$(#[allow($lint)])?\n$k ::api::W $body\n}; }\nmake!(dead_code; impl, {\n    //! Self::key();\n    //! ```\n});\n",
-            "lib.rs:5: docs a macro variable or repetition follows, which this check cannot read, so it refuses it: $(#[allow($lint)])?\n",
+            "lib.rs:5: docs whose item a macro hides, which this check cannot read, so it refuses it: $(#[allow($lint)])?\n",
         ),
         // ...or ends, with the docs inside it...
         (
             "extern crate self as api;\npub struct W;\nmacro_rules! make { ($($lint:ident)?; $k:tt, $body:tt) => {\n$(\n/// ```\n#[allow($lint)]\n)?\n$k ::api::W $body\n}; }\nmake!(dead_code; impl, {\n    //! Self::key();\n    //! ```\n});\n",
-            "lib.rs:7: docs a macro variable or repetition follows, which this check cannot read, so it refuses it: )?\n",
+            "lib.rs:7: docs whose item a macro hides, which this check cannot read, so it refuses it: )?\n",
         ),
-        // ...but not docs another group's `)` ends...
+        // ...as are docs any other `)` or `]` closes before a body, which a macro may put before
+        // any item: forwarded, they join its inner docs...
         (
-            "pub const HELP: &str = stringify!(\n    /// Header\n);\n",
-            "",
+            "macro_rules! document { ([$($d:tt)*] $i:item) => { $($d)* $i }; }\ndocument! {\n    [/** ``` */]\n    pub fn f() {\n        //! struct Marker;\n        //! impl Marker { fn key() {} }\n        //! Marker::key();\n        //! ```\n    }\n}\n",
+            "lib.rs:3: docs whose item a macro hides, which this check cannot read, so it refuses it:     [/** ``` */]\n",
         ),
         (
-            "macro_rules! help { ($($x:ident)*) => { $(\n    pub const $x: &str = stringify!(\n        /// Header\n    );\n)* }; }\nhelp!(HELP);\n",
-            "",
+            "macro_rules! document { (($($d:tt)*) $i:item) => { $($d)* $i }; }\ndocument! {\n    (/** ``` */)\n    pub fn f() {\n        //! struct Marker;\n        //! impl Marker { fn key() {} }\n        //! Marker::key();\n        //! ```\n    }\n}\n",
+            "lib.rs:3: docs whose item a macro hides, which this check cannot read, so it refuses it:     (/** ``` */)\n",
         ),
-        // ...whose end no body after it joins, by any delimiter...
+        (
+            "pub fn f() -> [u8; stringify!(/** ``` */ token).len()] {\n    //! Prose mentions Marker::key().\n    todo!()\n}\n",
+            "lib.rs:1: docs whose item a macro hides, which this check cannot read, so it refuses it: pub fn f() -> [u8; stringify!(/** ``` */ token).len()] {\n",
+        ),
         (
             "pub fn f() -> [u8; stringify!(/** ```text */).len()] {\n    //! ```\n    //! struct Marker;\n    //! impl Marker { fn key() {} }\n    //! Marker::key();\n    //! ```\n    todo!()\n}\n",
-            "lib.rs:5:     //! Marker::key();\n",
+            "lib.rs:1: docs whose item a macro hides, which this check cannot read, so it refuses it: pub fn f() -> [u8; stringify!(/** ```text */).len()] {\nlib.rs:5:     //! Marker::key();\n",
         ),
         (
             "pub fn f() -> [u8; stringify![/** ```text */].len()] {\n    //! ```\n    //! struct Marker;\n    //! impl Marker { fn key() {} }\n    //! Marker::key();\n    //! ```\n    todo!()\n}\n",
-            "lib.rs:5:     //! Marker::key();\n",
+            "lib.rs:1: docs whose item a macro hides, which this check cannot read, so it refuses it: pub fn f() -> [u8; stringify![/** ```text */].len()] {\nlib.rs:5:     //! Marker::key();\n",
         ),
+        // ...where a `}` ends a field's docs, which none joins...
         (
             "pub fn f() -> [u8; stringify!{/** ```text */}.len()] {\n    //! ```\n    //! struct Marker;\n    //! impl Marker { fn key() {} }\n    //! Marker::key();\n    //! ```\n    todo!()\n}\n",
             "lib.rs:5:     //! Marker::key();\n",
         ),
+        // ...and so even where nothing joins them, as in `stringify!`'s input (a listed limit),
+        // where docs are also read as docs...
         (
-            "pub fn f() -> [u8; stringify!(/** ``` */).len()] {\n    //! Prose mentions Marker::key().\n    todo!()\n}\n",
-            "",
+            "pub const HELP: &str = stringify!(\n    /// Header\n);\n",
+            "lib.rs:3: docs whose item a macro hides, which this check cannot read, so it refuses it: );\n",
         ),
-        ("(\n    /// Header\n)\n", ""),
-        // ...though a `$(` is read as a repetition, and docs as docs, in any macro's input (a
-        // listed limit)...
         (
-            "pub const HELP: &str = stringify!($(/** Header */)*);\n",
-            "lib.rs:1: docs a macro variable or repetition follows, which this check cannot read, so it refuses it: pub const HELP: &str = stringify!($(/** Header */)*);\n",
+            "macro_rules! help { ($($x:ident)*) => { $(\n    pub const $x: &str = stringify!(\n        /// Header\n    );\n)* }; }\nhelp!(HELP);\n",
+            "lib.rs:4: docs whose item a macro hides, which this check cannot read, so it refuses it:     );\n",
+        ),
+        (
+            "(\n    /// Header\n)\n",
+            "lib.rs:3: docs whose item a macro hides, which this check cannot read, so it refuses it: )\n",
+        ),
+        (
+            "pub const HELP: &str = stringify!($(/** Header */ field)*);\n",
+            "lib.rs:1: docs whose item a macro hides, which this check cannot read, so it refuses it: pub const HELP: &str = stringify!($(/** Header */ field)*);\n",
         ),
         (
             "pub const HELP: &str = stringify!(\n    /// ```rust\n    /// Marker::key();\n    /// ```\n);\n",
-            "lib.rs:3:     /// Marker::key();\n",
+            "lib.rs:3:     /// Marker::key();\nlib.rs:5: docs whose item a macro hides, which this check cannot read, so it refuses it: );\n",
         ),
         // ...and a field's, a match arm's or a matcher's alike, which the check does not tell
         // apart (a listed limit)...
         (
             "macro_rules! accepts {\n    (\n        /// Header\n        $($tail:tt)*\n    ) => { pub struct S; };\n}\naccepts! {\n    /// Header\n    end\n}\n",
-            "lib.rs:4: docs a macro variable or repetition follows, which this check cannot read, so it refuses it:         $($tail:tt)*\n",
+            "lib.rs:4: docs whose item a macro hides, which this check cannot read, so it refuses it:         $($tail:tt)*\n",
         ),
         (
             "pub mod api { pub struct Value; }\nmacro_rules! wrap { ($m:ident) => {\n    pub enum Wrapper {\n        Item(\n            /// Stores the value.\n            $m::Value\n        )\n    }\n}; }\nwrap!(api);\n",
-            "lib.rs:6: docs a macro variable or repetition follows, which this check cannot read, so it refuses it:             $m::Value\n",
+            "lib.rs:6: docs whose item a macro hides, which this check cannot read, so it refuses it:             $m::Value\n",
         ),
         // ...but not where `:` and `::` are apart (a field's type)...
         (
