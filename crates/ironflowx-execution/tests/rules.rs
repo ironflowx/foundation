@@ -2183,11 +2183,11 @@ impl ExecutionView for Failing<'_> {
     }
 
     /// With a `read` of `journal_length=<n>`, every run's journal is `n` entries long; with
-    /// `journal_offset=<n>`, `n` entries longer than the store's; with `journal_full=<run>`, that
-    /// run's is full and every other's the store's.
+    /// `journal_offset=<n>`, `n` entries longer than the store's; with `journal_full=<runs>`, each
+    /// of those comma-separated runs' is full and every other's the store's.
     fn journal_length(&self, run: RunId) -> Result<u32, String> {
         if let Some(full) = self.read.strip_prefix("journal_full=") {
-            if full == run.to_string() {
+            if full.split(',').any(|f| f == run.to_string()) {
                 return Ok(u32::MAX);
             }
             return self.store.journal_length(run);
@@ -5815,9 +5815,10 @@ fn used_up(decided: Result<Decision, Error<String>>) -> (ErrorKind, String) {
 
 /// #404, D188: a caller's call leaves the engine's reserve of journal numbers in a run that stays
 /// live, room for it to end through claims and fires alone. A call that ends the run, or a fork
-/// of an ended one, needs no reserve. Each call is taken with exactly the room it needs, and
-/// refused one short; a fork counts its source's entry. A failed read of a journal's length is
-/// the store's error.
+/// of an ended one, completed or failed, needs no reserve; a keyed repeat of a fork appends
+/// nothing, so it answers however full its source. Each call is taken with exactly the room it
+/// needs, and refused one short; a fork counts its source's entry. A failed read of a journal's
+/// length is the store's error.
 #[test]
 fn a_callers_call_leaves_the_engine_its_reserve() {
     let (mut s, lease) = claimed();
@@ -5839,6 +5840,10 @@ fn a_callers_call_leaves_the_engine_its_reserve() {
     ended
         .outcome(fail_body(&failed.to_string(), true), &key(1))
         .unwrap();
+    let (mut completed, done) = claimed();
+    completed
+        .outcome(complete(&done.to_string(), 0), &key(1))
+        .unwrap();
     // The store, the call, the entries it journals on a run that exists, and whether that run
     // stays live.
     let calls = [
@@ -5853,6 +5858,12 @@ fn a_callers_call_leaves_the_engine_its_reserve() {
         (&s, complete(&lease, 0), 1, false),
         (&s, fail_body(&lease, true), 1, false),
         (&ended, fork_with(the_run(&ended).id, 1, None), 1, false),
+        (
+            &completed,
+            fork_with(the_run(&completed).id, 1, None),
+            1,
+            false,
+        ),
     ];
     for (store, cmd, entries, live) in calls {
         let reserve = if live { ENGINE_RESERVE } else { 0 };
@@ -5864,6 +5875,19 @@ fn a_callers_call_leaves_the_engine_its_reserve() {
             "{cmd:?}"
         );
     }
+    // A keyed repeat answers its run, appending nothing, however full its source.
+    let (mut keyed, source) = keyed_source();
+    keyed
+        .run_cmd(fork_with(source, 1, Some("k")), &key(2))
+        .unwrap();
+    let repeat = at_length(&keyed, &fork_with(source, 1, Some("k")), u32::MAX);
+    let (outcome, entries, _) = repeat.unwrap().into_parts();
+    assert_eq!((started(outcome).1, entries.len()), (true, 0));
+    let other = at_length(&keyed, &fork_with(source, 1, Some("j")), u32::MAX);
+    assert_eq!(
+        used_up(other),
+        (ErrorKind::Invalid, "journal numbers are used up".to_owned())
+    );
     let draws = Draws {
         run_ids: &mut std::iter::empty(),
         retry_jitter: &mut std::iter::empty(),
@@ -6008,6 +6032,119 @@ fn a_fire_judges_each_runs_journal_by_itself() {
         (fired, failed(&entries), next_due),
         (1, vec![runs[1]], third)
     );
+}
+
+/// #404, D188: a claim judges each run it appends to by its own journal. A claim that fails a
+/// run for its tenth lost lease, then takes another, is refused when the run it takes is full.
+#[test]
+fn a_claim_judges_each_runs_journal_by_itself() {
+    let mut s = Store {
+        time: T,
+        ..Store::default()
+    };
+    put_def(&mut s, definition()).unwrap();
+    s.outcome(start(), &key(1)).unwrap();
+    let lost = the_run(&s).id;
+    // A claim, then one after each of 9 lost leases: the next lost lease is the tenth.
+    for _ in 0..10 {
+        claim_10(&mut s, &key(2)).expect("the run is claimed again");
+        s.time += 20_000;
+    }
+    s.outcome(start(), &key(1)).unwrap();
+    let taken = s
+        .runs
+        .values()
+        .map(|r| r.id)
+        .find(|id| *id != lost)
+        .unwrap();
+    s.time += 1_000;
+    let claim_10 = Command::Claim {
+        functions: vec!["charge@v1".into()],
+        lease_seconds: Some(10),
+        wait_seconds: None,
+    };
+    let decide_with = |read: &str| {
+        let view = Failing { store: &s, read };
+        let draws = Draws {
+            run_ids: &mut std::iter::empty(),
+            retry_jitter: &mut std::iter::repeat(32_768),
+        };
+        decide(&view, &claim_10, &key(2), now(s.time), now(s.opened), draws)
+    };
+    let (outcome, entries, _) = decide_with("").unwrap().into_parts();
+    let Outcome::Claimed(Some(claim)) = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(claim.lease.run, taken);
+    assert!(
+        matches!(entries.as_slice(), [.., Entry::RunFailed(f), Entry::Claimed { .. }] if f.run() == lost),
+        "{entries:?}"
+    );
+    assert_eq!(
+        used_up(decide_with(&format!("journal_full={taken}"))),
+        (ErrorKind::Invalid, "journal numbers are used up".to_owned())
+    );
+}
+
+/// #404, D188: a fire reads on past step timeouts it has no room for. Three runs' step timeouts
+/// are due, 2 entries each: with the first two full, a batch of 1 fires the third; with the first
+/// full, it fires the second, and the third is its next due.
+#[test]
+fn a_fire_reads_past_step_timeouts_it_has_no_room_for() {
+    let mut s = Store {
+        time: T,
+        ..Store::default()
+    };
+    let d = Definition {
+        step_timeout_seconds: Some(30),
+        max_attempts: Some(1),
+        ..definition()
+    };
+    put_def(&mut s, d).unwrap();
+    for _ in 0..3 {
+        s.outcome(start(), &key(1)).unwrap();
+        let Outcome::Claimed(Some(c)) = s.outcome(claim(&["charge@v1"]), &key(1)).unwrap() else {
+            panic!("a claim");
+        };
+        s.outcome(begin(&c.lease.to_string(), 1, "pay"), &key(1))
+            .unwrap();
+        s.time += 1_000;
+    }
+    s.time += 30_000;
+    let limit = ironflowx_execution::FireLimit::new(3).expect("a limit in range");
+    let due = ironflowx_execution::due(&s.tables, ms(s.time), ms(s.opened), limit).unwrap();
+    let order: Vec<(RunId, Timestamp)> = due
+        .iter()
+        .map(|d| match *d {
+            ironflowx_execution::Due::Step { run, effective, .. } => (run, effective),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    let [(first, _), (second, _), (third, effective)] = order[..] else {
+        panic!("{order:?}");
+    };
+    let failed = |entries: &[Entry]| -> Vec<RunId> {
+        entries
+            .iter()
+            .filter_map(|e| match e {
+                Entry::StepFailed { run, .. } => Some(*run),
+                _ => None,
+            })
+            .collect()
+    };
+    let (fired, entries, next_due) = fire_read(&s, &format!("journal_full={first},{second}"), 1);
+    assert_eq!((fired, failed(&entries), next_due), (1, vec![third], None));
+    let (fired, entries, next_due) = fire_read(&s, &format!("journal_full={first}"), 1);
+    assert_eq!(
+        (fired, failed(&entries), next_due),
+        (1, vec![second], Some(effective))
+    );
+    let view = Failing {
+        store: &s,
+        read: &format!("journal_full={first},{second}"),
+    };
+    let next = ironflowx_execution::next_due(&view, ms(s.time), ms(s.opened));
+    assert_eq!(next, Ok(Some(effective)));
 }
 
 /// #404, D188: a fire's and the next deadline's reads of the deadlines and of each due run's

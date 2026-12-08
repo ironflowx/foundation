@@ -74,7 +74,7 @@ const MAX_LOST_LEASES: u32 = 10;
 const MAX_FAILED_BY_CLAIM: u32 = 100;
 /// The journal numbers a caller's call leaves to the engine in a run that stays live (D188): room
 /// for it to end through claims and fires alone. A step timeout's failure and release, then a
-/// claim, one after each lost lease short of [`MAX_LOST_LEASES`], and the failure of the last.
+/// claim, one after each lost lease short of `MAX_LOST_LEASES`, and the failure of the last.
 pub const ENGINE_RESERVE: u32 = MAX_LOST_LEASES + 3;
 /// The engine's error code for a run that keeps losing its executor.
 const EXECUTOR_LOST: &str = "ironflowx.executor_lost";
@@ -1464,9 +1464,7 @@ fn check_room<V: ExecutionView>(
     let mut ended = Vec::new();
     for entry in entries {
         match entry {
-            Entry::RunForked(RunForked { run, .. }) | Entry::RunCreated { run, .. } => {
-                created.push(*run);
-            }
+            Entry::RunCreated { run, .. } => created.push(*run),
             Entry::RunCompleted(RunCompleted { run, .. })
             | Entry::RunFailed(RunFailed { run, .. }) => ended.push(*run),
             _ => {}
@@ -1508,7 +1506,8 @@ pub(crate) const fn has_room(length: u32, count: u32, live: bool) -> bool {
 /// first, then by run ID (T10). `now` and `opened` are the writer's two times, as a claim's
 /// decision takes them, so "passed" means what "due" means to a claim (TMR-1). A run's effective
 /// deadline is its deadline; a step's adds the open's protection ([`step_due_at`], T9). Only a
-/// step deadline that counts is due ([`ExecutionView::step_deadlines`]).
+/// step deadline that counts is due ([`ExecutionView::step_deadlines`]), and only one whose run's
+/// journal has room for its fire (D188).
 ///
 /// # Errors
 ///
@@ -1546,7 +1545,8 @@ fn batch<V: ExecutionView>(
         let steps = view
             .step_deadlines(now, opened, more)
             .map_err(Error::Store)?;
-        let whole = |n: usize| n < more as usize;
+        // Every row the view holds, or the most a read may ask for.
+        let whole = |n: usize| n < more as usize || more == u32::MAX;
         let (read_runs, read_steps) = (runs.len(), steps.len());
         // No run is due twice: the view lists no step of a run whose own deadline has passed.
         let runs = fitting(
