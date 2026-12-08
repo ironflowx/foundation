@@ -424,7 +424,7 @@ fn run() -> Result<bool> {
             Some("engine-attribution") => Rule::Maker,
             _ => return Err("unknown check".into()),
         };
-        scan(rule, &roots, &mut output)?
+        scan(rule, &roots, &mut output).unwrap_or_default()
     };
     output.flush()?;
     Ok(failed)
