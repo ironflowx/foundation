@@ -322,7 +322,7 @@ impl Scan {
                 refuse(line, "a doc value");
             }
             for line in heads {
-                refuse(line, "an item head a macro variable opens, which");
+                refuse(line, "a head a macro fills in, which");
             }
             if rust_file {
                 for line in rust::macro_attributes(&source) {

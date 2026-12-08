@@ -865,7 +865,8 @@ enum Body {
     None,
     /// A head a macro variable opens before `::`, which may be a keyword (`$k` as `impl`: its
     /// body's inner docs, a macro may supply them, join the outer ones) or a path's first name
-    /// (`$m` as a crate's: a macro call, whose docs end with it).
+    /// (`$m` as a crate's: a macro call, whose docs end with it), or a macro repetition opens.
+    /// The check does not tell an item's head from a field's or a match arm's.
     Unread,
 }
 
@@ -901,9 +902,12 @@ fn inner_body(tokens: &[Token<'_>], at: usize) -> Body {
         }
     };
     let head = &tokens[at];
+    // So is a repetition (`$(#[allow($l)])? $k ::api::W $body`): what it holds, an attribute
+    // before the head or the item itself, the check does not read.
     if head.kind == TokenKind::Dollar
-        && tokens.get(at + 1).is_some_and(|t| t.text != "crate")
-        && joint(2)
+        && tokens
+            .get(at + 1)
+            .is_some_and(|t| t.kind == TokenKind::OpenParen || (t.text != "crate" && joint(2)))
     {
         return Body::Unread;
     }
