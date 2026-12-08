@@ -16,6 +16,7 @@
 | <a id="begin-completed"></a>`BeginStep` | `completed { output }` | Go on |
 | <a id="begin-failed"></a>`BeginStep` | `failed { error }` | Go on or end |
 | <a id="begin-ended"></a>`BeginStep` | `ended { run }` | Stop |
+| <a id="begin-run-for-sleep"></a>`BeginStep` with a sleep | `run`, from an older engine | A case of a call, not its answer |
 | <a id="begin-sleeping"></a>`BeginStep` | `sleeping { due_at }` | Stop |
 | <a id="complete-step-completed"></a>`CompleteStep` | `completed { output }` | Go on |
 | <a id="complete-step-failed"></a>`CompleteStep` | `failed { error }` | Go on |
@@ -38,6 +39,9 @@ A caller meets these refusals by reason:
 | <a id="run-ended"></a>`RelabelRun` | `Conflict`, `run_ended` | Fork it |
 | <a id="run-held"></a>`RelabelRun` with `if_unheld` | `Conflict`, `run_held` | Wait |
 | <a id="draining"></a>`ClaimRun` | `Unavailable`, `draining` | Claim no more |
+| <a id="lease-lost"></a>`ReleaseRun` | `Unavailable`, `lease_lost` | Claim again |
+| <a id="lease-taken"></a>`ReleaseRun` | `Unavailable`, `lease_taken` | Stop |
+| <a id="engine-full"></a>`ClaimRun` | `Unavailable`, `engine_full` | Claim later |
 
 ## After the obligations
 

@@ -40,8 +40,10 @@ ci/check-versions.sh ci/fixtures/versions-ok
 cargo test --quiet --locked --manifest-path ci/descriptor-check/Cargo.toml protocol_doc
 ci/protocol-doc.sh
 ci/protocol-doc.sh ci/fixtures/protocol-doc/ok
-ci/must-reject.sh "for BeginStep's answer \`sleeping\`" "for Heartbeat's answer \`error\`" \
+ci/must-reject.sh "for ClaimRun's answer \`claim\`" "for BeginStep's answer \`run\`" \
+  "for BeginStep's answer \`sleeping\`" "for Heartbeat's answer \`error\`" \
   "for ReleaseRun's answer \`due_at\`" "for the Conflict reason \`run_held\`" \
-  "for the Unavailable reason \`draining\`" -- ci/protocol-doc.sh ci/fixtures/protocol-doc/missing
+  "for the Unavailable reason \`draining\`" "for the Unavailable reason \`lease_taken\`" \
+  "for the Unavailable reason \`engine_full\`" -- ci/protocol-doc.sh ci/fixtures/protocol-doc/missing
 ci/must-reject.sh "no table under '### Refusal reasons'" -- \
   ci/protocol-doc.sh ci/fixtures/protocol-doc/no-reasons

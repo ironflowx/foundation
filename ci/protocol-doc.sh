@@ -4,14 +4,18 @@
 # answer an executor can get and each refusal reason of kind Conflict or Unavailable (#399). The
 # answers come from the descriptor set ironflowx-proto exports, as OPR-9's check reads it: each
 # variant of a real oneof of an ExecutionService method's response, or, for a response without one,
-# each of its fields, a repeated message field standing for its message's answers (`Heartbeat`
-# item). A row covers an answer when its Call's first backticked name is the method and its
-# Answer's first backticked name is the answer. The reasons come from the table under "Refusal
-# reasons" in docs/architecture.md, a row of that kind being one whose Rule names `Conflict` or
-# `Unavailable`; a row covers one when its Answer's first backticked name is the kind and another is
-# the reason. An execution call's Conflict carries no reason (D106), so it asks for no row here.
+# each of its fields, a repeated message field standing for its message's answers, as items. A row
+# covers an answer when its Call, its anchor aside, is exactly the method backticked (with " item"
+# for an item's) and its Answer starts with the answer's name backticked: a row for a case of a call
+# (`BeginStep` with a sleep) or for an answer's absence (No `claim`) does not. The reasons come from
+# every table under "### Refusal reasons" in docs/architecture.md, before the next heading: each
+# reason a row names, when its Rule names the kind as a word. A row covers one when its Answer names
+# the kind and the reason, backticked, and nothing else. An execution call's Conflict carries no
+# reason (D106), so it asks for no row here. A reason's row's Call is not compared with the reasons
+# table's Operation.
 # With a dir, reads <dir>/protocol.md and <dir>/architecture.md: a fixture.
-# Exits 0 when every row is there, 1 naming each one missing, 2 when it cannot read the docs.
+# Exits 0 when every row is there, 1 naming each one missing, 2 when it cannot check: a doc it
+# cannot read or parse, a set with no ExecutionService, or a build that fails.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 dir=${1:-docs}

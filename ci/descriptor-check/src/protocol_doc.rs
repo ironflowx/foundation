@@ -8,96 +8,133 @@ use prost_reflect::{DescriptorPool, Kind, MessageDescriptor};
 const SERVICE: &str = "ironflowx.v1.ExecutionService";
 /// The kinds whose reasons each need a row: what a caller must handle by reason, not by kind
 /// alone.
-const KINDS: [&str; 2] = ["Conflict", "Unavailable"];
+pub const REASONED_KINDS: [&str; 2] = ["Conflict", "Unavailable"];
+const OBLIGATIONS: &str = r#"<a id="obligations"></a>"#;
+const REASONS: &str = "### Refusal reasons";
 
 type Result<T> = std::result::Result<T, String>;
 
-/// Each `(method, answer)` an executor can get: every variant of a real oneof of the method's
-/// response; for a response without one, each of its fields, a repeated message field standing
-/// for that message's answers (a heartbeat's items).
-fn answers(set: &[u8]) -> Result<Vec<(String, String)>> {
+/// An answer an executor can get from `method`; an `item` one is an answer of a repeated field's
+/// message, one per item (a heartbeat's lease).
+#[derive(Debug, PartialEq)]
+struct Answer {
+    method: String,
+    item: bool,
+    name: String,
+}
+
+impl Answer {
+    /// The Call cell of its row, its anchor taken out: `` `Heartbeat` item ``.
+    fn call(&self) -> String {
+        let item = if self.item { " item" } else { "" };
+        format!("`{}`{item}", self.method)
+    }
+}
+
+/// A refusal reason of one of `REASONED_KINDS`.
+struct Reason {
+    kind: &'static str,
+    name: String,
+}
+
+/// An obligations row: its Call cell without its anchor, and its Answer cell.
+struct Row {
+    call: String,
+    answer: String,
+}
+
+/// Every answer of `SERVICE`'s methods: each variant of a real oneof of the method's response;
+/// for a response without one, each of its fields, a repeated message field standing for that
+/// message's answers, as items.
+fn answers(set: &[u8]) -> Result<Vec<Answer>> {
     let pool = DescriptorPool::decode(set).map_err(|e| e.to_string())?;
     let service = pool
         .get_service_by_name(SERVICE)
         .ok_or_else(|| format!("the set holds no {SERVICE}"))?;
     let mut found = Vec::new();
     for method in service.methods() {
-        for answer in message_answers(&method.output()) {
-            found.push((method.name().to_owned(), answer));
+        for (item, name) in message_answers(&method.output(), false) {
+            found.push(Answer {
+                method: method.name().to_owned(),
+                item,
+                name,
+            });
         }
     }
     Ok(found)
 }
 
-fn message_answers(message: &MessageDescriptor) -> Vec<String> {
+fn message_answers(message: &MessageDescriptor, item: bool) -> Vec<(bool, String)> {
     let oneofs: Vec<_> = message.oneofs().filter(|o| !o.is_synthetic()).collect();
     if !oneofs.is_empty() {
         return oneofs
             .iter()
-            .flat_map(|o| o.fields().map(|f| f.name().to_owned()))
+            .flat_map(|o| o.fields().map(|f| (item, f.name().to_owned())))
             .collect();
     }
     message
         .fields()
         .flat_map(|f| match f.kind() {
-            Kind::Message(item) if f.is_list() => message_answers(&item),
-            _ => vec![f.name().to_owned()],
+            Kind::Message(of) if f.is_list() => message_answers(&of, true),
+            _ => vec![(item, f.name().to_owned())],
         })
         .collect()
 }
 
-/// The reasons of `KINDS` in the table under `### Refusal reasons`, as `(kind, reason)`.
-fn reasons(architecture: &str) -> Result<Vec<(String, String)>> {
-    let rows = table_after(architecture, "### Refusal reasons")
-        .ok_or("no table under '### Refusal reasons'")?;
+/// The reasons of `REASONED_KINDS` in the tables under `REASONS`: every reason a row names whose
+/// Rule names the kind, as a word, backticked or not.
+fn reasons(architecture: &str) -> Result<Vec<Reason>> {
+    let section = architecture
+        .lines()
+        .skip_while(|l| l.trim() != REASONS)
+        .skip(1)
+        .take_while(|l| !l.starts_with('#'));
+    let rows = table_rows(section)?;
+    if rows.is_empty() {
+        return Err(format!("no table under '{REASONS}'"));
+    }
     let mut found = Vec::new();
     for row in rows {
-        let [_, reason, rule] = row.as_slice() else {
+        let [_, reasons, rule] = row.as_slice() else {
             return Err(format!("a reasons row without three cells: {row:?}"));
         };
-        let Some(reason) = names(reason).into_iter().next() else {
+        let reasons = names(reasons);
+        if reasons.is_empty() {
             return Err(format!("a reasons row naming no reason: {row:?}"));
-        };
-        let rule = names(rule);
-        if let Some(kind) = KINDS.iter().find(|k| rule.contains(&k.to_string())) {
-            found.push((kind.to_string(), reason));
         }
+        let mut words = rule.split(|c: char| !c.is_ascii_alphanumeric());
+        let Some(kind) = words.find_map(|w| REASONED_KINDS.into_iter().find(|k| *k == w)) else {
+            continue;
+        };
+        found.extend(reasons.into_iter().map(|name| Reason { kind, name }));
     }
     Ok(found)
 }
 
-/// The obligations' rows: those of every table from `<a id="obligations"></a>` to the next `## `
-/// heading after the section's own, as `(call's names, answer's names)`.
-fn obligations(protocol: &str) -> Result<Vec<(Vec<String>, Vec<String>)>> {
-    let mut lines = protocol
-        .lines()
-        .skip_while(|l| l.trim() != r#"<a id="obligations"></a>"#);
-    lines.next().ok_or(r#"no <a id="obligations"></a>"#)?;
+/// The obligations' rows: those of every table from `OBLIGATIONS`' section heading to the next
+/// `## ` heading.
+fn obligations(protocol: &str) -> Result<Vec<Row>> {
+    let mut lines = protocol.lines().skip_while(|l| l.trim() != OBLIGATIONS);
+    lines.next().ok_or(format!("no {OBLIGATIONS}"))?;
     let mut lines = lines.skip_while(|l| l.trim().is_empty());
     match lines.next() {
         Some(heading) if heading.starts_with("## ") => {}
-        _ => return Err("no \"## \" heading after <a id=\"obligations\"></a>".into()),
+        _ => return Err(format!("no \"## \" heading after {OBLIGATIONS}")),
     }
     let mut rows = Vec::new();
-    let mut header = true;
-    for line in lines.take_while(|l| !l.starts_with("## ")) {
-        let Some(cells) = cells(line) else {
-            header = true;
-            continue;
-        };
-        // A table's first row is its header, its second the separator.
-        if header
-            || cells
-                .iter()
-                .all(|c| c.chars().all(|c| c == '-' || c == ':'))
-        {
-            header = false;
-            continue;
-        }
+    for cells in table_rows(lines.take_while(|l| !l.starts_with("## ")))? {
         let [call, answer, _] = cells.as_slice() else {
             return Err(format!("an obligations row without three cells: {cells:?}"));
         };
-        rows.push((names(call), names(answer)));
+        // The anchor that starts a Call cell: `<a id="..."></a>`.
+        let call = match call.strip_prefix("<a id=") {
+            Some(rest) => rest.split_once("</a>").map_or(call.as_str(), |(_, c)| c),
+            None => call,
+        };
+        rows.push(Row {
+            call: call.trim().to_owned(),
+            answer: answer.clone(),
+        });
     }
     if rows.is_empty() {
         return Err("no obligations rows".into());
@@ -105,18 +142,31 @@ fn obligations(protocol: &str) -> Result<Vec<(Vec<String>, Vec<String>)>> {
     Ok(rows)
 }
 
-/// The body rows of the first table in the section under `heading`, before the next heading.
-fn table_after(text: &str, heading: &str) -> Option<Vec<Vec<String>>> {
-    let rows: Vec<_> = text
-        .lines()
-        .skip_while(|l| l.trim() != heading)
-        .skip(1)
-        .take_while(|l| !l.starts_with('#'))
-        .skip_while(|l| cells(l).is_none())
-        .map_while(cells)
-        .skip(2)
-        .collect();
-    (!rows.is_empty()).then_some(rows)
+/// The body rows of every table among `lines`, each table's header and separator left out.
+fn table_rows<'a>(lines: impl Iterator<Item = &'a str>) -> Result<Vec<Vec<String>>> {
+    let mut rows = Vec::new();
+    let mut table = Vec::new();
+    for line in lines.chain([""]) {
+        if let Some(cells) = cells(line) {
+            table.push(cells);
+            continue;
+        }
+        if table.is_empty() {
+            continue;
+        }
+        let separator = table.get(1).is_some_and(|row| {
+            row.iter()
+                .all(|c| !c.is_empty() && c.chars().all(|c| c == '-' || c == ':'))
+        });
+        if !separator {
+            return Err(format!(
+                "a table without a header and separator: {:?}",
+                table[0]
+            ));
+        }
+        rows.extend(table.drain(..).skip(2));
+    }
+    Ok(rows)
 }
 
 /// A table row's cells, trimmed; `None` for a line outside a table.
@@ -147,25 +197,33 @@ pub fn check(set: &[u8], protocol_path: &str, architecture_path: &str) -> Result
         reasons(&read(architecture_path)?).map_err(|e| format!("{architecture_path}: {e}"))?;
     let answers = answers(set).map_err(|e| format!("the exported descriptor set: {e}"))?;
     let mut missing = Vec::new();
-    for (method, answer) in answers {
-        let covered = rows
-            .iter()
-            .any(|(call, said)| call.first() == Some(&method) && said.first() == Some(&answer));
+    for answer in answers {
+        // The Call is exactly the method's, and the Answer starts with the answer's name: a row
+        // for a case of a call (`BeginStep` with a sleep), or for an answer's absence (No
+        // `claim`), does not stand for the answer.
+        let call = answer.call();
+        let covered = rows.iter().any(|row| {
+            row.call == call
+                && row.answer.starts_with('`')
+                && names(&row.answer).first() == Some(&answer.name)
+        });
         if !covered {
             missing.push(format!(
-                "{protocol_path} has no obligations row for {method}'s answer `{answer}` \
-                 (Call `{method}`, Answer `{answer}` first)"
+                "{protocol_path} has no obligations row for {}'s answer `{}` (Call {call}, \
+                 Answer starting `{}`)",
+                answer.method, answer.name, answer.name
             ));
         }
     }
-    for (kind, reason) in reasons {
+    for reason in reasons {
         let covered = rows
             .iter()
-            .any(|(_, said)| said.first() == Some(&kind) && said[1..].contains(&reason));
+            .any(|row| names(&row.answer) == [reason.kind, reason.name.as_str()]);
         if !covered {
             missing.push(format!(
-                "{protocol_path} has no obligations row for the {kind} reason `{reason}` \
-                 (Answer `{kind}`, `{reason}`)"
+                "{protocol_path} has no obligations row for the {} reason `{}` (Answer `{}`, \
+                 `{}`)",
+                reason.kind, reason.name, reason.kind, reason.name
             ));
         }
     }
@@ -185,13 +243,19 @@ mod tests {
     }
 
     #[test]
-    fn the_exported_set_answers_every_execution_method() {
+    fn the_exported_set_answers_with_oneof_variants_fields_and_items() {
         let found = answers(ironflowx_proto::wire::FILE_DESCRIPTOR_SET).unwrap();
-        let has = |m: &str, a: &str| found.contains(&(m.to_owned(), a.to_owned()));
-        assert!(has("BeginStep", "sleeping"));
-        assert!(has("ClaimRun", "claim"));
-        assert!(has("Heartbeat", "error"));
-        assert!(has("ReleaseRun", "due_at"));
-        assert!(!has("Heartbeat", "results"));
+        let has = |method: &str, item: bool, name: &str| {
+            found.contains(&Answer {
+                method: method.to_owned(),
+                item,
+                name: name.to_owned(),
+            })
+        };
+        assert!(has("BeginStep", false, "sleeping"));
+        assert!(has("ClaimRun", false, "claim"));
+        assert!(has("Heartbeat", true, "error"));
+        assert!(has("ReleaseRun", false, "due_at"));
+        assert!(!has("Heartbeat", false, "results"));
     }
 }

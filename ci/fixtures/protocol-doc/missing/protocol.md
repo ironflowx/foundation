@@ -2,7 +2,7 @@
 
 | Call | Answer | Do |
 |---|---|---|
-| `ClaimRun` | `Unavailable`, `draining` | Before the obligations: not read |
+| `ClaimRun` | `Unavailable`, `draining` | A table before the obligations: not read |
 
 <a id="obligations"></a>
 
@@ -11,11 +11,10 @@
 | Call | Answer | Do |
 |---|---|---|
 | <a id="claim-empty"></a>`ClaimRun` | No `claim` | Claim again |
-| <a id="claim-claim"></a>`ClaimRun` | `claim` | Run the code |
-| <a id="begin-run"></a>`BeginStep` | `run { attempt, timeout_at }` | Do the work |
 | <a id="begin-completed"></a>`BeginStep` | `completed { output }` | Go on |
 | <a id="begin-failed"></a>`BeginStep` | `failed { error }` | Go on or end |
 | <a id="begin-ended"></a>`BeginStep` | `ended { run }` | Stop |
+| <a id="begin-run-for-sleep"></a>`BeginStep` with a sleep | `run`, from an older engine | A case of a call, not its answer |
 | <a id="complete-step-completed"></a>`CompleteStep` | `completed { output }` | Go on |
 | <a id="complete-step-failed"></a>`CompleteStep` | `failed { error }` | Go on |
 | <a id="fail-step-retry"></a>`FailStep` | `retry { due_at }` | Stop |
@@ -27,6 +26,7 @@
 | <a id="heartbeat-renewed"></a>`Heartbeat` item | `renewed { lease_until }` | Go on |
 | <a id="conflict-lease"></a>Any call naming a lease | `Conflict` | Stop: no reason |
 | <a id="run-held"></a>`RelabelRun` | `Unavailable`, `run_held` | Under the wrong kind |
+| <a id="heartbeat-error"></a>`Heartbeat` | `error` | Not as an item |
 | <a id="sleeping-elsewhere"></a>`FailStep` | `sleeping { due_at }` | Under another call |
 
 A caller meets these refusals by reason:
@@ -35,9 +35,10 @@ A caller meets these refusals by reason:
 |---|---|---|
 | <a id="idempotency-key-other-function"></a>`StartRun`, `ForkRun` | `Conflict`, `idempotency_key_other_function` | Use another key |
 | <a id="run-ended"></a>`RelabelRun` | `Conflict`, `run_ended` | Fork it |
+| <a id="lease-lost"></a>`ReleaseRun` | `Unavailable`, `lease_lost` | Claim again |
 
 ## After the obligations
 
 | Call | Answer | Do |
 |---|---|---|
-| `FailRun` | `not_an_answer` | A table after the obligations: not read |
+| `ReleaseRun` | `due_at` | A table after the obligations: not read |

@@ -1114,8 +1114,9 @@ fn main() -> ExitCode {
         ) {
             Ok(missing) if missing.is_empty() => {
                 println!(
-                    "protocol-doc: {protocol} has a row for every answer, and for every Conflict \
-                     and Unavailable reason {architecture} lists"
+                    "protocol-doc: {protocol} has a row for every answer, and for every {} \
+                     reason {architecture} lists",
+                    protocol_doc::REASONED_KINDS.join(" or ")
                 );
                 ExitCode::SUCCESS
             }
