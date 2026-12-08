@@ -9094,8 +9094,9 @@ fn stepped(open: bool) -> (Store, String) {
 
 /// D188: a call that names the run it appends to is accepted with exactly the room its journal
 /// entries need: outside the engine's reserve on a live run, to the last number when they end the
-/// run. A fork counts its source's `forked` entry, with no reserve when the source has ended; the
-/// run a fork or a start creates starts its own journal, whatever its source's length.
+/// run. A fork counts its source's `forked` entry: with no reserve when the source has completed
+/// or failed, outside it while the source is queued or running. The run a fork or a start creates
+/// starts its own journal, whatever its source's length.
 #[test]
 fn a_call_that_names_its_run_leaves_the_engines_reserve() {
     let (s, l) = stepped(false);
@@ -9132,7 +9133,26 @@ fn a_call_that_names_its_run_leaves_the_engines_reserve() {
     failed.outcome(fail_body(&l, true), &key(1)).unwrap();
     // The fork carries step 1, so its own journal is two entries long.
     let fork = fork_with(id, 2, None);
-    assert_room(&failed, &fork, 1, u32::MAX, "fork of an ended run");
+    assert_room(&failed, &fork, 1, u32::MAX, "fork of a failed run");
+    let (mut completed, l) = stepped(false);
+    completed.outcome(complete(&l, 1), &key(1)).unwrap();
+    assert_room(&completed, &fork, 1, u32::MAX, "fork of a completed run");
+    let mut queued = Store {
+        time: T,
+        ..Store::default()
+    };
+    queued
+        .outcome(Command::PutFunction(definition()), &key(1))
+        .unwrap();
+    queued.outcome(start(), &key(1)).unwrap();
+    let fork_queued = fork_with(the_run(&queued).id, 1, None);
+    assert_room(
+        &queued,
+        &fork_queued,
+        1,
+        LAST_FOR_CALLER,
+        "fork of a queued run",
+    );
     let started = decided(&failed, &start(), &length_of(u32::MAX));
     assert!(started.is_ok(), "{started:?}");
     // A failed read of the length is the store's error, for a fork's source too.

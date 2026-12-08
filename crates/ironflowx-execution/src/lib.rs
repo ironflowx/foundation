@@ -2390,7 +2390,6 @@ fn over<E>(run: &Run) -> Error<E> {
     refused(over_refusal(run))
 }
 
-/// A decision with no engine event: every one but a run's end.
 /// Refuses `entries` when they would number a run's journal past its last allowed number, before
 /// anything is appended (D188): `last` for a run that does not end in them, `u32::MAX` for one
 /// that does. A run they create starts its journal with them, so only runs that exist count.
@@ -2402,9 +2401,8 @@ fn journal_room<V: ExecutionView>(
     let mut ended = Vec::new();
     let mut appended: Vec<(RunId, u32)> = Vec::new();
     for entry in entries {
+        // The journal `fold` appends `entry`'s entry to; a run `entry` creates starts its own.
         let run = match entry {
-            // A fork's `forked` entry on its source; the new run's entries are its creation's.
-            Entry::RunForked(fork) => Some(fork.source.run_id),
             Entry::RunCreated { .. } => None,
             _ => journal_entry(entry, None, None).map(|(run, _)| run),
         };
@@ -2421,14 +2419,25 @@ fn journal_room<V: ExecutionView>(
     }
     for (run, n) in appended {
         let last = if ended.contains(&run) { u32::MAX } else { last };
-        let length = view.journal_length(run).map_err(Error::Store)?;
-        if u64::from(length) + u64::from(n) > u64::from(last) {
+        if !journal_has_room(view, run, n, last)? {
             return Err(invalid("journal numbers are used up"));
         }
     }
     Ok(())
 }
 
+/// Whether `n` more entries in `run`'s journal number it no further than `last` (D188).
+pub(crate) fn journal_has_room<V: ExecutionView>(
+    view: &V,
+    run: RunId,
+    n: u32,
+    last: u32,
+) -> Result<bool, Error<V::Error>> {
+    let length = view.journal_length(run).map_err(Error::Store)?;
+    Ok(u64::from(length) + u64::from(n) <= u64::from(last))
+}
+
+/// A decision with no engine event: every one but a run's end.
 fn answer<E>(outcome: Outcome, entries: Vec<Entry>) -> Result<Decision, Error<E>> {
     Ok(Decision {
         outcome,
@@ -3167,14 +3176,24 @@ const fn entry_run(entry: &Entry) -> Option<RunId> {
 
 /// The journal entry an entry makes, and its run: none for a renewal, a lost lease (its claim
 /// or failure holds it), a report's bookkeeping, a put, its timeouts, a start key or a deadline
-/// (the creation's or the begin's entry reads it). `deadline`: a begin's, from its companion.
+/// (the creation's or the begin's entry reads it). A fork's is its source's `fork_to`: the entries
+/// that start the new run's journal are `apply`'s. `deadline`: a begin's, from its companion.
 fn journal_entry(
     entry: &Entry,
     lost_leases: Option<u32>,
     deadline: Option<Timestamp>,
 ) -> Option<(RunId, Recorded)> {
     let recorded = match entry {
-        Entry::RunForked(_) => return None,
+        // On the source; the new run's own entries are its creation's, which `apply` journals.
+        Entry::RunForked(fork) => {
+            return Some((
+                fork.source.run_id,
+                Recorded::ForkTo {
+                    run: fork.run,
+                    step: fork.source.step,
+                },
+            ));
+        }
         Entry::FunctionPut(_)
         | Entry::FunctionTimeouts { .. }
         | Entry::RunDeadline { .. }
@@ -3267,15 +3286,6 @@ fn apply<T: ExecutionTables>(
                 origins,
                 ..
             } = fork;
-            tables.journal(
-                source.run_id,
-                time,
-                by,
-                &Recorded::ForkTo {
-                    run: *run,
-                    step: source.step,
-                },
-            )?;
             tables.journal(
                 *run,
                 time,

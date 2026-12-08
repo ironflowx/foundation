@@ -6,7 +6,7 @@ use ironflowx_core::{Emitter, RunId, Scope, SequencedTime, Timestamp};
 use crate::{
     DEFAULT_MAX_ATTEMPTS, Error, ExecutionView, ForkSource, Function, LAST_FOR_CALLER,
     MAX_LOST_LEASES, Origin, Refusal, RetryTarget, Run, RunError, Status, StepRef, TOO_MANY_STEPS,
-    lapses_at, open_deadline, refused,
+    journal_has_room, lapses_at, open_deadline, refused,
 };
 
 /// The entry that last left a run queued, as a waiting run's `queued_because` names it.
@@ -219,7 +219,7 @@ pub fn explain<V: ExecutionView>(
             let error = run.error.clone().expect("a failed run has an error");
             // An ended source has no reserve: a fork at the last journal number is refused
             // (D188), so none is offered (OPR-5).
-            if view.journal_length(run.id).map_err(store)? < u32::MAX {
+            if journal_has_room(view, run.id, 1, u32::MAX)? {
                 next.push(fork_next(view, &run, &error)?);
             }
             Reason::Failed {
@@ -272,9 +272,7 @@ fn relabel_offer<V: ExecutionView>(
     run: &Run,
     function_code: Option<&str>,
 ) -> Result<Option<Next>, Error<V::Error>> {
-    if function_code.is_none()
-        || view.journal_length(run.id).map_err(Error::Store)? >= LAST_FOR_CALLER
-    {
+    if function_code.is_none() || !journal_has_room(view, run.id, 1, LAST_FOR_CALLER)? {
         return Ok(None);
     }
     Ok(relabel_next(run, function_code))
