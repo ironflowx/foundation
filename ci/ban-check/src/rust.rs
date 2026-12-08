@@ -867,7 +867,7 @@ enum Body {
     /// body's inner docs, a macro may supply them, join the outer ones) or a path's first name
     /// (`$m` as a crate's: a macro call, whose docs end with it), or a macro repetition opens
     /// or ends.
-    /// The check does not tell an item's head from a field's or a match arm's.
+    /// The check does not tell an item's head from a field's, a match arm's or a macro matcher's.
     Unread,
 }
 
@@ -904,10 +904,24 @@ fn inner_body(tokens: &[Token<'_>], at: usize) -> Body {
     };
     let head = &tokens[at];
     // So is a repetition (`$(#[allow($l)])? $k ::api::W $body`): what it holds, an attribute
-    // before the head or the item itself, the check does not read. Docs a `)` ends sit in one
-    // too (`$(/// ..\n#[allow($l)])? $k ::api::W $body`), as only a macro's tokens hold them.
+    // before the head or the item itself, the check does not read. So are docs a repetition's
+    // `)` ends (`$(/// ..\n#[allow($l)])? $k ::api::W $body`), but not another group's
+    // (`stringify!(/// ..)`).
     if head.kind == TokenKind::CloseParen {
-        return Body::Unread;
+        let mut depth = 0usize;
+        for j in (0..at).rev() {
+            match tokens[j].kind {
+                TokenKind::CloseParen => depth += 1,
+                TokenKind::OpenParen if depth > 0 => depth -= 1,
+                TokenKind::OpenParen => {
+                    if j > 0 && tokens[j - 1].kind == TokenKind::Dollar {
+                        return Body::Unread;
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
     }
     if head.kind == TokenKind::Dollar
         && tokens

@@ -1258,6 +1258,15 @@ fn an_item_s_docs_are_rustdoc_s_whatever_its_head() {
             "extern crate self as api;\npub struct W;\nmacro_rules! make { ($($lint:ident)?; $k:tt, $body:tt) => {\n$(\n/// ```\n#[allow($lint)]\n)?\n$k ::api::W $body\n}; }\nmake!(dead_code; impl, {\n    //! Self::key();\n    //! ```\n});\n",
             "lib.rs:7: docs a macro variable or repetition follows, which this check cannot read, so it refuses it: )?\n",
         ),
+        // ...but not docs another group's `)` ends...
+        (
+            "pub const HELP: &str = stringify!(\n    /// Header\n);\n",
+            "",
+        ),
+        (
+            "macro_rules! help { ($($x:ident)*) => { $(\n    pub const $x: &str = stringify!(\n        /// Header\n    );\n)* }; }\nhelp!(HELP);\n",
+            "",
+        ),
         // ...and a field's, a match arm's or a matcher's alike, which the check does not tell
         // apart (a listed limit)...
         (
