@@ -1,0 +1,43 @@
+# Protocol
+
+| Call | Answer | Do |
+|---|---|---|
+| `ClaimRun` | `Unavailable`, `draining` | Before the obligations: not read |
+
+<a id="obligations"></a>
+
+## What to do with each answer
+
+| Call | Answer | Do |
+|---|---|---|
+| <a id="claim-empty"></a>`ClaimRun` | No `claim` | Claim again |
+| <a id="claim-claim"></a>`ClaimRun` | `claim` | Run the code |
+| <a id="begin-run"></a>`BeginStep` | `run { attempt, timeout_at }` | Do the work |
+| <a id="begin-completed"></a>`BeginStep` | `completed { output }` | Go on |
+| <a id="begin-failed"></a>`BeginStep` | `failed { error }` | Go on or end |
+| <a id="begin-ended"></a>`BeginStep` | `ended { run }` | Stop |
+| <a id="complete-step-completed"></a>`CompleteStep` | `completed { output }` | Go on |
+| <a id="complete-step-failed"></a>`CompleteStep` | `failed { error }` | Go on |
+| <a id="fail-step-retry"></a>`FailStep` | `retry { due_at }` | Stop |
+| <a id="fail-step-failed"></a>`FailStep` | `failed { error }` | Go on |
+| <a id="fail-step-completed"></a>`FailStep` | `completed { output }` | Go on |
+| <a id="complete-run-ended"></a>`CompleteRun` | `ended { run }` | Done |
+| <a id="fail-run-retry"></a>`FailRun` | `retry { due_at }` | Stop |
+| <a id="fail-run-ended"></a>`FailRun` | `ended { run }` | Done |
+| <a id="heartbeat-renewed"></a>`Heartbeat` item | `renewed { lease_until }` | Go on |
+| <a id="conflict-lease"></a>Any call naming a lease | `Conflict` | Stop: no reason |
+| <a id="run-held"></a>`RelabelRun` | `Unavailable`, `run_held` | Under the wrong kind |
+| <a id="sleeping-elsewhere"></a>`FailStep` | `sleeping { due_at }` | Under another call |
+
+A caller meets these refusals by reason:
+
+| Call | Answer | Do |
+|---|---|---|
+| <a id="idempotency-key-other-function"></a>`StartRun`, `ForkRun` | `Conflict`, `idempotency_key_other_function` | Use another key |
+| <a id="run-ended"></a>`RelabelRun` | `Conflict`, `run_ended` | Fork it |
+
+## After the obligations
+
+| Call | Answer | Do |
+|---|---|---|
+| `FailRun` | `not_an_answer` | A table after the obligations: not read |

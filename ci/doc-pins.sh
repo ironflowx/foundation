@@ -2,7 +2,7 @@
 # Usage: ci/doc-pins.sh
 # The doc-pins job: the docs name only the segment-log version Cargo.toml pins, every published
 # crate and every requirement on one is at the workspace version, and each check still rejects
-# its fixture and passes the cases it must.
+# its fixture and passes the cases it must; docs/protocol.md has a row for each answer and reason.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ci/check-pins.sh crates/ironflowx-cell/Cargo.toml docs crates README.md GLOSSARY.md
@@ -36,3 +36,12 @@ ci/must-reject.sh "newest release section is '## 0.6.0 -'," -- \
 ci/must-reject.sh "version 0.6.0+build has build metadata," -- \
   ci/check-versions.sh ci/fixtures/versions-build-metadata
 ci/check-versions.sh ci/fixtures/versions-ok
+# #399: docs/protocol.md has an obligations row for each answer and Conflict or Unavailable reason.
+cargo test --quiet --locked --manifest-path ci/descriptor-check/Cargo.toml protocol_doc
+ci/protocol-doc.sh
+ci/protocol-doc.sh ci/fixtures/protocol-doc/ok
+ci/must-reject.sh "for BeginStep's answer \`sleeping\`" "for Heartbeat's answer \`error\`" \
+  "for ReleaseRun's answer \`due_at\`" "for the Conflict reason \`run_held\`" \
+  "for the Unavailable reason \`draining\`" -- ci/protocol-doc.sh ci/fixtures/protocol-doc/missing
+ci/must-reject.sh "no table under '### Refusal reasons'" -- \
+  ci/protocol-doc.sh ci/fixtures/protocol-doc/no-reasons
