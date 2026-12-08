@@ -444,7 +444,7 @@ $b ::api::ty!() {}
     fs::write(dir.path().join("lib.rs"), source).unwrap();
     let message = |n: usize| {
         format!(
-            "lib.rs:{n}: a head a macro fills in, which this check cannot read, so it refuses it: {}\n",
+            "lib.rs:{n}: docs a macro variable or repetition follows, which this check cannot read, so it refuses it: {}\n",
             source.lines().nth(n - 1).unwrap()
         )
     };
@@ -1228,36 +1228,45 @@ fn an_item_s_docs_are_rustdoc_s_whatever_its_head() {
         // ...and one before `::` may be a keyword (`impl`), so that head is refused...
         (
             "extern crate self as api;\n#[macro_export]\nmacro_rules! ty { () => { W } }\npub struct W;\nmacro_rules! make { ($impl:tt) => {\n/// ```\n$impl ::api::ty!() {\n    //! Self::key();\n    //! ```\n}\n}; }\nmake!(impl);\n",
-            "lib.rs:7: a head a macro fills in, which this check cannot read, so it refuses it: $impl ::api::ty!() {\n",
+            "lib.rs:7: docs a macro variable or repetition follows, which this check cannot read, so it refuses it: $impl ::api::ty!() {\n",
         ),
         // ...whatever its body holds and whether a build holds its docs: a macro may supply the
         // body, and the check does not ask (a listed limit)...
         (
             "extern crate self as api;\npub struct W;\nmacro_rules! make {\n    ($k:tt, $body:tt) => {\n        /// ```\n        $k ::api::W $body\n    };\n}\nmake!(impl, {\n    //! Self::key();\n    //! ```\n});\n",
-            "lib.rs:6: a head a macro fills in, which this check cannot read, so it refuses it:         $k ::api::W $body\n",
+            "lib.rs:6: docs a macro variable or repetition follows, which this check cannot read, so it refuses it:         $k ::api::W $body\n",
         ),
         (
             "extern crate self as api;\n#[macro_export]\nmacro_rules! ty { () => { W } }\npub struct W;\nmacro_rules! make { ($impl:tt) => {\n#[cfg_attr(all(a, b, c, d, e, f, g, h, i, j, k), doc = \"```\")]\n$impl ::api::ty!() {\n    //! Self::key();\n    //! ```\n}\n}; }\nmake!(impl);\n",
-            "lib.rs:6: a doc value this check cannot read, so it refuses it: #[cfg_attr(all(a, b, c, d, e, f, g, h, i, j, k), doc = \"```\")]\nlib.rs:7: a head a macro fills in, which this check cannot read, so it refuses it: $impl ::api::ty!() {\n",
+            "lib.rs:6: a doc value this check cannot read, so it refuses it: #[cfg_attr(all(a, b, c, d, e, f, g, h, i, j, k), doc = \"```\")]\nlib.rs:7: docs a macro variable or repetition follows, which this check cannot read, so it refuses it: $impl ::api::ty!() {\n",
         ),
         (
             "extern crate self as api;\n#[macro_export]\nmacro_rules! ty { () => { W } }\npub struct W;\nmacro_rules! make { ($impl:tt) => {\n#[cfg_attr(any(), doc = \"```\")]\n$impl ::api::ty!() {\n    //! Self::key();\n    //! ```\n}\n}; }\nmake!(impl);\n",
-            "lib.rs:7: a head a macro fills in, which this check cannot read, so it refuses it: $impl ::api::ty!() {\n",
+            "lib.rs:7: docs a macro variable or repetition follows, which this check cannot read, so it refuses it: $impl ::api::ty!() {\n",
         ),
         (
             "extern crate self as api;\n#[macro_export]\nmacro_rules! ty { () => { W } }\npub struct W;\nmacro_rules! make { ($impl:tt) => {\n/// Documented type.\n$impl ::api::ty!() {}\n}; }\nmake!(impl);\n",
-            "lib.rs:7: a head a macro fills in, which this check cannot read, so it refuses it: $impl ::api::ty!() {}\n",
+            "lib.rs:7: docs a macro variable or repetition follows, which this check cannot read, so it refuses it: $impl ::api::ty!() {}\n",
         ),
         // ...as is a repetition after the docs, which may hold an attribute before the head...
         (
             "extern crate self as api;\npub struct W;\nmacro_rules! make { ($($lint:ident)?; $k:tt, $body:tt) => {\n/// ```\n$(#[allow($lint)])?\n$k ::api::W $body\n}; }\nmake!(dead_code; impl, {\n    //! Self::key();\n    //! ```\n});\n",
-            "lib.rs:5: a head a macro fills in, which this check cannot read, so it refuses it: $(#[allow($lint)])?\n",
+            "lib.rs:5: docs a macro variable or repetition follows, which this check cannot read, so it refuses it: $(#[allow($lint)])?\n",
         ),
-        // ...and a field's or a match arm's head alike, which the check does not tell apart (a
-        // listed limit)...
+        // ...or ends, with the docs inside it...
+        (
+            "extern crate self as api;\npub struct W;\nmacro_rules! make { ($($lint:ident)?; $k:tt, $body:tt) => {\n$(\n/// ```\n#[allow($lint)]\n)?\n$k ::api::W $body\n}; }\nmake!(dead_code; impl, {\n    //! Self::key();\n    //! ```\n});\n",
+            "lib.rs:7: docs a macro variable or repetition follows, which this check cannot read, so it refuses it: )?\n",
+        ),
+        // ...and a field's, a match arm's or a matcher's alike, which the check does not tell
+        // apart (a listed limit)...
+        (
+            "macro_rules! accepts {\n    (\n        /// Header\n        $($tail:tt)*\n    ) => { pub struct S; };\n}\naccepts! {\n    /// Header\n    end\n}\n",
+            "lib.rs:4: docs a macro variable or repetition follows, which this check cannot read, so it refuses it:         $($tail:tt)*\n",
+        ),
         (
             "pub mod api { pub struct Value; }\nmacro_rules! wrap { ($m:ident) => {\n    pub enum Wrapper {\n        Item(\n            /// Stores the value.\n            $m::Value\n        )\n    }\n}; }\nwrap!(api);\n",
-            "lib.rs:6: a head a macro fills in, which this check cannot read, so it refuses it:             $m::Value\n",
+            "lib.rs:6: docs a macro variable or repetition follows, which this check cannot read, so it refuses it:             $m::Value\n",
         ),
         // ...but not where `:` and `::` are apart (a field's type)...
         (
