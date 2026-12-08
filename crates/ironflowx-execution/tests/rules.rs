@@ -2183,8 +2183,15 @@ impl ExecutionView for Failing<'_> {
     }
 
     /// With a `read` of `journal_length=<n>`, every run's journal is `n` entries long; with
-    /// `journal_offset=<n>`, `n` entries longer than the store's.
+    /// `journal_offset=<n>`, `n` entries longer than the store's; with `journal_full=<run>`, that
+    /// run's is full and every other's the store's.
     fn journal_length(&self, run: RunId) -> Result<u32, String> {
+        if let Some(full) = self.read.strip_prefix("journal_full=") {
+            if full == run.to_string() {
+                return Ok(u32::MAX);
+            }
+            return self.store.journal_length(run);
+        }
         if let Some(n) = self.read.strip_prefix("journal_length=") {
             return Ok(n.parse().expect("a journal length"));
         }
@@ -5591,13 +5598,14 @@ fn a_relabel_and_a_read_take_the_journal_length_from_the_store() {
     let (room, full, last) = (room.as_str(), full.as_str(), "journal_length=4294967295");
     assert_eq!(length(decide_with(room, "v2")), (edge, true, 1));
     assert_eq!(length(decide_with(last, "v1")), (u32::MAX, false, 0));
-    let Err(Error::Refused(r)) = decide_with(full, "v2") else {
-        panic!("a relabel into the reserve is refused");
-    };
-    assert_eq!(
-        (r.kind(), r.message()),
-        (ErrorKind::Invalid, "journal numbers are used up")
-    );
+    // Into the reserve, and past the last journal number (#403).
+    for read in [full, last] {
+        assert_eq!(
+            used_up(decide_with(read, "v2")),
+            (ErrorKind::Invalid, "journal numbers are used up".to_owned()),
+            "{read}"
+        );
+    }
 }
 
 /// A relabel sets the lost leases in a row to 0, so the new label's next lost lease is the first
@@ -5914,8 +5922,10 @@ fn the_docs_state_the_engines_reserve() {
     }
 }
 
-/// #404: the engine's calls take the reserve, up to the last journal number: a claim's entry,
-/// and a step timeout's failure and release, are taken at it and refused past it.
+/// #404, D188: a claim and a fire may take a journal to its last number. A claim one past it is
+/// refused. A fire leaves out a run whose journal has no room for it, a run timeout's 1 entry or
+/// a step timeout's 2, so the run is neither fired nor the next deadline: only a journal written
+/// before the reserve can be that full, and refusing would stop every other run's timeout.
 #[test]
 fn a_claim_and_a_fire_take_the_reserve_to_the_last_number() {
     let mut queued = Store {
@@ -5926,23 +5936,147 @@ fn a_claim_and_a_fire_take_the_reserve_to_the_last_number() {
         .outcome(Command::PutFunction(definition()), &key(1))
         .unwrap();
     queued.outcome(start(), &key(1)).unwrap();
+    let room = u32::MAX - 1;
+    let claim = claim(&["charge@v1"]);
+    assert!(
+        at_length(&queued, &claim, room).is_ok(),
+        "a claim at {room}"
+    );
+    assert_eq!(
+        used_up(at_length(&queued, &claim, room + 1)),
+        (ErrorKind::Invalid, "journal numbers are used up".to_owned())
+    );
     // Step 1's 30 s deadline has passed, on its one attempt.
     let (mut timed, _) = timed_step(30, Some(1));
     timed.time += 30_000;
-    let limit = ironflowx_execution::FireLimit::new(10).expect("a limit in range");
-    let calls = [
-        (&queued, claim(&["charge@v1"]), 1),
-        (&timed, Command::Fire { limit }, 2),
-    ];
-    for (store, cmd, entries) in calls {
-        let room = u32::MAX - entries;
-        assert!(at_length(store, &cmd, room).is_ok(), "{cmd:?} at {room}");
-        assert_eq!(
-            used_up(at_length(store, &cmd, room + 1)),
-            (ErrorKind::Invalid, "journal numbers are used up".to_owned()),
-            "{cmd:?}"
-        );
+    let run = the_run(&timed).id;
+    let limit = ironflowx_execution::FireLimit::new(1).expect("a limit in range");
+    let due = ironflowx_execution::due(&timed.tables, ms(timed.time), ms(timed.opened), limit);
+    let [ironflowx_execution::Due::Step { effective, .. }] = due.unwrap()[..] else {
+        panic!("the step is due");
+    };
+    let length = timed.journal_length(run).unwrap();
+    let room = u32::MAX - 2 - length;
+    assert_eq!(fire_at(&timed, room), (1, 2, None));
+    assert_eq!(next_at(&timed, room), Some(effective));
+    assert_eq!(fire_at(&timed, room + 1), (0, 0, None));
+    assert_eq!(next_at(&timed, room + 1), None);
+}
+
+/// #404, D188: a fire judges each run's room by its own journal. Three runs past their run
+/// timeouts take 1 entry each: all fire at their last number but one, none when full, and with
+/// one full, wherever it is in the batch's order, the other two fire. A batch of 1 behind a full
+/// run reads on past it: it fires the second, and the third is its next due.
+#[test]
+fn a_fire_judges_each_runs_journal_by_itself() {
+    let mut s = Store {
+        time: T,
+        ..Store::default()
+    };
+    put_def(&mut s, timed(60)).unwrap();
+    let mut runs = Vec::new();
+    for _ in 0..3 {
+        s.outcome(start(), &key(1)).unwrap();
+        let new = s.runs.values().find(|r| !runs.contains(&r.id)).unwrap();
+        runs.push(new.id);
+        s.time += 1_000;
     }
+    s.time += 120_000;
+    let length = s.journal_length(runs[0]).unwrap();
+    let room = u32::MAX - 1 - length;
+    assert_eq!(fire_at(&s, room), (3, 3, None));
+    assert_eq!(fire_at(&s, room + 1), (0, 0, None));
+    let failed = |entries: &[Entry]| -> Vec<RunId> {
+        entries
+            .iter()
+            .map(|e| match e {
+                Entry::RunFailed(f) => f.run(),
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    };
+    for full in runs.clone() {
+        let read = format!("journal_full={full}");
+        let (fired, entries, _) = fire_read(&s, &read, 10);
+        let others: Vec<RunId> = runs.iter().copied().filter(|id| *id != full).collect();
+        assert_eq!((fired, failed(&entries)), (2, others), "{full} full");
+    }
+    let read = format!("journal_full={}", runs[0]);
+    let (fired, entries, next_due) = fire_read(&s, &read, 1);
+    let third = s.runs[&runs[2].to_string()].deadline;
+    assert_eq!(
+        (fired, failed(&entries), next_due),
+        (1, vec![runs[1]], third)
+    );
+}
+
+/// #404, D188: a fire's and the next deadline's reads of the deadlines and of each due run's
+/// journal length are the store's errors when they fail, for a run timeout and a step's.
+#[test]
+fn a_fires_room_reads_fail_as_the_store() {
+    let mut runs = Store {
+        time: T,
+        ..Store::default()
+    };
+    put_def(&mut runs, timed(60)).unwrap();
+    runs.outcome(start(), &key(1)).unwrap();
+    runs.time += 120_000;
+    let (mut steps, _) = timed_step(30, Some(1));
+    steps.time += 30_000;
+    for (store, kind) in [(&runs, "run"), (&steps, "step")] {
+        for read in ["deadlines", "step_deadlines", "journal_length"] {
+            let view = Failing { store, read };
+            let draws = Draws {
+                run_ids: &mut std::iter::empty(),
+                retry_jitter: &mut std::iter::repeat(32_768),
+            };
+            let limit = ironflowx_execution::FireLimit::new(10).expect("a limit in range");
+            let fire = Command::Fire { limit };
+            let failed = Error::Store(format!("{read} failed"));
+            let at = (now(store.time), now(store.opened));
+            let decided = decide(&view, &fire, &key(9), at.0, at.1, draws);
+            assert_eq!(decided.err(), Some(failed.clone()), "{kind} {read}");
+            let next = ironflowx_execution::next_due(&view, ms(store.time), ms(store.opened));
+            assert_eq!(next, Err(failed), "{kind} {read}");
+        }
+    }
+}
+
+/// Decides a fire at the store's clock with every journal `offset` entries longer than the
+/// store's: how many it fired, the entries it appends, and its next due.
+fn fire_at(s: &Store, offset: u32) -> (u32, usize, Option<Timestamp>) {
+    let (fired, entries, next_due) = fire_read(s, &format!("journal_offset={offset}"), 10);
+    (fired, entries.len(), next_due)
+}
+
+/// Decides a fire of at most `limit` at the store's clock through [`Failing`]'s `read`.
+fn fire_read(s: &Store, read: &str, limit: u16) -> (u32, Vec<Entry>, Option<Timestamp>) {
+    let view = Failing { store: s, read };
+    let draws = Draws {
+        run_ids: &mut std::iter::empty(),
+        retry_jitter: &mut std::iter::repeat(32_768),
+    };
+    let limit = ironflowx_execution::FireLimit::new(limit).expect("a limit in range");
+    let fire = Command::Fire { limit };
+    let decided = decide(&view, &fire, &key(9), now(s.time), now(s.opened), draws);
+    match decided.unwrap().into_parts() {
+        (Outcome::Fired { fired, next_due }, entries, _) => (fired, entries, next_due),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn ms(millis: i64) -> Timestamp {
+    Timestamp::from_millis(millis)
+}
+
+/// The timer driver's next deadline, as [`fire_at`] reads the journals.
+fn next_at(s: &Store, offset: u32) -> Option<Timestamp> {
+    let read = format!("journal_offset={offset}");
+    let view = Failing {
+        store: s,
+        read: &read,
+    };
+    ironflowx_execution::next_due(&view, ms(s.time), ms(s.opened)).unwrap()
 }
 
 impl Store {
@@ -5994,9 +6128,10 @@ fn a_run_at_the_reserves_edge_ends_through_claims_and_fires() {
     let id = the_run(&s).id;
     let length = s.journal_length(id).unwrap();
     // The furthest a begin's one entry may take the journal: the longest offset it is taken at,
-    // and folded there.
+    // and folded there, searched a few reserves down so a regression fails at once.
     let begin = begin(&claim.lease.to_string(), 1, "pay");
-    let offset = (0..=u32::MAX - length - 1)
+    let top = u32::MAX - length - 1;
+    let offset = (top - 4 * ENGINE_RESERVE..=top)
         .rev()
         .find(|offset| s.run_offset(&begin, &key(1), *offset).is_ok())
         .expect("a begin is taken");
@@ -6072,7 +6207,8 @@ fn a_relabel_is_offered_only_while_the_journal_has_room() {
 
 /// OPR-5, D188: a failed run's fork is offered while its journal has room for the fork's entry
 /// on it, up to the last journal number, since an ended run needs no reserve; at the last one a
-/// fork is refused, so none is offered. A failed read of the length is the store's error.
+/// fork is refused, so none is offered, by `ExplainRun` or by a relabel's refusal. A failed read
+/// of the length is the store's error.
 #[test]
 fn a_fork_is_offered_only_while_the_journal_has_room() {
     let (mut s, lease) = claimed();
@@ -6090,6 +6226,34 @@ fn a_fork_is_offered_only_while_the_journal_has_room() {
     assert_eq!(
         explained("journal_length"),
         Err(Error::Store("journal_length failed".into()))
+    );
+    let hint = |length| match at_length(&s, &relabel(run, "v2", false), length) {
+        Err(Error::Refused(r)) => (r.reason(), r.hint().map(str::to_owned)),
+        other => panic!("refused, not {other:?}"),
+    };
+    let ended = Some("run_ended");
+    let fork = Some("this run has ended: fork it".to_owned());
+    assert_eq!(hint(u32::MAX - 1), (ended, fork));
+    assert_eq!(hint(u32::MAX), (ended, None));
+    let view = Failing {
+        store: &s,
+        read: "journal_length",
+    };
+    let draws = Draws {
+        run_ids: &mut std::iter::empty(),
+        retry_jitter: &mut std::iter::empty(),
+    };
+    let relabelled = decide(
+        &view,
+        &relabel(run, "v2", false),
+        &key(1),
+        now(s.time),
+        now(s.opened),
+        draws,
+    );
+    assert_eq!(
+        relabelled.err(),
+        Some(Error::Store("journal_length failed".into()))
     );
 }
 

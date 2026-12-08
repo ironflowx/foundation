@@ -1537,17 +1537,25 @@ fn batch<V: ExecutionView>(
     limit: FireLimit,
 ) -> Result<Batch, Error<V::Error>> {
     let limit = usize::from(limit.get());
-    // One more than the batch holds, of each kind: the first one left is the next due.
-    let more = u32::try_from(limit + 1).expect("a fire limit fits");
-    let runs = view.deadlines(more).map_err(Error::Store)?;
-    let steps = view
-        .step_deadlines(now, opened, more)
-        .map_err(Error::Store)?;
-    // No run is due twice: the view lists no step of a run whose own deadline has passed.
-    let mut deadlines: Vec<Due> = runs
-        .into_iter()
-        .map(|(run, deadline)| Due::Run { run, deadline })
-        .chain(
+    // One more than the batch holds, of each kind, that a fire has room for: the first one left
+    // is the next due. A run it has no room for is skipped, so a page may need reading again.
+    let want = limit + 1;
+    let mut more = u32::try_from(want).expect("a fire limit fits");
+    let mut deadlines = loop {
+        let runs = view.deadlines(more).map_err(Error::Store)?;
+        let steps = view
+            .step_deadlines(now, opened, more)
+            .map_err(Error::Store)?;
+        let whole = |n: usize| n < more as usize;
+        let (read_runs, read_steps) = (runs.len(), steps.len());
+        // No run is due twice: the view lists no step of a run whose own deadline has passed.
+        let runs = fitting(
+            view,
+            runs.into_iter()
+                .map(|(run, deadline)| Due::Run { run, deadline }),
+        )?;
+        let steps = fitting(
+            view,
             steps
                 .into_iter()
                 .map(|(run, position, effective)| Due::Step {
@@ -1555,8 +1563,12 @@ fn batch<V: ExecutionView>(
                     position,
                     effective,
                 }),
-        )
-        .collect();
+        )?;
+        if (whole(read_runs) || runs.len() >= want) && (whole(read_steps) || steps.len() >= want) {
+            break runs.into_iter().chain(steps).collect::<Vec<_>>();
+        }
+        more = more.saturating_mul(2);
+    };
     deadlines.sort_by_key(Due::order);
     let mut batch = Vec::new();
     for due in deadlines {
@@ -1567,6 +1579,45 @@ fn batch<V: ExecutionView>(
         batch.push(due);
     }
     Ok((batch, None))
+}
+
+/// The deadlines whose fire the run's journal has room for: a run timeout appends 1 entry, a step
+/// timeout at most 2 (D188). A run without it is left out of fires and of the next deadline, so
+/// the timer driver neither fires it nor waits on it; only a journal written before the engine's
+/// reserve can be that full.
+fn fitting<V: ExecutionView>(
+    view: &V,
+    deadlines: impl Iterator<Item = Due>,
+) -> Result<Vec<Due>, Error<V::Error>> {
+    let mut kept = Vec::new();
+    for due in deadlines {
+        let (run, count) = match due {
+            Due::Run { run, .. } => (run, 1),
+            Due::Step { run, .. } => (run, 2),
+        };
+        let length = view.journal_length(run).map_err(Error::Store)?;
+        if has_room(length, count, false) {
+            kept.push(due);
+        }
+    }
+    Ok(kept)
+}
+
+/// The earliest effective deadline a fire would still take, passed or not, for a ledger opened at
+/// `opened` judged at `now`: the timer driver's grounds to fire (T12). A run whose journal has no
+/// room for its fire is left out, as [`due`] leaves it out.
+///
+/// # Errors
+///
+/// The view's error.
+pub fn next_due<V: ExecutionView>(
+    view: &V,
+    now: Timestamp,
+    opened: Timestamp,
+) -> Result<Option<Timestamp>, Error<V::Error>> {
+    let one = FireLimit::new(1).expect("1 is a fire limit");
+    let (batch, next) = batch(view, now, opened, one)?;
+    Ok(batch.first().map(|due| due.order().0).or(next))
 }
 
 /// When a step's deadline may fire, for a ledger opened at `opened`: the later of the deadline and
@@ -1827,13 +1878,17 @@ fn relabel<V: ExecutionView>(
     let not_found = || refused(Refusal::not_found("run not found"));
     let id: RunId = id.parse().map_err(|_| not_found())?;
     let mut run = view.run(id).map_err(Error::Store)?.ok_or_else(not_found)?;
+    run.journal_length = view.journal_length(id).map_err(Error::Store)?;
     if matches!(run.status, Status::Completed | Status::Failed) {
-        let r = Refusal::conflict("the run has ended")
-            .with_hint("this run has ended: fork it")
-            .with_reason("run_ended");
+        let r = Refusal::conflict("the run has ended").with_reason("run_ended");
+        // A fork appends an entry to its source, so a full journal takes none (D188).
+        let r = if has_room(run.journal_length, 1, false) {
+            r.with_hint("this run has ended: fork it")
+        } else {
+            r
+        };
         return Err(refused(r));
     }
-    run.journal_length = view.journal_length(id).map_err(Error::Store)?;
     if run.code == code {
         // The run as `GetRun` reads it, the open step's deadline included.
         let step_deadline = open_deadline(view, &run)?;

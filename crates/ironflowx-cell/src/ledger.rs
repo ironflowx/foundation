@@ -605,7 +605,6 @@ impl Ledger {
         let (opened, progress, clock) = (self.opened, self.progress.clone(), self.clock.clone());
         let next = self
             .read(move |v| {
-                use ironflowx_execution::ExecutionView as _;
                 // The event time, as a fire takes it, so a step whose run's own deadline has
                 // passed is left out as fire leaves it out.
                 let last = progress.borrow().time;
@@ -613,10 +612,7 @@ impl Ledger {
                     return Ok(None);
                 };
                 let now = last.map_or(now, |t| t.max(now));
-                let run = v.deadlines(1).map_err(Error::Store)?;
-                let step = v.step_deadlines(now, opened, 1).map_err(Error::Store)?;
-                let run = run.first().map(|&(_, deadline)| deadline);
-                let next = run.into_iter().chain(step.first().map(|s| s.2)).min();
+                let next = ironflowx_execution::next_due(v, now, opened)?;
                 Ok(Some((next, now)))
             })
             .await;
