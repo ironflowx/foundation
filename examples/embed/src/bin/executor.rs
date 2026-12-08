@@ -2663,11 +2663,15 @@ async fn gives_a_last_attempt_only_the_budget_left() {
                 .all(|pair| (3_250..=3_252).contains(&(pair[1] - pair[0]))),
         "three reports were sent, each a wait and a pause after the last: {noted:?}"
     );
+    // Each of the first two is given up a third of the lease after it was sent; the last, as the
+    // budget is spent.
+    let given_up = times("complete_step given up at ");
     assert!(
-        times("complete_step given up at ")
-            .last()
-            .is_some_and(|at| (9_000..=9_002).contains(at)),
-        "the last attempt was given up as the budget was spent: {noted:?}"
+        matches!(given_up[..], [first, second, last]
+            if (3_000..=3_001).contains(&(first - sends[0]))
+                && (3_000..=3_001).contains(&(second - sends[1]))
+                && (9_000..=9_001).contains(&last)),
+        "each attempt was given up at its end, the last as the budget was spent: {noted:?}"
     );
     let ended = ended(served).await;
     let left = Duration::from_millis(u64::try_from(9_000 - sends[2]).expect("before the budget"));
