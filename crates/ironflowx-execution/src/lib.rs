@@ -1506,8 +1506,8 @@ pub(crate) const fn has_room(length: u32, count: u32, live: bool) -> bool {
 /// first, then by run ID (T10). `now` and `opened` are the writer's two times, as a claim's
 /// decision takes them, so "passed" means what "due" means to a claim (TMR-1). A run's effective
 /// deadline is its deadline; a step's adds the open's protection ([`step_due_at`], T9). Only a
-/// step deadline that counts is due ([`ExecutionView::step_deadlines`]), and only one whose run's
-/// journal has room for its fire (D188).
+/// step deadline that counts is due ([`ExecutionView::step_deadlines`]). A run timeout or a step
+/// timeout whose run's journal has no room for its fire is not due (D188).
 ///
 /// # Errors
 ///

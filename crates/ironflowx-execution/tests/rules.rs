@@ -5877,12 +5877,13 @@ fn a_callers_call_leaves_the_engine_its_reserve() {
     }
     // A keyed repeat answers its run, appending nothing, however full its source.
     let (mut keyed, source) = keyed_source();
-    keyed
+    let first = keyed
         .run_cmd(fork_with(source, 1, Some("k")), &key(2))
         .unwrap();
+    let (fork, _) = started(first.into_parts().0);
     let repeat = at_length(&keyed, &fork_with(source, 1, Some("k")), u32::MAX);
     let (outcome, entries, _) = repeat.unwrap().into_parts();
-    assert_eq!((started(outcome).1, entries.len()), (true, 0));
+    assert_eq!((started(outcome), entries.len()), ((fork, true), 0));
     let other = at_length(&keyed, &fork_with(source, 1, Some("j")), u32::MAX);
     assert_eq!(
         used_up(other),
@@ -5990,7 +5991,8 @@ fn a_claim_and_a_fire_take_the_reserve_to_the_last_number() {
 /// #404, D188: a fire judges each run's room by its own journal. Three runs past their run
 /// timeouts take 1 entry each: all fire at their last number but one, none when full, and with
 /// one full, wherever it is in the batch's order, the other two fire. A batch of 1 behind a full
-/// run reads on past it: it fires the second, and the third is its next due.
+/// run reads on past it: it fires the second, and the third is its next due. Before any has
+/// passed, `next_due` names the second.
 #[test]
 fn a_fire_judges_each_runs_journal_by_itself() {
     let mut s = Store {
@@ -6031,6 +6033,16 @@ fn a_fire_judges_each_runs_journal_by_itself() {
     assert_eq!(
         (fired, failed(&entries), next_due),
         (1, vec![runs[1]], third)
+    );
+    // Before any deadline has passed, the next due is the first a fire would take.
+    let view = Failing {
+        store: &s,
+        read: &read,
+    };
+    let second = s.runs[&runs[1].to_string()].deadline;
+    assert_eq!(
+        ironflowx_execution::next_due(&view, ms(T), ms(s.opened)),
+        Ok(second)
     );
 }
 

@@ -588,7 +588,8 @@ impl Ledger {
 
     /// The earliest effective deadline still pending, passed or not, once the read store holds
     /// every write acknowledged before this call: of a run that has not ended, or of a step
-    /// deadline that counts, for this open (T9); `None` when there is neither. With it, the event
+    /// deadline that counts, for this open (T9), leaving out one whose run's journal has no room
+    /// for its fire, as a fire does (D188); `None` when there is neither. With it, the event
     /// time it read at, the later of the clock and the last record's (D7), as a fire takes it: a
     /// deadline at or before it is grounds to submit a fire, which the timer driver judges by it
     /// and not by a later reading of a clock that may have gone back. The writer decides, at its
