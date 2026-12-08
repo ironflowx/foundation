@@ -905,23 +905,25 @@ fn inner_body(tokens: &[Token<'_>], at: usize) -> Body {
     let head = &tokens[at];
     // So is a repetition (`$(#[allow($l)])? $k ::api::W $body`): what it holds, an attribute
     // before the head or the item itself, the check does not read. So are docs a repetition's
-    // `)` ends (`$(/// ..\n#[allow($l)])? $k ::api::W $body`), but not another group's
-    // (`stringify!(/// ..)`).
+    // `)` ends (`$(/// ..\n#[allow($l)])? $k ::api::W $body`), a `$(` read as one wherever it
+    // is (`stringify!($(/// ..))`). Docs another group's end closes have no item
+    // (`stringify!(/// ..)`): no body after the group joins them. A `}` ends the search below.
     if head.kind == TokenKind::CloseParen {
         let mut depth = 0usize;
         for j in (0..at).rev() {
             match tokens[j].kind {
                 TokenKind::CloseParen => depth += 1,
                 TokenKind::OpenParen if depth > 0 => depth -= 1,
-                TokenKind::OpenParen => {
-                    if j > 0 && tokens[j - 1].kind == TokenKind::Dollar {
-                        return Body::Unread;
-                    }
-                    break;
+                TokenKind::OpenParen if j > 0 && tokens[j - 1].kind == TokenKind::Dollar => {
+                    return Body::Unread;
                 }
+                TokenKind::OpenParen => break,
                 _ => {}
             }
         }
+    }
+    if matches!(head.kind, TokenKind::CloseParen | TokenKind::CloseBracket) {
+        return Body::None;
     }
     if head.kind == TokenKind::Dollar
         && tokens

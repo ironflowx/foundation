@@ -1267,6 +1267,34 @@ fn an_item_s_docs_are_rustdoc_s_whatever_its_head() {
             "macro_rules! help { ($($x:ident)*) => { $(\n    pub const $x: &str = stringify!(\n        /// Header\n    );\n)* }; }\nhelp!(HELP);\n",
             "",
         ),
+        // ...whose end no body after it joins, by any delimiter...
+        (
+            "pub fn f() -> [u8; stringify!(/** ```text */).len()] {\n    //! ```\n    //! struct Marker;\n    //! impl Marker { fn key() {} }\n    //! Marker::key();\n    //! ```\n    todo!()\n}\n",
+            "lib.rs:5:     //! Marker::key();\n",
+        ),
+        (
+            "pub fn f() -> [u8; stringify![/** ```text */].len()] {\n    //! ```\n    //! struct Marker;\n    //! impl Marker { fn key() {} }\n    //! Marker::key();\n    //! ```\n    todo!()\n}\n",
+            "lib.rs:5:     //! Marker::key();\n",
+        ),
+        (
+            "pub fn f() -> [u8; stringify!{/** ```text */}.len()] {\n    //! ```\n    //! struct Marker;\n    //! impl Marker { fn key() {} }\n    //! Marker::key();\n    //! ```\n    todo!()\n}\n",
+            "lib.rs:5:     //! Marker::key();\n",
+        ),
+        (
+            "pub fn f() -> [u8; stringify!(/** ``` */).len()] {\n    //! Prose mentions Marker::key().\n    todo!()\n}\n",
+            "",
+        ),
+        ("(\n    /// Header\n)\n", ""),
+        // ...though a `$(` is read as a repetition, and docs as docs, in any macro's input (a
+        // listed limit)...
+        (
+            "pub const HELP: &str = stringify!($(/** Header */)*);\n",
+            "lib.rs:1: docs a macro variable or repetition follows, which this check cannot read, so it refuses it: pub const HELP: &str = stringify!($(/** Header */)*);\n",
+        ),
+        (
+            "pub const HELP: &str = stringify!(\n    /// ```rust\n    /// Marker::key();\n    /// ```\n);\n",
+            "lib.rs:3:     /// Marker::key();\n",
+        ),
         // ...and a field's, a match arm's or a matcher's alike, which the check does not tell
         // apart (a listed limit)...
         (
