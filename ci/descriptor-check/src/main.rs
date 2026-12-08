@@ -45,7 +45,7 @@
 //!
 //! `--protocol-doc <protocol.md> <architecture.md>`: `ci/protocol-doc.sh`'s check that the
 //! protocol's obligations have a row for each answer of the exported set and each `Conflict` or
-//! `Unavailable` reason (#399; `protocol_doc`).
+//! `Unavailable` reason (#399); `protocol_doc` writes out its rules.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::ExitCode;

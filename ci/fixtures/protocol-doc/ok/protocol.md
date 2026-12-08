@@ -28,8 +28,9 @@
 | <a id="fail-run-ended"></a>`FailRun` | `ended { run }` | Done |
 | <a id="heartbeat-renewed"></a>`Heartbeat` item | `renewed { lease_until }` | Go on |
 | <a id="heartbeat-error"></a>`Heartbeat` item | `error` | Handle it |
-| <a id="release-due-at"></a>`ReleaseRun` | `due_at` | Done |
+| <a id="release-due-at"></a>`ReleaseRun` | `due_at` | Done: a `\|` in a cell is a pipe, not a cell's end |
 | <a id="conflict-lease"></a>Any call naming a lease | `Conflict` | Stop: no reason |
+| <a id="unavailable"></a>Any call | `Unavailable`, otherwise | Send it again: a reason it does not know counts as none |
 
 A caller meets these refusals by reason:
 

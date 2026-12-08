@@ -34,7 +34,7 @@ A caller meets these refusals by reason:
 | Call | Answer | Do |
 |---|---|---|
 | <a id="idempotency-key-other-function"></a>`StartRun`, `ForkRun` | `Conflict`, `idempotency_key_other_function` | Use another key |
-| <a id="run-ended"></a>`RelabelRun` | `Conflict`, `run_ended` | Fork it |
+| <a id="run-ended"></a>`ClaimRun` | `Conflict`, `run_ended` | Under a call its operation is not |
 | <a id="lease-lost"></a>`ReleaseRun` | `Unavailable`, `lease_lost` | Claim again |
 | <a id="engine-busy-conflict"></a>`ClaimRun` | `Conflict`, `engine_busy` | Wait |
 

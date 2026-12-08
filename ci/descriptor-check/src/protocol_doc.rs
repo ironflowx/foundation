@@ -1,11 +1,36 @@
-//! `--protocol-doc <protocol.md> <architecture.md>`: `ci/protocol-doc.sh`'s check (#399).
-//! `protocol.md`'s obligations have a row for each answer an executor can get, read from the
-//! descriptor set `ironflowx-proto` exports, and for each refusal reason of kind `Conflict` or
-//! `Unavailable` (`REASONED_KINDS`) in `architecture.md`'s "Refusal reasons" table.
+//! `--protocol-doc <protocol.md> <architecture.md>`: `ci/protocol-doc.sh`'s check (#399), and the
+//! one place its rules are written out. `protocol.md`'s obligations, the tables from
+//! `<a id="obligations"></a>`'s section heading to the next heading of its level or above, have:
 //!
-//! The docs are read as they render: HTML comments and fenced code blocks are left out, and a
-//! line a reader could take for a table row, or one GitHub would render as one, but that the
-//! check would not read as one, is refused rather than skipped.
+//! - a row for each answer an executor can get, read from the descriptor set `ironflowx-proto`
+//!   exports, as OPR-9's check reads it: each variant of a real oneof of an `ExecutionService`
+//!   method's response, or, for a response without one, each of its fields, a repeated message
+//!   field standing for its message's answers, as items (a `Heartbeat` item's `renewed` and
+//!   `error`). Its Call, its anchor aside, is exactly the method backticked, with ` item` for an
+//!   item's, and its Answer starts with the answer's name backticked: a row for a case of a call
+//!   (`BeginStep` with a sleep) or for an answer's absence (No `claim`) stands for no answer;
+//! - a row for each answer `ABSENT` lists, given by leaving a field out: its Call is exactly the
+//!   method, and its Answer `No` and the field backticked (No `claim`, a claim that found no run);
+//! - a row for each refusal reason of kind `Conflict` or `Unavailable` (`REASONED_KINDS`) in every
+//!   table under `### Refusal reasons` in `architecture.md`, before the next heading of its level
+//!   or above: each reason a row names, under each kind its Rule names as a word, in any case,
+//!   backticked or not. Its Answer names the kind and the reason, backticked, and nothing else,
+//!   and its Call names, backticked, each operation of the reason's row (`relabel_run` is
+//!   `RelabelRun`; a row `Same` has the operations of the row before it);
+//! - a row for each of those kinds with no reason, or one a client does not know, which it
+//!   handles by the kind ("fall back to the kind for missing or unfamiliar codes", architecture's
+//!   Refusal reasons): an Answer that names the kind and nothing else backticked. An execution
+//!   call's `Conflict` carries no reason (D106): that row is the one it meets.
+//!
+//! A row covers only when its Do cell says something. The docs are read as they render: HTML
+//! comments and fenced code blocks are left out, a `\|` in a cell is a `|`, and a line a reader
+//! could take for a table row, or one GitHub would render as one, but that the check would not
+//! read as one, is refused rather than skipped: a row without its closing `|`, a table without
+//! outer pipes, a line right after a table, a row indented as code or a list's text.
+//!
+//! It does not see: a row inside raw HTML other than a comment (a `<details>` block), which it
+//! reads as a row; a heading written with `=` or `-` underlines, which does not end a section; and
+//! whether a row's Do says the right thing.
 
 use prost_reflect::{DescriptorPool, Kind, MessageDescriptor};
 
@@ -13,7 +38,12 @@ const SERVICE: &str = "ironflowx.v1.ExecutionService";
 /// The kinds whose reasons each need a row: what a caller must handle by reason, not by kind
 /// alone. Every text that names them says `Conflict` or `Unavailable`, as `kinds_text` builds it;
 /// `every_text_names_the_reasoned_kinds` fails when one does not.
-pub const REASONED_KINDS: [&str; 2] = ["Conflict", "Unavailable"];
+const REASONED_KINDS: [&str; 2] = ["Conflict", "Unavailable"];
+/// `(method, field)`: an answer a method gives by leaving its field out. A claim that found no
+/// run answers without `claim` ([Claim](../../docs/protocol.md#claim)); the descriptor cannot
+/// tell that field from `CompleteRun`'s `ended`, which is always set.
+/// `absent_answers_are_answers` fails when one is not an answer of the exported set.
+const ABSENT: [(&str, &str); 1] = [("ClaimRun", "claim")];
 const OBLIGATIONS: &str = r#"<a id="obligations"></a>"#;
 const REASONS: &str = "### Refusal reasons";
 
@@ -42,10 +72,11 @@ impl Answer {
     }
 }
 
-/// A refusal reason of one of `REASONED_KINDS`.
+/// A refusal reason of one of `REASONED_KINDS`, with the operations its row names, as methods.
 struct Reason {
     kind: &'static str,
     name: String,
+    methods: Vec<String>,
 }
 
 /// An obligations row: its Call cell without its anchor, and its Answer cell.
@@ -91,6 +122,25 @@ fn message_answers(method: &str, message: &MessageDescriptor, item: bool) -> Vec
         .collect()
 }
 
+/// An operation as its method is named: `relabel_run` is `RelabelRun`.
+fn method_name(operation: &str) -> String {
+    operation
+        .split('_')
+        .map(|word| {
+            let mut chars = word.chars();
+            chars.next().map_or(String::new(), |first| {
+                first.to_ascii_uppercase().to_string() + chars.as_str()
+            })
+        })
+        .collect()
+}
+
+/// Whether `line` is a heading of `level` or above: `## x` is of level 2.
+fn heading_at_most(line: &str, level: usize) -> bool {
+    let hashes = line.chars().take_while(|c| *c == '#').count();
+    (1..=level).contains(&hashes) && line[hashes..].starts_with([' ', '\t'])
+}
+
 /// The reasons of `REASONED_KINDS` in the tables under `REASONS`: every reason a row names, under
 /// every kind its Rule names as a word, in any case, backticked or not.
 fn reasons(architecture: &str) -> Result<Vec<Reason>> {
@@ -99,35 +149,44 @@ fn reasons(architecture: &str) -> Result<Vec<Reason>> {
         .iter()
         .skip_while(|l| l.trim() != REASONS)
         .skip(1)
-        .take_while(|l| !l.starts_with('#'));
+        .take_while(|l| !heading_at_most(l, 3));
     let rows = table_rows(section.map(String::as_str))?;
     if rows.is_empty() {
         return Err(format!("no table under '{REASONS}'"));
     }
     let mut found = Vec::new();
+    let mut operations: Vec<String> = Vec::new();
     for row in rows {
-        let [_, reasons, rule] = row.as_slice() else {
+        let [operation, reasons, rule] = row.as_slice() else {
             return Err(format!("a reasons row without three cells: {row:?}"));
         };
-        let reasons = names(reasons);
+        if !operation.starts_with("Same") {
+            operations = span_heads(operation);
+        }
+        let reasons = span_heads(reasons);
         if reasons.is_empty() {
             return Err(format!("a reasons row naming no reason: {row:?}"));
         }
         let words: Vec<_> = rule.split(|c: char| !c.is_ascii_alphanumeric()).collect();
         for kind in REASONED_KINDS {
-            if words.iter().any(|w| w.eq_ignore_ascii_case(kind)) {
-                found.extend(reasons.iter().map(|name| Reason {
-                    kind,
-                    name: name.clone(),
-                }));
+            if !words.iter().any(|w| w.eq_ignore_ascii_case(kind)) {
+                continue;
             }
+            if operations.is_empty() {
+                return Err(format!("a {kind} reasons row naming no operation: {row:?}"));
+            }
+            found.extend(reasons.iter().map(|name| Reason {
+                kind,
+                name: name.clone(),
+                methods: operations.iter().map(|o| method_name(o)).collect(),
+            }));
         }
     }
     Ok(found)
 }
 
 /// The obligations' rows: those of every table from `OBLIGATIONS`' section heading to the next
-/// `## ` heading.
+/// heading of its level or above.
 fn obligations(protocol: &str) -> Result<Vec<Row>> {
     let lines = rendered(protocol);
     let mut lines = lines.iter().skip_while(|l| l.trim() != OBLIGATIONS);
@@ -140,12 +199,17 @@ fn obligations(protocol: &str) -> Result<Vec<Row>> {
     let mut rows = Vec::new();
     for cells in table_rows(
         lines
-            .take_while(|l| !l.starts_with("## "))
+            .take_while(|l| !heading_at_most(l, 2))
             .map(String::as_str),
     )? {
-        let [call, answer, _] = cells.as_slice() else {
+        let [call, answer, what] = cells.as_slice() else {
             return Err(format!("an obligations row without three cells: {cells:?}"));
         };
+        if what.is_empty() {
+            return Err(format!(
+                "an obligations row whose Do says nothing: {cells:?}"
+            ));
+        }
         // The anchor that starts a Call cell: `<a id="..."></a>`.
         let call = match call.strip_prefix("<a id=") {
             Some(rest) => rest.split_once("</a>").map_or(call.as_str(), |(_, c)| c),
@@ -207,15 +271,22 @@ fn rendered(text: &str) -> Vec<String> {
 }
 
 /// The body rows of every table among `lines`, each table's header and separator left out. A
-/// table is refused when its rows are not each `| ... |` on a line of its own, followed by a blank
-/// line: GitHub renders a row without its closing `|`, a table without outer pipes, and a line
-/// right after a table as one of its rows.
+/// table is refused when its rows are not each `| ... |` on a line of its own, indented less than
+/// four columns, followed by a blank line: GitHub renders a row without its closing `|`, a table
+/// without outer pipes, and a line right after a table as one of its rows, and an indented row as
+/// code or as a list's text.
 fn table_rows<'a>(lines: impl Iterator<Item = &'a str>) -> Result<Vec<Vec<String>>> {
     let mut rows = Vec::new();
     let mut table: Vec<Vec<String>> = Vec::new();
     for line in lines.chain([""]) {
         let trimmed = line.trim();
         if trimmed.starts_with('|') {
+            let indent = line.len() - line.trim_start().len();
+            if indent >= 4 || line.starts_with('\t') {
+                return Err(format!(
+                    "an indented table row, which renders as code or a list's text: {trimmed}"
+                ));
+            }
             let cells = cells(trimmed)
                 .ok_or_else(|| format!("a table row without its closing `|`: {trimmed}"))?;
             table.push(cells);
@@ -248,14 +319,30 @@ fn table_rows<'a>(lines: impl Iterator<Item = &'a str>) -> Result<Vec<Vec<String
     Ok(rows)
 }
 
-/// A table row's cells, trimmed; `None` for a line that is not `| ... |`.
+/// A table row's cells, trimmed, each `\|` a `|`; `None` for a line that is not `| ... |`.
 fn cells(line: &str) -> Option<Vec<String>> {
-    let inner = line.trim().strip_prefix('|')?.strip_suffix('|')?;
-    Some(inner.split('|').map(|c| c.trim().to_owned()).collect())
+    let mut cells = vec![String::new()];
+    let mut chars = line.trim().chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if chars.peek() == Some(&'|') => {
+                cells.last_mut()?.push('|');
+                chars.next();
+            }
+            '|' => cells.push(String::new()),
+            _ => cells.last_mut()?.push(c),
+        }
+    }
+    // `| a | b |` splits into "", " a ", " b " and "": the outer pipes leave both ends empty.
+    if cells.len() < 3 || !cells.first()?.is_empty() || !cells.last()?.trim().is_empty() {
+        return None;
+    }
+    cells.pop();
+    Some(cells.drain(1..).map(|c| c.trim().to_owned()).collect())
 }
 
 /// The names a cell's backticked spans start with, in order: `run { attempt }` is `run`.
-fn names(cell: &str) -> Vec<String> {
+fn span_heads(cell: &str) -> Vec<String> {
     cell.split('`')
         .skip(1)
         .step_by(2)
@@ -277,32 +364,60 @@ pub fn check(set: &[u8], protocol_path: &str, architecture_path: &str) -> Result
     let answers = answers(set).map_err(|e| format!("the exported descriptor set: {e}"))?;
     let mut missing = Vec::new();
     for answer in answers {
-        // The Call is exactly the method's, and the Answer starts with the answer's name: a row
-        // for a case of a call (`BeginStep` with a sleep), or for an answer's absence (No
-        // `claim`), does not stand for the answer.
+        let Answer { method, name, .. } = &answer;
         let call = answer.call();
         let covered = rows.iter().any(|row| {
             row.call == call
                 && row.answer.starts_with('`')
-                && names(&row.answer).first() == Some(&answer.name)
+                && span_heads(&row.answer).first() == Some(name)
         });
         if !covered {
             missing.push(format!(
-                "{protocol_path} has no obligations row for {}'s answer `{}` (Call {call}, \
-                 Answer starting `{}`)",
-                answer.method, answer.name, answer.name
+                "{protocol_path} has no obligations row for {method}'s answer `{name}` \
+                 (Call {call}, Answer starting `{name}`)"
             ));
         }
     }
-    for reason in reasons {
-        let covered = rows
-            .iter()
-            .any(|row| names(&row.answer) == [reason.kind, reason.name.as_str()]);
+    for (method, field) in ABSENT {
+        let call = format!("`{method}`");
+        let covered = rows.iter().any(|row| {
+            row.call == call && row.answer.starts_with("No ") && span_heads(&row.answer) == [field]
+        });
         if !covered {
             missing.push(format!(
-                "{protocol_path} has no obligations row for the {} reason `{}` (Answer `{}`, \
-                 `{}`)",
-                reason.kind, reason.name, reason.kind, reason.name
+                "{protocol_path} has no obligations row for {method} without `{field}` \
+                 (Call {call}, Answer No `{field}`)"
+            ));
+        }
+    }
+    for kind in REASONED_KINDS {
+        if !rows.iter().any(|row| span_heads(&row.answer) == [kind]) {
+            missing.push(format!(
+                "{protocol_path} has no obligations row for a refusal of kind {kind} without a \
+                 reason it knows (Answer `{kind}`, no other code)"
+            ));
+        }
+    }
+    for Reason {
+        kind,
+        name,
+        methods,
+    } in reasons
+    {
+        let covered = rows.iter().any(|row| {
+            let calls = span_heads(&row.call);
+            span_heads(&row.answer) == [kind, name.as_str()]
+                && methods.iter().all(|m| calls.contains(m))
+        });
+        if !covered {
+            let calls = methods
+                .iter()
+                .map(|m| format!("`{m}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            missing.push(format!(
+                "{protocol_path} has no obligations row for the {kind} reason `{name}` \
+                 (Call naming {calls}, Answer `{kind}`, `{name}`)"
             ));
         }
     }
@@ -315,6 +430,8 @@ mod tests {
 
     const HEAD: &str = "<a id=\"obligations\"></a>\n\n## Answers\n\n";
     const TABLE: &str = "| Call | Answer | Do |\n|---|---|---|\n";
+    const REASONS_HEAD: &str =
+        "### Refusal reasons\n\n| Operation | Reason | Rule |\n|---|---|---|\n";
 
     /// `(method, item, name)` of each answer, sorted: the order says nothing.
     fn listed(found: &[Answer]) -> Vec<(&str, bool, &str)> {
@@ -338,12 +455,112 @@ mod tests {
         }
     }
 
+    /// A set compiled from one `ironflowx/v1/execution.proto` holding `proto`.
+    fn compiled(proto: &str) -> Vec<u8> {
+        let root = std::env::temp_dir().join(format!(
+            "protocol-doc-{}-{}",
+            std::process::id(),
+            proto.len()
+        ));
+        let dir = root.join("ironflowx/v1");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("execution.proto"), proto).unwrap();
+        let set = protox::Compiler::new([&root])
+            .unwrap()
+            .include_imports(true)
+            .open_files(["ironflowx/v1/execution.proto"])
+            .unwrap()
+            .encode_file_descriptor_set();
+        std::fs::remove_dir_all(&root).unwrap();
+        set
+    }
+
+    /// `check` over `protocol` and `architecture`, written to files, against the exported set.
+    fn checked(protocol: &str, architecture: &str) -> Vec<String> {
+        let dir = std::env::temp_dir().join(format!(
+            "protocol-doc-check-{}-{}-{}",
+            std::process::id(),
+            protocol.len(),
+            architecture.len()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (p, a) = (dir.join("protocol.md"), dir.join("architecture.md"));
+        std::fs::write(&p, protocol).unwrap();
+        std::fs::write(&a, architecture).unwrap();
+        let found = check(
+            ironflowx_proto::wire::FILE_DESCRIPTOR_SET,
+            p.to_str().unwrap(),
+            a.to_str().unwrap(),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let prefix = format!("{} has no obligations row for ", p.display());
+        found
+            .into_iter()
+            .map(|l| l.strip_prefix(&prefix).unwrap_or(&l).to_owned())
+            .collect()
+    }
+
+    /// Every row the exported set and `REASONS_HEAD`'s reasons below ask for, but those `drop`
+    /// names by their Answer.
+    fn table_without(drop: &[&str]) -> String {
+        let rows = [
+            "| `ClaimRun` | No `claim` | Claim again |",
+            "| `ClaimRun` | `claim` | Run it |",
+            "| `BeginStep` | `run` | Do it |",
+            "| `BeginStep` | `completed` | Go on |",
+            "| `BeginStep` | `failed` | Decide |",
+            "| `BeginStep` | `ended` | Stop |",
+            "| `BeginStep` | `sleeping` | Stop |",
+            "| `CompleteStep` | `completed` | Go on |",
+            "| `CompleteStep` | `failed` | Go on |",
+            "| `FailStep` | `retry` | Stop |",
+            "| `FailStep` | `failed` | Go on |",
+            "| `FailStep` | `completed` | Go on |",
+            "| `CompleteRun` | `ended` | Done |",
+            "| `FailRun` | `retry` | Stop |",
+            "| `FailRun` | `ended` | Done |",
+            "| `Heartbeat` item | `renewed` | Go on |",
+            "| `Heartbeat` item | `error` | Handle it |",
+            "| `ReleaseRun` | `due_at` | Done |",
+            "| Any call naming a lease | `Conflict` | Stop |",
+            "| Any call | `Unavailable`, otherwise | Send again |",
+            "| `RelabelRun` with `if_unheld` | `Conflict`, `run_held` | Wait |",
+        ];
+        let kept: Vec<_> = rows
+            .into_iter()
+            .filter(|row| {
+                !drop
+                    .iter()
+                    .any(|d| row.split('|').nth(2).unwrap().trim() == *d)
+            })
+            .collect();
+        format!("{HEAD}{TABLE}{}\n", kept.join("\n"))
+    }
+
+    const ARCHITECTURE: &str = "### Refusal reasons\n\n| Operation | Reason | Rule |\n\
+        |---|---|---|\n| `get_run` | `other` | `Invalid` |\n| `relabel_run` | `x` | `Invalid` |\n\
+        | Same | `run_held` | `Conflict` |\n";
+
     #[test]
     fn a_cells_names_are_its_spans_first_words() {
-        assert_eq!(names("No `claim`"), ["claim"]);
-        assert_eq!(names("`run { attempt, timeout_at }`"), ["run"]);
-        assert_eq!(names("`Conflict`, `run_held`"), ["Conflict", "run_held"]);
-        assert_eq!(names("Any call naming a lease"), Vec::<String>::new());
+        assert_eq!(span_heads("No `claim`"), ["claim"]);
+        assert_eq!(span_heads("`run { attempt, timeout_at }`"), ["run"]);
+        assert_eq!(
+            span_heads("`Conflict`, `run_held`"),
+            ["Conflict", "run_held"]
+        );
+        assert_eq!(span_heads("Any call naming a lease"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_escaped_pipe_is_in_its_cell() {
+        assert_eq!(
+            cells(r"| `a \| b` | c\| |"),
+            Some(vec!["`a | b`".to_owned(), "c|".to_owned()])
+        );
+        assert_eq!(cells(r"| a | b \|"), None);
+        assert_eq!(cells("| a | b"), None);
     }
 
     /// Against `docs/protocol.md`'s obligations table, which lists each by hand.
@@ -374,15 +591,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn absent_answers_are_answers() {
+        let found = answers(ironflowx_proto::wire::FILE_DESCRIPTOR_SET).unwrap();
+        for (method, field) in ABSENT {
+            assert!(
+                found.iter().any(|a| a.method == method && a.name == field),
+                "{method} has no answer {field}"
+            );
+        }
+    }
+
     /// A proto3 `optional` beside a real oneof, and alone: its synthetic oneof is no answer, but
     /// a response without a real oneof answers with the field.
     #[test]
     fn a_synthetic_oneof_is_no_choice_of_answers() {
-        let root = std::env::temp_dir().join(format!("protocol-doc-{}", std::process::id()));
-        let dir = root.join("ironflowx/v1");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("execution.proto"),
+        let set = compiled(
             r#"syntax = "proto3";
 package ironflowx.v1;
 service ExecutionService {
@@ -396,15 +620,7 @@ message Chosen {
 }
 message Waited { optional uint32 due = 1; }
 "#,
-        )
-        .unwrap();
-        let set = protox::Compiler::new([&root])
-            .unwrap()
-            .include_imports(true)
-            .open_files(["ironflowx/v1/execution.proto"])
-            .unwrap()
-            .encode_file_descriptor_set();
-        std::fs::remove_dir_all(&root).unwrap();
+        );
         assert_eq!(
             listed(&answers(&set).unwrap()),
             sorted(vec![
@@ -416,23 +632,62 @@ message Waited { optional uint32 due = 1; }
     }
 
     #[test]
+    fn a_set_without_the_service_is_refused() {
+        let set = compiled("syntax = \"proto3\";\npackage ironflowx.v1;\nmessage Empty {}\n");
+        assert_eq!(
+            refusal(answers(&set)),
+            "the set holds no ironflowx.v1.ExecutionService"
+        );
+    }
+
+    #[test]
     fn a_kind_counts_in_any_case_and_each_one_named() {
-        let architecture = "### Refusal reasons\n\n| Operation | Reason | Rule |\n|---|---|---|\n\
-            | `a` | `low` | a conflict |\n| `b` | `both` | `Conflict`, then `Unavailable` |\n\
-            | `c` | `none` | `Invalid` |\n";
-        let found: Vec<_> = reasons(architecture)
+        let architecture = format!(
+            "{REASONS_HEAD}| `a_b` | `low` | a conflict |\n\
+             | `b` | `both` | `Conflict`, then `Unavailable` |\n\
+             | Same, but more | `same` | `Conflict` |\n| `c` | `none` | `Invalid` |\n"
+        );
+        let found: Vec<_> = reasons(&architecture)
             .unwrap()
             .into_iter()
-            .map(|r| (r.kind, r.name))
+            .map(|r| (r.kind, r.name, r.methods))
             .collect();
+        let m = |s: &str| vec![s.to_owned()];
         assert_eq!(
             found,
             [
-                ("Conflict", "low".to_owned()),
-                ("Conflict", "both".to_owned()),
-                ("Unavailable", "both".to_owned())
+                ("Conflict", "low".to_owned(), m("AB")),
+                ("Conflict", "both".to_owned(), m("B")),
+                ("Unavailable", "both".to_owned(), m("B")),
+                ("Conflict", "same".to_owned(), m("B")),
             ]
         );
+    }
+
+    /// The reasons end at the next heading of level 3 or above, not at a level 4 one.
+    #[test]
+    fn a_section_ends_at_its_level() {
+        let architecture = format!(
+            "{REASONS_HEAD}| `a` | `one` | `Conflict` |\n\n#### More\n\n\
+             | Operation | Reason | Rule |\n|---|---|---|\n| `b` | `two` | `Conflict` |\n\n\
+             ## Next\n\n| Operation | Reason | Rule |\n|---|---|---|\n| `c` | `three` | `Conflict` |\n"
+        );
+        let names: Vec<_> = reasons(&architecture)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.name)
+            .collect();
+        assert_eq!(names, ["one", "two"]);
+        let protocol = format!(
+            "{HEAD}{TABLE}| `A` | `a` | Do |\n\n### Sub\n\n{TABLE}| `B` | `b` | Do |\n\n\
+             # Top\n\n{TABLE}| `C` | `c` | Do |\n"
+        );
+        let calls: Vec<_> = obligations(&protocol)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.call)
+            .collect();
+        assert_eq!(calls, ["`A`", "`B`"]);
     }
 
     #[test]
@@ -467,9 +722,14 @@ message Waited { optional uint32 due = 1; }
     #[test]
     fn a_row_it_cannot_read_is_refused() {
         let e = refusal(obligations(&format!("{HEAD}{TABLE}| `A` | `a` |\n")));
-        assert!(
-            e.starts_with("an obligations row without three cells"),
-            "{e}"
+        assert_eq!(
+            e,
+            r#"an obligations row without three cells: ["`A`", "`a`"]"#
+        );
+        let e = refusal(obligations(&format!("{HEAD}{TABLE}| `A` | `a` |  |\n")));
+        assert_eq!(
+            e,
+            r#"an obligations row whose Do says nothing: ["`A`", "`a`", ""]"#
         );
         let e = refusal(obligations(&format!("{HEAD}{TABLE}| `A` | `a` | Do\n")));
         assert_eq!(e, "a table row without its closing `|`: | `A` | `a` | Do");
@@ -480,17 +740,73 @@ message Waited { optional uint32 due = 1; }
         let e = refusal(obligations(&format!(
             "{HEAD}{TABLE}| `A` | `a` | Do |\n`B` and `b`\n"
         )));
-        assert!(e.starts_with("a line right after a table"), "{e}");
-        let e = refusal(obligations(&format!("{HEAD}| `A` | `a` | Do |\n\n")));
-        assert!(
-            e.starts_with("a table without a header and separator"),
-            "{e}"
+        assert_eq!(
+            e,
+            "a line right after a table, which renders as its row; leave a blank line before \
+             it: `B` and `b`"
         );
-        let e = refusal(reasons(
-            "### Refusal reasons\n\n| Operation | Reason | Rule |\n|---|---|---|\n\
-             | `a` | none | `Conflict` |\n",
-        ));
-        assert!(e.starts_with("a reasons row naming no reason"), "{e}");
+        let e = refusal(obligations(&format!("{HEAD}| `A` | `a` | Do |\n\n")));
+        assert_eq!(
+            e,
+            r#"a table without a header and separator: ["`A`", "`a`", "Do"]"#
+        );
+        let e = refusal(obligations(&format!(
+            "{HEAD}{TABLE}| `A` | `a` | Do |\n\n    | `B` | `b` | Do |\n"
+        )));
+        assert_eq!(
+            e,
+            "an indented table row, which renders as code or a list's text: | `B` | `b` | Do |"
+        );
+        let e = refusal(reasons(&format!(
+            "{REASONS_HEAD}| `a` | none | `Conflict` |\n"
+        )));
+        assert_eq!(
+            e,
+            r#"a reasons row naming no reason: ["`a`", "none", "`Conflict`"]"#
+        );
+        let e = refusal(reasons(&format!("{REASONS_HEAD}| `a` | `b` |\n")));
+        assert_eq!(e, r#"a reasons row without three cells: ["`a`", "`b`"]"#);
+        let e = refusal(reasons(&format!(
+            "{REASONS_HEAD}| Same | `b` | `Conflict` |\n"
+        )));
+        assert_eq!(
+            e,
+            r#"a Conflict reasons row naming no operation: ["Same", "`b`", "`Conflict`"]"#
+        );
+    }
+
+    #[test]
+    fn every_row_asked_for_is_there() {
+        assert_eq!(
+            checked(&table_without(&[]), ARCHITECTURE),
+            Vec::<String>::new()
+        );
+    }
+
+    /// No `claim`, a kind alone and a reason's row each must be there, each under its own Call.
+    #[test]
+    fn each_row_it_asks_for_is_named_when_missing() {
+        assert_eq!(
+            checked(
+                &table_without(&["No `claim`", "`Conflict`", "`Unavailable`, otherwise"]),
+                ARCHITECTURE
+            ),
+            [
+                "ClaimRun without `claim` (Call `ClaimRun`, Answer No `claim`)",
+                "a refusal of kind Conflict without a reason it knows (Answer `Conflict`, no other \
+                 code)",
+                "a refusal of kind Unavailable without a reason it knows (Answer `Unavailable`, \
+                 no other code)",
+            ]
+        );
+        let elsewhere = table_without(&[]).replace("`RelabelRun` with", "`ClaimRun` with");
+        assert_eq!(
+            checked(&elsewhere, ARCHITECTURE),
+            [
+                "the Conflict reason `run_held` (Call naming `RelabelRun`, Answer `Conflict`, \
+              `run_held`)"
+            ]
+        );
     }
 
     /// "A value or list has one source": each text that states `REASONED_KINDS` writes them as
@@ -501,9 +817,8 @@ message Waited { optional uint32 due = 1; }
         let kinds = kinds_text();
         for path in [
             "ci/protocol-doc.sh",
-            "ci/doc-pins.sh",
+            "ci/purity.sh",
             "ci/README.md",
-            ".github/workflows/ci.yml",
             "docs/protocol.md",
             "ci/descriptor-check/src/main.rs",
             "ci/descriptor-check/src/protocol_doc.rs",

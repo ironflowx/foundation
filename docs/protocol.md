@@ -88,7 +88,7 @@ An executor claims a run, asks the engine about each step its code reaches, does
 
 ## What to do with each answer
 
-One row per answer an executor can get and per refusal it must handle. `ci/protocol-doc.sh` fails when an answer `ExecutionService` can give, or a `Conflict` or `Unavailable` reason of [Refusal reasons](architecture.md#refusal-reasons), has no row here. "Stop" means: stop working on the run, report nothing more about it on this lease, and do not release it; the run is the engine's again. A resend of a call whose answer was lost is not "more".
+One row per answer an executor can get and per refusal it must handle. `ci/protocol-doc.sh` fails when an answer `ExecutionService` can give, or a `Conflict` or `Unavailable` reason of [Refusal reasons](architecture.md#refusal-reasons), or a refusal of either kind without a reason it knows, has no row here. "Stop" means: stop working on the run, report nothing more about it on this lease, and do not release it; the run is the engine's again. A resend of a call whose answer was lost is not "more".
 
 | Call | Answer | Do |
 |---|---|---|

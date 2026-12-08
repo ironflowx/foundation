@@ -19,7 +19,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 committed=${PROTO_FIELDS:-ci/descriptor-check/fields.txt}
-manifest=ci/descriptor-check/Cargo.toml
 write=
 if [ "${1:-}" = --write ]; then
   write=1
@@ -28,12 +27,8 @@ fi
 roots=("$@")
 [ ${#roots[@]} -gt 0 ] || roots=(crates/ironflowx-proto/proto)
 if [ -n "$write" ]; then
-  code=0
-  cargo run --quiet --locked --manifest-path "$manifest" -- \
-    --write-fields "$committed" "${roots[@]}" || code=$?
-  # A build that fails (Cargo's 101) could not write.
-  [ "$code" -le 2 ] || code=2
-  exit "$code"
+  ci/descriptor-check.sh --write-fields "$committed" "${roots[@]}"
+  exit
 fi
 tag=v0.5.0
 if ! git rev-parse -q --verify "refs/tags/$tag^{commit}" >/dev/null; then
@@ -48,9 +43,5 @@ git archive "$tag" crates/ironflowx-proto/proto | tar -x -C "$reference" || {
   echo "proto-fields: cannot read the proto at $tag" >&2
   exit 2
 }
-code=0
-cargo run --quiet --locked --manifest-path "$manifest" -- \
-  --fields "$reference/crates/ironflowx-proto/proto" "$committed" "${roots[@]}" || code=$?
-# A build that fails (Cargo's 101) could not compare.
-[ "$code" -le 2 ] || code=2
-exit "$code"
+ci/descriptor-check.sh --fields "$reference/crates/ironflowx-proto/proto" "$committed" \
+  "${roots[@]}"
