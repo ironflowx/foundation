@@ -8,7 +8,7 @@ The executor's loop as pseudocode, and the reference executors, are `ironflowx/i
 
 - **The schema.** Package `ironflowx.v1`, the `.proto` files in [`crates/ironflowx-proto/proto/ironflowx/v1/`](../crates/ironflowx-proto/proto/ironflowx/v1/). Generate the types from them; each field's comment there says its range and what its absence means. JSON field names are the proto's snake_case names, and a `json_text` field is a string holding JSON text ([Proto](architecture.md#proto)).
 - **The wire.** Connect over HTTP, JSON or binary; gRPC and gRPC-Web are served too ([Wire](architecture.md#wire)). The key goes in `Authorization: Bearer <key>` and nowhere else. A failure carries `ErrorInfo { kind, message, hint, reason }` as a detail; branch on `kind`, then on `reason` where this page names one, never on `message` or `hint`, which are for people ([Errors](architecture.md#errors), [Refusal reasons](architecture.md#refusal-reasons)).
-- **The version.** A client targets a foundation release. Each release only adds to the one before: what `ExecutionService` sends and answers keeps its shape, byte for byte, but for the optional fields a release lists (D163, D167), and every other field of the proto keeps its number, name and type (TMR-11, `ci/proto-fields.sh`). So a client written for an earlier release keeps working against a later engine. What each release added is under [Protocol changes](#protocol-changes).
+- **The version.** A client targets a foundation release. Each release only adds to the one before: what `ExecutionService` sends and answers keeps its shape, byte for byte, but for the optional fields a release lists (D163, D167), and every other field of the proto keeps its number, name and type (TMR-11, `ci/proto-fields.sh`). So a client written for an earlier release keeps working against a later engine. No field of the wire carries the version: a client declares the release it targets, as "protocol 0.6", and an engine of that release or a later one serves it (D190). What each release added is under [Protocol changes](#protocol-changes).
 
 ## Calls and scopes
 
@@ -161,4 +161,38 @@ An executor that shows a reader pieces of a step's output before it reports the 
 
 ## Protocol changes
 
-What each release added to the protocol is to be listed here ([#398](https://github.com/ironflowx/foundation/issues/398)). Until then, `decisions.md` holds it: 0.6's additions to `ExecutionService` are in D167, D172 and D174.
+What each release added to the protocol, from 0.4, the first with runs. No release changes a field's number, name or type, and none changes an answer but those it lists here, so a client ignores what it does not use (D163, D167, TMR-11). A refusal reason is `ErrorInfo.reason` ([Refusal reasons](architecture.md#refusal-reasons)); an explanation's reason is `Explanation.reason` ([Explain](architecture.md#explain)).
+
+### 0.4
+
+- **Functions, runs and executions** (D86, D87, D90): `FunctionService` (`PutFunction`, `GetFunction`, `ListFunctions`), `RunService` (`StartRun`, `GetRun`, `ListRuns`) and `ExecutionService` (`ClaimRun`, `BeginStep`, `CompleteStep`, `FailStep`, `CompleteRun`, `FailRun`, `Heartbeat`, `ReleaseRun`). `ExecutionService` as 0.4 shipped it is the base later releases add to (D163).
+- **The `execute` scope** (D107), in `CreateKeyRequest.scopes` and `WhoamiResponse.scopes`.
+- **`WhoamiResponse.key_id` is optional**: absent for an embedder's call, which no door carries (D121).
+- **`Conflict`** (D106), `failed_precondition` on the wire, always with `ErrorInfo`.
+
+### 0.5
+
+- **Refusal reasons** (D134): `ErrorInfo.reason` (field 4), with the event and execution validators' reasons.
+- **Event data with a content type** (D138): `EmitRequest.content_type` (6), so each of `EmitBatch`'s items too, and `Event.content_type` (9); reasons `content_type_unknown`, `data_not_utf8` and `data_nul`.
+- **Find events** (D131): `GetEventRequest.idempotency_key` (2), with `event_id` now optional, exactly one of the two; `ListEventsRequest.name` (3).
+- **Keys by label** (D135): `CreateKeyRequest.if_label_absent` (4), `Conflict` when a key holds the label; `ListKeysRequest.label` (3).
+- **Runs by label** (D139): `ListRunsRequest.code` (6).
+- **The journal** (D140, D159): `GetRunJournal`, `JournalEntry` and its kinds; reason `position_out_of_range`.
+- **Fork** (D144–D149, D160): `ForkRun`, with `idempotency_key` (4), `Run.forked_from` (19), `ForkSource`, the journal's `forked` and `carried` entries; reasons `from_step_out_of_range`, `steps_not_recorded` and `idempotency_key_other_function`.
+- **Relabel** (D150–D153): `RelabelRun`, with `if_unheld`, and the journal's `relabelled` entry; reasons `run_ended` and `run_held`. One answer changes: `ReleaseRun` from an execution a relabel ended is `Conflict` (D151).
+- **Explain** (D154–D158, D161): `ExplainRun`, `Explanation` and `Next`, with the reasons `waiting_for_claim`, `retry_delay`, `leased`, `lease_lapsed`, `completed` and `failed`, and a fork's `forked_from` (22).
+
+No execution request or answer changed shape but those two fields, `ErrorInfo.reason` and `Event.content_type`, which a claim reaches (D151, D163).
+
+### 0.6
+
+`ExecutionService`'s additions are D167's list, completed by D172 and D174.
+
+- **Sleep** (D166, D167, D172): `BeginStepRequest.sleep_seconds` (6) and `sleep_until` (7), in the oneof `sleep`, and the answer `BeginStepResponse.sleeping` (5), a `Sleeping { due_at }`; reasons `sleep_out_of_range` and `sleep_with_step_fields`. The journal's `step_began` gains `sleep_until` (6); explain gains the reason `sleeping` and `queued_because: slept` (D168).
+- **Run timeout** (D170, D177): `PutFunctionRequest.run_timeout_seconds` (7) and `Function.run_timeout_seconds` (9); `Run.deadline` (20), `Explanation.deadline` (24), and `deadline` on the journal's `created` (5) and `forked` (8) entries. A run that times out fails with the error code `ironflowx.run_timed_out` (D171).
+- **Step timeout** (D174–D176, D178): `PutFunctionRequest.step_timeout_seconds` (8), `Function.step_timeout_seconds` (10) and `BeginStepRequest.timeout_seconds` (8); the answer `StepRun.timeout_at` (2); `Run.step_deadline` (21), `Explanation.step_deadline` (23) and the journal's `step_began.deadline` (7). A timed-out step fails with the error code `ironflowx.step_timed_out`, and the timed-out execution's calls answer `Conflict`, `this execution timed out` (D176).
+
+### 0.7, unreleased
+
+- **Waiting for a run** (D186): `GetRunRequest.seen_journal_length` (2) and `wait_seconds` (3), and `Run.journal_length` (22); reason `wait_without_seen_journal_length`.
+- **Room for a run to end** (D188): a call that would number a journal entry past `u32::MAX`, or into the last 13 numbers of a live run it does not end, is `Invalid`, `journal numbers are used up`.

@@ -1200,7 +1200,7 @@ A record's worst case, on a store within the caps, is an emit of 100 events with
 
 ## Proto
 
-Package `ironflowx.v1`, in `crates/ironflowx-proto/proto/ironflowx/v1/`, so the published crate ships it. `build.rs` compiles it with `protox` only when a wire feature is on, and needs no `protoc` and no `buf` (SRV-14).
+Package `ironflowx.v1`, in `crates/ironflowx-proto/proto/ironflowx/v1/`, so the published crate ships it. `build.rs` compiles it with `protox` only when a wire feature is on, and needs no `protoc` and no `buf` (SRV-14). What each release added to it is in `protocol.md`'s [Protocol changes](protocol.md#protocol-changes) (D190).
 
 | File | Holds |
 |---|---|
