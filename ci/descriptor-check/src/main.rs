@@ -1116,7 +1116,7 @@ fn main() -> ExitCode {
                 println!(
                     "protocol-doc: {protocol} has a row for every answer, and for every {} \
                      reason {architecture} lists",
-                    protocol_doc::REASONED_KINDS.join(" or ")
+                    protocol_doc::kinds_text()
                 );
                 ExitCode::SUCCESS
             }

@@ -36,7 +36,8 @@ ci/must-reject.sh "newest release section is '## 0.6.0 -'," -- \
 ci/must-reject.sh "version 0.6.0+build has build metadata," -- \
   ci/check-versions.sh ci/fixtures/versions-build-metadata
 ci/check-versions.sh ci/fixtures/versions-ok
-# #399: docs/protocol.md has an obligations row for each answer and Conflict or Unavailable reason.
+# #399: docs/protocol.md has an obligations row for each answer, and each `Conflict` or
+# `Unavailable` reason.
 cargo test --quiet --locked --manifest-path ci/descriptor-check/Cargo.toml protocol_doc
 ci/protocol-doc.sh
 ci/protocol-doc.sh ci/fixtures/protocol-doc/ok
@@ -44,6 +45,7 @@ ci/must-reject.sh "for ClaimRun's answer \`claim\`" "for BeginStep's answer \`ru
   "for BeginStep's answer \`sleeping\`" "for Heartbeat's answer \`error\`" \
   "for ReleaseRun's answer \`due_at\`" "for the Conflict reason \`run_held\`" \
   "for the Unavailable reason \`draining\`" "for the Unavailable reason \`lease_taken\`" \
-  "for the Unavailable reason \`engine_full\`" -- ci/protocol-doc.sh ci/fixtures/protocol-doc/missing
+  "for the Unavailable reason \`engine_full\`" "for the Conflict reason \`run_moved\`" \
+  "for the Unavailable reason \`engine_busy\`" -- ci/protocol-doc.sh ci/fixtures/protocol-doc/missing
 ci/must-reject.sh "no table under '### Refusal reasons'" -- \
   ci/protocol-doc.sh ci/fixtures/protocol-doc/no-reasons

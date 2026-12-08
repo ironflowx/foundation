@@ -9,6 +9,8 @@
 | Same | `run_held` | An execution holds the run (`Conflict`) |
 | `claim_run` | `draining` | The engine is stopping (`Unavailable`) |
 | `release_run` | `lease_lost`, `lease_taken` | Two reasons in a cell, of a kind named without backticks: Unavailable |
+| `relabel_run` | `run_moved` | The run moved: a conflict, written lower-case |
+| `claim_run` | `engine_busy` | `Conflict` while the run is held, `Unavailable` while the engine starts |
 | `get_run` | `wait_without_seen_journal_length` | A wait without a length: `Invalid`, which asks for no row |
 
 A second table under the same heading is read too.

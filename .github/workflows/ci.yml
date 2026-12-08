@@ -239,7 +239,7 @@ jobs:
 
   # D16: docs name only the segment-log version Cargo.toml pins. The published crates and every
   # requirement on one are at the workspace version, the newest CHANGELOG release (#366).
-  # docs/protocol.md has an obligations row for every answer and Conflict or Unavailable reason (#399).
+  # docs/protocol.md has an obligations row for each answer and `Conflict` or `Unavailable` reason (#399).
   doc-pins:
     runs-on: ubuntu-latest
     steps:

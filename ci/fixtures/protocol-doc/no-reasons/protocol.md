@@ -42,6 +42,21 @@ A caller meets these refusals by reason:
 | <a id="lease-lost"></a>`ReleaseRun` | `Unavailable`, `lease_lost` | Claim again |
 | <a id="lease-taken"></a>`ReleaseRun` | `Unavailable`, `lease_taken` | Stop |
 | <a id="engine-full"></a>`ClaimRun` | `Unavailable`, `engine_full` | Claim later |
+| <a id="run-moved"></a>`RelabelRun` | `Conflict`, `run_moved` | Read the run again |
+| <a id="engine-busy-conflict"></a>`ClaimRun` | `Conflict`, `engine_busy` | Wait |
+| <a id="engine-busy-unavailable"></a>`ClaimRun` | `Unavailable`, `engine_busy` | Claim later |
+
+<!-- A comment is not read: this row has two cells, which the check would refuse.
+| `ClaimRun` | `claim` |
+-->
+
+```
+| A fenced block is not read: this row has no closing pipe
+```
+
+~~~
+| `ClaimRun` | `claim` |
+~~~
 
 ## After the obligations
 

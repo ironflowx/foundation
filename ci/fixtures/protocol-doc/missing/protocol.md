@@ -36,6 +36,17 @@ A caller meets these refusals by reason:
 | <a id="idempotency-key-other-function"></a>`StartRun`, `ForkRun` | `Conflict`, `idempotency_key_other_function` | Use another key |
 | <a id="run-ended"></a>`RelabelRun` | `Conflict`, `run_ended` | Fork it |
 | <a id="lease-lost"></a>`ReleaseRun` | `Unavailable`, `lease_lost` | Claim again |
+| <a id="engine-busy-conflict"></a>`ClaimRun` | `Conflict`, `engine_busy` | Wait |
+
+<!--
+| <a id="run-moved"></a>`RelabelRun` | `Conflict`, `run_moved` | In a comment: not read |
+-->
+
+```
+| Call | Answer | Do |
+|---|---|---|
+| <a id="engine-busy-unavailable"></a>`ClaimRun` | `Unavailable`, `engine_busy` | In a fence: not read |
+```
 
 ## After the obligations
 
