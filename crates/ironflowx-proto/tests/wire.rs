@@ -1245,6 +1245,7 @@ fn a_run_with_a_failed_step_can_have_no_open_step() {
         ended_at: None,
         deadline: None,
         step_deadline: Some(Timestamp::from_millis(30_000)),
+        journal_length: 4,
         lost_leases: 0,
         body_failures: 0,
         error: Some(RunError {
@@ -1292,6 +1293,7 @@ fn a_runs_event_that_does_not_decode_spoils_the_answer() {
         event_id: Some(event_id),
         deadline: Some(Timestamp::from_millis(3_600_000)),
         step_deadline: None,
+        journal_length: 1,
     };
     assert_eq!(Run::try_from(wire::Run::from(run.clone())), Ok(run.clone()));
     let good_run = wire::Run::from(run);

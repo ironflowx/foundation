@@ -90,6 +90,7 @@ impl ExecutionView for SqlTables {
         fn journal_before(run: RunId, through: u32, positions: &[u32]) -> JournalBefore;
         fn held(function: &str, code: &str, now: Timestamp, opened: Timestamp) -> u64;
         fn queued_because(run: RunId) -> QueuedBecause;
+        fn journal_length(run: RunId) -> u32;
         fn deadlines(limit: u32) -> Vec<(RunId, Timestamp)>;
         fn step_deadlines(now: Timestamp, opened: Timestamp, limit: u32) -> Vec<(RunId, u32, Timestamp)>;
     }

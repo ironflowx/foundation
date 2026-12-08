@@ -27,7 +27,7 @@
 # `engine` is in `x.rs`'s inner docs, since each file is read alone (a fence there with the whole
 # call in `x.rs` is caught); no `mod x;` here carries doc text.
 # What it cannot read and refuses, and how it follows an `include!`, a `#[path]` or a loaded
-# file's `mod` into a file its walk skips, is in ci/README.md, "Source ban checks" (D186), with
+# file's `mod` into a file its walk skips, is in ci/README.md, "Source ban checks" (D188), with
 # the limits there.
 # shortcut: names, not paths. It refuses another type's or module's `engine` (`Harness::engine()`,
 # `use base64::engine;`, `use codec::engine::{A, B};`, `use codec::engine::*;`), in code or docs;

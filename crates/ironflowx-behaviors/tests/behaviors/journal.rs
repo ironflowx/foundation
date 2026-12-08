@@ -14,8 +14,9 @@ use ironflowx_proto::{
 };
 
 use std::num::NonZeroU32;
+use std::time::Duration;
 
-use super::{Runs, call, scopes};
+use super::{Runs, SOONER_THAN_A_READING, call, scopes};
 
 impl Runs {
     /// The run's whole journal as the operator reads it, following `next` to the last page.
@@ -91,7 +92,13 @@ impl Runs {
     async fn run_as_operator(&mut self, run_id: String) -> Run {
         let operator = self.builder().await;
         self.ops()
-            .get_run(&operator, GetRunRequest { run_id })
+            .get_run(
+                &operator,
+                GetRunRequest {
+                    run_id,
+                    ..GetRunRequest::default()
+                },
+            )
             .await
             .unwrap()
     }
@@ -378,6 +385,7 @@ pub(crate) fn replayed(run_id: RunId, entries: &[JournalEntry]) -> Run {
         }),
         ended_at: r.ended_at,
         event_id,
+        journal_length: r.journal_length,
     }
 }
 
@@ -1200,4 +1208,150 @@ async fn last_is_body_failed(w: &mut Runs) {
         due_at,
     };
     assert_eq!(last, &want);
+}
+
+// ---- Waiting for a run to change (#384) ----
+
+impl Runs {
+    /// The operator reads the scenario's run, from `seen` and waiting up to `wait` seconds: the
+    /// answer, and how long it took.
+    async fn read_run_from(&mut self, seen: Option<u32>, wait: Option<u32>) {
+        let operator = self.builder().await;
+        let req = GetRunRequest {
+            run_id: self.run_id.clone().expect("a run"),
+            seen_journal_length: seen,
+            wait_seconds: wait,
+        };
+        let sent = std::time::Instant::now();
+        self.read_run = Some(self.ops().get_run(&operator, req).await);
+        self.took = Some(sent.elapsed());
+    }
+
+    /// The run the last read answered, which must be the run as it reads now.
+    async fn answered_run(&self) -> Run {
+        let read = self.read_run.clone().expect("a read of the run");
+        let run = read.unwrap();
+        assert_eq!(run, self.run().await, "the run as it is");
+        run
+    }
+}
+
+#[then(regex = r"^the run reads with a journal length of (\d+)$")]
+async fn reads_with_length(w: &mut Runs, length: u32) {
+    assert_eq!(w.run().await.journal_length, length);
+}
+
+#[when(
+    regex = r"^the operator reads the run, having seen a journal length of (\d+), waiting up to (\d+) seconds?$"
+)]
+async fn reads_waiting(w: &mut Runs, seen: u32, wait: u32) {
+    w.read_run_from(Some(seen), Some(wait)).await;
+}
+
+#[when(
+    regex = r"^the operator reads the run, having seen a journal length of (\d+), with no wait$"
+)]
+async fn reads_without_wait(w: &mut Runs, seen: u32) {
+    w.read_run_from(Some(seen), None).await;
+}
+
+#[when(
+    regex = r"^the operator reads the run, waiting up to (\d+) seconds, having seen no journal length$"
+)]
+async fn reads_waiting_unseen(w: &mut Runs, wait: u32) {
+    w.read_run_from(None, Some(wait)).await;
+}
+
+#[then(regex = r"^the read answers the run with a journal length of (\d+), without waiting$")]
+async fn answers_at_once(w: &mut Runs, length: u32) {
+    assert_eq!(w.answered_run().await.journal_length, length);
+    let took = w.took.expect("a read");
+    assert!(took < SOONER_THAN_A_READING, "{took:?}");
+}
+
+#[then(
+    regex = r"^the read answers the run with a journal length of (\d+), after waiting 1 second$"
+)]
+async fn answers_after_the_wait(w: &mut Runs, length: u32) {
+    assert_eq!(w.answered_run().await.journal_length, length);
+    let took = w.took.expect("a read");
+    let asked = Duration::from_secs(1);
+    assert!(
+        asked <= took && took < SOONER_THAN_A_READING,
+        "took {took:?}, asked {asked:?}"
+    );
+}
+
+#[given(
+    regex = r"^the operator is waiting on a read of the run, having seen a journal length of (\d+)$"
+)]
+fn waiting_read(w: &mut Runs, seen: u32) {
+    // The read is sent with the next step's call, so that the two run at once.
+    w.waiting_read = Some(seen);
+}
+
+#[when("the executor completes step 1")]
+async fn completes_while_read_waits(w: &mut Runs) {
+    let seen = w.waiting_read.take().expect("a waiting read");
+    let operator = w.builder().await;
+    let (ops, executor) = (w.ops(), w.executor());
+    let read = GetRunRequest {
+        run_id: w.run_id.clone().expect("a run"),
+        seen_journal_length: Some(seen),
+        wait_seconds: Some(20),
+    };
+    let complete = CompleteStepRequest {
+        lease: w.lease(),
+        position: 1,
+        output: Some(b"1".to_vec()),
+    };
+    let (tx, readings) = std::sync::mpsc::channel();
+    *w.told.lock().unwrap() = Some(tx);
+    let sent = std::time::Instant::now();
+    let read = {
+        let mut read = std::pin::pin!(ops.get_run(&operator, read));
+        // Its admission, then its read and the admission after it: it found the run unchanged
+        // and waits.
+        let mut readings_seen = 0;
+        while readings_seen < 2 {
+            tokio::select! {
+                biased;
+                early = &mut read => panic!("the read answered before the run changed: {early:?}"),
+                () = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+            readings_seen += readings.try_iter().count();
+        }
+        let (read, completed) = tokio::join!(read, ops.complete_step(&executor, complete));
+        completed.unwrap();
+        read
+    };
+    *w.told.lock().unwrap() = None;
+    w.took = Some(sent.elapsed());
+    w.read_run = Some(read);
+}
+
+#[then(
+    regex = r"^the read answers the run with a journal length of (\d+), without waiting for the end$"
+)]
+async fn answers_on_the_change(w: &mut Runs, length: u32) {
+    answers_at_once(w, length).await;
+}
+
+#[then(
+    regex = r#"^the read of the run is refused as invalid, with (the reason \S+|no reason), the message "(.*)" and (the hint "[^"]*"|no hint)$"#
+)]
+fn run_read_refused(w: &mut Runs, reason: String, message: String, hint: String) {
+    let reason = reason.strip_prefix("the reason ").map(str::to_owned);
+    let hint = hint
+        .strip_prefix("the hint \"")
+        .map(|h| h.trim_end_matches('"').to_owned());
+    let read = w.read_run.as_ref().expect("a read of the run");
+    let refused = read
+        .as_ref()
+        .map_err(|e| (e.kind, e.reason.clone(), e.message.clone(), e.hint.clone()));
+    assert_eq!(
+        refused,
+        Err((ErrorKind::Invalid, reason, message, hint)),
+        "{read:?}"
+    );
 }

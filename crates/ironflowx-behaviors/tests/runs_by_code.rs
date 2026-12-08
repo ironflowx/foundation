@@ -85,6 +85,7 @@ async fn by_code(ops: &impl Operations, admin: &Call, adapter: &str) {
     // The oldest v1 run is claimed, so `running`; the rest stay `queued`.
     let read = GetRunRequest {
         run_id: v1[0].to_string(),
+        ..GetRunRequest::default()
     };
     ops.get_run(admin, read).await.unwrap();
     let claim = ClaimRunRequest {

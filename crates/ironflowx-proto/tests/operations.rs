@@ -149,6 +149,7 @@ impl Fixed {
             event_id: None,
             deadline: None,
             step_deadline: None,
+            journal_length: 1,
         }
     }
 
@@ -163,7 +164,10 @@ impl Fixed {
         RelabelRunResponse {
             run: Run {
                 code: req.code,
-                ..Self::get_run(GetRunRequest { run_id: req.run_id })
+                ..Self::get_run(GetRunRequest {
+                    run_id: req.run_id,
+                    ..GetRunRequest::default()
+                })
             },
             changed: true,
         }
@@ -464,6 +468,7 @@ fn drive<O: Operations>(ops: &O) {
         &cx,
         GetRunRequest {
             run_id: started.run_id.to_string(),
+            ..GetRunRequest::default()
         },
     );
     assert_eq!(ready(assert_send(run)).unwrap().run_id, started.run_id);

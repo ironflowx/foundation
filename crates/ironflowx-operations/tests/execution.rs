@@ -95,6 +95,7 @@ impl Fixture {
     async fn run(&self, run_id: &str) -> Run {
         let req = GetRunRequest {
             run_id: run_id.to_owned(),
+            ..GetRunRequest::default()
         };
         self.engine.get_run(&self.admin, req).await.unwrap()
     }
@@ -656,6 +657,7 @@ async fn of_50_claims_racing_for_one_run_one_takes_it() {
     let engine = Arc::new(engine);
     let req = GetRunRequest {
         run_id: run_id.clone(),
+        ..GetRunRequest::default()
     };
     for execution in [1, 2] {
         // Fold the start or the previous lease before the claims race each other.
@@ -853,7 +855,10 @@ async fn a_started_run_reads_back_queued() {
         (ErrorKind::NotFound, "function not found")
     );
     for id in ["0190b5f0-0000-7000-8000-000000000999", "not-an-id"] {
-        let req = GetRunRequest { run_id: id.into() };
+        let req = GetRunRequest {
+            run_id: id.into(),
+            ..GetRunRequest::default()
+        };
         let err = f.engine.get_run(&f.admin, req).await.unwrap_err();
         assert_eq!(
             (err.kind, err.message.as_str()),
@@ -1433,6 +1438,7 @@ async fn a_list_through_the_engine_shows_every_field_and_filters_by_each_status(
     for listed in &page.runs {
         let req = GetRunRequest {
             run_id: listed.run_id.to_string(),
+            ..GetRunRequest::default()
         };
         let r = f.engine.get_run(&f.admin, req).await.unwrap();
         let summary = ironflowx_proto::RunSummary {
@@ -1516,6 +1522,7 @@ async fn a_codeless_final_step_failure_stands_through_replay_and_rebuild() {
         .run_id;
     let get = GetRunRequest {
         run_id: run.to_string(),
+        ..GetRunRequest::default()
     };
     engine.get_run(&admin, get.clone()).await.unwrap();
     let lease = engine

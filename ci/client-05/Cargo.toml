@@ -1,0 +1,15 @@
+[package]
+name = "client-05"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Its own graph and lock: the 0.5 release pins `serde_json` exactly, to another version than
+# this checkout's, and one graph holds one (D187).
+[workspace]
+
+[dependencies]
+# The 0.5 release's `Client`, with the key type its `Call` takes, from the release tag.
+ironflowx-proto = { git = "https://github.com/ironflowx/foundation", tag = "v0.5.0", version = "=0.5.0", features = ["client"] }
+ironflowx-core = { git = "https://github.com/ironflowx/foundation", tag = "v0.5.0", version = "=0.5.0" }
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "macros"] }

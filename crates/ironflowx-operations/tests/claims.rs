@@ -325,6 +325,7 @@ async fn schedule_retry(f: &Fixture) -> (String, Timestamp) {
     };
     let get = GetRunRequest {
         run_id: run.clone(),
+        ..GetRunRequest::default()
     };
     let queued = f.engine.get_run(&f.admin, get).await.unwrap();
     assert_eq!(

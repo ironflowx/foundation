@@ -834,6 +834,7 @@ async fn same_twice(w: &mut Runs) {
     let bootstrap = call(w.bootstrap.as_ref().expect("the bootstrap key"));
     let req = GetRunRequest {
         run_id: failed.run_id.to_string(),
+        ..GetRunRequest::default()
     };
     let run = w.ops().get_run(&bootstrap, req).await.unwrap();
     let error = failed.error.as_ref().expect("an error");

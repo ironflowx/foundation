@@ -201,6 +201,8 @@ async fn ask_one(client: &Client, cx: &Call, op: Operation) -> Result<String, Op
         Operation::GetRun => {
             let request = GetRunRequest {
                 run_id: "no ID".into(),
+                seen_journal_length: Some(u32::MAX),
+                wait_seconds: Some(0),
             };
             let answer = client.get_run(cx, request).await;
             answer.map(|a| format!("{a:?}"))
@@ -389,7 +391,7 @@ async fn each_operation_crosses_to_the_engine_and_back() {
         r#"ListFunctionsRequest { limit: Some(2), cursor: Some("c") }"#.to_owned(),
         r#"ForkRunRequest { run_id: "source", from_step: 2, code: Some("v2"), idempotency_key: Some("clé") }"#.to_owned(),
         format!(r#"StartRunRequest {{ function: "f", input: Some({:?}), idempotency_key: Some("clé") }}"#, DATA.as_bytes()),
-        r#"GetRunRequest { run_id: "no ID" }"#.to_owned(),
+        r#"GetRunRequest { run_id: "no ID", seen_journal_length: Some(4294967295), wait_seconds: Some(0) }"#.to_owned(),
         r#"ListRunsRequest { function: Some("f"), code: Some("v1"), status: Some(Failed), event_id: Some("no ID"), limit: Some(2), cursor: Some("c") }"#.to_owned(),
         r#"GetRunJournalRequest { run_id: "no ID", position: Some(0), limit: Some(2), cursor: Some("c") }"#.to_owned(),
         r#"ExplainRunRequest { run_id: "0190b5f0-0000-7000-8000-000000000006" }"#.to_owned(),
@@ -1761,6 +1763,7 @@ async fn a_triggered_run_and_its_claim_cross_whole() {
     let cx = call(KEY);
     let req = GetRunRequest {
         run_id: TRIGGERED.into(),
+        ..GetRunRequest::default()
     };
     assert_eq!(client.get_run(&cx, req).await, Ok(triggered_run()));
     let req = ClaimRunRequest {

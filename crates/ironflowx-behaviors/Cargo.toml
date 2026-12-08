@@ -25,12 +25,6 @@ cucumber = "0.23.0"
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "macros", "net", "time"] }
 futures = { version = "0.3.34", default-features = false }
-# For tests/run_timeouts.rs: the 0.5 release's `Client` reads fired entries (TMR-8), with the
-# key type its `Call` takes. From the release tag, not crates.io: `cargo package` of the
-# workspace (ci/crate-licenses.sh, the release) refuses a crates.io crate of a local name and
-# version.
-ironflowx-proto-05 = { package = "ironflowx-proto", git = "https://github.com/ironflowx/foundation", tag = "v0.5.0", version = "=0.5.0", features = ["client"] }
-ironflowx-core-05 = { package = "ironflowx-core", git = "https://github.com/ironflowx/foundation", tag = "v0.5.0", version = "=0.5.0" }
 
 [[test]]
 name = "behaviors"
