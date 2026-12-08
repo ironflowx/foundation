@@ -197,7 +197,8 @@ jobs:
         run: ironflow/ci/conformance.sh "$GITHUB_WORKSPACE"
 
   # Standalone examples outside the workspace:
-  # - `examples/embed`: PRD "Done when" embedder check on `ironflowx` and `tokio` only.
+  # - `examples/embed`: PRD "Done when" embedder check on `ironflowx` and `tokio` only, and the
+  #   reference executor loop's scenarios (#385).
   # - `examples/coffee-shop`: visual runs example over `ironflowx-host` and `Client`.
   embed:
     strategy:
@@ -215,8 +216,9 @@ jobs:
       - working-directory: examples/embed
         run: |
           cargo fmt --check
-          cargo clippy --locked -- -D warnings
+          cargo clippy --all-targets --locked -- -D warnings
           cargo run --locked
+          cargo run --locked --bin executor
       - working-directory: examples/coffee-shop
         run: |
           cargo fmt --check
