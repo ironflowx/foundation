@@ -69,7 +69,7 @@ step git -C "$ironflow" init -q
 step git -C "$ironflow" fetch -q --depth 1 https://github.com/ironflowx/ironflow "$app_ref"
 step git -C "$ironflow" checkout -q FETCH_HEAD
 step env CARGO_TARGET_DIR="$PWD/target/conformance" "$ironflow/ci/conformance.sh" .
-step sh -c 'cd examples/embed && cargo fmt --check && cargo clippy --locked -- -D warnings && cargo run --locked'
+step sh -c 'cd examples/embed && cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo run --locked && cargo run --locked --bin executor'
 step sh -c 'cd examples/coffee-shop && cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked'
 step ci/public-api.sh
 step ci/doc-pins.sh

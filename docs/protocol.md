@@ -2,7 +2,7 @@
 
 What a client of the engine must do. A client is a program that calls the engine's operations over the wire: an **executor**, which claims runs and performs their code, or a caller, which emits events, starts runs and reads them. This page is for whoever writes one, by hand or by generating it. It states what a client does with each answer and links the rule it follows from. The rules themselves are in [`architecture.md`](architecture.md), and this page restates none of them: where the two seem to differ, the rule wins and this page is wrong.
 
-The executor's loop as pseudocode, and the reference executors, are `ironflowx/ironflow`'s ([`docs/executors.md`](https://github.com/ironflowx/ironflow/blob/main/docs/executors.md)), as is the `ironflowx` binary that serves an engine (D85, D119).
+The executor's loop as pseudocode, and the reference executors, are `ironflowx/ironflow`'s ([`docs/executors.md`](https://github.com/ironflowx/ironflow/blob/main/docs/executors.md)), as is the `ironflowx` binary that serves an engine (D85, D119). An app that runs its functions' code in the engine's own process copies a reference loop in Rust, [`examples/embed/src/executor.rs`](../examples/embed/src/executor.rs), which calls the same operations in process (D189).
 
 ## Scope
 
@@ -99,7 +99,7 @@ One row per answer an executor can get and per refusal it must handle. "Stop" me
 | <a id="begin-failed"></a>`BeginStep` | `failed { error }` | Do not do the work. The code sees the step's recorded failure and decides: go on, or end the run with it (`FailRun` with `failed_step`). This is also how the code learns of a `once` step's unknown outcome and of a final step timeout |
 | <a id="begin-ended"></a>`BeginStep` | `ended { run }` | Stop. The run has ended: completed, or failed by a step-order mismatch, too many steps, its run timeout, ten lost leases or another call. `run.status` and `run.error` say how |
 | <a id="begin-sleeping"></a>`BeginStep` | `sleeping { due_at }` | Stop. The sleep ended this execution with nothing counted, and the run is queued until `due_at`; a claim then takes it, and the next execution's begin of the sleep answers `completed` ([Sleep](architecture.md#sleep)). Do not release it |
-| <a id="begin-run-for-sleep"></a>`BeginStep` with a sleep | `run`, from an engine before 0.6 | The engine ignored the sleep. Do not treat the wait as done: fail the step with `final`, so the run stops where it can be seen (T14; the reference executors use the code `sleep_unsupported`) |
+| <a id="begin-run-for-sleep"></a>`BeginStep` with a sleep | `run`, from an engine before 0.6, or at a position an earlier execution began as work, as one under another code label before a relabel | The engine ignored the sleep, or the position is a step to do. Do not treat the wait as done: fail the step with `final`, so the run stops where it can be seen (T14; the reference executors use the code `sleep_unsupported`) |
 | <a id="complete-step-completed"></a>`CompleteStep` | `completed { output }` | Go on with `output`: the first output reported stands, which may not be this one (RUN-3) |
 | <a id="complete-step-failed"></a>`CompleteStep` | `failed { error }` | A failure was recorded first. Go on as for `BeginStep`'s `failed` |
 | <a id="fail-step-retry"></a>`FailStep` | `retry { due_at }` | Stop. The retry ended this execution, and the run is queued until `due_at` with the step still open; a later execution begins it again |
