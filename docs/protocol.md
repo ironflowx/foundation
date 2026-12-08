@@ -2,7 +2,7 @@
 
 What a client of the engine must do. A client is a program that calls the engine's operations over the wire: an **executor**, which claims runs and performs their code, or a caller, which emits events, starts runs and reads them. This page is for whoever writes one, by hand or by generating it. It states what a client does with each answer and links the rule it follows from. The rules themselves are in [`architecture.md`](architecture.md), and this page restates none of them: where the two seem to differ, the rule wins and this page is wrong.
 
-The executor's loop as pseudocode, and the reference executors, are `ironflowx/ironflow`'s ([`docs/executors.md`](https://github.com/ironflowx/ironflow/blob/main/docs/executors.md)), as is the `ironflowx` binary that serves an engine (D85, D119). An app that runs its functions' code in the engine's own process copies a reference loop in Rust, [`examples/embed/src/executor.rs`](../examples/embed/src/executor.rs), which calls the same operations in process (D188).
+The executor's loop as pseudocode, and the reference executors, are `ironflowx/ironflow`'s ([`docs/executors.md`](https://github.com/ironflowx/ironflow/blob/main/docs/executors.md)), as is the `ironflowx` binary that serves an engine (D85, D119). An app that runs its functions' code in the engine's own process copies a reference loop in Rust, [`examples/embed/src/executor.rs`](../examples/embed/src/executor.rs), which calls the same operations in process (D189).
 
 ## Scope
 

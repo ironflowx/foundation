@@ -1,5 +1,5 @@
 //! A reference executor loop for an app that runs its functions' code in its own process (#385,
-//! D188). Copy this file: it is an example, not a library, and it uses only the `ironflowx`
+//! D189). Copy this file: it is an example, not a library, and it uses only the `ironflowx`
 //! facade and `tokio`. It is written against [`Operations`], so the same loop runs on an
 //! in-process `Engine` with the app's own call, or on the proto client with a key that holds
 //! `execute`.
