@@ -4,9 +4,9 @@
 use ironflowx_core::{Emitter, RunId, Scope, SequencedTime, Timestamp};
 
 use crate::{
-    DEFAULT_MAX_ATTEMPTS, Error, ExecutionView, ForkSource, Function, MAX_LOST_LEASES, Origin,
-    Refusal, RetryTarget, Run, RunError, Status, StepRef, TOO_MANY_STEPS, lapses_at, open_deadline,
-    refused,
+    DEFAULT_MAX_ATTEMPTS, Error, ExecutionView, ForkSource, Function, LAST_FOR_CALLER,
+    MAX_LOST_LEASES, Origin, Refusal, RetryTarget, Run, RunError, Status, StepRef, TOO_MANY_STEPS,
+    lapses_at, open_deadline, refused,
 };
 
 /// The entry that last left a run queued, as a waiting run's `queued_because` names it.
@@ -217,7 +217,11 @@ pub fn explain<V: ExecutionView>(
         },
         Status::Failed => {
             let error = run.error.clone().expect("a failed run has an error");
-            next.push(fork_next(view, &run, &error)?);
+            // An ended source has no reserve: a fork at the last journal number is refused
+            // (D188), so none is offered (OPR-5).
+            if view.journal_length(run.id).map_err(store)? < u32::MAX {
+                next.push(fork_next(view, &run, &error)?);
+            }
             Reason::Failed {
                 ended_at: run.ended_at.expect("an ended run has an end time"),
                 error,
@@ -260,14 +264,17 @@ fn held<V: ExecutionView>(
 
 /// A relabel to the function's label, with `if_unheld`, so a change of label sent while an
 /// execution holds the run is refused (O17).
-/// [`relabel_next`], when the run's journal has room for the relabel's entry: one at the last
-/// journal number is refused (`journal numbers are used up`), so none is offered (OPR-5).
+/// [`relabel_next`], when the run's journal has room for the relabel's entry outside the engine's
+/// reserve: one into it is refused (`journal numbers are used up`, D188), so none is offered
+/// (OPR-5).
 fn relabel_offer<V: ExecutionView>(
     view: &V,
     run: &Run,
     function_code: Option<&str>,
 ) -> Result<Option<Next>, Error<V::Error>> {
-    if function_code.is_none() || view.journal_length(run.id).map_err(Error::Store)? == u32::MAX {
+    if function_code.is_none()
+        || view.journal_length(run.id).map_err(Error::Store)? >= LAST_FOR_CALLER
+    {
         return Ok(None);
     }
     Ok(relabel_next(run, function_code))

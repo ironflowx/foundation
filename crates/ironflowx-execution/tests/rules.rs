@@ -22,6 +22,8 @@ struct Store {
     opened: i64,
     drawn: usize,
     log: Vec<Entry>,
+    /// How many journal entries every run has beyond the tables' own, as `decide` reads it.
+    ahead: u32,
 }
 
 impl std::ops::Deref for Store {
@@ -66,14 +68,23 @@ impl Store {
             run_ids: &mut ids,
             retry_jitter: &mut std::iter::repeat(32_768),
         };
-        let decision = decide(
-            &self.tables,
-            &cmd,
-            by,
-            now(self.time),
-            now(self.opened),
-            draws,
-        );
+        let decision = if self.ahead == 0 {
+            decide(
+                &self.tables,
+                &cmd,
+                by,
+                now(self.time),
+                now(self.opened),
+                draws,
+            )
+        } else {
+            let read = format!("journal_length+={}", self.ahead);
+            let view = Failing {
+                store: self,
+                read: &read,
+            };
+            decide(&view, &cmd, by, now(self.time), now(self.opened), draws)
+        };
         self.drawn = drawn.get();
         let decision = decision.map_err(|e| match e {
             Error::Refused(r) => r,
@@ -2070,7 +2081,7 @@ fn a_function_cursor_that_does_not_decode_or_names_another_incarnation_is_invali
 /// The store, with one of its reads failing.
 struct Failing<'a> {
     store: &'a Store,
-    read: &'static str,
+    read: &'a str,
 }
 
 impl Failing<'_> {
@@ -2181,10 +2192,16 @@ impl ExecutionView for Failing<'_> {
         self.fail("queued_because", self.store.queued_because(run))
     }
 
-    /// With a `read` of `journal_length=<n>`, every run's journal is `n` entries long.
+    /// With a `read` of `journal_length=<n>`, every run's journal is `n` entries long; with one of
+    /// `journal_length+=<n>`, `n` entries longer than the store's.
     fn journal_length(&self, run: RunId) -> Result<u32, String> {
         if let Some(n) = self.read.strip_prefix("journal_length=") {
             return Ok(n.parse().expect("a journal length"));
+        }
+        if let Some(n) = self.read.strip_prefix("journal_length+=") {
+            let length = self.store.journal_length(run)?;
+            let n: u32 = n.parse().expect("a journal length");
+            return Ok(length.checked_add(n).expect("a journal number fits"));
         }
         self.fail("journal_length", self.store.journal_length(run))
     }
@@ -5541,14 +5558,23 @@ fn claim_10_again(s: &mut Store) -> Lease {
     claim_10(s, &key(2)).expect("a lapsed lease is taken")
 }
 
+/// The last journal number a call that names its run may take on a live run: the last 13, the
+/// engine's reserve, are left to claims and fires (D188).
+const LAST_FOR_CALLER: u32 = u32::MAX - 13;
+
+/// A `Failing` read that makes every run's journal `n` entries long.
+fn length_of(n: u32) -> String {
+    format!("journal_length={n}")
+}
+
 /// A failed read of a run's journal length is the store's error, for a read of the run and a
-/// relabel alike; a relabel that would number its entry past the last journal number is refused
+/// relabel alike; a relabel that would number its entry into the engine's reserve is refused
 /// before it appends, and one that changes nothing still answers at that length.
 #[test]
 fn a_relabel_and_a_read_take_the_journal_length_from_the_store() {
     let (s, _) = claimed();
     let id = the_run(&s).id;
-    let decide_with = |read, code| {
+    let decide_with = |read: &str, code| {
         let draws = Draws {
             run_ids: &mut std::iter::empty(),
             retry_jitter: &mut std::iter::empty(),
@@ -5576,12 +5602,18 @@ fn a_relabel_and_a_read_take_the_journal_length_from_the_store() {
         }
         other => panic!("{other:?}"),
     };
-    // u32::MAX - 1, then u32::MAX.
-    let (before_last, last) = ("journal_length=4294967294", "journal_length=4294967295");
-    assert_eq!(length(decide_with(before_last, "v2")), (u32::MAX, true, 1));
-    assert_eq!(length(decide_with(last, "v1")), (u32::MAX, false, 0));
-    let Err(Error::Refused(r)) = decide_with(last, "v2") else {
-        panic!("a relabel past the last journal number is refused");
+    // One short of the caller's last number, then at it, and at the very last.
+    let (before_last, last) = (length_of(LAST_FOR_CALLER - 1), length_of(LAST_FOR_CALLER));
+    assert_eq!(
+        length(decide_with(&before_last, "v2")),
+        (LAST_FOR_CALLER, true, 1)
+    );
+    assert_eq!(
+        length(decide_with(&length_of(u32::MAX), "v1")),
+        (u32::MAX, false, 0)
+    );
+    let Err(Error::Refused(r)) = decide_with(&last, "v2") else {
+        panic!("a relabel into the engine's reserve is refused");
     };
     assert_eq!(
         (r.kind(), r.message()),
@@ -5770,9 +5802,9 @@ fn relabel_next(id: RunId, code: &str) -> Next {
     }
 }
 
-/// OPR-5: a relabel is offered only while the run's journal has room for its entry; at the last
-/// journal number one is refused, so none is offered. So for a run waiting for a claim and one
-/// whose lease lapsed, and a failed read of the length is the store's error for both.
+/// OPR-5: a relabel is offered only while the run's journal has room for its entry outside the
+/// engine's reserve; into it one is refused, so none is offered. So for a run waiting for a claim
+/// and one whose lease lapsed, and a failed read of the length is the store's error for both.
 #[test]
 fn a_relabel_is_offered_only_while_the_journal_has_room() {
     for lapsed in [false, true] {
@@ -5792,18 +5824,18 @@ fn a_relabel_is_offered_only_while_the_journal_has_room() {
         s.outcome(Command::PutFunction(v2), &key(1)).unwrap();
         // Past the claim's 60 s lease, for the run it holds.
         let at = if lapsed { s.time + 120_000 } else { s.time };
-        let explained = |read| {
+        let explained = |read: &str| {
             let view = Failing { store: &s, read };
             explain(&view, &run.to_string(), now(at), now(s.opened)).map(|e| e.next)
         };
-        // u32::MAX - 1, then u32::MAX.
+        // One short of the caller's last number, then at it.
         assert_eq!(
-            explained("journal_length=4294967294"),
+            explained(&length_of(LAST_FOR_CALLER - 1)),
             Ok(vec![relabel_next(run, "v2")]),
             "lapsed: {lapsed}"
         );
         assert_eq!(
-            explained("journal_length=4294967295"),
+            explained(&length_of(LAST_FOR_CALLER)),
             Ok(vec![]),
             "lapsed: {lapsed}"
         );
@@ -9020,4 +9052,205 @@ fn every_call_after_each_kind_of_timeout() {
             );
         }
     }
+}
+
+/// Decides `cmd` as key 1 at the store's time through a `Failing` view with `read`, drawing one
+/// run ID; nothing is folded.
+fn decided(s: &Store, cmd: &Command, read: &str) -> Result<Decision, Error<String>> {
+    let id: RunId = "0190b5f0-0000-7000-8000-000000000999".parse().unwrap();
+    let draws = Draws {
+        run_ids: &mut std::iter::once(id),
+        retry_jitter: &mut std::iter::repeat(32_768),
+    };
+    let view = Failing { store: s, read };
+    decide(&view, cmd, &key(1), now(s.time), now(s.opened), draws)
+}
+
+/// Whether `decided` refused for the journal: `Invalid`, `journal numbers are used up`.
+fn used_up(decided: &Result<Decision, Error<String>>) -> bool {
+    matches!(decided, Err(Error::Refused(r))
+        if (r.kind(), r.message()) == (ErrorKind::Invalid, "journal numbers are used up"))
+}
+
+/// `cmd`, appending `n` journal entries to a run, is accepted when they end at `last` and refused,
+/// as used up, when they would pass it by one.
+fn assert_room(s: &Store, cmd: &Command, n: u32, last: u32, what: &str) {
+    let fits = decided(s, cmd, &length_of(last - n));
+    assert!(fits.is_ok(), "{what}: {fits:?}");
+    let over = decided(s, cmd, &length_of(last - n + 1));
+    assert!(used_up(&over), "{what}: {over:?}");
+}
+
+/// A claimed run of "charge" with step 1 begun, and recorded unless `open`: the store and lease.
+fn stepped(open: bool) -> (Store, String) {
+    let (mut s, lease) = claimed();
+    let lease = lease.to_string();
+    s.outcome(begin(&lease, 1, "reserve"), &key(1)).unwrap();
+    if !open {
+        s.outcome(complete_step(&lease, 1, b"1"), &key(1)).unwrap();
+    }
+    (s, lease)
+}
+
+/// D188: a call that names the run it appends to is accepted with exactly the room its journal
+/// entries need: outside the engine's reserve on a live run, to the last number when they end the
+/// run. A fork counts its source's `forked` entry, with no reserve when the source has ended; the
+/// run a fork or a start creates starts its own journal, whatever its source's length.
+#[test]
+fn a_call_that_names_its_run_leaves_the_engines_reserve() {
+    let (s, l) = stepped(false);
+    let id = the_run(&s).id;
+    let released = release(&l);
+    let live = [
+        ("begin", begin(&l, 2, "ship"), 1),
+        ("sleep", sleep(&l, 2, "wait", 60), 2),
+        ("retried body failure", fail_body(&l, false), 1),
+        ("release", release(&l), 1),
+        ("relabel", relabel(id, "v2", false), 1),
+        ("fork of a live run", fork_with(id, 2, None), 1),
+    ];
+    for (what, cmd, n) in live {
+        assert_room(&s, &cmd, n, LAST_FOR_CALLER, what);
+    }
+    let ending = [
+        ("complete", complete(&l, 1)),
+        ("final body failure", fail_body(&l, true)),
+    ];
+    for (what, cmd) in ending {
+        assert_room(&s, &cmd, 1, u32::MAX, what);
+    }
+    let (open, l) = stepped(true);
+    let on_open = [
+        ("complete step", complete_step(&l, 1, b"1")),
+        ("retried step failure", fail_step(&l, 1, "card", false)),
+        ("final step failure", fail_step(&l, 1, "card", true)),
+    ];
+    for (what, cmd) in on_open {
+        assert_room(&open, &cmd, 1, LAST_FOR_CALLER, what);
+    }
+    let (mut failed, l) = stepped(false);
+    failed.outcome(fail_body(&l, true), &key(1)).unwrap();
+    // The fork carries step 1, so its own journal is two entries long.
+    let fork = fork_with(id, 2, None);
+    assert_room(&failed, &fork, 1, u32::MAX, "fork of an ended run");
+    let started = decided(&failed, &start(), &length_of(u32::MAX));
+    assert!(started.is_ok(), "{started:?}");
+    // A failed read of the length is the store's error, for a fork's source too.
+    let failed_read = || Err(Error::Store("journal_length failed".into()));
+    assert_eq!(decided(&s, &released, "journal_length"), failed_read());
+    assert_eq!(decided(&failed, &fork, "journal_length"), failed_read());
+}
+
+/// D188: a claim and a fire, which pick their runs, may take a run's journal to the last number,
+/// the engine's reserve included, and are refused only past it. A fire counts per run: each of
+/// its two runs' step timeouts appends two entries to that run alone.
+#[test]
+fn a_claim_and_a_fire_take_the_reserve_to_the_last_number() {
+    let mut s = Store {
+        time: T,
+        ..Store::default()
+    };
+    s.outcome(Command::PutFunction(definition()), &key(1))
+        .unwrap();
+    s.outcome(start(), &key(1)).unwrap();
+    assert_room(&s, &claim(&["charge@v1"]), 1, u32::MAX, "claim");
+    let (mut s, _) = timed_step(5, Some(1));
+    s.outcome(start(), &key(1)).unwrap();
+    let lease = claim_due(&mut s, &key(1));
+    s.outcome(begin(&lease, 1, "pay"), &key(1)).unwrap();
+    s.time += 5_000;
+    let limit = ironflowx_execution::FireLimit::new(10).unwrap();
+    let fire = Command::Fire { limit };
+    assert_room(&s, &fire, 2, u32::MAX, "fire");
+    let fired = decided(&s, &fire, &length_of(u32::MAX - 2)).unwrap();
+    assert!(
+        matches!(fired.into_parts().0, Outcome::Fired { fired: 2, .. }),
+        "both runs time out"
+    );
+}
+
+/// OPR-5 with D188: a failed run's fork is offered while its journal has room for the `forked`
+/// entry, an ended run having no reserve, and is then accepted; at the last number it is refused,
+/// so none is offered.
+#[test]
+fn a_fork_is_offered_only_while_the_journal_has_room() {
+    let (mut s, l) = stepped(false);
+    s.outcome(fail_body(&l, true), &key(1)).unwrap();
+    let run = the_run(&s).id;
+    let explained = |read: &str| {
+        let view = Failing { store: &s, read };
+        explain(&view, &run.to_string(), now(s.time), now(s.opened)).map(|e| e.next)
+    };
+    let next = explained(&length_of(u32::MAX - 1)).unwrap();
+    assert_eq!(
+        next.iter().map(|n| n.operation).collect::<Vec<_>>(),
+        ["ForkRun"]
+    );
+    let fork = fork_with(run, 2, None);
+    assert_eq!(
+        next[0].request,
+        format!(r#"{{"run_id":"{run}","from_step":2}}"#)
+    );
+    let forked = decided(&s, &fork, &length_of(u32::MAX - 1));
+    assert!(forked.is_ok(), "{forked:?}");
+    assert_eq!(explained(&length_of(u32::MAX)), Ok(vec![]));
+    assert_eq!(
+        explained("journal_length"),
+        Err(Error::Store("journal_length failed".into()))
+    );
+}
+
+/// D188: a run a caller takes as far as it may, to the last number outside the engine's reserve,
+/// still ends when no caller moves it again. A timed step begun there times out (`StepFailed`,
+/// `Released`); a claim takes the run; its lease and nine more lapse, each claimed again; the
+/// tenth lost lease fails it. The failure is numbered exactly `u32::MAX`, so the reserve is
+/// neither short (a claim would be refused) nor long.
+#[test]
+fn a_run_at_the_callers_edge_ends_at_the_last_journal_number() {
+    let mut s = Store {
+        time: T,
+        ..Store::default()
+    };
+    let d = Definition {
+        step_timeout_seconds: Some(5),
+        max_attempts: Some(1),
+        ..definition()
+    };
+    put_def(&mut s, d).unwrap();
+    s.outcome(start(), &key(1)).unwrap();
+    let lease = claim_10(&mut s, &key(1)).unwrap().to_string();
+    let run = the_run(&s).id;
+    let length = s.journal_length(run).unwrap();
+    // The furthest a caller may take it: the latest number its begin is accepted at.
+    let pay = begin(&lease, 1, "pay");
+    let ahead = (0..=30)
+        .map(|gap| u32::MAX - gap - 1 - length)
+        .find(|ahead| decided(&s, &pay, &format!("journal_length+={ahead}")).is_ok())
+        .expect("a begin is accepted near the last number");
+    s.ahead = ahead;
+    s.outcome(pay, &key(1)).unwrap();
+    s.time += 5_000;
+    let fired = fire(&mut s, 10).into_parts().0;
+    assert!(
+        matches!(fired, Outcome::Fired { fired: 1, .. }),
+        "{fired:?}"
+    );
+    claim_10(&mut s, &key(2)).expect("the released run is claimed");
+    for lost in 1..10 {
+        s.time += 60_000;
+        let claimed = claim_10(&mut s, &key(2));
+        assert!(claimed.is_some(), "claimed after {lost} lost leases");
+    }
+    s.time += 60_000;
+    assert_eq!(
+        claim_10(&mut s, &key(2)),
+        None,
+        "the tenth lost lease fails it"
+    );
+    let r = the_run(&s);
+    assert_eq!(
+        (r.status, r.error.and_then(|e| e.code)),
+        (Status::Failed, Some("ironflowx.executor_lost".into()))
+    );
+    assert_eq!(s.journal_length(run).unwrap() + ahead, u32::MAX);
 }

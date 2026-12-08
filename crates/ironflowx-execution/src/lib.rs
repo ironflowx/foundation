@@ -70,6 +70,13 @@ const WAIT_SECONDS: RangeInclusive<u32> = 0..=20;
 const MAX_LEASES: usize = 100;
 /// Lost leases in a row without progress that fail a run (D97).
 const MAX_LOST_LEASES: u32 = 10;
+/// The last journal numbers of a live run that only a claim and a fire may take (D188): the most
+/// they append to a run no caller moves, so a run that fills its journal still ends. A step
+/// timeout's `StepFailed` (which resets the lost leases) and `Released`, a claim, a claim after
+/// each of the next `MAX_LOST_LEASES - 1` lost leases, and the last lost lease's `RunFailed`.
+pub(crate) const ENGINE_RESERVE: u32 = MAX_LOST_LEASES + 3;
+/// The last journal number a call that names its run may take on a live run (D188).
+pub(crate) const LAST_FOR_CALLER: u32 = u32::MAX - ENGINE_RESERVE;
 /// The most runs one claim fails for their lost leases before it stops, empty.
 const MAX_FAILED_BY_CLAIM: u32 = 100;
 /// The engine's error code for a run that keeps losing its executor.
@@ -1258,6 +1265,27 @@ pub fn decide<V: ExecutionView>(
     draws: Draws<'_>,
 ) -> Result<Decision, Error<V::Error>> {
     let now = now.timestamp();
+    // A claim and a fire pick their runs; every other call names the run it appends to, and a
+    // fork checks its own source, whose status it holds (D188).
+    let last = match cmd {
+        Command::Claim { .. } | Command::Fire { .. } => u32::MAX,
+        Command::Fork { .. } => return decide_command(view, cmd, by, now, opened, draws),
+        _ => LAST_FOR_CALLER,
+    };
+    let decision = decide_command(view, cmd, by, now, opened, draws)?;
+    journal_room(view, &decision.entries, last)?;
+    Ok(decision)
+}
+
+/// [`decide`], before the journal's room is checked.
+fn decide_command<V: ExecutionView>(
+    view: &V,
+    cmd: &Command,
+    by: &Emitter,
+    now: Timestamp,
+    opened: SequencedTime,
+    draws: Draws<'_>,
+) -> Result<Decision, Error<V::Error>> {
     match cmd {
         Command::PutFunction(definition) => put_function(view, definition, now, by),
         Command::StartRun {
@@ -1696,6 +1724,10 @@ fn fork_run<V: ExecutionView>(
             run,
         });
     }
+    // Nothing the engine does appends to an ended run, so a fork of one may take the reserve.
+    let ended = matches!(source.status, Status::Completed | Status::Failed);
+    let last = if ended { u32::MAX } else { LAST_FOR_CALLER };
+    journal_room(view, &entries, last)?;
     let outcome = Outcome::RunStarted {
         run,
         duplicate: false,
@@ -2359,6 +2391,44 @@ fn over<E>(run: &Run) -> Error<E> {
 }
 
 /// A decision with no engine event: every one but a run's end.
+/// Refuses `entries` when they would number a run's journal past its last allowed number, before
+/// anything is appended (D188): `last` for a run that does not end in them, `u32::MAX` for one
+/// that does. A run they create starts its journal with them, so only runs that exist count.
+fn journal_room<V: ExecutionView>(
+    view: &V,
+    entries: &[Entry],
+    last: u32,
+) -> Result<(), Error<V::Error>> {
+    let mut ended = Vec::new();
+    let mut appended: Vec<(RunId, u32)> = Vec::new();
+    for entry in entries {
+        let run = match entry {
+            // A fork's `forked` entry on its source; the new run's entries are its creation's.
+            Entry::RunForked(fork) => Some(fork.source.run_id),
+            Entry::RunCreated { .. } => None,
+            _ => journal_entry(entry, None, None).map(|(run, _)| run),
+        };
+        if let Entry::RunCompleted(RunCompleted { run, .. })
+        | Entry::RunFailed(RunFailed { run, .. }) = entry
+        {
+            ended.push(*run);
+        }
+        match (run, appended.iter_mut().find(|(r, _)| Some(*r) == run)) {
+            (Some(_), Some((_, n))) => *n += 1,
+            (Some(run), None) => appended.push((run, 1)),
+            (None, _) => {}
+        }
+    }
+    for (run, n) in appended {
+        let last = if ended.contains(&run) { u32::MAX } else { last };
+        let length = view.journal_length(run).map_err(Error::Store)?;
+        if u64::from(length) + u64::from(n) > u64::from(last) {
+            return Err(invalid("journal numbers are used up"));
+        }
+    }
+    Ok(())
+}
+
 fn answer<E>(outcome: Outcome, entries: Vec<Entry>) -> Result<Decision, Error<E>> {
     Ok(Decision {
         outcome,
