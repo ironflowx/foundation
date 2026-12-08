@@ -81,10 +81,11 @@ where
         // A resend is not made once the budget is spent, nor sent if it is spent by the time
         // the call, made, is first polled, however long the loop took to get there: the last
         // error is the answer.
-        if resent && tokio::time::Instant::now() >= until {
+        // One reading, for the check and the attempt's time alike.
+        let started = tokio::time::Instant::now();
+        if resent && started >= until {
             return Err(last.expect("a resend follows an error"));
         }
-        let started = tokio::time::Instant::now();
         let ends = (started + wait).min(until);
         // In a block, so a call given up is dropped before the pause, as a transport that
         // cancels on drop needs.
@@ -703,8 +704,8 @@ enum Begun<O> {
 pub struct Attempt<O> {
     /// From 1: one plus the failures recorded for the step.
     pub number: u32,
-    /// The step's deadline, when a timeout applies, on the engine's clock: the loop stops the
-    /// work there.
+    /// The step's deadline, when a timeout applies, on the engine's clock: past it, the loop
+    /// polls the work no more and discards a result it returns (see [`Execution::step`]).
     pub timeout_at: Option<Timestamp>,
     ops: Arc<O>,
     call: Arc<Call>,

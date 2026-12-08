@@ -335,8 +335,11 @@ mod watched {
         /// `Unavailable`, not passed on; with `Unknown`, passed on and its answer lost.
         pub(super) faults: Mutex<Vec<(&'static str, ErrorKind)>>,
         /// Operations, by method name, every call of which is passed on and none answered: the
-        /// first's answer never comes, and each later one's is lost (`Unknown`).
+        /// first's answer never comes, and each later one's is lost (`Unknown`), its message
+        /// naming the call, counted from 1.
         pub(super) unanswered: Vec<&'static str>,
+        /// Of [`Self::unanswered`]'s operations, those no call of which is answered at all.
+        pub(super) hung: Vec<&'static str>,
         /// The heartbeats, counted from 1, never passed on, nor answered.
         pub(super) stalled: Vec<usize>,
         /// A heartbeat, counted from 1, passed on at the first time after [`Self::follow`]'s
@@ -372,6 +375,7 @@ mod watched {
                 heartbeat_delay: None,
                 faults: Mutex::new(Vec::new()),
                 unanswered: Vec::new(),
+                hung: Vec::new(),
                 stalled: Vec::new(),
                 late: None,
                 requests: Log::new(),
@@ -617,15 +621,15 @@ mod watched {
                             self.answered(method, &answer, heartbeat).await;
                             if self.unanswered.contains(&method) {
                                 let note = format!("{method} unanswered");
-                                let first = self.seen.all().iter().all(|n| *n != note);
+                                let call = 1 + self.seen.all().iter().filter(|n| **n == note).count();
                                 self.seen.push(note);
-                                if first {
+                                if call == 1 || self.hung.contains(&method) {
                                     let _given_up = CallGivenUp(self, method);
                                     std::future::pending::<()>().await;
                                 }
                                 return Err(OpError {
                                     kind: ErrorKind::Unknown,
-                                    message: format!("{method}'s answer was lost"),
+                                    message: format!("{method}'s answer was lost, call {call}"),
                                     hint: None,
                                     reason: None,
                                 });
@@ -1146,23 +1150,25 @@ async fn drive(watched: &watched::Watched, driven: &Driven, until: &str) {
                 tokio::task::yield_now().await;
             }
             let seen = watched.seen.all();
-            if seen.iter().any(|n| n == until) {
-                return;
+            // In the order noted: the first that ends the drive decides it.
+            for noted in &seen {
+                if noted == until {
+                    return;
+                }
+                assert!(
+                    noted != RIVAL_CLAIMED,
+                    "the rival took the run before {until} was noted: {seen:?}"
+                );
+                assert!(
+                    noted != "complete_run answered",
+                    "the run completed before {until} was noted: {seen:?}"
+                );
+                // No driven scenario's body fails, so a run failure is the loop's own mistake.
+                assert!(
+                    !noted.starts_with("fail_run at"),
+                    "the run failed before {until} was noted: {seen:?}"
+                );
             }
-            assert!(
-                !seen.iter().any(|n| n == RIVAL_CLAIMED),
-                "the rival took the run before {until} was noted: {seen:?}"
-            );
-            assert!(
-                until == "complete_run answered"
-                    || !seen.iter().any(|n| n == "complete_run answered"),
-                "the run completed before {until} was noted: {seen:?}"
-            );
-            // No driven scenario's body fails, so a run failure is the loop's own mistake.
-            assert!(
-                !seen.iter().any(|n| n.starts_with("fail_run at")),
-                "the run failed before {until} was noted: {seen:?}"
-            );
             if !watched.busy() {
                 break seen;
             }
@@ -2601,7 +2607,10 @@ async fn sends_no_report_once_its_budget_is_spent() {
     );
     assert_eq!(
         (ended.kind, ended.message.as_str()),
-        (ErrorKind::Unknown, "complete_step's answer was lost"),
+        (
+            ErrorKind::Unknown,
+            "complete_step's answer was lost, call 3"
+        ),
         "the loop ended on the lost reply before it"
     );
     assert_eq!(
@@ -2614,6 +2623,49 @@ async fn sends_no_report_once_its_budget_is_spent() {
             "released 1",
         ]
     );
+    drop(watched);
+    rig.shut().await;
+}
+
+/// A last attempt the budget cuts short is given only what is left of it, and its error says
+/// so: no answer within that time, not within a third of the lease.
+async fn gives_a_last_attempt_only_the_budget_left() {
+    let rig = Rig::open().await;
+    rig.put(function("ship")).await;
+    let (mut watched, driven) = following(&rig).await;
+    watched.unanswered = vec!["complete_step"];
+    watched.hung = vec!["complete_step"];
+    let watched = Arc::new(watched);
+    let executor = executor_on(Arc::clone(&watched), &rig)
+        .lease_seconds(10)
+        .function("ship", "v1", |mut execution| async move {
+            execution
+                .step("ship", None, |_| async { Ok(b"1".to_vec()) })
+                .await
+        });
+    // Due before the loop claims, so its first claim does not wait.
+    let run_id = rig.start("ship").await;
+    let served = rig.serve(executor);
+    drive(&watched, &driven, "release_run answered").await;
+    let noted = renewals(&watched);
+    let sends: Vec<i64> = noted
+        .iter()
+        .filter_map(|n| n.strip_prefix("complete_step at ")?.parse().ok())
+        .collect();
+    // Each waits three seconds, then a pause: the third is sent at about 6500, with 2500 left.
+    assert!(
+        matches!(sends[..], [0, 3_250..=3_252, 6_500..=6_504]),
+        "three reports were sent: {noted:?}"
+    );
+    let ended = ended(served).await;
+    let left = Duration::from_millis(u64::try_from(9_000 - sends[2]).expect("before the budget"));
+    assert_eq!(
+        (ended.kind, ended.message),
+        (ErrorKind::Unknown, format!("no answer within {left:?}")),
+        "the last attempt's error names the time it was given"
+    );
+    assert_eq!(rig.outcome(&run_id).await, (RunStatus::Queued, None));
+    driven.release();
     drop(watched);
     rig.shut().await;
 }
@@ -2644,6 +2696,7 @@ macro_rules! each_scenario {
             retries_a_body_whose_own_call_is_unavailable,
             retries_a_body_whose_error_message_is_unreportable,
             sends_no_report_once_its_budget_is_spent,
+            gives_a_last_attempt_only_the_budget_left,
             stops_when_a_later_claim_takes_the_run,
             stops_when_a_step_times_out,
             forwards_pieces_only_while_it_holds_the_run,
