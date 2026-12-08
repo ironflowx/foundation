@@ -2,13 +2,13 @@
 
 What a client of the engine must do. A client is a program that calls the engine's operations over the wire: an **executor**, which claims runs and performs their code, or a caller, which emits events, starts runs and reads them. This page is for whoever writes one, by hand or by generating it. It states what a client does with each answer and links the rule it follows from. The rules themselves are in [`architecture.md`](architecture.md), and this page restates none of them: where the two seem to differ, the rule wins and this page is wrong.
 
-The executor's loop as pseudocode, and the reference executors, are `ironflowx/ironflow`'s ([`docs/executors.md`](https://github.com/ironflowx/ironflow/blob/main/docs/executors.md)), as is the `ironflowx` binary that serves an engine (D85, D119).
+The executor's loop as pseudocode, and the reference executors, are `ironflowx/ironflow`'s ([`docs/executors.md`](https://github.com/ironflowx/ironflow/blob/main/docs/executors.md)), as is the `ironflowx` binary that serves an engine (D85, D119). An app that runs its functions' code in the engine's own process copies a reference loop in Rust, [`examples/embed/src/executor.rs`](../examples/embed/src/executor.rs), which calls the same operations in process (D189).
 
 ## Scope
 
 - **The schema.** Package `ironflowx.v1`, the `.proto` files in [`crates/ironflowx-proto/proto/ironflowx/v1/`](../crates/ironflowx-proto/proto/ironflowx/v1/). Generate the types from them; each field's comment there says its range and what its absence means. JSON field names are the proto's snake_case names, and a `json_text` field is a string holding JSON text ([Proto](architecture.md#proto)).
 - **The wire.** Connect over HTTP, JSON or binary; gRPC and gRPC-Web are served too ([Wire](architecture.md#wire)). The key goes in `Authorization: Bearer <key>` and nowhere else. A failure carries `ErrorInfo { kind, message, hint, reason }` as a detail; branch on `kind`, then on `reason` where this page names one, never on `message` or `hint`, which are for people ([Errors](architecture.md#errors), [Refusal reasons](architecture.md#refusal-reasons)).
-- **The version.** A client targets a foundation release. Each release only adds to the one before: what `ExecutionService` sends and answers keeps its shape, byte for byte, but for the optional fields a release lists (D163, D167), and every other field of the proto keeps its number, name and type (TMR-11, `ci/proto-fields.sh`). So a client written for an earlier release keeps working against a later engine. What each release added is under [Protocol changes](#protocol-changes).
+- **The version.** A client targets a foundation release. Each release only adds to the one before: what `ExecutionService` sends and answers keeps its shape, byte for byte, but for the optional fields a release lists (D163, D167), and every other field of the proto keeps its number, name and type (TMR-11, `ci/proto-fields.sh`). So a client written for a release from 0.4 on still decodes a later engine's answers, provided it skips fields it does not know, as binary Protobuf does and a JSON parser does only when told to (`ignore_unknown_fields` or its like); 0.4 itself changed answers a 0.3 client reads (Protocol changes, 0.4). What it does with a value a later release allows is its own: 0.5's event data may be other than JSON (Protocol changes, 0.5). No field of the wire carries the version: a client declares the release it targets, as "protocol 0.6", and an engine of that release or a later one serves it, from 0.4 on (D190). What each release added is under [Protocol changes](#protocol-changes).
 
 ## Calls and scopes
 
@@ -99,7 +99,7 @@ One row per answer an executor can get and per refusal it must handle. "Stop" me
 | <a id="begin-failed"></a>`BeginStep` | `failed { error }` | Do not do the work. The code sees the step's recorded failure and decides: go on, or end the run with it (`FailRun` with `failed_step`). This is also how the code learns of a `once` step's unknown outcome and of a final step timeout |
 | <a id="begin-ended"></a>`BeginStep` | `ended { run }` | Stop. The run has ended: completed, or failed by a step-order mismatch, too many steps, its run timeout, ten lost leases or another call. `run.status` and `run.error` say how |
 | <a id="begin-sleeping"></a>`BeginStep` | `sleeping { due_at }` | Stop. The sleep ended this execution with nothing counted, and the run is queued until `due_at`; a claim then takes it, and the next execution's begin of the sleep answers `completed` ([Sleep](architecture.md#sleep)). Do not release it |
-| <a id="begin-run-for-sleep"></a>`BeginStep` with a sleep | `run`, from an engine before 0.6 | The engine ignored the sleep. Do not treat the wait as done: fail the step with `final`, so the run stops where it can be seen (T14; the reference executors use the code `sleep_unsupported`) |
+| <a id="begin-run-for-sleep"></a>`BeginStep` with a sleep | `run`, from an engine before 0.6, or at a position an earlier execution began as work, as one under another code label before a relabel | The engine ignored the sleep, or the position is a step to do. Do not treat the wait as done: fail the step with `final`, so the run stops where it can be seen (T14; the reference executors use the code `sleep_unsupported`) |
 | <a id="complete-step-completed"></a>`CompleteStep` | `completed { output }` | Go on with `output`: the first output reported stands, which may not be this one (RUN-3) |
 | <a id="complete-step-failed"></a>`CompleteStep` | `failed { error }` | A failure was recorded first. Go on as for `BeginStep`'s `failed` |
 | <a id="fail-step-retry"></a>`FailStep` | `retry { due_at }` | Stop. The retry ended this execution, and the run is queued until `due_at` with the step still open; a later execution begins it again |
@@ -161,4 +161,38 @@ An executor that shows a reader pieces of a step's output before it reports the 
 
 ## Protocol changes
 
-What each release added to the protocol is to be listed here ([#398](https://github.com/ironflowx/foundation/issues/398)). Until then, `decisions.md` holds it: 0.6's additions to `ExecutionService` are in D167, D172 and D174.
+What each release added to the protocol, from 0.4, the first with runs. From 0.4 on, no release changes a field's number, name or type, and none changes an answer but those it lists here, so a client ignores what it does not use (D163, D167, TMR-11). A refusal reason is `ErrorInfo.reason` ([Refusal reasons](architecture.md#refusal-reasons)); an explanation's reason is `Explanation.reason` ([Explain](architecture.md#explain)).
+
+### 0.4
+
+- **Functions, runs and executions** (D86, D87, D90): `FunctionService` (`PutFunction`, `GetFunction`, `ListFunctions`), `RunService` (`StartRun`, `GetRun`, `ListRuns`) and `ExecutionService` (`ClaimRun`, `BeginStep`, `CompleteStep`, `FailStep`, `CompleteRun`, `FailRun`, `Heartbeat`, `ReleaseRun`). `ExecutionService` as 0.4 shipped it is the base later releases add to (D163).
+- **The `execute` scope** (D107), in `CreateKeyRequest.scopes`, `KeyInfo.scopes` and `WhoamiResponse.scopes`. A bootstrap, seed or recovered key holds it, so a 0.3 client, which refuses the scope, fails to decode its `Whoami` and any key page holding such a key.
+- **An embedder's call** (D121): `WhoamiResponse.key_id` is optional, absent for an embedder's call, which no door carries. One answer changes: `KeyInfo.created_by` is `embedder:<name>` for a key an embedder created, and a 0.3 client fails to decode a page holding one.
+- **`Conflict`** (D106), `failed_precondition` on the wire, always with `ErrorInfo`.
+
+### 0.5
+
+- **Refusal reasons** (D134): `ErrorInfo.reason` (field 4), with the first reasons: `name_required`, `name_too_long`, `name_empty_segment`, `name_invalid_character`, `name_reserved`, `data_too_large`, `metadata_too_large`, `metadata_not_object`, `version_out_of_range`, `invalid_idempotency_key`, `value_too_large`, `json_duplicate_key`, `json_nul`, `data_reserved_key`, `invalid_json`, `batch_too_many_items` and `batch_too_large`.
+- **Event data with a content type** (D138): `EmitRequest.content_type` (6), so each of `EmitBatch`'s items too, and `Event.content_type` (9). An event emitted with `text/event-stream` carries that text in `Event.data`, so a 0.4 client that parses `data` as JSON fails when that text is not valid JSON, in `GetEvent`, `ListEvents` and a claim's `event` alike; reasons `content_type_unknown`, `data_not_utf8` and `data_nul`.
+- **Find events** (D131): `GetEventRequest.idempotency_key` (2), with `event_id` now optional, exactly one of the two; `ListEventsRequest.name` (3).
+- **Keys by label** (D135): `CreateKeyRequest.if_label_absent` (4), `Conflict` when a key holds the label; `ListKeysRequest.label` (3).
+- **Runs by label** (D139): `ListRunsRequest.code` (6).
+- **The journal** (D140, D159): `GetRunJournal`, by `position` (2), `limit` (3) and `cursor` (4), answering `next` (2); `JournalEntry` and its kinds' messages; reason `position_out_of_range`.
+- **Fork** (D144–D149, D160): `ForkRun`, by `run_id` (1), `from_step` (2), an optional `code` (3) and `idempotency_key` (4), answering `duplicate` (2) when the key already started or forked a run of the same function, after the request's checks, `Run.forked_from` (19), `ForkSource`, the journal's `forked` entry, with `ForkTarget` on the source's side, and `carried` entries; reasons `from_step_out_of_range`, `steps_not_recorded` and `idempotency_key_other_function`.
+- **Relabel** (D150–D153): `RelabelRun`, with `if_unheld`, answering `run` (1) and `changed` (2), false for a live run already on the label, and the journal's `relabelled` entry; reasons `run_ended` and `run_held`. One answer changes: `ReleaseRun` from an execution a relabel ended is `Conflict` (D151).
+- **Explain** (D154–D158, D161): `ExplainRun`, `Explanation` and `Next`, with the reasons `waiting_for_claim`, `retry_delay`, `leased`, `lease_lapsed`, `completed` and `failed`, and a fork's `forked_from` (22).
+
+No execution request or answer changed shape but by two fields executors read: `Event.content_type`, in a claim's `event`, and `ErrorInfo.reason`, in a refusal and in a heartbeat item's `error` (D151, D163).
+
+### 0.6
+
+`ExecutionService`'s additions are D167's list, completed by D172 and D174.
+
+- **Sleep** (D166, D167, D172): `BeginStepRequest.sleep_seconds` (6) and `sleep_until` (7), in the oneof `sleep`, and the answer `BeginStepResponse.sleeping` (5), a `Sleeping { due_at }`. The execution the sleep ended fares as a released one while the run stays queued: its `ReleaseRun` answers the sleep's `due_at` and appends nothing, and its next `BeginStep` is `Conflict` ([Sleep](architecture.md#sleep)); reasons `sleep_out_of_range` and `sleep_with_step_fields`. The journal's `step_began` gains `sleep_until` (6); explain gains the reason `sleeping` and `queued_because: slept` (D168).
+- **Run timeout** (D170, D177): `PutFunctionRequest.run_timeout_seconds` (7) and `Function.run_timeout_seconds` (9); `Run.deadline` (20), `Explanation.deadline` (24), and `deadline` on the journal's `created` (5) and `forked` (8) entries. A run that times out fails with the error code `ironflowx.run_timed_out` (D171).
+- **Step timeout** (D174–D176, D178): `PutFunctionRequest.step_timeout_seconds` (8), `Function.step_timeout_seconds` (10) and `BeginStepRequest.timeout_seconds` (8); the answer `StepRun.timeout_at` (2); `Run.step_deadline` (21), `Explanation.step_deadline` (23) and the journal's `step_began.deadline` (7). A timed-out step fails its attempt with the error code `ironflowx.step_timed_out`, a final timeout recording it as the step's failure, and while the run stays queued, before its next claim, the timed-out execution's calls, and its lease's item in a `Heartbeat`, answer `Conflict`, `this execution timed out`, but `CompleteStep` and `FailStep` of a step whose outcome is recorded, which answer it ([Step timeouts](architecture.md#step-timeouts), D176, D178).
+
+### 0.7, unreleased
+
+- **Waiting for a run** (D186): `GetRunRequest.seen_journal_length` (2) and `wait_seconds` (3), and `Run.journal_length` (22); reason `wait_without_seen_journal_length`.
+- **Room for a run to end** (D188): a call that would number a journal entry past `u32::MAX`, or a call naming a live run, and leaving it live, that would number one into the engine's reserve ([The journal](architecture.md#the-journal)), is `Invalid`, `journal numbers are used up`.

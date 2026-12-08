@@ -5,8 +5,8 @@ use ironflowx_core::{Emitter, RunId, Scope, SequencedTime, Timestamp};
 
 use crate::{
     DEFAULT_MAX_ATTEMPTS, Error, ExecutionView, ForkSource, Function, MAX_LOST_LEASES, Origin,
-    Refusal, RetryTarget, Run, RunError, Status, StepRef, TOO_MANY_STEPS, lapses_at, open_deadline,
-    refused,
+    Refusal, RetryTarget, Run, RunError, Status, StepRef, TOO_MANY_STEPS, has_room, lapses_at,
+    open_deadline, refused,
 };
 
 /// The entry that last left a run queued, as a waiting run's `queued_because` names it.
@@ -217,7 +217,7 @@ pub fn explain<V: ExecutionView>(
         },
         Status::Failed => {
             let error = run.error.clone().expect("a failed run has an error");
-            next.push(fork_next(view, &run, &error)?);
+            next.extend(fork_offer(view, &run, &error)?);
             Reason::Failed {
                 ended_at: run.ended_at.expect("an ended run has an end time"),
                 error,
@@ -260,14 +260,17 @@ fn held<V: ExecutionView>(
 
 /// A relabel to the function's label, with `if_unheld`, so a change of label sent while an
 /// execution holds the run is refused (O17).
-/// [`relabel_next`], when the run's journal has room for the relabel's entry: one at the last
-/// journal number is refused (`journal numbers are used up`), so none is offered (OPR-5).
+/// [`relabel_next`], when the run's journal has room for the relabel's entry outside the
+/// engine's reserve: one into it is refused (`journal numbers are used up`), so none is offered
+/// (OPR-5, D188).
 fn relabel_offer<V: ExecutionView>(
     view: &V,
     run: &Run,
     function_code: Option<&str>,
 ) -> Result<Option<Next>, Error<V::Error>> {
-    if function_code.is_none() || view.journal_length(run.id).map_err(Error::Store)? == u32::MAX {
+    if function_code.is_none()
+        || !has_room(view.journal_length(run.id).map_err(Error::Store)?, 1, true)
+    {
         return Ok(None);
     }
     Ok(relabel_next(run, function_code))
@@ -310,6 +313,20 @@ fn fork_from<V: ExecutionView>(
         return Ok(n);
     }
     Ok(n + 1)
+}
+
+/// [`fork_next`], when the failed run's journal has room for the fork's entry on it: an ended
+/// run needs no reserve, but one at the last journal number is refused (`journal numbers are
+/// used up`), so none is offered (OPR-5, D188).
+fn fork_offer<V: ExecutionView>(
+    view: &V,
+    run: &Run,
+    error: &RunError,
+) -> Result<Option<Next>, Error<V::Error>> {
+    if !has_room(view.journal_length(run.id).map_err(Error::Store)?, 1, false) {
+        return Ok(None);
+    }
+    fork_next(view, run, error).map(Some)
 }
 
 /// A fork of a failed run from [`fork_from`]'s step, on the function's label: its effect says

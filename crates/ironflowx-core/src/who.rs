@@ -66,7 +66,7 @@ impl SubmitAs {
 
     /// A key's attribution. A clippy `disallowed-methods` entry bans this call outside the
     /// credentials crate, and `ci/no-key-attribution.sh` where clippy cannot see: inside core,
-    /// behind an off feature and in doc examples (D17, D36, D188).
+    /// behind an off feature and in doc examples (D17, D36, D191).
     pub const fn key(id: KeyId) -> Self {
         Self(Who::Key(id))
     }

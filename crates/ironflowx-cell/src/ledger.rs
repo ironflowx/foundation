@@ -588,7 +588,8 @@ impl Ledger {
 
     /// The earliest effective deadline still pending, passed or not, once the read store holds
     /// every write acknowledged before this call: of a run that has not ended, or of a step
-    /// deadline that counts, for this open (T9); `None` when there is neither. With it, the event
+    /// deadline that counts, for this open (T9), leaving out one whose run's journal has no room
+    /// for its fire, as a fire does (D188); `None` when there is neither. With it, the event
     /// time it read at, the later of the clock and the last record's (D7), as a fire takes it: a
     /// deadline at or before it is grounds to submit a fire, which the timer driver judges by it
     /// and not by a later reading of a clock that may have gone back. The writer decides, at its
@@ -605,7 +606,6 @@ impl Ledger {
         let (opened, progress, clock) = (self.opened, self.progress.clone(), self.clock.clone());
         let next = self
             .read(move |v| {
-                use ironflowx_execution::ExecutionView as _;
                 // The event time, as a fire takes it, so a step whose run's own deadline has
                 // passed is left out as fire leaves it out.
                 let last = progress.borrow().time;
@@ -613,10 +613,7 @@ impl Ledger {
                     return Ok(None);
                 };
                 let now = last.map_or(now, |t| t.max(now));
-                let run = v.deadlines(1).map_err(Error::Store)?;
-                let step = v.step_deadlines(now, opened, 1).map_err(Error::Store)?;
-                let run = run.first().map(|&(_, deadline)| deadline);
-                let next = run.into_iter().chain(step.first().map(|s| s.2)).min();
+                let next = ironflowx_execution::next_due(v, now, opened)?;
                 Ok(Some((next, now)))
             })
             .await;

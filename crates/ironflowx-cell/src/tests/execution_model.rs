@@ -696,7 +696,8 @@ impl Model {
 
     /// The `next`s the model expects of a run's explanation at `now`: the relabel to its
     /// function's label, `if_unheld`, for a run a claim may take on another label (O17), and the
-    /// fork of a failed run, from `fork_from` (D161).
+    /// fork of a failed run, from `fork_from` (D161). Its runs' journals stay far from the
+    /// engine's reserve, so neither is ever left out for room (D188).
     fn nexts(&self, run: &Run, now: Timestamp) -> Vec<(&'static str, String, Command)> {
         if run.status == Status::Failed {
             let from_step = self.fork_from(run);
