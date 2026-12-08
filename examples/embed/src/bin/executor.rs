@@ -2648,14 +2648,26 @@ async fn gives_a_last_attempt_only_the_budget_left() {
     let served = rig.serve(executor);
     drive(&watched, &driven, "release_run answered").await;
     let noted = renewals(&watched);
-    let sends: Vec<i64> = noted
-        .iter()
-        .filter_map(|n| n.strip_prefix("complete_step at ")?.parse().ok())
-        .collect();
+    let times = |what: &str| -> Vec<i64> {
+        noted
+            .iter()
+            .filter_map(|n| n.strip_prefix(what)?.parse().ok())
+            .collect()
+    };
+    let sends = times("complete_step at ");
     // Each waits three seconds, then a pause: the third is sent at about 6500, with 2500 left.
     assert!(
-        matches!(sends[..], [0, 3_250..=3_252, 6_500..=6_504]),
-        "three reports were sent: {noted:?}"
+        matches!(sends[..], [0, _, _])
+            && sends
+                .windows(2)
+                .all(|pair| (3_250..=3_252).contains(&(pair[1] - pair[0]))),
+        "three reports were sent, each a wait and a pause after the last: {noted:?}"
+    );
+    assert!(
+        times("complete_step given up at ")
+            .last()
+            .is_some_and(|at| (9_000..=9_002).contains(at)),
+        "the last attempt was given up as the budget was spent: {noted:?}"
     );
     let ended = ended(served).await;
     let left = Duration::from_millis(u64::try_from(9_000 - sends[2]).expect("before the budget"));
