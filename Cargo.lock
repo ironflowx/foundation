@@ -1225,7 +1225,7 @@ dependencies = [
 
 [[package]]
 name = "ironflowx"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "ironflowx-cell",
  "ironflowx-core",
@@ -1236,7 +1236,7 @@ dependencies = [
 
 [[package]]
 name = "ironflowx-authz"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "base64 0.23.1",
  "ironflowx-core",
@@ -1246,7 +1246,7 @@ dependencies = [
 
 [[package]]
 name = "ironflowx-behaviors"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "axum",
  "connectrpc",
@@ -1267,7 +1267,7 @@ dependencies = [
 
 [[package]]
 name = "ironflowx-cell"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "getrandom 0.4.3",
  "ironflowx-core",
@@ -1282,7 +1282,7 @@ dependencies = [
 
 [[package]]
 name = "ironflowx-codegen"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "jsonschema",
  "prost-reflect",
@@ -1293,7 +1293,7 @@ dependencies = [
 
 [[package]]
 name = "ironflowx-core"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "serde_core",
  "uuid",
@@ -1302,7 +1302,7 @@ dependencies = [
 
 [[package]]
 name = "ironflowx-crash-test"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "ironflowx-authz",
  "ironflowx-cell",
@@ -1317,7 +1317,7 @@ dependencies = [
 
 [[package]]
 name = "ironflowx-doors"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "axum",
  "buffa",
@@ -1332,7 +1332,7 @@ dependencies = [
 
 [[package]]
 name = "ironflowx-events"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "ironflowx-core",
  "serde_core",
@@ -1341,7 +1341,7 @@ dependencies = [
 
 [[package]]
 name = "ironflowx-execution"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "ironflowx-core",
  "ironflowx-events",
@@ -1350,7 +1350,7 @@ dependencies = [
 
 [[package]]
 name = "ironflowx-host"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "axum",
  "hyper",
@@ -1369,7 +1369,7 @@ dependencies = [
 
 [[package]]
 name = "ironflowx-operations"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "getrandom 0.4.3",
  "ironflowx-authz",
@@ -1388,7 +1388,7 @@ dependencies = [
 
 [[package]]
 name = "ironflowx-proto"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "base64 0.22.1",
  "buffa",
@@ -1409,7 +1409,7 @@ dependencies = [
 
 [[package]]
 name = "ironflowx-store"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "ironflowx-authz",
  "ironflowx-core",

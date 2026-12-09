@@ -7,6 +7,6 @@ default-run = "embed"
 edition = "2024"
 
 [dependencies]
-ironflowx = "0.6.0"
+ironflowx = "0.7.0"
 # The executor loop needs `macros` and `time`; its scenarios pause tokio's clock with `test-util`.
 tokio = { version = "1", default-features = false, features = ["macros", "rt", "test-util", "time"] }
