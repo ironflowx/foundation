@@ -11,8 +11,9 @@
 # which reads the app branch conformance tests (D122); ci/survivors.sh, which mutates changed `?`s
 # and SQL (D129); ExecutionService's descriptor as v0.5.0's, but for 0.6's additions (OPR-9);
 # every field of the published proto set as ci/descriptor-check/fields.txt lists it, v0.5.0's among
-# them (TMR-11); and each check rejecting its fixture. The clippy job enforces the call bans on the
-# real crates.
+# them (TMR-11); docs/protocol.md's obligations, a row for each answer and `Conflict` or
+# `Unavailable` reason (#399); and each check rejecting its fixture. The clippy job enforces the
+# call bans on the real crates.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -635,6 +636,25 @@ rejects until-retyped "execution.proto: message BeginStepRequest differs"
 rejects until-out-of-oneof "execution.proto: message BeginStepRequest differs"
 rejects new-message-changed "execution.proto: message Sleeping is new"
 rejects moved-type ".ironflowx.v1.StepRef: moved from ironflowx/v1/run.proto to ironflowx/v1/step_ref.proto"
+
+# #399: docs/protocol.md has an obligations row for each answer, each `Conflict` or `Unavailable`
+# reason, and each of those kinds without a reason (the rules: ci/descriptor-check's
+# protocol_doc, whose unit tests run first). `ok` has every row in each shape a row takes;
+# `missing` names each row it lacks; `no-reasons`, whose reasons heading is renamed, is refused
+# rather than checked against nothing.
+cargo test --quiet --locked --manifest-path ci/descriptor-check/Cargo.toml protocol_doc
+ci/protocol-doc.sh
+ci/protocol-doc.sh ci/fixtures/protocol-doc/ok
+ci/must-reject.sh "for ClaimRun's answer \`claim\`" "for BeginStep's answer \`run\`" \
+  "for BeginStep's answer \`sleeping\`" "for Heartbeat's answer \`error\`" \
+  "for ReleaseRun's answer \`due_at\`" "for the Conflict reason \`run_held\`" \
+  "for the Conflict reason \`run_ended\`" "for the Unavailable reason \`draining\`" \
+  "for the Unavailable reason \`lease_taken\`" "for the Unavailable reason \`engine_full\`" \
+  "for the Conflict reason \`run_moved\`" "for the Unavailable reason \`engine_busy\`" \
+  "for a refusal of kind Unavailable without a reason" -- \
+  ci/protocol-doc.sh ci/fixtures/protocol-doc/missing
+ci/must-reject.sh "no table under '### Refusal reasons'" -- \
+  ci/protocol-doc.sh ci/fixtures/protocol-doc/no-reasons
 
 # TMR-11: every field and extension of every message the proto set publishes is
 # ci/descriptor-check/fields.txt's, and v0.5.0's are among them as they were. Run.deadline (0.6),
