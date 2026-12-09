@@ -1253,6 +1253,10 @@ fn an_item_s_docs_are_rustdoc_s_whatever_its_head() {
             "extern crate self as api;\npub struct W;\nmacro_rules! make { ($($lint:ident)?; $k:tt, $body:tt) => {\n/// ```\n$(#[allow($lint)])?\n$k ::api::W $body\n}; }\nmake!(dead_code; impl, {\n    //! Self::key();\n    //! ```\n});\n",
             "lib.rs:5: docs whose item a macro hides, which this check cannot read, so it refuses it: $(#[allow($lint)])?\n",
         ),
+        (
+            "macro_rules! make { ($($l:ident)?) => {\n/// ```\n$(#[allow($l)])?\npub fn f() {\n    //! Self::key();\n    //! ```\n}\n}; }\nmake!(dead_code);\n",
+            "lib.rs:3: docs whose item a macro hides, which this check cannot read, so it refuses it: $(#[allow($l)])?\n",
+        ),
         // ...or ends, with the docs inside it...
         (
             "extern crate self as api;\npub struct W;\nmacro_rules! make { ($($lint:ident)?; $k:tt, $body:tt) => {\n$(\n/// ```\n#[allow($lint)]\n)?\n$k ::api::W $body\n}; }\nmake!(dead_code; impl, {\n    //! Self::key();\n    //! ```\n});\n",
@@ -1280,10 +1284,24 @@ fn an_item_s_docs_are_rustdoc_s_whatever_its_head() {
             "pub fn f() -> [u8; stringify![/** ```text */].len()] {\n    //! ```\n    //! struct Marker;\n    //! impl Marker { fn key() {} }\n    //! Marker::key();\n    //! ```\n    todo!()\n}\n",
             "lib.rs:1: docs whose item a macro hides, which this check cannot read, so it refuses it: pub fn f() -> [u8; stringify![/** ```text */].len()] {\nlib.rs:5:     //! Marker::key();\n",
         ),
-        // ...where a `}` ends a field's docs, which none joins...
+        // ...or a `}`, which a brace group's docs reach alike...
+        (
+            "macro_rules! document { ({$($d:tt)*} $i:item) => { $($d)* $i }; }\ndocument! {\n    {/** ``` */}\n    pub fn f() {\n        //! struct Marker;\n        //! impl Marker { fn key() {} }\n        //! Marker::key();\n        //! ```\n    }\n}\n",
+            "lib.rs:3: docs whose item a macro hides, which this check cannot read, so it refuses it:     {/** ``` */}\n",
+        ),
         (
             "pub fn f() -> [u8; stringify!{/** ```text */}.len()] {\n    //! ```\n    //! struct Marker;\n    //! impl Marker { fn key() {} }\n    //! Marker::key();\n    //! ```\n    todo!()\n}\n",
-            "lib.rs:5:     //! Marker::key();\n",
+            "lib.rs:1: docs whose item a macro hides, which this check cannot read, so it refuses it: pub fn f() -> [u8; stringify!{/** ```text */}.len()] {\nlib.rs:5:     //! Marker::key();\n",
+        ),
+        // ...where a `,` ends a field's docs, which none joins...
+        (
+            "pub struct Pair(/** First coordinate. */ pub u8, pub u8);\n",
+            "",
+        ),
+        // ...though a macro may forward docs a `,` ends (a listed limit)...
+        (
+            "macro_rules! document { ($d:tt $e:tt, $i:item) => { $d $e $i }; }\ndocument! {\n    /** ``` */,\n    pub fn f() {\n        //! struct Marker;\n        //! impl Marker { fn key() {} }\n        //! Marker::key();\n        //! ```\n    }\n}\n",
+            "",
         ),
         // ...and so even where nothing joins them, as in `stringify!`'s input (a listed limit),
         // where docs are also read as docs...
@@ -1311,7 +1329,7 @@ fn an_item_s_docs_are_rustdoc_s_whatever_its_head() {
         // apart (a listed limit)...
         (
             "macro_rules! accepts {\n    (\n        /// Header\n        $($tail:tt)*\n    ) => { pub struct S; };\n}\naccepts! {\n    /// Header\n    end\n}\n",
-            "lib.rs:4: docs whose item a macro hides, which this check cannot read, so it refuses it:         $($tail:tt)*\n",
+            "lib.rs:4: docs whose item a macro hides, which this check cannot read, so it refuses it:         $($tail:tt)*\nlib.rs:9: docs whose item a macro hides, which this check cannot read, so it refuses it:     end\n",
         ),
         (
             "pub mod api { pub struct Value; }\nmacro_rules! wrap { ($m:ident) => {\n    pub enum Wrapper {\n        Item(\n            /// Stores the value.\n            $m::Value\n        )\n    }\n}; }\nwrap!(api);\n",

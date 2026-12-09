@@ -866,7 +866,7 @@ enum Body {
     /// A head a macro variable opens before `::`, which may be a keyword (`$k` as `impl`: its
     /// body's inner docs, a macro may supply them, join the outer ones) or a path's first name
     /// (`$m` as a crate's: a macro call, whose docs end with it), or a macro repetition opens
-    /// or a `)` or `]` closes.
+    /// or a `)`, `]` or `}` closes.
     /// The check does not tell an item's head from a field's, a match arm's or a macro matcher's.
     Unread,
 }
@@ -904,9 +904,9 @@ fn inner_body(tokens: &[Token<'_>], at: usize) -> Body {
     };
     let head = &tokens[at];
     // So is a repetition (`$(#[allow($l)])? $k ::api::W $body`): what it holds, an attribute
-    // before the head or the item itself, the check does not read. So are docs a `)` or `]`
-    // closes before a body (`$(/// ..\n#[allow($l)])?`, `[$(#[doc = $d])*] fn f()`, or
-    // `stringify!(/// ..)`), as a macro may put them before any item; a `}` ends a field's.
+    // before the head or the item itself, the check does not read. So are docs a `)`, `]` or
+    // `}` closes before a body or a `,` (`$(/// ..\n#[allow($l)])?`, `{/** .. */} fn f()`,
+    // `stringify!(/// ..)`), as a macro may put them before any item; a `,` ends a field's.
     if head.kind == TokenKind::Dollar
         && tokens
             .get(at + 1)
@@ -957,15 +957,15 @@ fn inner_body(tokens: &[Token<'_>], at: usize) -> Body {
                 };
             }
             TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace => groups += 1,
-            TokenKind::CloseParen | TokenKind::CloseBracket if groups == 0 => return Body::Unread,
             TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace
-                if groups > 0 =>
+                if groups == 0 =>
             {
-                groups -= 1
+                return Body::Unread;
             }
+            TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => groups -= 1,
             TokenKind::Lt if groups == 0 => generics += 1,
             TokenKind::Gt if groups == 0 && !arrow => generics = generics.saturating_sub(1),
-            TokenKind::Semi | TokenKind::CloseBrace if groups == 0 && generics == 0 => {
+            TokenKind::Semi | TokenKind::Comma if groups == 0 && generics == 0 => {
                 return Body::None;
             }
             _ => {}
