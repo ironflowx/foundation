@@ -870,7 +870,7 @@ Only the last step begun can be open, so every step before the one offered has a
 
 | Limit | Until |
 |---|---|
-| A fork of a run that has not ended leaves two runs doing one job, and the first cannot be cancelled. Explain offers a fork only for a failed run | 0.7 |
+| A fork of a run that has not ended leaves two runs doing one job, and the first cannot be cancelled. Explain offers a fork only for a failed run | 0.8 |
 | A journal grows with every claim and release, and nothing trims it | 0.15 |
 | Deleting a run whose outcomes a fork reads has no rule yet; a redaction of a shared outcome will reach every run that reads it | 0.15 |
 | `leased_on_label` counts leases, not executors: a dead executor's run counts until its lease lapses, so a zero can be up to one lease length late, and an open protects every lease for its whole length again (RUN-18), so a count can go from zero back up after a restart | By design |
@@ -1323,7 +1323,7 @@ shutdown. The runtime must remain alive for it to finish.
 Foundation publishes the reusable libraries and the `ironflowx` facade at one version (D125).
 0.4.0 first released `ironflowx-execution` (execution rules), `ironflowx-doors` (including the
 `http` feature) and `ironflowx-codegen` (build-time CLI generation); 0.5.0 first released
-`ironflowx-host` (D164); 0.6.0 adds no crate (D183). Every published crate is at the workspace version, and every
+`ironflowx-host` (D164); 0.6.0 adds no crate (D183), nor does 0.7.0. Every published crate is at the workspace version, and every
 requirement on one names it, as the `doc-pins` job checks. Cargo publishes the workspace's library packages in dependency order. The behavior
 runner and crash-test harness stay in the workspace for verification.
 

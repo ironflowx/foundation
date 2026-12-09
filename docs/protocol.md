@@ -192,7 +192,7 @@ No execution request or answer changed shape but by two fields executors read: `
 - **Run timeout** (D170, D177): `PutFunctionRequest.run_timeout_seconds` (7) and `Function.run_timeout_seconds` (9); `Run.deadline` (20), `Explanation.deadline` (24), and `deadline` on the journal's `created` (5) and `forked` (8) entries. A run that times out fails with the error code `ironflowx.run_timed_out` (D171).
 - **Step timeout** (D174–D176, D178): `PutFunctionRequest.step_timeout_seconds` (8), `Function.step_timeout_seconds` (10) and `BeginStepRequest.timeout_seconds` (8); the answer `StepRun.timeout_at` (2); `Run.step_deadline` (21), `Explanation.step_deadline` (23) and the journal's `step_began.deadline` (7). A timed-out step fails its attempt with the error code `ironflowx.step_timed_out`, a final timeout recording it as the step's failure, and while the run stays queued, before its next claim, the timed-out execution's calls, and its lease's item in a `Heartbeat`, answer `Conflict`, `this execution timed out`, but `CompleteStep` and `FailStep` of a step whose outcome is recorded, which answer it ([Step timeouts](architecture.md#step-timeouts), D176, D178).
 
-### 0.7, unreleased
+### 0.7
 
 - **Waiting for a run** (D186): `GetRunRequest.seen_journal_length` (2) and `wait_seconds` (3), and `Run.journal_length` (22); reason `wait_without_seen_journal_length`.
 - **Room for a run to end** (D188): a call that would number a journal entry past `u32::MAX`, or a call naming a live run, and leaving it live, that would number one into the engine's reserve ([The journal](architecture.md#the-journal)), is `Invalid`, `journal numbers are used up`.
