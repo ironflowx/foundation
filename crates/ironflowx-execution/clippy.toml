@@ -15,7 +15,8 @@ disallowed-methods = [
   # Only the ledger stamps event time. Inside core the path does not resolve, so
   # ci/no-event-clock-outside-ledger.sh covers core.
   { path = "ironflowx_core::SequencedTime::from_event_clock", reason = "only ironflowx-cell produces event time (D17)", allow-invalid = true },
-  # Likewise for key attribution: ci/no-key-attribution.sh covers core.
+  # Likewise for key attribution: ci/no-key-attribution.sh covers core, off features and doc
+  # examples (D191).
   { path = "ironflowx_core::SubmitAs::key", reason = "only the credentials crate attributes a submission to a key (D36)", allow-invalid = true },
   # A grant's attribution: core does not depend on authz, hence allow-invalid; a forged grant
   # (verify's inputs are public) must not reach a ledger submission.
