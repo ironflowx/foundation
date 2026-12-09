@@ -1147,6 +1147,11 @@ fn an_item_s_docs_are_rustdoc_s_whatever_its_head() {
             "//! ```rust\npub fn guide() {\n    //! Prose may name Self::key();\n}\n",
             "",
         ),
+        // A `where` clause's `,`, as rustfmt writes it, does not end the head.
+        (
+            "/// ```rust\npub fn f<T>()\nwhere\n    T: Copy,\n{\n    //! Self::key();\n    //! ```\n}\n",
+            "lib.rs:6:     //! Self::key();\n",
+        ),
         (
             "/// ```rust\npub trait Tr<F: Fn() -> u8, const N: usize = { 1 }> {\n    //! Self::key();\n    //! ```\n}\n",
             "lib.rs:3:     //! Self::key();\n",

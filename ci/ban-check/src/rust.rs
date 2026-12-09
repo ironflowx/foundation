@@ -906,7 +906,8 @@ fn inner_body(tokens: &[Token<'_>], at: usize) -> Body {
     // So is a repetition (`$(#[allow($l)])? $k ::api::W $body`): what it holds, an attribute
     // before the head or the item itself, the check does not read. So are docs a `)`, `]` or
     // `}` closes before a body or a `,` (`$(/// ..\n#[allow($l)])?`, `{/** .. */} fn f()`,
-    // `stringify!(/// ..)`), as a macro may put them before any item; a `,` ends a field's.
+    // `stringify!(/// ..)`), as a macro may put them before any item; a `,` ends a field's,
+    // but not a `where` clause's (`where T: Copy,`).
     if head.kind == TokenKind::Dollar
         && tokens
             .get(at + 1)
@@ -928,6 +929,7 @@ fn inner_body(tokens: &[Token<'_>], at: usize) -> Body {
     }
     let mut groups = 0usize;
     let mut generics = 0usize;
+    let mut clause = false;
     for (i, token) in tokens.iter().enumerate().skip(at) {
         let arrow = i > 0 && tokens[i - 1].kind == TokenKind::Minus;
         let invoked = i > 1
@@ -965,6 +967,8 @@ fn inner_body(tokens: &[Token<'_>], at: usize) -> Body {
             TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => groups -= 1,
             TokenKind::Lt if groups == 0 => generics += 1,
             TokenKind::Gt if groups == 0 && !arrow => generics = generics.saturating_sub(1),
+            TokenKind::Ident if groups == 0 && token.text == "where" => clause = true,
+            TokenKind::Comma if clause => {}
             TokenKind::Semi | TokenKind::Comma if groups == 0 && generics == 0 => {
                 return Body::None;
             }
