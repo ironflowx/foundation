@@ -1,0 +1,55 @@
+# Protocol
+
+| Call | Answer | Do |
+|---|---|---|
+| `ClaimRun` | `Unavailable`, `draining` | A table before the obligations: not read |
+
+<a id="obligations"></a>
+
+## What to do with each answer
+
+| Call | Answer | Do |
+|---|---|---|
+| <a id="claim-empty"></a>`ClaimRun` | No `claim` | Claim again |
+| <a id="begin-completed"></a>`BeginStep` | `completed { output }` | Go on |
+| <a id="begin-failed"></a>`BeginStep` | `failed { error }` | Go on or end |
+| <a id="begin-ended"></a>`BeginStep` | `ended { run }` | Stop |
+| <a id="begin-run-for-sleep"></a>`BeginStep` with a sleep | `run`, from an older engine | A case of a call, not its answer |
+| <a id="complete-step-completed"></a>`CompleteStep` | `completed { output }` | Go on |
+| <a id="complete-step-failed"></a>`CompleteStep` | `failed { error }` | Go on |
+| <a id="fail-step-retry"></a>`FailStep` | `retry { due_at }` | Stop |
+| <a id="fail-step-failed"></a>`FailStep` | `failed { error }` | Go on |
+| <a id="fail-step-completed"></a>`FailStep` | `completed { output }` | Go on |
+| <a id="complete-run-ended"></a>`CompleteRun` | `ended { run }` | Done |
+| <a id="fail-run-retry"></a>`FailRun` | `retry { due_at }` | Stop |
+| <a id="fail-run-ended"></a>`FailRun` | `ended { run }` | Done |
+| <a id="heartbeat-renewed"></a>`Heartbeat` item | `renewed { lease_until }` | Go on |
+| <a id="conflict-lease"></a>Any call naming a lease | `Conflict` | Stop: no reason |
+| <a id="run-held"></a>`RelabelRun` | `Unavailable`, `run_held` | Under the wrong kind |
+| <a id="heartbeat-error"></a>`Heartbeat` | `error` | Not as an item |
+| <a id="sleeping-elsewhere"></a>`FailStep` | `sleeping { due_at }` | Under another call |
+
+A caller meets these refusals by reason:
+
+| Call | Answer | Do |
+|---|---|---|
+| <a id="idempotency-key-other-function"></a>`StartRun`, `ForkRun` | `Conflict`, `idempotency_key_other_function` | Use another key |
+| <a id="run-ended"></a>`ClaimRun` | `Conflict`, `run_ended` | Under a call its operation is not |
+| <a id="lease-lost"></a>`ReleaseRun` | `Unavailable`, `lease_lost` | Claim again |
+| <a id="engine-busy-conflict"></a>`ClaimRun` | `Conflict`, `engine_busy` | Wait |
+
+<!--
+| <a id="run-moved"></a>`RelabelRun` | `Conflict`, `run_moved` | In a comment: not read |
+-->
+
+```
+| Call | Answer | Do |
+|---|---|---|
+| <a id="engine-busy-unavailable"></a>`ClaimRun` | `Unavailable`, `engine_busy` | In a fence: not read |
+```
+
+## After the obligations
+
+| Call | Answer | Do |
+|---|---|---|
+| `ReleaseRun` | `due_at` | A table after the obligations: not read |

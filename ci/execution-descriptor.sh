@@ -27,9 +27,4 @@ git archive "$tag" crates/ironflowx-proto/proto | tar -x -C "$reference" || {
   echo "execution-descriptor: cannot read the proto at $tag" >&2
   exit 2
 }
-code=0
-cargo run --quiet --locked --manifest-path ci/descriptor-check/Cargo.toml -- \
-  "$reference/crates/ironflowx-proto/proto" "${roots[@]}" || code=$?
-# A build that fails (Cargo's 101) could not compare.
-[ "$code" -le 2 ] || code=2
-exit "$code"
+ci/descriptor-check.sh "$reference/crates/ironflowx-proto/proto" "${roots[@]}"

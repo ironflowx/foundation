@@ -42,9 +42,15 @@
 //!
 //! Exits 0 when they match, 1 with one line per difference, 2 when it cannot compare, a set a
 //! pool would refuse among them.
+//!
+//! `--protocol-doc <protocol.md> <architecture.md>`: `ci/protocol-doc.sh`'s check that the
+//! protocol's obligations have a row for each answer of the exported set and each `Conflict` or
+//! `Unavailable` reason (#399); `protocol_doc` writes out its rules.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::ExitCode;
+
+mod protocol_doc;
 
 const FILE: &str = "ironflowx/v1/execution.proto";
 
@@ -1098,6 +1104,34 @@ fn main() -> ExitCode {
             }
         };
     }
+    if let [flag, protocol, architecture] = args.as_slice()
+        && flag == "--protocol-doc"
+    {
+        return match protocol_doc::check(
+            ironflowx_proto::wire::FILE_DESCRIPTOR_SET,
+            protocol,
+            architecture,
+        ) {
+            Ok(missing) if missing.is_empty() => {
+                println!(
+                    "protocol-doc: {protocol} has a row for every answer, and for every {} \
+                     reason {architecture} lists",
+                    protocol_doc::kinds_text()
+                );
+                ExitCode::SUCCESS
+            }
+            Ok(missing) => {
+                for line in missing {
+                    println!("protocol-doc: {line}");
+                }
+                ExitCode::from(1)
+            }
+            Err(e) => {
+                eprintln!("protocol-doc: cannot check: {e}");
+                ExitCode::from(2)
+            }
+        };
+    }
     if let [flag, path] = args.as_slice()
         && flag == "--write-defective"
     {
@@ -1111,8 +1145,9 @@ fn main() -> ExitCode {
     }
     let usage = "usage: descriptor-check <v0.5.0 proto root> (--exported | <proto root>...), \
                  descriptor-check --fields <v0.5.0 proto root> <committed> <proto root>..., \
-                 descriptor-check --write-fields <committed> <proto root>..., or \
-                 descriptor-check --write-defective <dir>";
+                 descriptor-check --write-fields <committed> <proto root>..., \
+                 descriptor-check --write-defective <dir>, or \
+                 descriptor-check --protocol-doc <protocol.md> <architecture.md>";
     let [reference, candidate @ ..] = args.as_slice() else {
         eprintln!("{usage}");
         return ExitCode::from(2);
