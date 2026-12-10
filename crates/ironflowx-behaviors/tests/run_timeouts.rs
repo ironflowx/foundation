@@ -90,6 +90,12 @@ async fn put_timed(o: &Opened) {
 
 /// A claim of `run`, which must take it as execution 1, with a 300 s lease: its lease.
 async fn claim(o: &Opened, run: RunId) -> String {
+    // A claim waits for no fold; a read does, so the claim sees the run's start.
+    let read = GetRunRequest {
+        run_id: run.to_string(),
+        ..GetRunRequest::default()
+    };
+    o.engine.get_run(&o.admin, read).await.unwrap();
     let claim = ClaimRunRequest {
         functions: vec!["charge@v1".into()],
         lease_seconds: Some(300),

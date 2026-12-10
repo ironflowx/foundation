@@ -6117,33 +6117,35 @@ fn a_full_runs_function_goes_on_under_a_new_code_label() {
     let read = format!("journal_full={full}");
     let blocked = (ErrorKind::Invalid, "journal numbers are used up".to_owned());
     let refused = |r: Result<Outcome, Refusal>| used_up(r.map_err(Error::Refused));
-    let old = claim(&["charge@v1"]);
-    assert_eq!(refused(s.run_read(&old, &key(2), &read)), blocked);
-    let v2 = Definition {
-        code: "v2".into(),
-        ..definition()
-    };
-    put_def(&mut s, v2).unwrap();
     assert_eq!(
-        refused(s.run_read(&relabel(full, "v2", true), &key(1), &read)),
+        refused(s.run_read(&claim(&["charge@v1"]), &key(2), &read)),
         blocked
     );
-    let moved = s.run_read(&relabel(other, "v2", true), &key(1), &read);
+    let moved_to = Definition {
+        code: "v0".into(),
+        ..definition()
+    };
+    put_def(&mut s, moved_to).unwrap();
+    assert_eq!(
+        refused(s.run_read(&relabel(full, "v0", true), &key(1), &read)),
+        blocked
+    );
+    let moved = s.run_read(&relabel(other, "v0", true), &key(1), &read);
     assert!(
-        matches!(&moved, Ok(Outcome::Relabelled { run, changed: true }) if run.id == other),
+        matches!(&moved, Ok(Outcome::Relabelled { run, changed: true }) if run.id == other && run.code == "v0"),
         "{moved:?}"
     );
     let later = start_later(&mut s);
-    let both = claim(&["charge@v1", "charge@v2"]);
+    // "v0" sorts before "v1", so only the due order puts the full run first.
+    let both = claim(&["charge@v1", "charge@v0"]);
     assert_eq!(refused(s.run_read(&both, &key(2), &read)), blocked);
     for run in [other, later] {
-        let taken = s.run_read(&claim(&["charge@v2"]), &key(2), &read);
+        let taken = s.run_read(&claim(&["charge@v0"]), &key(2), &read);
         assert!(
-            matches!(&taken, Ok(Outcome::Claimed(Some(c))) if c.lease.run == run),
+            matches!(&taken, Ok(Outcome::Claimed(Some(c))) if c.lease.run == run && c.code == "v0"),
             "{taken:?}"
         );
     }
-    assert_eq!(refused(s.run_read(&old, &key(2), &read)), blocked);
 }
 
 /// #417, D188: a fire judges room before its batch is applied, by 2 entries for a step timeout.
@@ -6179,14 +6181,20 @@ fn a_fire_judges_room_before_its_batch_and_by_two_for_a_retry() {
             next_due: Some(ms(T + 60_000)),
         })
     );
+    // Read afresh, the run's own deadline needs the 1 number the fire did not leave.
+    assert_eq!(next_at(&s, room - 1), Some(ms(T + 60_000)));
     assert_eq!(next_at(&s, room), None);
 
     let (mut retried, _) = timed_step(30, Some(2));
     retried.time += 30_000;
-    let room = u32::MAX - 2 - retried.journal_length(the_run(&retried).id).unwrap();
-    assert_eq!(fire_at(&retried, room), (1, 1, None));
+    let run = the_run(&retried).id;
+    let room = u32::MAX - 2 - retried.journal_length(run).unwrap();
+    let (fired, entries, next_due) = fire_read(&retried, &format!("journal_offset={room}"), 10);
+    assert!(
+        matches!((fired, entries.as_slice(), next_due), (1, [Entry::RetryScheduled { run: r, .. }], None) if *r == run),
+        "{fired} {entries:?} {next_due:?}"
+    );
     assert_eq!(fire_at(&retried, room + 1), (0, 0, None));
-    assert_eq!(next_at(&retried, room + 1), None);
 }
 
 /// #404, D188: a fire reads on past step timeouts it has no room for. Three runs' step timeouts

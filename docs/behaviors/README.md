@@ -101,7 +101,7 @@ The behavior runner and its feature files are workspace test inputs.
 | Execution request limits, lost lease replies and retry wakes | Integration tests under RUN-12, RUN-13 and RUN-16 in [Invariants](../invariants.md) |
 | Scenarios for the host helper's readiness, access log, and drain then close (D133) | `ironflowx-host`'s integration tests, `tests/readiness.rs`, `tests/logging.rs` and `tests/serve.rs` |
 | Nothing fires before its effective deadline, at every boundary | TMR-1: `a_step_timeout_fires_at_its_effective_deadline_not_before` and `a_deadline_is_due_at_it_earliest_first` in `ironflowx-execution`'s `tests/rules.rs`, and the execution model ([Invariants](../invariants.md)) |
-| Every passed deadline fires in a batch with room for it, earliest first | TMR-2: `twelve_hundred_overdue_runs_drain_in_three_fires_by_run_id` in `ironflowx-behaviors`' `tests/run_timeouts.rs`, and the execution model |
+| Every passed deadline whose run's journal has room for its fire (D188) fires in a batch with room for it, earliest first | TMR-2: `twelve_hundred_overdue_runs_drain_in_three_fires_by_run_id` in `ironflowx-behaviors`' `tests/run_timeouts.rs`, and the execution model |
 | The race between a late report and a fire, and every call's answer after each kind of timeout | TMR-3: `every_call_after_each_kind_of_timeout` in `tests/rules.rs`, and the execution model, which interleaves calls and fires at random |
 | A 0.5 executor works unchanged | TMR-9: OPR-9's check, `ci/execution-descriptor.sh`, and the app's `executors.feature` with the 0.5 reference executors |
 | A fire's record stays under the append cap | RUN-12: `a_full_fire_is_one_record_under_the_cap` in `ironflowx-cell` and `a_step_timeouts_entry_at_its_largest` in `tests/rules.rs` |

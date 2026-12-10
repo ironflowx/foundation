@@ -139,7 +139,8 @@ pub struct Explanation {
 
 /// Explains a run at `now`, the event time a claim would read, for a ledger opened at `opened`:
 /// the reason follows from its status and the claim rule's own predicate ([`lapses_at`]), so an
-/// explanation and a claim cannot disagree (OPR-4). An unknown run ID, or one that does not
+/// explanation and a claim cannot disagree on when the run is due (OPR-4); a claim that picks it
+/// still checks its journal's room (D188). An unknown run ID, or one that does not
 /// parse, is `NotFound`.
 ///
 /// # Errors
