@@ -51,13 +51,14 @@ impl std::error::Error for FireError {}
 
 impl Engine {
     /// Fails each run whose deadline has passed, and each step attempt whose effective deadline
-    /// has, earliest first, then by run ID as text, at most `limit` runs, in one record attributed
-    /// to the engine (`embedder:engine`). A run fails with `ironflowx.run_timed_out` alone, with
-    /// its `ironflowx.run.failed` event, whether it is queued or an execution holds it; a step's
+    /// has, while the run's journal has room for that timeout (D188), earliest first, then by run
+    /// ID as text, at most `limit` runs, in one record attributed to the engine
+    /// (`embedder:engine`). A run fails with `ironflowx.run_timed_out` alone, with its
+    /// `ironflowx.run.failed` event, whether it is queued or an execution holds it; a step's
     /// attempt fails with `ironflowx.step_timed_out`, retried as a `FailStep` would be, and its
-    /// execution is over, timed out. The rules pick them under the writer, by its time and the
-    /// open time, so a call the ledger accepted first counts (T7). With nothing due, nothing is
-    /// appended and `fired` is 0.
+    /// execution is over, timed out. The rules pick them under the writer, by its time and the open
+    /// time, so a call the ledger accepted first counts (T7). With nothing due, nothing is appended
+    /// and `fired` is 0.
     ///
     /// Not an operation: no door, scope or CLI command reaches it, and it reads the engine's clock
     /// (T3).
@@ -88,12 +89,12 @@ impl Engine {
         }
     }
 
-    /// The timer driver: fires each deadline once it has passed, with no request, until the engine
-    /// drains (T12). It reads the next deadline and calls [`Engine::fire_due`] with the most a fire
-    /// takes only when that deadline has passed at the event time the read judged it at, the
-    /// later of the engine's clock and the last record's time, so a clock set back delays nothing
-    /// already due. After a fire it reads again, and fires again if one is still due, as a full
-    /// batch may leave one. Otherwise it
+    /// The timer driver: fires each deadline once it has passed, while its run's journal has room
+    /// for that timeout (D188), with no request, until the engine drains (T12). It reads the next
+    /// deadline and calls [`Engine::fire_due`] with the most a fire takes only when that deadline
+    /// has passed at the event time the read judged it at, the later of the engine's clock and the
+    /// last record's time, so a clock set back delays nothing already due. After a fire it reads
+    /// again, and fires again if one is still due, as a full batch may leave one. Otherwise it
     /// sleeps until the first of that deadline, by the clock, a commit (which may set an earlier
     /// one), 5 seconds, or [`Engine::begin_drain`], then reads again. So with nothing due it
     /// submits nothing, and while it runs a timeout fires about as soon as it is due.

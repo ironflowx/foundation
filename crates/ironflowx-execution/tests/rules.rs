@@ -5949,7 +5949,8 @@ fn the_docs_state_the_engines_reserve() {
 
 /// "A value or list has one source": each line of the docs that states the journal numbers a fire
 /// needs free states the fewest a fire takes a timeout with: a run's, a step's on its last
-/// attempt, and one that would be retried, which needs as many (D188).
+/// attempt, and one that would be retried, which needs as many (D188). The line that says how many
+/// entries a retry appends states what the fire appends.
 #[test]
 fn the_docs_state_the_room_a_fire_needs() {
     let fewest = |s: &Store| {
@@ -5971,6 +5972,8 @@ fn the_docs_state_the_room_a_fire_needs() {
     retried.time += 30_000;
     let (run, step) = (fewest(&overdue), fewest(&last));
     assert_eq!(fewest(&retried), step, "a retry needs as many");
+    let length = retried.journal_length(the_run(&retried).id).unwrap();
+    let (_, appends, _) = fire_at(&retried, u32::MAX - length - step);
 
     let word = |n: u32| ["no", "one", "two", "three"][n as usize];
     let words = format!(
@@ -5991,7 +5994,10 @@ fn the_docs_state_the_room_a_fire_needs() {
         (row(behaviors, "| Every passed deadline"), words),
         (
             row(architecture, "**The engine's reserve**"),
-            format!("{run} entry for a run timeout and {step} for a step's, even one that would"),
+            format!(
+                "{run} entry for a run timeout and {step} for a step's, even one that would be \
+                 retried, which appends {appends}:"
+            ),
         ),
         (row(architecture, "| Full journal |"), entries.clone()),
         (row(decisions, "| D188 |"), entries),
@@ -6002,9 +6008,9 @@ fn the_docs_state_the_room_a_fire_needs() {
 }
 
 /// #404, D188: a claim and a fire may take a journal to its last number. A claim one past it is
-/// refused. A fire leaves out a run whose journal has no room for it, a run timeout's 1 entry or
-/// a step timeout's 2, so the run is neither fired nor the next deadline: only a journal written
-/// before the reserve can be that full, and refusing would stop every other run's timeout.
+/// refused. A fire leaves out a timeout whose run's journal has no room for it, so it is neither
+/// fired nor the next deadline: only a journal written before the reserve can be that full, and
+/// refusing would stop every other run's timeout.
 #[test]
 fn a_claim_and_a_fire_take_the_reserve_to_the_last_number() {
     let mut queued = Store {
@@ -6202,10 +6208,10 @@ fn a_full_runs_function_goes_on_under_a_new_code_label() {
     }
 }
 
-/// #417, D188: a fire judges room before its batch is applied, by 2 entries for a step timeout.
-/// One that takes its run's last 2 numbers names that run's own deadline as next due, which the
-/// next deadline, read afresh, leaves out. One that would be retried, which appends 1 entry, is
-/// left out too with 1 number free: its retry could not be claimed.
+/// #417, D188: a fire judges room before its batch is applied. One that takes its run's last
+/// numbers may name that run's own deadline as next due, which the next deadline, read afresh,
+/// leaves out. A step timeout that would be retried needs the room a final one does, though it
+/// appends less: a retry at the last number could not be claimed.
 #[test]
 fn a_fire_judges_room_before_its_batch_and_by_two_for_a_retry() {
     let mut s = Store {
