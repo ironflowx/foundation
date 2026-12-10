@@ -6136,8 +6136,8 @@ fn a_full_runs_function_goes_on_under_a_new_code_label() {
         "{moved:?}"
     );
     let later = start_later(&mut s);
-    // "v0" sorts before "v1", so only the due order puts the full run first.
-    let both = claim(&["charge@v1", "charge@v0"]);
+    // "v0" is named and sorts first, so only the due order puts the full run first.
+    let both = claim(&["charge@v0", "charge@v1"]);
     assert_eq!(refused(s.run_read(&both, &key(2), &read)), blocked);
     for run in [other, later] {
         let taken = s.run_read(&claim(&["charge@v0"]), &key(2), &read);
