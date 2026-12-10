@@ -5806,7 +5806,7 @@ fn at_length(s: &Store, cmd: &Command, length: u32) -> Result<Decision, Error<St
 }
 
 /// The refusal of a call with no room left in a journal it appends to.
-fn used_up(decided: Result<Decision, Error<String>>) -> (ErrorKind, String) {
+fn used_up<T: std::fmt::Debug>(decided: Result<T, Error<String>>) -> (ErrorKind, String) {
     match decided {
         Err(Error::Refused(r)) => (r.kind(), r.message().to_owned()),
         other => panic!("refused, not {other:?}"),
@@ -5947,10 +5947,70 @@ fn the_docs_state_the_engines_reserve() {
     }
 }
 
+/// "A value or list has one source": each line of the docs that states the journal numbers a fire
+/// needs free states the fewest a fire takes a timeout with: a run's, a step's on its last
+/// attempt, and one that would be retried, which needs as many (D188). The line that says how many
+/// entries a retry appends states what the fire appends.
+#[test]
+fn the_docs_state_the_room_a_fire_needs() {
+    let fewest = |s: &Store| {
+        let length = s.journal_length(the_run(s).id).unwrap();
+        (0..10u32)
+            .find(|free| fire_at(s, u32::MAX - length - free).0 == 1)
+            .expect("the timeout fires with 9 numbers free")
+    };
+    let mut overdue = Store {
+        time: T,
+        ..Store::default()
+    };
+    put_def(&mut overdue, timed(60)).unwrap();
+    overdue.outcome(start(), &key(1)).unwrap();
+    overdue.time += 60_000;
+    let (mut last, _) = timed_step(30, Some(1));
+    last.time += 30_000;
+    let (mut retried, _) = timed_step(30, Some(2));
+    retried.time += 30_000;
+    let (run, step) = (fewest(&overdue), fewest(&last));
+    assert_eq!(fewest(&retried), step, "a retry needs as many");
+    let length = retried.journal_length(the_run(&retried).id).unwrap();
+    let (_, appends, _) = fire_at(&retried, u32::MAX - length - step);
+
+    let word = |n: u32| ["no", "one", "two", "three"][n as usize];
+    let words = format!(
+        "{} free journal number for a run timeout, {} for any step timeout, one that would be \
+         retried included",
+        word(run),
+        word(step)
+    );
+    let entries = format!("its timeout's entries, {run} for a run's and {step} for a step's");
+    let architecture = include_str!("../../../docs/architecture.md");
+    let decisions = include_str!("../../../docs/decisions.md");
+    let invariants = include_str!("../../../docs/invariants.md");
+    let behaviors = include_str!("../../../docs/behaviors/README.md");
+    let row = |doc: &'static str, start: &str| doc.lines().find(|l| l.starts_with(start)).unwrap();
+    let stated = [
+        (row(architecture, "**The timer driver**"), words.clone()),
+        (row(invariants, "| TMR-2 |"), words.clone()),
+        (row(behaviors, "| Every passed deadline"), words),
+        (
+            row(architecture, "**The engine's reserve**"),
+            format!(
+                "{run} entry for a run timeout and {step} for a step's, even one that would be \
+                 retried, which appends {appends}:"
+            ),
+        ),
+        (row(architecture, "| Full journal |"), entries.clone()),
+        (row(decisions, "| D188 |"), entries),
+    ];
+    for (line, states) in stated {
+        assert!(line.contains(&states), "{states}: {line}");
+    }
+}
+
 /// #404, D188: a claim and a fire may take a journal to its last number. A claim one past it is
-/// refused. A fire leaves out a run whose journal has no room for it, a run timeout's 1 entry or
-/// a step timeout's 2, so the run is neither fired nor the next deadline: only a journal written
-/// before the reserve can be that full, and refusing would stop every other run's timeout.
+/// refused. A fire leaves out a timeout whose run's journal has no room for it, so it is neither
+/// fired nor the next deadline: only a journal written before the reserve can be that full, and
+/// refusing would stop every other run's timeout.
 #[test]
 fn a_claim_and_a_fire_take_the_reserve_to_the_last_number() {
     let mut queued = Store {
@@ -6098,6 +6158,105 @@ fn a_claim_judges_each_runs_journal_by_itself() {
     );
 }
 
+/// #417, D188: a run whose journal is full blocks claims of its function and code label, and the
+/// function's other runs move past it on a new one. The full run keeps its label, since it cannot
+/// be relabelled; a claim of the new label takes the runs relabelled to it and started on it, and
+/// one that still names the old label is refused.
+#[test]
+fn a_full_runs_function_goes_on_under_a_new_code_label() {
+    let mut s = Store {
+        time: T,
+        ..Store::default()
+    };
+    put_def(&mut s, definition()).unwrap();
+    let start_later = |s: &mut Store| {
+        s.time += 1_000;
+        started(s.outcome(start(), &key(1)).unwrap()).0
+    };
+    let (full, other) = (start_later(&mut s), start_later(&mut s));
+    let read = format!("journal_full={full}");
+    let blocked = (ErrorKind::Invalid, "journal numbers are used up".to_owned());
+    let refused = |r: Result<Outcome, Refusal>| used_up(r.map_err(Error::Refused));
+    assert_eq!(
+        refused(s.run_read(&claim(&["charge@v1"]), &key(2), &read)),
+        blocked
+    );
+    let moved_to = Definition {
+        code: "v0".into(),
+        ..definition()
+    };
+    put_def(&mut s, moved_to).unwrap();
+    assert_eq!(
+        refused(s.run_read(&relabel(full, "v0", true), &key(1), &read)),
+        blocked
+    );
+    let moved = s.run_read(&relabel(other, "v0", true), &key(1), &read);
+    assert!(
+        matches!(&moved, Ok(Outcome::Relabelled { run, changed: true }) if run.id == other && run.code == "v0"),
+        "{moved:?}"
+    );
+    let later = start_later(&mut s);
+    // "v0" is named and sorts first, so only the due order puts the full run first.
+    let both = claim(&["charge@v0", "charge@v1"]);
+    assert_eq!(refused(s.run_read(&both, &key(2), &read)), blocked);
+    for run in [other, later] {
+        let taken = s.run_read(&claim(&["charge@v0"]), &key(2), &read);
+        assert!(
+            matches!(&taken, Ok(Outcome::Claimed(Some(c))) if c.lease.run == run && c.code == "v0"),
+            "{taken:?}"
+        );
+    }
+}
+
+/// #417, D188: a fire judges room before its batch is applied. One that takes its run's last
+/// numbers may name that run's own deadline as next due, which the next deadline, read afresh,
+/// leaves out. A step timeout that would be retried needs the room a final one does, though it
+/// appends less: a retry at the last number could not be claimed.
+#[test]
+fn a_fire_judges_room_before_its_batch_and_by_two_for_a_retry() {
+    let mut s = Store {
+        time: T,
+        ..Store::default()
+    };
+    let d = Definition {
+        run_timeout_seconds: Some(60),
+        step_timeout_seconds: Some(30),
+        max_attempts: Some(1),
+        ..definition()
+    };
+    put_def(&mut s, d).unwrap();
+    s.outcome(start(), &key(1)).unwrap();
+    let Outcome::Claimed(Some(c)) = s.outcome(claim(&["charge@v1"]), &key(1)).unwrap() else {
+        panic!("a claim");
+    };
+    s.outcome(begin(&c.lease.to_string(), 1, "pay"), &key(1))
+        .unwrap();
+    s.time += 30_000;
+    let room = u32::MAX - 2 - s.journal_length(c.lease.run).unwrap();
+    let limit = ironflowx_execution::FireLimit::new(10).expect("a limit in range");
+    assert_eq!(
+        s.run_offset(&Command::Fire { limit }, &key(9), room),
+        Ok(Outcome::Fired {
+            fired: 1,
+            next_due: Some(ms(T + 60_000)),
+        })
+    );
+    // Read afresh, the run's own deadline needs the 1 number the fire did not leave.
+    assert_eq!(next_at(&s, room - 1), Some(ms(T + 60_000)));
+    assert_eq!(next_at(&s, room), None);
+
+    let (mut retried, _) = timed_step(30, Some(2));
+    retried.time += 30_000;
+    let run = the_run(&retried).id;
+    let room = u32::MAX - 2 - retried.journal_length(run).unwrap();
+    let (fired, entries, next_due) = fire_read(&retried, &format!("journal_offset={room}"), 10);
+    assert!(
+        matches!((fired, entries.as_slice(), next_due), (1, [Entry::RetryScheduled { run: r, .. }], None) if *r == run),
+        "{fired} {entries:?} {next_due:?}"
+    );
+    assert_eq!(fire_at(&retried, room + 1), (0, 0, None));
+}
+
 /// #404, D188: a fire reads on past step timeouts it has no room for. Three runs' step timeouts
 /// are due, 2 entries each: with the first two full, a batch of 1 fires the third; with the first
 /// full, it fires the second, and the third is its next due.
@@ -6232,11 +6391,12 @@ impl Store {
     /// Decides `cmd` as `by` with every run's journal `offset` entries longer than the store's,
     /// and folds what it decided.
     fn run_offset(&mut self, cmd: &Command, by: &Emitter, offset: u32) -> Result<Outcome, Refusal> {
-        let read = format!("journal_offset={offset}");
-        let view = Failing {
-            store: self,
-            read: &read,
-        };
+        self.run_read(cmd, by, &format!("journal_offset={offset}"))
+    }
+
+    /// Decides `cmd` as `by` through [`Failing`]'s `read`, and folds what it decided.
+    fn run_read(&mut self, cmd: &Command, by: &Emitter, read: &str) -> Result<Outcome, Refusal> {
+        let view = Failing { store: self, read };
         let draws = Draws {
             run_ids: &mut std::iter::empty(),
             retry_jitter: &mut std::iter::repeat(32_768),

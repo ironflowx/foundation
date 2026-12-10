@@ -877,7 +877,7 @@ pub struct Explanation {
     /// `leased`: the open step's deadline, when the begin of the execution that holds the run set
     /// one.
     pub step_deadline: Option<Timestamp>,
-    /// `lease_lapsed`: when a claim may take the run.
+    /// `lease_lapsed`: when the lease lapsed, so the run was due.
     pub claimable_at: Option<Timestamp>,
     /// `lease_lapsed`: leases lost in a row, and how many fail the run.
     pub lost_leases: Option<u32>,

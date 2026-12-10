@@ -988,7 +988,8 @@ pub enum Outcome {
     },
     /// `Command::Fire`: how many timeouts it fired, a run's failure by its run timeout or a step's
     /// attempt failed by its step timeout, and the earliest deadline still pending after them,
-    /// passed or not.
+    /// passed or not. Room is judged before the batch is applied, so `next_due` may name a
+    /// deadline of a run whose last journal numbers this fire took, which no fire will take (D188).
     Fired {
         fired: u32,
         next_due: Option<Timestamp>,

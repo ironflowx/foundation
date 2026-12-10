@@ -188,11 +188,11 @@ Its creation record's event time plus its function's run timeout, fixed when the
 _Avoid_: due time, which only makes a queued run claimable
 
 **Fire**:
-`Engine::fire_due`: one submission, as the engine, that fails the runs whose deadline has passed, and the attempts of the steps whose effective deadline has, at most its limit of runs (1 to 500), earliest effective deadline first, then run ID, and answers how many and the next effective deadline left. A batch that is not full leaves none due; after a full one, the next fire takes the next batch. Not an operation.
+`Engine::fire_due`: one submission, as the engine, that fails the runs whose deadline has passed, and the attempts of the steps whose effective deadline has, at most its limit of runs (1 to 500), earliest effective deadline first, then run ID, and answers how many and the next effective deadline left. It leaves out a timeout whose run's journal has no room for it (D188). A batch that is not full leaves none due; after a full one, the next fire takes the next batch. Not an operation.
 _Avoid_: timer, tick
 
 **Timer driver**:
-`Engine::drive_timers`: the engine's one background task, which fires each deadline once it has passed, waking at the next deadline, at a commit and at least every 5 seconds, and submitting only when one has passed. `ironflowx-host`'s `serve` runs it and a drain ends it; an engine nobody drives gets no timeouts, while sleeps and retry delays still work.
+`Engine::drive_timers`: the engine's one background task, which fires each deadline a fire can take once it has passed, waking at the next deadline, at a commit and at least every 5 seconds, and submitting only when one has passed. `ironflowx-host`'s `serve` runs it and a drain ends it; an engine nobody drives gets no timeouts, while sleeps and retry delays still work.
 _Avoid_: scheduler, sweeper
 
 **Run**:

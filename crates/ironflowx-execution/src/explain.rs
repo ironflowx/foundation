@@ -58,13 +58,13 @@ pub enum Reason {
         max_attempts: u32,
         error: RunError,
     },
-    /// Queued, due ahead: the open `step` is a sleep, due then. Nothing fires for it: a claim
-    /// takes the run once it is due (T1).
+    /// Queued, due ahead: the open `step` is a sleep. Nothing fires for it: the run is due at
+    /// `due_at` (T1).
     Sleeping {
         due_at: Timestamp,
         step: StepRef,
     },
-    /// Running, and a claim may not take it: an execution holds it, with `step` open, if one is,
+    /// Running, and its lease has not lapsed: an execution holds it, with `step` open, if one is,
     /// and that step's deadline, if this execution's begin set one.
     Leased {
         execution: u32,
@@ -73,7 +73,7 @@ pub enum Reason {
         step: Option<StepRef>,
         step_deadline: Option<Timestamp>,
     },
-    /// Running, and a claim may take it, from `claimable_at` (O16).
+    /// Running, with a lease that lapsed at `claimable_at` (O16).
     LeaseLapsed {
         lease_until: Timestamp,
         claimable_at: Timestamp,
@@ -139,7 +139,8 @@ pub struct Explanation {
 
 /// Explains a run at `now`, the event time a claim would read, for a ledger opened at `opened`:
 /// the reason follows from its status and the claim rule's own predicate ([`lapses_at`]), so an
-/// explanation and a claim cannot disagree (OPR-4). An unknown run ID, or one that does not
+/// explanation and a claim cannot disagree on when the run is due (OPR-4); a claim that picks it
+/// still checks its journal's room (D188). An unknown run ID, or one that does not
 /// parse, is `NotFound`.
 ///
 /// # Errors
