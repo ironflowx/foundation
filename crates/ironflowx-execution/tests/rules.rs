@@ -5947,6 +5947,60 @@ fn the_docs_state_the_engines_reserve() {
     }
 }
 
+/// "A value or list has one source": each line of the docs that states the journal numbers a fire
+/// needs free states the fewest a fire takes a timeout with: a run's, a step's on its last
+/// attempt, and one that would be retried, which needs as many (D188).
+#[test]
+fn the_docs_state_the_room_a_fire_needs() {
+    let fewest = |s: &Store| {
+        let length = s.journal_length(the_run(s).id).unwrap();
+        (0..10u32)
+            .find(|free| fire_at(s, u32::MAX - length - free).0 == 1)
+            .expect("the timeout fires with 9 numbers free")
+    };
+    let mut overdue = Store {
+        time: T,
+        ..Store::default()
+    };
+    put_def(&mut overdue, timed(60)).unwrap();
+    overdue.outcome(start(), &key(1)).unwrap();
+    overdue.time += 60_000;
+    let (mut last, _) = timed_step(30, Some(1));
+    last.time += 30_000;
+    let (mut retried, _) = timed_step(30, Some(2));
+    retried.time += 30_000;
+    let (run, step) = (fewest(&overdue), fewest(&last));
+    assert_eq!(fewest(&retried), step, "a retry needs as many");
+
+    let word = |n: u32| ["no", "one", "two", "three"][n as usize];
+    let words = format!(
+        "{} free journal number for a run timeout, {} for any step timeout, one that would be \
+         retried included",
+        word(run),
+        word(step)
+    );
+    let entries = format!("its timeout's entries, {run} for a run's and {step} for a step's");
+    let architecture = include_str!("../../../docs/architecture.md");
+    let decisions = include_str!("../../../docs/decisions.md");
+    let invariants = include_str!("../../../docs/invariants.md");
+    let behaviors = include_str!("../../../docs/behaviors/README.md");
+    let row = |doc: &'static str, start: &str| doc.lines().find(|l| l.starts_with(start)).unwrap();
+    let stated = [
+        (row(architecture, "**The timer driver**"), words.clone()),
+        (row(invariants, "| TMR-2 |"), words.clone()),
+        (row(behaviors, "| Every passed deadline"), words),
+        (
+            row(architecture, "**The engine's reserve**"),
+            format!("{run} entry for a run timeout and {step} for a step's, even one that would"),
+        ),
+        (row(architecture, "| Full journal |"), entries.clone()),
+        (row(decisions, "| D188 |"), entries),
+    ];
+    for (line, states) in stated {
+        assert!(line.contains(&states), "{states}: {line}");
+    }
+}
+
 /// #404, D188: a claim and a fire may take a journal to its last number. A claim one past it is
 /// refused. A fire leaves out a run whose journal has no room for it, a run timeout's 1 entry or
 /// a step timeout's 2, so the run is neither fired nor the next deadline: only a journal written

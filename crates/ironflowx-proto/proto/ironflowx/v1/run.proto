@@ -122,7 +122,7 @@ message Explanation {
   // leased: the open step's deadline, when the begin of the execution that holds the run set
   // one.
   optional google.protobuf.Timestamp step_deadline = 23 [json_name = "step_deadline"];
-  // lease_lapsed: when a claim may take it.
+  // lease_lapsed: when the lease lapsed, so the run was due.
   optional google.protobuf.Timestamp claimable_at = 17 [json_name = "claimable_at"];
   // lease_lapsed: leases lost in a row, and how many fail the run.
   optional uint32 lost_leases = 18 [json_name = "lost_leases"];
