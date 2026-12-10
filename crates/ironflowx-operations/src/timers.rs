@@ -16,7 +16,9 @@ pub struct Fired {
     /// The runs it failed by their run timeout, or whose step it failed by a step timeout, retried
     /// or for good: at most the limit.
     pub fired: u32,
-    /// The earliest effective deadline still pending after the batch, or none.
+    /// The earliest effective deadline still pending after the batch, or none. Room is judged
+    /// before the batch is applied, so it may name a deadline of a run whose last journal numbers
+    /// this fire took, which no fire will take (D188).
     pub next_due: Option<Timestamp>,
 }
 

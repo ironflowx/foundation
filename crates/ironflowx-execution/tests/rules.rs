@@ -5806,7 +5806,7 @@ fn at_length(s: &Store, cmd: &Command, length: u32) -> Result<Decision, Error<St
 }
 
 /// The refusal of a call with no room left in a journal it appends to.
-fn used_up(decided: Result<Decision, Error<String>>) -> (ErrorKind, String) {
+fn used_up<T: std::fmt::Debug>(decided: Result<T, Error<String>>) -> (ErrorKind, String) {
     match decided {
         Err(Error::Refused(r)) => (r.kind(), r.message().to_owned()),
         other => panic!("refused, not {other:?}"),
@@ -6098,6 +6098,97 @@ fn a_claim_judges_each_runs_journal_by_itself() {
     );
 }
 
+/// #417, D188: a run whose journal is full blocks claims of its function and code label, and the
+/// function's other runs move past it on a new one. The full run keeps its label, since it cannot
+/// be relabelled; a claim of the new label takes the runs relabelled to it and started on it, and
+/// one that still names the old label is refused.
+#[test]
+fn a_full_runs_function_goes_on_under_a_new_code_label() {
+    let mut s = Store {
+        time: T,
+        ..Store::default()
+    };
+    put_def(&mut s, definition()).unwrap();
+    let start_later = |s: &mut Store| {
+        s.time += 1_000;
+        started(s.outcome(start(), &key(1)).unwrap()).0
+    };
+    let (full, other) = (start_later(&mut s), start_later(&mut s));
+    let read = format!("journal_full={full}");
+    let blocked = (ErrorKind::Invalid, "journal numbers are used up".to_owned());
+    let refused = |r: Result<Outcome, Refusal>| used_up(r.map_err(Error::Refused));
+    let old = claim(&["charge@v1"]);
+    assert_eq!(refused(s.run_read(&old, &key(2), &read)), blocked);
+    let v2 = Definition {
+        code: "v2".into(),
+        ..definition()
+    };
+    put_def(&mut s, v2).unwrap();
+    assert_eq!(
+        refused(s.run_read(&relabel(full, "v2", true), &key(1), &read)),
+        blocked
+    );
+    let moved = s.run_read(&relabel(other, "v2", true), &key(1), &read);
+    assert!(
+        matches!(&moved, Ok(Outcome::Relabelled { run, changed: true }) if run.id == other),
+        "{moved:?}"
+    );
+    let later = start_later(&mut s);
+    let both = claim(&["charge@v1", "charge@v2"]);
+    assert_eq!(refused(s.run_read(&both, &key(2), &read)), blocked);
+    for run in [other, later] {
+        let taken = s.run_read(&claim(&["charge@v2"]), &key(2), &read);
+        assert!(
+            matches!(&taken, Ok(Outcome::Claimed(Some(c))) if c.lease.run == run),
+            "{taken:?}"
+        );
+    }
+    assert_eq!(refused(s.run_read(&old, &key(2), &read)), blocked);
+}
+
+/// #417, D188: a fire judges room before its batch is applied, by 2 entries for a step timeout.
+/// One that takes its run's last 2 numbers names that run's own deadline as next due, which the
+/// next deadline, read afresh, leaves out. One that would be retried, which appends 1 entry, is
+/// left out too with 1 number free: its retry could not be claimed.
+#[test]
+fn a_fire_judges_room_before_its_batch_and_by_two_for_a_retry() {
+    let mut s = Store {
+        time: T,
+        ..Store::default()
+    };
+    let d = Definition {
+        run_timeout_seconds: Some(60),
+        step_timeout_seconds: Some(30),
+        max_attempts: Some(1),
+        ..definition()
+    };
+    put_def(&mut s, d).unwrap();
+    s.outcome(start(), &key(1)).unwrap();
+    let Outcome::Claimed(Some(c)) = s.outcome(claim(&["charge@v1"]), &key(1)).unwrap() else {
+        panic!("a claim");
+    };
+    s.outcome(begin(&c.lease.to_string(), 1, "pay"), &key(1))
+        .unwrap();
+    s.time += 30_000;
+    let room = u32::MAX - 2 - s.journal_length(c.lease.run).unwrap();
+    let limit = ironflowx_execution::FireLimit::new(10).expect("a limit in range");
+    assert_eq!(
+        s.run_offset(&Command::Fire { limit }, &key(9), room),
+        Ok(Outcome::Fired {
+            fired: 1,
+            next_due: Some(ms(T + 60_000)),
+        })
+    );
+    assert_eq!(next_at(&s, room), None);
+
+    let (mut retried, _) = timed_step(30, Some(2));
+    retried.time += 30_000;
+    let room = u32::MAX - 2 - retried.journal_length(the_run(&retried).id).unwrap();
+    assert_eq!(fire_at(&retried, room), (1, 1, None));
+    assert_eq!(fire_at(&retried, room + 1), (0, 0, None));
+    assert_eq!(next_at(&retried, room + 1), None);
+}
+
 /// #404, D188: a fire reads on past step timeouts it has no room for. Three runs' step timeouts
 /// are due, 2 entries each: with the first two full, a batch of 1 fires the third; with the first
 /// full, it fires the second, and the third is its next due.
@@ -6232,11 +6323,12 @@ impl Store {
     /// Decides `cmd` as `by` with every run's journal `offset` entries longer than the store's,
     /// and folds what it decided.
     fn run_offset(&mut self, cmd: &Command, by: &Emitter, offset: u32) -> Result<Outcome, Refusal> {
-        let read = format!("journal_offset={offset}");
-        let view = Failing {
-            store: self,
-            read: &read,
-        };
+        self.run_read(cmd, by, &format!("journal_offset={offset}"))
+    }
+
+    /// Decides `cmd` as `by` through [`Failing`]'s `read`, and folds what it decided.
+    fn run_read(&mut self, cmd: &Command, by: &Emitter, read: &str) -> Result<Outcome, Refusal> {
+        let view = Failing { store: self, read };
         let draws = Draws {
             run_ids: &mut std::iter::empty(),
             retry_jitter: &mut std::iter::repeat(32_768),
