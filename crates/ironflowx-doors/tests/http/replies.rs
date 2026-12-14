@@ -92,12 +92,12 @@ pub fn emitted(duplicate: bool) -> wire::EmitResponse {
 /// Each error kind's name, as `common::KINDS` lists them.
 pub const KINDS: [&str; 9] = [
     "invalid",
-    "unauthenticated",
-    "permission_denied",
     "not_found",
     "unknown",
-    "resource_exhausted",
     "unavailable",
+    "unauthenticated",
+    "permission_denied",
+    "resource_exhausted",
     "internal",
     "conflict",
 ];

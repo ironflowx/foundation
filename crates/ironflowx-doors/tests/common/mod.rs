@@ -24,18 +24,8 @@ pub fn whoami() -> Whoami {
     }
 }
 
-/// Each kind once, in no order that matters.
-pub const KINDS: [ErrorKind; 9] = [
-    ErrorKind::Invalid,
-    ErrorKind::Unauthenticated,
-    ErrorKind::PermissionDenied,
-    ErrorKind::NotFound,
-    ErrorKind::Unknown,
-    ErrorKind::ResourceExhausted,
-    ErrorKind::Unavailable,
-    ErrorKind::Internal,
-    ErrorKind::Conflict,
-];
+/// Each kind once, in `ErrorKind::ALL`'s order.
+pub const KINDS: [ErrorKind; 9] = ErrorKind::ALL;
 
 const EVENT_ID: &str = "0190b5f0-0000-7000-8000-000000000005";
 

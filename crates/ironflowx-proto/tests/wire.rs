@@ -831,7 +831,8 @@ fn an_error_info_names_a_kind_by_its_text() {
 #[test]
 fn the_protocol_page_lists_each_kind_as_the_wire_sends_it() {
     // Each kind's successor in `ErrorKind::ALL`, round to the first: a new kind fails to compile
-    // here, and walking the round from the first finds a kind `ALL` lacks.
+    // here, and, put in the round, as the kind before it must now point at it, is a kind the walk
+    // finds and `ALL` must hold.
     let next = |kind| match kind {
         ErrorKind::Invalid => ErrorKind::NotFound,
         ErrorKind::NotFound => ErrorKind::Unknown,

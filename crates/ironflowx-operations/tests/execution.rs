@@ -2142,19 +2142,18 @@ async fn a_heartbeat_before_a_resend_changes_nothing_it_answers() {
     let first = f.engine.fail_step(&f.executor, fail.clone());
     assert_eq!(first.await.unwrap(), retry);
     f.clock.step(1_000);
-    let over = heartbeat(&f, &lease).await.unwrap_err();
-    assert_eq!(
-        (over.kind, over.hint.as_deref()),
-        (ErrorKind::Conflict, Some("this execution is over"))
-    );
+    let over = OpError {
+        reason: None,
+        kind: ErrorKind::Conflict,
+        message: "the execution is over".into(),
+        hint: Some("this execution is over".into()),
+    };
+    assert_eq!(heartbeat(&f, &lease).await, Err(over.clone()));
     let again = f.engine.fail_step(&f.executor, fail);
     assert_eq!(again.await.unwrap(), retry);
 
     // The calls that end an execution: each first answer, then a heartbeat, refused, then the
     // resend, which answers the same.
-    let ended = |e: OpError| {
-        assert_eq!(e.kind, ErrorKind::Conflict, "{e:?}");
-    };
     f.clock.step(10_000);
     let lease = f.claim(&id).await.to_string();
     let release = ReleaseRunRequest {
@@ -2162,7 +2161,7 @@ async fn a_heartbeat_before_a_resend_changes_nothing_it_answers() {
     };
     let released = f.engine.release_run(&f.executor, release.clone()).await;
     let released = released.unwrap();
-    ended(heartbeat(&f, &lease).await.unwrap_err());
+    assert_eq!(heartbeat(&f, &lease).await, Err(over.clone()));
     let again = f.engine.release_run(&f.executor, release).await;
     assert_eq!(again.unwrap(), released);
 
@@ -2174,7 +2173,7 @@ async fn a_heartbeat_before_a_resend_changes_nothing_it_answers() {
         ..FailRunRequest::default()
     };
     let retried = f.engine.fail_run(&f.executor, body.clone()).await.unwrap();
-    ended(heartbeat(&f, &lease).await.unwrap_err());
+    assert_eq!(heartbeat(&f, &lease).await, Err(over.clone()));
     let again = f.engine.fail_run(&f.executor, body).await;
     assert_eq!(again.unwrap(), retried);
 
@@ -2195,14 +2194,41 @@ async fn a_heartbeat_before_a_resend_changes_nothing_it_answers() {
         output: None,
     };
     f.engine.complete_step(&f.executor, complete).await.unwrap();
+    // A sleep's resend answers `Conflict`, as its execution is over, with a heartbeat between or
+    // without.
+    let sleep = BeginStepRequest {
+        lease: lease.clone(),
+        position: 3,
+        name: "wait".into(),
+        sleep_seconds: Some(10),
+        ..BeginStepRequest::default()
+    };
+    let slept = f.engine.begin_step(&f.executor, sleep.clone()).await;
+    let due_at = Timestamp::from_millis(T + 41_000);
+    assert_eq!(slept.unwrap(), BeginStepResponse::Sleeping { due_at });
+    assert_eq!(heartbeat(&f, &lease).await, Err(over.clone()));
+    let again = f.engine.begin_step(&f.executor, sleep).await;
+    assert_eq!(again, Err(over.clone()));
+
+    f.clock.step(10_000);
+    let lease = f.claim(&id).await.to_string();
+    for (position, name) in [(1, "pay"), (2, "notify"), (3, "wait")] {
+        let begin = BeginStepRequest {
+            lease: lease.clone(),
+            position,
+            name: name.into(),
+            ..BeginStepRequest::default()
+        };
+        f.engine.begin_step(&f.executor, begin).await.unwrap();
+    }
     let done = CompleteRunRequest {
         lease: lease.clone(),
-        steps: 2,
+        steps: 3,
         output: None,
     };
     let completed = f.engine.complete_run(&f.executor, done.clone()).await;
     let completed = completed.unwrap();
-    ended(heartbeat(&f, &lease).await.unwrap_err());
+    assert_eq!(heartbeat(&f, &lease).await, Err(over.clone()));
     let again = f.engine.complete_run(&f.executor, done).await;
     assert_eq!(again.unwrap(), completed);
     f.engine.close().await;

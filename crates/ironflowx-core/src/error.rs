@@ -36,7 +36,7 @@ pub enum ErrorKind {
 
 impl ErrorKind {
     /// Every kind, once each, in the order they are declared: the list a client is told it may
-    /// meet, and the one a door decodes a kind's name against.
+    /// meet, and the one the proto client decodes a kind's name against.
     pub const ALL: [Self; 9] = [
         Self::Invalid,
         Self::NotFound,
