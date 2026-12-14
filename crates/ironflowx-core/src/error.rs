@@ -35,6 +35,20 @@ pub enum ErrorKind {
 }
 
 impl ErrorKind {
+    /// Every kind, once each, in the order they are declared: the list a client is told it may
+    /// meet, and the one a door decodes a kind's name against.
+    pub const ALL: [Self; 9] = [
+        Self::Invalid,
+        Self::NotFound,
+        Self::Unknown,
+        Self::Unavailable,
+        Self::Unauthenticated,
+        Self::PermissionDenied,
+        Self::ResourceExhausted,
+        Self::Internal,
+        Self::Conflict,
+    ];
+
     /// The kind's name in an error envelope or call log.
     pub const fn as_str(self) -> &'static str {
         match self {

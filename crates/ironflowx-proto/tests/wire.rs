@@ -830,31 +830,29 @@ fn an_error_info_names_a_kind_by_its_text() {
 /// Connect code and HTTP status as the wire sends them.
 #[test]
 fn the_protocol_page_lists_each_kind_as_the_wire_sends_it() {
-    // In the match's order, which a new kind fails to compile.
-    let kinds = [
-        ErrorKind::Invalid,
-        ErrorKind::NotFound,
-        ErrorKind::Unknown,
-        ErrorKind::Unavailable,
-        ErrorKind::Unauthenticated,
-        ErrorKind::PermissionDenied,
-        ErrorKind::ResourceExhausted,
-        ErrorKind::Internal,
-        ErrorKind::Conflict,
-    ];
-    let place = |kind| match kind {
-        ErrorKind::Invalid => 0,
-        ErrorKind::NotFound => 1,
-        ErrorKind::Unknown => 2,
-        ErrorKind::Unavailable => 3,
-        ErrorKind::Unauthenticated => 4,
-        ErrorKind::PermissionDenied => 5,
-        ErrorKind::ResourceExhausted => 6,
-        ErrorKind::Internal => 7,
-        ErrorKind::Conflict => 8,
+    // Each kind's successor in `ErrorKind::ALL`, round to the first: a new kind fails to compile
+    // here, and walking the round from the first finds a kind `ALL` lacks.
+    let next = |kind| match kind {
+        ErrorKind::Invalid => ErrorKind::NotFound,
+        ErrorKind::NotFound => ErrorKind::Unknown,
+        ErrorKind::Unknown => ErrorKind::Unavailable,
+        ErrorKind::Unavailable => ErrorKind::Unauthenticated,
+        ErrorKind::Unauthenticated => ErrorKind::PermissionDenied,
+        ErrorKind::PermissionDenied => ErrorKind::ResourceExhausted,
+        ErrorKind::ResourceExhausted => ErrorKind::Internal,
+        ErrorKind::Internal => ErrorKind::Conflict,
+        ErrorKind::Conflict => ErrorKind::Invalid,
     };
-    assert!(kinds.iter().enumerate().all(|(i, k)| place(*k) == i));
-    let rows: Vec<String> = kinds
+    let mut round = vec![ErrorKind::Invalid];
+    loop {
+        let after = next(round[round.len() - 1]);
+        if round.contains(&after) {
+            break;
+        }
+        round.push(after);
+    }
+    assert_eq!(round, ErrorKind::ALL);
+    let rows: Vec<String> = ErrorKind::ALL
         .into_iter()
         .map(|kind| {
             let e = OpError {
@@ -875,7 +873,11 @@ fn the_protocol_page_lists_each_kind_as_the_wire_sends_it() {
     let page = include_str!("../../../docs/protocol.md");
     let errors = page.split("\n## Errors\n").nth(1).unwrap();
     let errors = errors.split("\n## ").next().unwrap();
-    let listed: Vec<&str> = errors.lines().filter(|l| l.starts_with("| `")).collect();
+    let table = errors
+        .split("\n\n")
+        .find(|p| p.starts_with("| Kind |"))
+        .unwrap();
+    let listed: Vec<&str> = table.lines().filter(|l| l.starts_with("| `")).collect();
     assert_eq!(listed, rows);
 }
 
