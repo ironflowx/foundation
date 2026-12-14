@@ -2,6 +2,10 @@
 
 Each release lists what it adds and changes. All published crates share one version. Foundation crates are 0.x with no semver-stability promise.
 
+## Unreleased
+
+- **A transport failure says which** ([#420](https://github.com/ironflowx/foundation/issues/420)): `Client`'s `the engine did not answer: …` names the kind of the I/O error under the failure, where no answer was read and there is one: `connection refused`, `connection reset` or `address not available` in place of `unavailable`. Only the kind, never an error's text. Its `kind`, `hint` and `reason` are unchanged, and so is a failure with no I/O error under it, such as the client's timeout.
+
 ## 0.7.0 - Contract
 
 What a client must do, written down: `docs/protocol.md`, with what each release added to the

@@ -911,7 +911,56 @@ async fn a_call_that_never_connects_is_unavailable() {
         let e = ask_one(&client, &call(KEY), op).await.unwrap_err();
         let ended = (e.kind, e.hint);
         assert_eq!(ended, (ErrorKind::Unavailable, None), "{op:?}");
-        assert_eq!(e.message, "the engine did not answer: unavailable");
+        assert_eq!(e.message, "the engine did not answer: connection refused");
+    }
+}
+
+/// SRV-4, rule 3: a machine with no local address to connect from is told apart from one where
+/// nothing listens (#420). macOS refuses a connection to port 0 with `EADDRNOTAVAIL`, using up no
+/// port; Linux refuses it as it does a closed port.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_call_with_no_local_address_says_so() {
+    let client = Client::new("http://127.0.0.1:0").unwrap();
+    let e = client
+        .whoami(&call(KEY), WhoamiRequest {})
+        .await
+        .unwrap_err();
+    let unavailable = OpError {
+        reason: None,
+        kind: ErrorKind::Unavailable,
+        message: "the engine did not answer: address not available".into(),
+        hint: None,
+    };
+    assert_eq!(e, unavailable);
+}
+
+/// SRV-4, rule 2: a connection reset after the request was read says so, and stays what it was
+/// (#420); one closed with no reset says only the library's code, as no I/O error is under it.
+#[tokio::test]
+async fn a_reset_connection_says_so() {
+    let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+    let client = Client::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    for (reset, why) in [(true, "connection reset"), (false, "unavailable")] {
+        for op in [Operation::Whoami, Operation::Emit] {
+            let accepting = listener.clone();
+            tokio::spawn(async move {
+                let (mut stream, _) = accepting.accept().await.unwrap();
+                let mut request = [0; 4096];
+                let _ = stream.read(&mut request).await;
+                if reset {
+                    stream.set_zero_linger().unwrap();
+                }
+            });
+            let e = ask_one(&client, &call(KEY), op).await.unwrap_err();
+            let ended = (e.kind, e.hint.as_deref());
+            assert_eq!(ended, unanswered(op), "{op:?} {why}");
+            assert_eq!(
+                e.message,
+                format!("the engine did not answer: {why}"),
+                "{op:?}"
+            );
+        }
     }
 }
 
@@ -1690,6 +1739,9 @@ async fn a_call_ends_by_its_timeout() {
             let ended = tokio::time::timeout(late, ask_one(&client, &call(KEY), op)).await;
             let e = ended.expect("in time").unwrap_err();
             assert_eq!((e.kind, e.hint.as_deref()), unanswered(op), "{op:?}");
+            // No I/O error is under the timeout, so the message is the library's code (#420).
+            let message = "the engine did not answer: deadline_exceeded";
+            assert_eq!(e.message, message, "{op:?}");
         }
     }
     let asked = tokio::time::timeout(late, asked).await;

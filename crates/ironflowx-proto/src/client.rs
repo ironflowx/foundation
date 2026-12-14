@@ -473,7 +473,12 @@ where
             _ => {}
         }
     }
-    let message = format!("the engine did not answer: {why}");
+    // The I/O error under the failure, by its kind alone: its text can be any, and the kind says
+    // what an operator fixes (#420). An answer that was read has none under it.
+    let message = match io_kind(source) {
+        Some(io) => format!("the engine did not answer: {io}"),
+        None => format!("the engine did not answer: {why}"),
+    };
     let transport = source.and_then(|s| s.downcast_ref::<legacy::Error>());
     if transport.is_some_and(legacy::Error::is_connect) {
         return Err(OpError {
@@ -484,6 +489,17 @@ where
         });
     }
     Err(may_have_run(message))
+}
+
+/// The kind of the first I/O error in `error`'s chain.
+fn io_kind(mut error: Option<&(dyn Error + 'static)>) -> Option<std::io::ErrorKind> {
+    while let Some(e) = error {
+        if let Some(io) = e.downcast_ref::<std::io::Error>() {
+            return Some(io.kind());
+        }
+        error = e.source();
+    }
+    None
 }
 
 impl Operations for Client {
