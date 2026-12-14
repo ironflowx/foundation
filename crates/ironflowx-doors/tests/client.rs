@@ -795,6 +795,27 @@ async fn closed() -> Client {
     Client::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap()
 }
 
+/// Reads one request, head and body, whose head gives its length.
+async fn read_request(stream: &mut tokio::net::TcpStream) {
+    let mut request = Vec::new();
+    loop {
+        let text = String::from_utf8_lossy(&request).to_ascii_lowercase();
+        if let Some(end) = text.find("\r\n\r\n") {
+            let len = text[..end]
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .map_or(0, |len| len.trim().parse::<usize>().unwrap());
+            if request.len() >= end + 4 + len {
+                return;
+            }
+        }
+        let mut more = [0; 4096];
+        let n = stream.read(&mut more).await.unwrap();
+        assert_ne!(n, 0, "the request ended early");
+        request.extend_from_slice(&more[..n]);
+    }
+}
+
 /// A server of one port, whose connections leave no other in use.
 struct Stub(Arc<TcpListener>);
 
@@ -915,9 +936,9 @@ async fn a_call_that_never_connects_is_unavailable() {
     }
 }
 
-/// SRV-4, rule 3: a machine with no local address to connect from is told apart from one where
-/// nothing listens (#420). macOS refuses a connection to port 0 with `EADDRNOTAVAIL`, using up no
-/// port; Linux refuses it as it does a closed port.
+/// SRV-4, rule 3: `EADDRNOTAVAIL`, which ports used up give, is told apart from a port where
+/// nothing listens (#420). macOS gives it for a connection to port 0, using up no port; Linux
+/// refuses that as it does a closed port.
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn a_call_with_no_local_address_says_so() {
@@ -935,8 +956,8 @@ async fn a_call_with_no_local_address_says_so() {
     assert_eq!(e, unavailable);
 }
 
-/// SRV-4, rule 2: a connection reset after the request was read says so, and stays what it was
-/// (#420); one closed with no reset says only the library's code, as no I/O error is under it.
+/// SRV-4, rule 2: a connection reset after the request was read says so, and ends as it did
+/// (#420); one closed with no reset says only the library's code, as no system error is under it.
 #[tokio::test]
 async fn a_reset_connection_says_so() {
     let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
@@ -946,8 +967,9 @@ async fn a_reset_connection_says_so() {
             let accepting = listener.clone();
             tokio::spawn(async move {
                 let (mut stream, _) = accepting.accept().await.unwrap();
-                let mut request = [0; 4096];
-                let _ = stream.read(&mut request).await;
+                // All of it: a close with bytes unread is a reset, and a client still writing
+                // into a reset meets a broken pipe.
+                read_request(&mut stream).await;
                 if reset {
                     stream.set_zero_linger().unwrap();
                 }

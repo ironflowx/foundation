@@ -473,12 +473,10 @@ where
             _ => {}
         }
     }
-    // The I/O error under the failure, by its kind alone: its text can be any, and the kind says
-    // what an operator fixes (#420). An answer that was read has none under it.
-    let message = match io_kind(source) {
-        Some(io) => format!("the engine did not answer: {io}"),
-        None => format!("the engine did not answer: {why}"),
-    };
+    // The system's error under the failure, by its kind alone: its text can be any, and the kind
+    // says what an operator fixes (#420). An answer that was read has none under it.
+    let why = os_error(source).map_or(why, |kind| kind.to_string());
+    let message = format!("the engine did not answer: {why}");
     let transport = source.and_then(|s| s.downcast_ref::<legacy::Error>());
     if transport.is_some_and(legacy::Error::is_connect) {
         return Err(OpError {
@@ -491,11 +489,12 @@ where
     Err(may_have_run(message))
 }
 
-/// The kind of the first I/O error in `error`'s chain.
-fn io_kind(mut error: Option<&(dyn Error + 'static)>) -> Option<std::io::ErrorKind> {
+/// The kind of the first I/O error in `error`'s chain, where the system gave it: one a library
+/// made, as of TLS (`invalid data`) or a name that does not resolve, says less than the code.
+fn os_error(mut error: Option<&(dyn Error + 'static)>) -> Option<std::io::ErrorKind> {
     while let Some(e) = error {
         if let Some(io) = e.downcast_ref::<std::io::Error>() {
-            return Some(io.kind());
+            return io.raw_os_error().map(|_| io.kind());
         }
         error = e.source();
     }
