@@ -795,6 +795,23 @@ async fn closed() -> Client {
     Client::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap()
 }
 
+/// Reads one request, head and body, whose head gives its length, and answers its body.
+async fn read_request(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
+    let mut read = Vec::new();
+    loop {
+        if let Some(end) = read.windows(4).position(|w| w == b"\r\n\r\n") {
+            let text = String::from_utf8_lossy(&read[..end]).to_lowercase();
+            let length = text.split("\r\ncontent-length: ").nth(1);
+            // None of a request that holds nothing.
+            let length = length.map_or(0, |l| l.lines().next().unwrap().parse().unwrap());
+            if read.len() >= end + 4 + length {
+                return read[end + 4..].to_vec();
+            }
+        }
+        assert_ne!(stream.read_buf(&mut read).await.unwrap(), 0);
+    }
+}
+
 /// A server of one port, whose connections leave no other in use.
 struct Stub(Arc<TcpListener>);
 
@@ -911,7 +928,57 @@ async fn a_call_that_never_connects_is_unavailable() {
         let e = ask_one(&client, &call(KEY), op).await.unwrap_err();
         let ended = (e.kind, e.hint);
         assert_eq!(ended, (ErrorKind::Unavailable, None), "{op:?}");
-        assert_eq!(e.message, "the engine did not answer: unavailable");
+        assert_eq!(e.message, "the engine did not answer: connection refused");
+    }
+}
+
+/// SRV-4, rule 3: `EADDRNOTAVAIL`, which ports used up give, is told apart from a port where
+/// nothing listens (#420). macOS gives it for a connection to port 0, using up no port; Linux
+/// refuses that as it does a closed port.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_call_with_no_local_address_says_so() {
+    let client = Client::new("http://127.0.0.1:0").unwrap();
+    let e = client
+        .whoami(&call(KEY), WhoamiRequest {})
+        .await
+        .unwrap_err();
+    let unavailable = OpError {
+        reason: None,
+        kind: ErrorKind::Unavailable,
+        message: "the engine did not answer: address not available".into(),
+        hint: None,
+    };
+    assert_eq!(e, unavailable);
+}
+
+/// SRV-4, rule 2: a connection reset after the request was read says so, and ends as it did
+/// (#420); one closed with no reset says only the library's code, as no system error is under it.
+#[tokio::test]
+async fn a_reset_connection_says_so() {
+    let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+    let client = Client::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    for (reset, why) in [(true, "connection reset"), (false, "unavailable")] {
+        for op in [Operation::Whoami, Operation::Emit] {
+            let accepting = listener.clone();
+            tokio::spawn(async move {
+                let (mut stream, _) = accepting.accept().await.unwrap();
+                // All of it: a close with bytes unread is a reset, and a client still writing
+                // into a reset meets a broken pipe.
+                read_request(&mut stream).await;
+                if reset {
+                    stream.set_zero_linger().unwrap();
+                }
+            });
+            let e = ask_one(&client, &call(KEY), op).await.unwrap_err();
+            let ended = (e.kind, e.hint.as_deref());
+            assert_eq!(ended, unanswered(op), "{op:?} {why}");
+            assert_eq!(
+                e.message,
+                format!("the engine did not answer: {why}"),
+                "{op:?}"
+            );
+        }
     }
 }
 
@@ -1470,19 +1537,7 @@ async fn copying(head: &str, wrap: &'static str) -> (Client, JoinHandle<Vec<u8>>
     let head = head.to_owned();
     let answered = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
-        let mut read = Vec::new();
-        let body = loop {
-            if let Some(end) = read.windows(4).position(|w| w == b"\r\n\r\n") {
-                let text = String::from_utf8_lossy(&read[..end]).to_lowercase();
-                let length = text.split("\r\ncontent-length: ").nth(1);
-                // None of a request that holds nothing.
-                let length = length.map_or(0, |l| l.lines().next().unwrap().parse().unwrap());
-                if read.len() >= end + 4 + length {
-                    break read[end + 4..].to_vec();
-                }
-            }
-            assert_ne!(stream.read_buf(&mut read).await.unwrap(), 0);
-        };
+        let body = read_request(&mut stream).await;
         let (before, after) = wrap.split_once('@').unwrap();
         let body = [before.as_bytes(), &body, after.as_bytes()].concat();
         let length = body.len();
@@ -1690,6 +1745,9 @@ async fn a_call_ends_by_its_timeout() {
             let ended = tokio::time::timeout(late, ask_one(&client, &call(KEY), op)).await;
             let e = ended.expect("in time").unwrap_err();
             assert_eq!((e.kind, e.hint.as_deref()), unanswered(op), "{op:?}");
+            // No I/O error is under the timeout, so the message is the library's code (#420).
+            let message = "the engine did not answer: deadline_exceeded";
+            assert_eq!(e.message, message, "{op:?}");
         }
     }
     let asked = tokio::time::timeout(late, asked).await;

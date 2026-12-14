@@ -22,8 +22,9 @@ ironflowx-cell.workspace = true
 ironflowx-operations.workspace = true
 
 [dev-dependencies]
-# The runtime for examples/whoami.rs. The proto client supplies the I/O and timer features.
-tokio = { version = "1.54.1", default-features = false, features = ["rt"] }
+# The runtime for examples/whoami.rs, and the server of tests/features.rs's TLS handshakes. The proto
+# client supplies the timer features.
+tokio = { version = "1.54.1", default-features = false, features = ["net", "rt"] }
 
 [[example]]
 name = "whoami"

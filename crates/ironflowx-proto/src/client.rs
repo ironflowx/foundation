@@ -473,6 +473,9 @@ where
             _ => {}
         }
     }
+    // The system's error under the failure, by its kind alone: its text can be any, and the kind
+    // says what an operator fixes (#420). An answer that was read has none under it.
+    let why = os_error(source).unwrap_or(why);
     let message = format!("the engine did not answer: {why}");
     let transport = source.and_then(|s| s.downcast_ref::<legacy::Error>());
     if transport.is_some_and(legacy::Error::is_connect) {
@@ -484,6 +487,74 @@ where
         });
     }
     Err(may_have_run(message))
+}
+
+/// The first error in `error`'s chain that the system gave, by its kind, or by its number where std
+/// names no kind for it. An I/O error a library made around one is looked into, as `connectrpc`
+/// wraps a TLS handshake's; one a library made alone, as of a certificate or a name that does not
+/// resolve, says less than the code, so it is passed over.
+fn os_error(mut error: Option<&(dyn Error + 'static)>) -> Option<String> {
+    while let Some(e) = error {
+        let Some(io) = e.downcast_ref::<std::io::Error>() else {
+            error = e.source();
+            continue;
+        };
+        if let Some(code) = io.raw_os_error() {
+            let kind = io.kind();
+            // `Uncategorized`, which std keeps a crate from naming, would say nothing.
+            return Some(match format!("{kind:?}").as_str() {
+                "Uncategorized" => format!("os error {code}"),
+                _ => kind.to_string(),
+            });
+        }
+        // Its `source` is what it wraps' own, skipping what it wraps.
+        error = io.get_ref().map(|inner| inner as &(dyn Error + 'static));
+    }
+    None
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests {
+    use std::io;
+
+    use super::os_error;
+
+    /// `ECONNRESET`, `EADDRNOTAVAIL` and `EAFNOSUPPORT`, which std names no kind for.
+    #[cfg(target_os = "linux")]
+    const ERRNOS: [i32; 3] = [104, 99, 97];
+    #[cfg(target_os = "macos")]
+    const ERRNOS: [i32; 3] = [54, 49, 47];
+
+    fn said(error: &io::Error) -> Option<String> {
+        os_error(Some(error))
+    }
+
+    #[test]
+    fn the_systems_error_is_named_by_its_kind_or_its_number() {
+        let [reset, no_address, no_family] = ERRNOS;
+        let reset = io::Error::from_raw_os_error(reset);
+        assert_eq!(said(&reset).as_deref(), Some("connection reset"));
+        let no_address = io::Error::from_raw_os_error(no_address);
+        assert_eq!(said(&no_address).as_deref(), Some("address not available"));
+        let no_family = io::Error::from_raw_os_error(no_family);
+        let number = format!("os error {}", ERRNOS[2]);
+        assert_eq!(said(&no_family), Some(number));
+    }
+
+    #[test]
+    fn the_systems_error_is_found_inside_one_a_library_made() {
+        let wrapped = io::Error::other(io::Error::from_raw_os_error(ERRNOS[0]));
+        assert_eq!(said(&wrapped).as_deref(), Some("connection reset"));
+        let twice = io::Error::new(io::ErrorKind::InvalidData, wrapped);
+        assert_eq!(said(&twice).as_deref(), Some("connection reset"));
+    }
+
+    #[test]
+    fn an_error_a_library_made_alone_says_nothing() {
+        let tls = io::Error::new(io::ErrorKind::InvalidData, "bad certificate");
+        assert_eq!(said(&tls), None);
+        assert_eq!(said(&io::Error::other(tls)), None);
+    }
 }
 
 impl Operations for Client {

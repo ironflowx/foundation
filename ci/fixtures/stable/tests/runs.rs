@@ -99,3 +99,8 @@ fn claim(prefix: &str) -> u32 {
         }
     }
 }
+
+/// Built only with the feature `extra`, so a run without `FEATURES=extra` runs no test.
+#[cfg(feature = "extra")]
+#[test]
+fn passes_with_the_feature() {}

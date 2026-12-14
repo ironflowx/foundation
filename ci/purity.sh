@@ -423,6 +423,13 @@ stable_exits 0 '| `BEHAVIORS_TAG=@X ci/stable.sh stable-fixture tagged` | 3 at P
 # shellcheck disable=SC2016 # the backticks are the row's
 stable_exits 0 '| `ci/stable.sh stable-fixture --lib --exact tests::passes_in_the_lib` | 3 at P=2 | stable |' \
   env RUNS=3 P=2 $stable stable-fixture --lib --exact tests::passes_in_the_lib
+# `FEATURES`: the target is built with them, and its row says so; without them the test is not
+# there, which cannot be checked.
+# shellcheck disable=SC2016 # the backticks are the row's
+stable_exits 0 '| `FEATURES=extra ci/stable.sh stable-fixture runs --exact passes_with_the_feature` | 3 at P=2 | stable |' \
+  env FEATURES=extra RUNS=3 P=2 $stable stable-fixture runs --exact passes_with_the_feature
+stable_exits 2 "ran no test or more than one" \
+  env RUNS=3 P=2 $stable stable-fixture runs --exact passes_with_the_feature
 # At the seventh run's failure it prints that run's output and starts no more runs: each worker
 # can have started one later run, which sleeps 30 s unless the helper kills it. The seventh fails
 # only once it has seen a sleeper (saw_sleeper), so the kill is always needed.
