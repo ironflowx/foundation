@@ -15,8 +15,7 @@ mod claiming;
 use std::time::{Duration, Instant};
 
 use claiming::{
-    Claimed, Fixture, Probe, T, claim, fixture, log, receive, stopping, unavailable,
-    unavailable_without_reason,
+    Claimed, Fixture, Probe, T, claim, fixture, ledger_failed, log, receive, stopping, unavailable,
 };
 use ironflowx_cell::HostClock;
 use ironflowx_core::{Clock, ErrorKind, Timestamp};
@@ -212,7 +211,7 @@ async fn a_ledger_fault_ends_fifty_waiting_claims_at_once() {
     for claim in claims {
         let (claimed, at) = claim.await.unwrap();
         // A fault is no drain, so it names none (#416).
-        assert!(unavailable_without_reason(&claimed), "{claimed:?}");
+        assert!(ledger_failed(&claimed), "{claimed:?}");
         assert!(
             at - at_fault < Duration::from_secs(1),
             "{:?}",

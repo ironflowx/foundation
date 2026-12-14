@@ -315,7 +315,14 @@ pub fn stopping(claimed: &Claimed) -> bool {
     matches!(claimed, Err(e) if *e == drained)
 }
 
-/// `Unavailable` with no reason: not a drain's.
-pub fn unavailable_without_reason(claimed: &Claimed) -> bool {
-    matches!(claimed, Err(e) if e.kind == ErrorKind::Unavailable && e.reason.is_none())
+/// A failed ledger's refusal, exactly: no reason, and no text a client of an engine before the
+/// reason could take for a drain's (#416).
+pub fn ledger_failed(claimed: &Claimed) -> bool {
+    let fault = OpError {
+        kind: ErrorKind::Unavailable,
+        message: "the ledger is unavailable until it is reopened".into(),
+        hint: Some("reopen the engine, then retry".into()),
+        reason: None,
+    };
+    matches!(claimed, Err(e) if *e == fault)
 }
