@@ -302,3 +302,20 @@ pub fn receive<T>(rx: &Receiver<T>, n: usize) {
 pub fn unavailable(claimed: &Claimed) -> bool {
     matches!(claimed, Err(e) if e.kind == ErrorKind::Unavailable)
 }
+
+/// A drain's refusal: `Unavailable` with the reason `engine_stopping`, which a client branches on
+/// (#416), and the text it always had.
+pub fn stopping(claimed: &Claimed) -> bool {
+    let drained = OpError {
+        kind: ErrorKind::Unavailable,
+        message: "the engine is stopping".into(),
+        hint: Some("claim again once the engine is back".into()),
+        reason: Some("engine_stopping".into()),
+    };
+    matches!(claimed, Err(e) if *e == drained)
+}
+
+/// `Unavailable` with no reason: not a drain's.
+pub fn unavailable_without_reason(claimed: &Claimed) -> bool {
+    matches!(claimed, Err(e) if e.kind == ErrorKind::Unavailable && e.reason.is_none())
+}

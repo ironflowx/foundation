@@ -4,6 +4,7 @@ Each release lists what it adds and changes. All published crates share one vers
 
 ## Unreleased
 
+- **A drain says so by reason** ([#416](https://github.com/ironflowx/foundation/issues/416)): a claim refused once the engine drains, and any call a door refuses once it has stopped serving, carry the reason `engine_stopping` (D192), defined once as `OpError::ENGINE_STOPPING`. Kind, message and hint are unchanged, so a client that matched the text keeps working. `docs/protocol.md` names the reason for the drain, and the text an engine before it sends.
 - **A transport failure says which** ([#420](https://github.com/ironflowx/foundation/issues/420)): `Client`'s `the engine did not answer: …` names the system's error under the failure, where no answer was read and there is one, also inside an I/O error a library made around it: `connection refused`, `connection reset` or `address not available` in place of `unavailable`, or `os error <n>` where std names no kind for the number. Only the kind or the number, never an error's text. Its `kind`, `hint` and `reason` are unchanged, and so is a failure with no system error under it, such as the client's timeout or a TLS handshake the TLS library refuses.
 
 ## 0.7.0 - Contract

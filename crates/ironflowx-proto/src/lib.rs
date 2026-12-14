@@ -464,6 +464,13 @@ pub struct OpError {
     pub reason: Option<String>,
 }
 
+impl OpError {
+    /// The reason of an `Unavailable` that says the engine is stopping: a drain's refusal of a
+    /// claim, and a door's refusal of any call once it has stopped serving (D192). A client claims
+    /// no more; an engine before it says so only in text.
+    pub const ENGINE_STOPPING: &'static str = "engine_stopping";
+}
+
 impl fmt::Display for OpError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:?}: {}", self.kind, self.message)

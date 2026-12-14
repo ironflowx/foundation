@@ -14,7 +14,10 @@ mod claiming;
 
 use std::time::{Duration, Instant};
 
-use claiming::{Claimed, Fixture, Probe, T, claim, fixture, log, receive, unavailable};
+use claiming::{
+    Claimed, Fixture, Probe, T, claim, fixture, log, receive, stopping, unavailable,
+    unavailable_without_reason,
+};
 use ironflowx_cell::HostClock;
 use ironflowx_core::{Clock, ErrorKind, Timestamp};
 use ironflowx_proto::{
@@ -171,7 +174,7 @@ async fn a_drain_ends_fifty_waiting_claims_at_once() {
     f.engine.begin_drain();
     for claim in claims {
         let (claimed, at) = claim.await.unwrap();
-        assert!(unavailable(&claimed), "{claimed:?}");
+        assert!(stopping(&claimed), "{claimed:?}");
         assert!(at - drained < Duration::from_secs(1), "{:?}", at - drained);
     }
     // Admitted first (architecture.md, "Each call is admitted first").
@@ -185,7 +188,7 @@ async fn a_drain_ends_fifty_waiting_claims_at_once() {
     // A new claim, with a run due: it takes nothing. Nothing else drains.
     let run = f.start().await;
     let new = f.engine.claim_run(&f.executor(), claim(None)).await;
-    assert!(unavailable(&new), "{new:?}");
+    assert!(stopping(&new), "{new:?}");
     assert_eq!(f.status(&run).await, RunStatus::Queued);
     f.close().await;
 }
@@ -208,7 +211,8 @@ async fn a_ledger_fault_ends_fifty_waiting_claims_at_once() {
     let at_fault = Instant::now();
     for claim in claims {
         let (claimed, at) = claim.await.unwrap();
-        assert!(unavailable(&claimed), "{claimed:?}");
+        // A fault is no drain, so it names none (#416).
+        assert!(unavailable_without_reason(&claimed), "{claimed:?}");
         assert!(
             at - at_fault < Duration::from_secs(1),
             "{:?}",

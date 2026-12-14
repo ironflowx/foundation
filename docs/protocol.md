@@ -82,7 +82,7 @@ An executor claims a run, asks the engine about each step its code reaches, does
 - **Fail the body** with `FailRun` and a `message` (1–8,192 bytes), an optional `code` (1–128 bytes, not starting `ironflowx.`), `final` and `retry_after_seconds` (0–86,400) ([Failure and retries](architecture.md#failure-and-retries)). The same fields report a step's failure with `FailStep`.
 - **End the run with a step's recorded failure** with `FailRun` and `failed_step` alone: the step's position, whose failure is on record. The run then ends with that error exactly.
 - **Give the run back** with `ReleaseRun` when the executor will not finish it, for example as it stops. The run is due at once and nothing is counted against it.
-- **Stop claiming on a drain.** A claim that answers `Unavailable` with the hint `the engine is stopping` means the engine is draining (`Engine::begin_drain`): every other call is still served. Claim no more; finish the runs held, or release them ([Waiting](architecture.md#execution-rules)).
+- **Stop claiming on a drain.** A claim that answers `Unavailable` with the reason `engine_stopping` means the engine is draining (`Engine::begin_drain`): every other call is still served. Claim no more; finish the runs held, or release them ([Waiting](architecture.md#execution-rules)). A door that has stopped serving refuses every call so, and a lease call refused so is sent again after a pause, as any `Unavailable`. An engine before the next release names no reason: there, a refusal whose message or hint is `the engine is stopping` says the same (D192).
 
 <a id="obligations"></a>
 
@@ -114,7 +114,7 @@ One row per answer an executor can get and per refusal it must handle. `ci/proto
 | <a id="conflict-lease"></a>Any call naming a lease | `Conflict` | Stop, at once. The execution was superseded by a later claim, another key holds the lease, or the execution is over: its run ended, was released, slept, was queued for a retry, was relabelled or timed out (D106, [The fence](architecture.md#execution-rules), [Step timeouts](architecture.md#step-timeouts)). These carry no reason: the kind alone says stop. Stop forwarding partial output too |
 | <a id="not-found-lease"></a>Any call naming a lease | `NotFound`, `run not found` | The lease does not parse or names no run: the executor sent something it did not get from a claim. Stop |
 | <a id="invalid"></a>Any call | `Invalid` | The request breaks a rule; the same request is refused the same way, so do not send it again unchanged. A step's output the rules refuse (`value_too_large`, `json_duplicate_key`, `json_nul`, `data_reserved_key`, `invalid_json`) is the code's failure: report it with `FailStep`, so that the run does not wait on a lease nobody renews. A sleep's `sleep_out_of_range` or `sleep_with_step_fields`, or a begin of step `p + 1` with `p` open, is the executor's own mistake |
-| <a id="unavailable-drain"></a>`ClaimRun` | `Unavailable`, hint `the engine is stopping` | The engine is draining. Claim no more; finish or release the runs held ([Ending](#ending)) |
+| <a id="unavailable-drain"></a>`ClaimRun` | `Unavailable`, `engine_stopping` | The engine is draining, or its door has stopped serving. Claim no more; finish or release the runs held ([Ending](#ending)). From an engine before the next release, with no reason: the message or the hint `the engine is stopping` |
 | <a id="unavailable"></a>Any call | `Unavailable`, otherwise | Nothing ran, or a read went unanswered, or the engine is starting or its ledger failed. Send it again after a pause: every call an executor makes but a claim is safe to resend, and a claim simply claims again |
 | <a id="lost-answer"></a>Any call | No answer, or `Unknown` | The call may have run. Send a lease call again, unchanged, with the same lease: it repeats no work. Do not resend a claim: claim again, and the run the lost answer took comes back once its lease lapses ([Calls and scopes](#calls-and-scopes)) |
 | <a id="unauthenticated"></a>Any call | `Unauthenticated` | The key is missing, malformed, revoked or expired. Stop claiming; nothing about the request will change it |
@@ -196,3 +196,7 @@ No execution request or answer changed shape but by two fields executors read: `
 
 - **Waiting for a run** (D186): `GetRunRequest.seen_journal_length` (2) and `wait_seconds` (3), and `Run.journal_length` (22); reason `wait_without_seen_journal_length`.
 - **Room for a run to end** (D188): a call that would number a journal entry past `u32::MAX`, or a call naming a live run, and leaving it live, that would number one into the engine's reserve ([The journal](architecture.md#the-journal)), is `Invalid`, `journal numbers are used up`.
+
+### Next release, unreleased
+
+- **A drain says so by reason** (D192): reason `engine_stopping`, `Unavailable`, on a claim once the engine drains and on any call once a door has stopped serving. The message and hint are as before, so a client that matched them still works; one written from this page branches on the reason.

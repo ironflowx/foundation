@@ -982,8 +982,8 @@ The kind is contract. Nine messages are contract too: `event name is required`, 
 handle a particular refusal and fall back to the kind for missing or unfamiliar codes. Older
 senders omit the field. The wire preserves a reason in top-level errors and item errors alike.
 The kind still determines the Connect code, retryability, and exit code. The message and hint
-are for people. Admission failures, client and transport errors, and refusals outside the rules
-below omit the reason. A reason contains no values from the request.
+are for people. Admission failures but a stopped door's, client and transport errors, and
+refusals outside the rules below omit the reason. A reason contains no values from the request.
 
 | Operation | Reason | Rule |
 |---|---|---|
@@ -1016,6 +1016,7 @@ below omit the reason. A reason contains no values from the request.
 | `begin_step` | `sleep_out_of_range` | `sleep_seconds` outside 1–31,622,400, `sleep_until` more than that many seconds ahead, or both ([Sleep](#sleep)) |
 | Same | `sleep_with_step_fields` | A sleep with `once`, an input or `timeout_seconds` |
 | `start_run`, `fork_run` | `idempotency_key_other_function` | The key started or forked a run of another function: `Conflict`, `this key made a run of another function`, hint `use another key` |
+| `claim_run`, and through a door every operation | `engine_stopping` | The engine is stopping, so a client claims no more (D192): a claim once the engine drains (`Engine::begin_drain`), `Unavailable`, `the engine is stopping`, hint `claim again once the engine is back`, while every other call is still served; and any call once the door has stopped serving, as its host drains or closes, `Unavailable`, `the engine is unavailable`, hint `the engine is stopping`. A door that has not opened yet, hint `the engine is starting`, names no reason |
 
 The listed reasons accompany `Invalid`, but where a row names another kind. Validation reports the first refusal under the
 existing rule order. An otherwise valid repeated event idempotency key still returns the

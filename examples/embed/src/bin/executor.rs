@@ -191,7 +191,7 @@ async fn drained(served: tokio::task::JoinHandle<OpError>) {
             kind: ErrorKind::Unavailable,
             message: "the engine is stopping".to_owned(),
             hint: Some("claim again once the engine is back".to_owned()),
-            reason: None,
+            reason: Some("engine_stopping".to_owned()),
         }
     );
 }

@@ -1667,8 +1667,9 @@ fn a_slot_opens_once() {
 
 #[tokio::test]
 async fn draining_and_closed_slots_refuse_on_every_protocol() {
+    // The reason a client branches on, as it does on the engine's own drain (#416).
     let stopping = OpError {
-        reason: None,
+        reason: Some("engine_stopping".into()),
         kind: ErrorKind::Unavailable,
         message: "the engine is unavailable".into(),
         hint: Some("the engine is stopping".into()),

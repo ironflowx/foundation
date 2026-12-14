@@ -269,7 +269,7 @@ A `GetRun` that names the journal length its caller last saw and waits, up to `w
 _Avoid_: watch, subscription, long poll
 
 **Drain** (of claims):
-`Engine::begin_drain`, which the host calls first as it stops. A new claim admitted after the drain began answers `Unavailable` with no read. A waiting claim samples the drain before reading and considers any claimable run first. If none is claimable, a sample that saw the drain ends the wait with `Unavailable`. A drain that starts after the sample can cause another read. A claim returns any run the writer gives it. If the writer gives it no run, it continues the wait checks with the same pre-read sample. At the drain check, a drain already sampled ends the claim as `Unavailable`. A drain first seen after the sample causes another read.
+`Engine::begin_drain`, which the host calls first as it stops. A new claim admitted after the drain began answers `Unavailable` with no read. A waiting claim samples the drain before reading and considers any claimable run first. If none is claimable, a sample that saw the drain ends the wait with `Unavailable`. A drain that starts after the sample can cause another read. A claim returns any run the writer gives it. If the writer gives it no run, it continues the wait checks with the same pre-read sample. At the drain check, a drain already sampled ends the claim as `Unavailable`. A drain first seen after the sample causes another read. Every claim it ends is `Unavailable` with the reason `engine_stopping` (D192).
 
 **Step**:
 A named unit of work inside a run whose outcome is recorded once. Its place in the run, from 1, with its name, is its identity; that place is not a record's position.
