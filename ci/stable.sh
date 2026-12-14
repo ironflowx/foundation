@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Usage: [RUNS=n] [P=n] ci/stable.sh <package> <test-target|--lib> [args...]
+# Usage: [RUNS=n] [P=n] [FEATURES=f] ci/stable.sh <package> <test-target|--lib> [args...]
 # Runs one test RUNS times (1000 by default), P at once (twice the CPUs by default), and fails at
 # the first failure (CODING_STANDARDS.md, "Interleavings are named"). The copies are the load. It
 # builds the target, or with `--lib` the library's unit tests, once and runs its binary with
@@ -8,10 +8,11 @@
 # `1 passed`) or the tagged behaviors scenarios, or it cannot check.
 # Exits 0 stable, printing a row for the PR; 1 at a failure, printing that run's output; 2 when it
 # cannot check.
+# FEATURES, where set, are the package's features the target is built with, as `--features`.
 # Zero failures in n runs puts the failure rate below about 3/n at 95% confidence.
 set -uo pipefail
 if [ $# -lt 2 ]; then
-  echo "usage: [RUNS=n] [P=n] ci/stable.sh <package> <test-target|--lib> [args...]"
+  echo "usage: [RUNS=n] [P=n] [FEATURES=f] ci/stable.sh <package> <test-target|--lib> [args...]"
   exit 2
 fi
 package=$1 target=$2
@@ -30,6 +31,7 @@ command -v jq >/dev/null || { echo "stable: needs jq"; exit 2; }
 # shortcut: `--lib` finds a library of the default crate type only; upgrade if one sets another.
 build=(--test "$target") kind=test
 [ "$target" = --lib ] && build=(--lib) kind=lib
+[ -n "${FEATURES:-}" ] && build+=(--features "$FEATURES")
 artifact=$(cargo test --locked -p "$package" "${build[@]}" --no-run \
   --message-format=json-render-diagnostics | jq -r --arg t "$target" --arg k "$kind" 'select(
     .reason == "compiler-artifact" and .profile.test and .target.kind == [$k]
@@ -46,6 +48,7 @@ cd "$CARGO_MANIFEST_DIR" || exit 2
 # needs a child to die of SIGINT fails at run 1 (exit 2); no test here does. Upgrade if one does.
 
 command="ci/stable.sh $package $target${*:+ $*}"
+[ -n "${FEATURES:-}" ] && command="FEATURES=$FEATURES $command"
 [ -n "${BEHAVIORS_TAG:-}" ] && command="BEHAVIORS_TAG=$BEHAVIORS_TAG $command"
 # A template, since macOS ignores TMPDIR without one.
 dir=$(mktemp -d "${TMPDIR:-/tmp}/stable.XXXXXX") || exit 2

@@ -4,7 +4,7 @@ Each release lists what it adds and changes. All published crates share one vers
 
 ## Unreleased
 
-- **A transport failure says which** ([#420](https://github.com/ironflowx/foundation/issues/420)): `Client`'s `the engine did not answer: …` names the kind of the system's error under the failure, where no answer was read and there is one: `connection refused`, `connection reset` or `address not available` in place of `unavailable`. Only the kind, never an error's text. Its `kind`, `hint` and `reason` are unchanged, and so is a failure with no system error under it, such as the client's timeout or a failed TLS handshake.
+- **A transport failure says which** ([#420](https://github.com/ironflowx/foundation/issues/420)): `Client`'s `the engine did not answer: …` names the system's error under the failure, where no answer was read and there is one, also inside an I/O error a library made around it: `connection refused`, `connection reset` or `address not available` in place of `unavailable`, or `os error <n>` where std names no kind for the number. Only the kind or the number, never an error's text. Its `kind`, `hint` and `reason` are unchanged, and so is a failure with no system error under it, such as the client's timeout or a TLS handshake the TLS library refuses.
 
 ## 0.7.0 - Contract
 

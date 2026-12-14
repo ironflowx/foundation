@@ -6,6 +6,10 @@ publish = false
 
 [workspace]
 
+[features]
+# A test only a build with it has: FEATURES's fixture.
+extra = []
+
 [[test]]
 name = "tagged"
 harness = false

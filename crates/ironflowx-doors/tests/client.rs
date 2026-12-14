@@ -795,24 +795,20 @@ async fn closed() -> Client {
     Client::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap()
 }
 
-/// Reads one request, head and body, whose head gives its length.
-async fn read_request(stream: &mut tokio::net::TcpStream) {
-    let mut request = Vec::new();
+/// Reads one request, head and body, whose head gives its length, and answers its body.
+async fn read_request(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
+    let mut read = Vec::new();
     loop {
-        let text = String::from_utf8_lossy(&request).to_ascii_lowercase();
-        if let Some(end) = text.find("\r\n\r\n") {
-            let len = text[..end]
-                .lines()
-                .find_map(|line| line.strip_prefix("content-length:"))
-                .map_or(0, |len| len.trim().parse::<usize>().unwrap());
-            if request.len() >= end + 4 + len {
-                return;
+        if let Some(end) = read.windows(4).position(|w| w == b"\r\n\r\n") {
+            let text = String::from_utf8_lossy(&read[..end]).to_lowercase();
+            let length = text.split("\r\ncontent-length: ").nth(1);
+            // None of a request that holds nothing.
+            let length = length.map_or(0, |l| l.lines().next().unwrap().parse().unwrap());
+            if read.len() >= end + 4 + length {
+                return read[end + 4..].to_vec();
             }
         }
-        let mut more = [0; 4096];
-        let n = stream.read(&mut more).await.unwrap();
-        assert_ne!(n, 0, "the request ended early");
-        request.extend_from_slice(&more[..n]);
+        assert_ne!(stream.read_buf(&mut read).await.unwrap(), 0);
     }
 }
 
@@ -1541,19 +1537,7 @@ async fn copying(head: &str, wrap: &'static str) -> (Client, JoinHandle<Vec<u8>>
     let head = head.to_owned();
     let answered = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
-        let mut read = Vec::new();
-        let body = loop {
-            if let Some(end) = read.windows(4).position(|w| w == b"\r\n\r\n") {
-                let text = String::from_utf8_lossy(&read[..end]).to_lowercase();
-                let length = text.split("\r\ncontent-length: ").nth(1);
-                // None of a request that holds nothing.
-                let length = length.map_or(0, |l| l.lines().next().unwrap().parse().unwrap());
-                if read.len() >= end + 4 + length {
-                    break read[end + 4..].to_vec();
-                }
-            }
-            assert_ne!(stream.read_buf(&mut read).await.unwrap(), 0);
-        };
+        let body = read_request(&mut stream).await;
         let (before, after) = wrap.split_once('@').unwrap();
         let body = [before.as_bytes(), &body, after.as_bytes()].concat();
         let length = body.len();
