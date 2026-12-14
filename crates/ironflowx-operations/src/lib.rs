@@ -1085,7 +1085,7 @@ async fn unless_drained<T>(
 
 fn draining() -> OpError {
     OpError {
-        reason: None,
+        reason: Some(OpError::ENGINE_STOPPING.into()),
         kind: ErrorKind::Unavailable,
         message: "the engine is stopping".into(),
         hint: Some("claim again once the engine is back".into()),

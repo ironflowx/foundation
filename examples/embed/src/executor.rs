@@ -21,8 +21,8 @@
 //!   reason, or left without an answer for about a lease's length, hands the run back, with no
 //!   attempt charged to the body, and ends the loop;
 //! - stopping work on a run at the first `Conflict`: superseded, relabelled or timed out;
-//! - ending when a claim is refused, which is how a drain shows: the run in hand is finished
-//!   first, since a drain ends only claims.
+//! - ending when a claim is refused, which is how a drain shows, by the reason `engine_stopping`:
+//!   the run in hand is finished first, since a drain ends only claims.
 //!
 //! A step's work that shows a reader pieces of its output checks [`Attempt::holds`] before it
 //! forwards each piece or batch (D184).
@@ -294,7 +294,8 @@ impl<O: Operations + 'static> Executor<O> {
     }
 
     /// Claims and runs one run at a time until a claim is refused, and answers that refusal:
-    /// `Unavailable` once the engine drains. A run in hand is finished before the next claim.
+    /// `Unavailable` with the reason [`OpError::ENGINE_STOPPING`] once the engine drains, which an
+    /// app reads as the end rather than a fault. A run in hand is finished before the next claim.
     /// It also ends, answering the refusal, when a run's report is refused for a reason other
     /// than `Conflict` or `Invalid`, or left without an answer for about a lease's length, after
     /// handing the run back: the next claim would likely meet the same refusal. Through the proto

@@ -127,6 +127,8 @@ async fn drain_lets_an_in_flight_claim_return_the_stopping_error() {
         let error = claim.await.unwrap().unwrap_err();
         assert_eq!(error.kind, ErrorKind::Unavailable);
         assert_eq!(error.message, "the engine is stopping");
+        // Through the door and the client, as the engine gave it (#416).
+        assert_eq!(error.reason.as_deref(), Some("engine_stopping"));
         assert_eq!(
             error.hint.as_deref(),
             Some("claim again once the engine is back")

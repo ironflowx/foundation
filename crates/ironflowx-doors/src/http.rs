@@ -159,13 +159,16 @@ async fn ready<O: Operations, R: Readiness>(slot: &Slot<O, R>) -> Json {
 impl<O: Operations, R: Readiness> Slot<O, R> {
     fn operations(&self) -> Result<Arc<O>, OpError> {
         let state = self.0.lock().expect("slot lock");
-        let hint = match &*state {
+        let (hint, reason) = match &*state {
             State::Open(operations, _) => return Ok(operations.clone()),
-            State::Starting => "the engine is starting",
-            State::Draining | State::Closed => "the engine is stopping",
+            State::Starting => ("the engine is starting", None),
+            State::Draining | State::Closed => (
+                "the engine is stopping",
+                Some(OpError::ENGINE_STOPPING.into()),
+            ),
         };
         Err(OpError {
-            reason: None,
+            reason,
             kind: ErrorKind::Unavailable,
             message: "the engine is unavailable".into(),
             hint: Some(hint.into()),
