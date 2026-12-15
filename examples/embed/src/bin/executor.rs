@@ -132,22 +132,6 @@ impl Rig {
         }
     }
 
-    /// Waits until the run's journal holds `entry`.
-    async fn until_noted(&self, run_id: &str, entry: &str) {
-        let deadline = tokio::time::Instant::now() + PATIENCE;
-        loop {
-            let journal = self.journal(run_id).await;
-            if journal.iter().any(|noted| noted == entry) {
-                return;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "run {run_id}'s journal has no {entry:?} after {PATIENCE:?}: {journal:?}"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    }
-
     /// The run's journal, an entry a line.
     async fn journal(&self, run_id: &str) -> Vec<String> {
         let request = GetRunJournalRequest {
@@ -2543,24 +2527,29 @@ async fn skips_the_work_of_a_step_whose_deadline_passed() {
 }
 
 /// What a loop past a step's deadline from its begin notes, on the driven clock with a lease
-/// of 10 seconds: a renewal at once and every 3 seconds, the fifth past the open plus the
-/// lease's length, after which the test fires the timeout and the sixth meets it.
-fn renewed_until_fired() -> Vec<String> {
+/// of 10 seconds: `n` renewals, at once and every 3 seconds, each renewed but the last, answered
+/// `last` when it is set.
+fn renewed(n: u32, last: Option<OpError>) -> Vec<String> {
     let mut noted = vec!["begin_step at 0".to_owned()];
-    for (n, at) in (1..=5).zip((1..).step_by(3_000)) {
-        noted.push(format!("heartbeat {n} at {at}"));
-        noted.push(format!("heartbeat {n}: lease to {}", at + 10_000));
+    for (k, at) in (1..=n).zip((1..).step_by(3_000)) {
+        noted.push(format!("heartbeat {k} at {at}"));
+        noted.push(match (&last, k == n) {
+            (Some(error), true) => format!("heartbeat {k}: {:?}", Some(Err::<Timestamp, _>(error))),
+            _ => format!("heartbeat {k}: lease to {}", at + 10_000),
+        });
     }
-    noted.push("heartbeat 6 at 15001".to_owned());
-    noted.push(format!(
-        "heartbeat 6: {:?}",
-        Some(Err::<Timestamp, _>(timed_out()))
-    ));
     noted
 }
 
+/// What [`renewed`] notes when the fifth renewal is past the open plus the lease's length, after
+/// which the test fires the timeout and the sixth meets it.
+fn renewed_until_fired() -> Vec<String> {
+    renewed(6, Some(timed_out()))
+}
+
 /// Work that finishes once its deadline has passed on the engine's clock does not count: the
-/// loop reads the clock as the work ends, and fails the attempt.
+/// loop reads the clock as the work ends, reports nothing, and the engine's timeout fails the
+/// attempt.
 async fn stops_work_that_finishes_past_its_deadline() {
     deadline_passes_in_the_work("dash", false).await;
 }
@@ -2702,8 +2691,8 @@ async fn ends_the_wait_past_a_deadline_on_a_refused_renewal() {
 }
 
 /// A drain ends the engine's timer driver, so a step past its deadline does not finish while the
-/// engine drains: the loop renews on, and the app drops `serve`'s task. The engine, opened
-/// again, fires the timeout, which fails the attempt; the loop reported nothing (D194).
+/// engine drains: the loop renews on, and the app drops `serve`'s task. The engine, opened again,
+/// fires the timeout before any claim, which fails the attempt; the loop reported nothing (D194).
 async fn leaves_a_step_past_its_deadline_to_the_reopened_engine() {
     let rig = Rig::open().await;
     rig.put(PutFunctionRequest {
@@ -2711,36 +2700,46 @@ async fn leaves_a_step_past_its_deadline_to_the_reopened_engine() {
         ..function("stuck")
     })
     .await;
-    let clock = rig.clock.clone();
-    let executor = executor(&rig)
-        // Renewed every three seconds.
+    let (watched, driven) = following(&rig).await;
+    let watched = Arc::new(watched);
+    let origin = driven.origin;
+    let executor = executor_on(Arc::clone(&watched), &rig)
         .lease_seconds(10)
         // Two seconds on from the engine's, as when `BeginStep`'s answer was that long coming.
-        .clock(move || Timestamp::from_millis(clock.now().as_millis() + 2_000))
+        .clock(move || Timestamp::from_millis(START + millis(origin.elapsed()) + 2_000))
         .function("stuck", "v1", |mut execution| async move {
             execution
                 .step("stuck", None, |_| async { Ok(b"1".to_vec()) })
                 .await
         });
-    let served = rig.serve(executor);
+    // Due before the loop claims, so its first claim does not wait.
     let run_id = rig.start("stuck").await;
-    rig.until_noted(&run_id, "1 began 1 stuck with a deadline")
-        .await;
+    let served = rig.serve(executor);
+    drive_to(&watched, &driven, "heartbeat 1's answer", |noted| {
+        noted.starts_with("heartbeat 1: ")
+    })
+    .await;
     rig.engine.begin_drain();
-    // Past the deadline and the open plus the lease's length.
-    rig.clock.step(11_000);
+    // The first renewal past where the engine would fire, answered.
+    drive_to(&watched, &driven, "heartbeat 5's answer", |noted| {
+        noted.starts_with("heartbeat 5: ")
+    })
+    .await;
+    watched.follow_clock();
     assert!(
         rig.engine.fire_due(FireLimit::MAX).await.is_err(),
         "a draining engine fires nothing"
     );
-    // A renewal's beat and more.
-    tokio::time::sleep(Duration::from_millis(3_500)).await;
-    assert!(
-        !served.is_finished(),
-        "the loop waits for the engine's timeout"
-    );
+    drive_to(&watched, &driven, "heartbeat 6's answer", |noted| {
+        noted.starts_with("heartbeat 6: ")
+    })
+    .await;
+    reported_nothing(&watched, |_| renewed(6, None));
+    assert!(!served.is_finished(), "the loop renews on");
     served.abort();
     let _ = served.await;
+    driven.release();
+    drop(watched);
     let rig = rig.reopen().await;
     // Past the open plus the lease's length.
     rig.clock.step(11_000);
@@ -2754,6 +2753,164 @@ async fn leaves_a_step_past_its_deadline_to_the_reopened_engine() {
             "1 failed 1, attempt 1, retried: ironflowx.step_timed_out",
         ]
     );
+    rig.shut().await;
+}
+
+/// A renewal past a step's deadline whose answer was lost is sent again, as a lost report is: the
+/// wait goes on, and the engine's timeout ends it (D194).
+async fn resends_a_renewal_past_a_deadline_whose_answer_was_lost() {
+    let rig = Rig::open().await;
+    rig.put(PutFunctionRequest {
+        step_timeout_seconds: Some(1),
+        // The retry is not due before the engine drains.
+        first_delay_seconds: Some(60),
+        ..function("lost")
+    })
+    .await;
+    let (watched, driven) = following(&rig).await;
+    watched
+        .faults
+        .lock()
+        .expect("faults are not poisoned")
+        .push(("heartbeat", ErrorKind::Unknown));
+    let watched = Arc::new(watched);
+    let origin = driven.origin;
+    let executor = executor_on(Arc::clone(&watched), &rig)
+        .lease_seconds(10)
+        // Two seconds on from the engine's, as when `BeginStep`'s answer was that long coming.
+        .clock(move || Timestamp::from_millis(START + millis(origin.elapsed()) + 2_000))
+        .function("lost", "v1", |mut execution| async move {
+            execution
+                .step("lost", None, |_| async { Ok(b"1".to_vec()) })
+                .await
+        });
+    // Due before the loop claims, so its first claim does not wait.
+    let run_id = rig.start("lost").await;
+    let served = rig.serve(executor);
+    drive_to(&watched, &driven, "heartbeat 6's answer", |noted| {
+        noted.starts_with("heartbeat 6: ")
+    })
+    .await;
+    watched.follow_clock();
+    assert_eq!(rig.hands().fire().await, 1, "the step's timeout fires");
+    drive_to(&watched, &driven, "heartbeat 7's answer", |noted| {
+        noted.starts_with("heartbeat 7: ")
+    })
+    .await;
+    let noted = renewals(&watched);
+    // A pause after the lost answer; tokio rounds its timer up to its next millisecond, or not.
+    let again: i64 = noted
+        .iter()
+        .find_map(|n| n.strip_prefix("heartbeat 2 at ")?.parse().ok())
+        .expect("a second renewal");
+    assert!(
+        (251..=253).contains(&again),
+        "the lost renewal was sent again after a pause: {noted:?}"
+    );
+    reported_nothing(&watched, |_| {
+        let mut sent = vec![
+            "begin_step at 0".to_owned(),
+            "heartbeat Unknown".to_owned(),
+            "heartbeat 1 at 1".to_owned(),
+            "heartbeat 1: lease to 10001".to_owned(),
+            format!("heartbeat 2 at {again}"),
+            format!("heartbeat 2: lease to {}", again + 10_000),
+        ];
+        for (k, at) in (3..=7).zip((3_001..).step_by(3_000)) {
+            sent.push(format!("heartbeat {k} at {at}"));
+            sent.push(if k == 7 {
+                format!("heartbeat 7: {:?}", Some(Err::<Timestamp, _>(timed_out())))
+            } else {
+                format!("heartbeat {k}: lease to {}", at + 10_000)
+            });
+        }
+        sent
+    });
+    driven.release();
+    assert_eq!(
+        rig.journal(&run_id).await,
+        [
+            "created",
+            "claimed 1",
+            "1 began 1 lost with a deadline",
+            "1 failed 1, attempt 1, retried: ironflowx.step_timed_out",
+        ]
+    );
+    drop(watched);
+    rig.close(served).await;
+}
+
+/// Renewals past a step's deadline that go unanswered for about a lease's length end the wait as
+/// an unanswered report does: the run is handed back, with no attempt charged, and the loop ends.
+async fn hands_back_a_run_past_a_deadline_whose_renewals_go_unanswered() {
+    let rig = Rig::open().await;
+    rig.put(PutFunctionRequest {
+        step_timeout_seconds: Some(1),
+        ..function("mute")
+    })
+    .await;
+    let (mut watched, driven) = following(&rig).await;
+    watched.unanswered = vec!["heartbeat"];
+    let watched = Arc::new(watched);
+    let origin = driven.origin;
+    let executor = executor_on(Arc::clone(&watched), &rig)
+        .lease_seconds(10)
+        // Two seconds on from the engine's, as when `BeginStep`'s answer was that long coming.
+        .clock(move || Timestamp::from_millis(START + millis(origin.elapsed()) + 2_000))
+        .function("mute", "v1", |mut execution| async move {
+            execution
+                .step("mute", None, |_| async { Ok(b"1".to_vec()) })
+                .await
+        });
+    // Due before the loop claims, so its first claim does not wait.
+    let run_id = rig.start("mute").await;
+    let served = rig.serve(executor);
+    drive(&watched, &driven, "release_run answered").await;
+    let noted = renewals(&watched);
+    let times = |what: &str| -> Vec<i64> {
+        noted
+            .iter()
+            .filter_map(|n| n.strip_prefix(what)?.parse().ok())
+            .collect()
+    };
+    assert_eq!(times("heartbeat 1 at "), [1], "renewed at once: {noted:?}");
+    assert!(
+        noted[1..]
+            .iter()
+            .all(|n| n.starts_with("heartbeat ") || n.starts_with("release_run")),
+        "only renewals were sent: {noted:?}"
+    );
+    let sent: Vec<i64> = noted
+        .iter()
+        .filter_map(|n| {
+            n.strip_prefix("heartbeat ")?
+                .split_once(" at ")?
+                .1
+                .parse()
+                .ok()
+        })
+        .collect();
+    assert!(
+        sent.iter().all(|at| *at < 9_001),
+        "no renewal was sent past the budget: {noted:?}"
+    );
+    assert!(
+        matches!(times("release_run at ")[..], [9_001..=9_003]),
+        "the renewals were given up after about a lease's length: {noted:?}"
+    );
+    driven.release();
+    assert_eq!(ended(served).await.kind, ErrorKind::Unknown);
+    assert_eq!(
+        rig.journal(&run_id).await,
+        [
+            "created",
+            "claimed 1",
+            "1 began 1 mute with a deadline",
+            "released 1",
+        ],
+        "the run was handed back, with no attempt charged"
+    );
+    drop(watched);
     rig.shut().await;
 }
 
@@ -2981,6 +3138,8 @@ macro_rules! each_scenario {
             does_not_resume_work_past_its_deadline,
             ends_the_wait_past_a_deadline_on_a_refused_renewal,
             leaves_a_step_past_its_deadline_to_the_reopened_engine,
+            resends_a_renewal_past_a_deadline_whose_answer_was_lost,
+            hands_back_a_run_past_a_deadline_whose_renewals_go_unanswered,
             retries_a_body_whose_own_call_is_unavailable,
             retries_a_body_whose_error_message_is_unreportable,
             sends_no_report_once_its_budget_is_spent,

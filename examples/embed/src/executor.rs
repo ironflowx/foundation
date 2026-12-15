@@ -28,7 +28,8 @@
 //!   the run in hand is finished first, since a drain ends only claims. A drain also ends the
 //!   timer driver, so a step past its deadline does not finish while the engine drains: an app
 //!   that drains drops `serve`'s task once it has waited as long as it will, and the engine
-//!   fires the timeout after it opens again.
+//!   fires the timeout after it opens again, unless a claim takes the run first, its lease
+//!   lapsed, which counts a lost lease and no attempt of the step.
 //!
 //! A step's work that shows a reader pieces of its output checks [`Attempt::holds`] before it
 //! forwards each piece or batch (D184).
@@ -593,9 +594,11 @@ impl<O: Operations + 'static> Execution<O> {
 
     /// Past a step's deadline, with the work dropped: reports nothing, and renews the lease at
     /// once and then every `renew_after`, until the engine's timeout, or any other end of the
-    /// execution, makes a renewal answer `Conflict` (D194). Each renewal is sent again as a lost
-    /// report is ([`resend`]): one refused for another reason, or left without an answer for
-    /// about the lease's length, ends the wait as a refused report does. Answers how it ended.
+    /// execution, makes a renewal answer `Conflict` (D194). Each renewal is a lease call like
+    /// any other, sent again while its answer is lost ([`resend`]): one refused for another
+    /// reason ends the wait, and the body's failure is reported, since no report follows to meet
+    /// the refusal; one left without an answer for about the lease's length hands the run back
+    /// and ends the loop. Answers how the wait ended.
     async fn outlast(&self) -> Stop {
         let mut ticks = tokio::time::interval(self.renew_after);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
