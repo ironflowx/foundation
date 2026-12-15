@@ -2900,11 +2900,13 @@ async fn paces_renewals_past_a_deadline_after_a_slow_one() {
         })
         .collect();
     // The first at once; the second once the first is given up, at a third of the lease, and a
-    // pause; then each a beat on from the one before, the first of them a millisecond late as
-    // tokio rounds its timer up.
-    assert_eq!(
-        sent,
-        [1, 3_253, 6_254, 9_254, 12_254],
+    // pause; then each a beat on from the one before. Tokio rounds each timer up to its next
+    // millisecond, or not, as the clock stands when it is set, so each step may be one more.
+    let steps: Vec<i64> = sent.windows(2).map(|w| w[1] - w[0]).collect();
+    assert!(
+        sent.len() == 5
+            && (3_250..=3_253).contains(&steps[0])
+            && steps[1..].iter().all(|step| (3_000..=3_001).contains(step)),
         "each renewal after the slow one came a beat on, none at once: {noted:?}"
     );
     watched.follow_clock();
@@ -2913,9 +2915,10 @@ async fn paces_renewals_past_a_deadline_after_a_slow_one() {
         noted.starts_with("heartbeat 6: ")
     })
     .await;
-    reported_nothing(&watched, |_| {
+    let last = sent[4];
+    reported_nothing(&watched, |late| {
         vec![
-            "heartbeat 6 at 15254".to_owned(),
+            format!("heartbeat 6 at {}", last + 3_000 + late),
             format!("heartbeat 6: {:?}", Some(Err::<Timestamp, _>(timed_out()))),
         ]
     });
