@@ -94,7 +94,7 @@ The behavior runner and its feature files are workspace test inputs.
 | Payloads over 512 KiB: data stored beside an event or run and referenced from it | After M0, a release of its own |
 | Parallel steps; deleting a function; triggers on the engine's own events | Not scheduled |
 | HTTP push executors; approval requests as an engine feature; language SDKs; code stored in the ledger | Not planned |
-| Users, roles, policies, audit, a key's last use, more than one environment | 0.9 |
+| Users, roles, policies, audit, a key's last use, more than one environment | 0.10 |
 | A key in a live-stream handshake | 0.15 |
 | Durability under abrupt process death | [The crash test](../invariants.md#crash-test) proves it |
 | The execution service as 0.4 has it: an executor cannot tell a fork or a relabelled run, but that a `ReleaseRun` from an execution a relabel ended is `Conflict` (FRK-040) | OPR-9 in [Invariants](../invariants.md): `ci/execution-descriptor.sh`, and the app's `executors.feature` |
