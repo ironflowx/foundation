@@ -132,15 +132,16 @@ message BeginStepRequest {
   // A sleep: the step's work is to wait, holding no lease. Begun new, the run is queued until
   // then and the execution is over; begun once that time has passed, it completes with null.
   oneof sleep {
-    // Seconds after the begin. Out of range: Invalid, reason sleep_out_of_range.
+    // Seconds after the begin, 1 to 31,622,400 (366 days). Out of range: Invalid, reason
+    // sleep_out_of_range.
     uint32 sleep_seconds = 6 [json_name = "sleep_seconds"];
     // Until then; as far ahead as sleep_seconds may be. A time that has passed completes the step
     // at once, and the execution goes on.
     google.protobuf.Timestamp sleep_until = 7 [json_name = "sleep_until"];
   }
-  // Seconds this begin may take, in the range of architecture.md's Step timeouts, with the
-  // function's step timeout: the lower one applies. 0 or absent: none of its own. A sleep takes
-  // none: Invalid, reason sleep_with_step_fields.
+  // Seconds this begin may take, 1 to 86,400, with the function's step timeout: the lower one
+  // applies. 0 or absent: none of its own. A sleep takes none: Invalid, reason
+  // sleep_with_step_fields.
   optional uint32 timeout_seconds = 8 [json_name = "timeout_seconds"];
 }
 
@@ -210,7 +211,7 @@ message FailStepRequest {
   uint32 position = 2;
   // 1 to 128 bytes with no NUL; cannot begin with "ironflowx.".
   optional string code = 3;
-  // 1 to 8192 bytes with no NUL.
+  // 1 to 8,192 bytes with no NUL.
   string message = 4;
   bool final = 5;
   // 0 to 86,400 seconds; a lower bound on the retry delay.

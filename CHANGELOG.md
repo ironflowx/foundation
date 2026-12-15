@@ -2,6 +2,10 @@
 
 Each release lists what it adds and changes. All published crates share one version. Foundation crates are 0.x with no semver-stability promise.
 
+## Unreleased
+
+- **Each range and default where a client reads it** ([#416](https://github.com/ironflowx/foundation/issues/416)): the protos' comments, and the docs of `ironflowx-proto`'s types, state the retry policy's ranges and defaults, the run and step timeouts' ranges, a sleep's range and a run's input limit, where they pointed to `architecture.md` or said nothing. `docs/protocol.md` states them under Scope. A test finds each by what the rules take and fails when a comment or the page says otherwise. No rule changes
+
 ## 0.7.1 - Contract patch
 
 A patch on 0.7.0. The ledger's log moves to segment-log-core 0.4.1, with its read and recovery

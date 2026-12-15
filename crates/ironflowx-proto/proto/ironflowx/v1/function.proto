@@ -42,17 +42,22 @@ message PutFunctionRequest {
   // At most 10 exact event names the engine does not own, none repeated. None: no event starts a
   // run.
   repeated string triggers = 3;
-  // Absent: the default, applied when the policy is used.
+  // The retry policy: a failure that is not final, and not of a once step, is retried while
+  // attempts are left, after a delay that doubles from the first to the longest, give or take a
+  // tenth. A field absent takes its default when the policy is used; it is not stored. 1 to 100
+  // attempts. Absent: 10.
   optional uint32 max_attempts = 4 [json_name = "max_attempts"];
+  // 1 to 3,600. Absent: 1.
   optional uint32 first_delay_seconds = 5 [json_name = "first_delay_seconds"];
+  // 1 to 86,400, and not below first_delay_seconds when both are put. Absent: 300, or
+  // first_delay_seconds if longer.
   optional uint32 max_delay_seconds = 6 [json_name = "max_delay_seconds"];
   // How long a run of this function may take, from its creation, before the engine fails it with
-  // ironflowx.run_timed_out, in seconds, in the range of architecture.md's Functions table. 0 or
-  // absent: no run timeout.
+  // ironflowx.run_timed_out, in seconds, 1 to 31,622,400 (366 days). 0 or absent: no run timeout.
   optional uint32 run_timeout_seconds = 7 [json_name = "run_timeout_seconds"];
   // How long one begin of a step may take before the engine fails the attempt with
-  // ironflowx.step_timed_out, in seconds, in the range of architecture.md's Functions table,
-  // unless the begin asks for less. 0 or absent: no step timeout.
+  // ironflowx.step_timed_out, in seconds, 1 to 86,400, unless the begin asks for less. 0 or
+  // absent: no step timeout.
   optional uint32 step_timeout_seconds = 8 [json_name = "step_timeout_seconds"];
 }
 
