@@ -15,7 +15,7 @@ use embed::executor::{Executor, Failure, Over, SLEEP_UNSUPPORTED, Stop};
 use ironflowx::cell::{ManualClock, new_env_ref};
 use ironflowx::core::limits::{MAX_DATA_BYTES, MAX_ERROR_MESSAGE_BYTES};
 use ironflowx::core::{Clock, ErrorKind, Timestamp};
-use ironflowx::operations::{Engine, FireLimit};
+use ironflowx::operations::{Engine, FireError, FireLimit};
 use ironflowx::proto::{
     BeginStepRequest, BeginStepResponse, Call, Claim, ClaimRunRequest, CompleteRunRequest,
     CompleteStepRequest, ExplainRunRequest, Explanation, GetRunJournalRequest, GetRunRequest,
@@ -2471,7 +2471,7 @@ async fn skips_the_work_of_a_step_whose_deadline_passed() {
     let (watched, driven) = following(&rig).await;
     let watched = Arc::new(watched);
     let (works, answers) = (Count::default(), Log::new());
-    let (worked, answered) = (works.clone(), answers.clone());
+    let (worked, answered, seen) = (works.clone(), answers.clone(), watched.seen.clone());
     let origin = driven.origin;
     let executor = executor_on(Arc::clone(&watched), &rig)
         .lease_seconds(10)
@@ -2479,9 +2479,12 @@ async fn skips_the_work_of_a_step_whose_deadline_passed() {
         .clock(move || Timestamp::from_millis(START + millis(origin.elapsed()) + 2_000))
         .function("late", "v1", move |mut execution| {
             let (worked, answered) = (worked.clone(), answered.clone());
+            // Held by the work, which is dropped unstarted before the wait.
+            let noted = DropNote(seen.clone());
             async move {
                 let answer = execution
-                    .step("late", None, |_| {
+                    .step("late", None, move |_| {
+                        let _noted = noted;
                         // Counted as the work is started, before its future is polled.
                         worked.add();
                         async { Ok(b"1".to_vec()) }
@@ -2505,7 +2508,11 @@ async fn skips_the_work_of_a_step_whose_deadline_passed() {
         noted.starts_with("heartbeat 6: ")
     })
     .await;
-    reported_nothing(&watched, |_| renewed_until_fired());
+    reported_nothing(&watched, |late| {
+        let mut noted = renewed_until_fired(late);
+        noted.insert(1, WORK_DROPPED.to_owned());
+        noted
+    });
     driven.release();
     assert_eq!(
         answers.wait(1).await,
@@ -2528,10 +2535,10 @@ async fn skips_the_work_of_a_step_whose_deadline_passed() {
 
 /// What a loop past a step's deadline from its begin notes, on the driven clock with a lease
 /// of 10 seconds: `n` renewals, at once and every 3 seconds, each renewed but the last, answered
-/// `last` when it is set.
-fn renewed(n: u32, last: Option<OpError>) -> Vec<String> {
+/// `last` when it is set; `late` milliseconds on where tokio fired a timer a millisecond later.
+fn renewed(n: u32, last: Option<OpError>, late: i64) -> Vec<String> {
     let mut noted = vec!["begin_step at 0".to_owned()];
-    for (k, at) in (1..=n).zip((1..).step_by(3_000)) {
+    for (k, at) in (1..=n).zip((1 + late..).step_by(3_000)) {
         noted.push(format!("heartbeat {k} at {at}"));
         noted.push(match (&last, k == n) {
             (Some(error), true) => format!("heartbeat {k}: {:?}", Some(Err::<Timestamp, _>(error))),
@@ -2543,8 +2550,8 @@ fn renewed(n: u32, last: Option<OpError>) -> Vec<String> {
 
 /// What [`renewed`] notes when the fifth renewal is past the open plus the lease's length, after
 /// which the test fires the timeout and the sixth meets it.
-fn renewed_until_fired() -> Vec<String> {
-    renewed(6, Some(timed_out()))
+fn renewed_until_fired(late: i64) -> Vec<String> {
+    renewed(6, Some(timed_out()), late)
 }
 
 /// Work that finishes once its deadline has passed on the engine's clock does not count: the
@@ -2618,8 +2625,8 @@ async fn deadline_passes_in_the_work(name: &'static str, waits: bool) {
         noted.starts_with("heartbeat 6: ")
     })
     .await;
-    reported_nothing(&watched, |_| {
-        let mut noted = renewed_until_fired();
+    reported_nothing(&watched, |late| {
+        let mut noted = renewed_until_fired(late);
         noted.insert(1, WORK_DROPPED.to_owned());
         noted
     });
@@ -2653,10 +2660,11 @@ async fn ends_the_wait_past_a_deadline_on_a_refused_renewal() {
     .await;
     let mut watched = rig.watched();
     watched.refused = vec!["heartbeat"];
+    let watched = Arc::new(watched);
     let answers = Log::new();
     let answered = answers.clone();
     let clock = rig.clock.clone();
-    let executor = executor_on(Arc::new(watched), &rig)
+    let executor = executor_on(Arc::clone(&watched), &rig)
         // Two seconds on from the engine's, as when `BeginStep`'s answer was that long coming.
         .clock(move || Timestamp::from_millis(clock.now().as_millis() + 2_000))
         .function("tired", "v1", move |mut execution| {
@@ -2676,6 +2684,9 @@ async fn ends_the_wait_past_a_deadline_on_a_refused_renewal() {
         [Err(Stop::Error(watched::Watched::refusal()))],
         "the refused renewal ended the wait"
     );
+    let renewals = watched.made.all();
+    let renewals = renewals.iter().filter(|m| *m == "heartbeat").count();
+    assert_eq!(renewals, 1, "the refusal was not left to the next renewal");
     rig.until(&run_id, "retry_delay").await;
     assert_eq!(
         rig.journal(&run_id).await,
@@ -2687,6 +2698,7 @@ async fn ends_the_wait_past_a_deadline_on_a_refused_renewal() {
              the message limit",
         ]
     );
+    drop(watched);
     rig.close(served).await;
 }
 
@@ -2727,14 +2739,17 @@ async fn leaves_a_step_past_its_deadline_to_the_reopened_engine() {
     .await;
     watched.follow_clock();
     assert!(
-        rig.engine.fire_due(FireLimit::MAX).await.is_err(),
+        matches!(
+            rig.engine.fire_due(FireLimit::MAX).await,
+            Err(FireError::Draining)
+        ),
         "a draining engine fires nothing"
     );
     drive_to(&watched, &driven, "heartbeat 6's answer", |noted| {
         noted.starts_with("heartbeat 6: ")
     })
     .await;
-    reported_nothing(&watched, |_| renewed(6, None));
+    reported_nothing(&watched, |late| renewed(6, None, late));
     assert!(!served.is_finished(), "the loop renews on");
     served.abort();
     let _ = served.await;
@@ -2807,16 +2822,16 @@ async fn resends_a_renewal_past_a_deadline_whose_answer_was_lost() {
         (251..=253).contains(&again),
         "the lost renewal was sent again after a pause: {noted:?}"
     );
-    reported_nothing(&watched, |_| {
+    reported_nothing(&watched, |late| {
         let mut sent = vec![
             "begin_step at 0".to_owned(),
             "heartbeat Unknown".to_owned(),
-            "heartbeat 1 at 1".to_owned(),
-            "heartbeat 1: lease to 10001".to_owned(),
+            format!("heartbeat 1 at {}", 1 + late),
+            format!("heartbeat 1: lease to {}", 10_001 + late),
             format!("heartbeat 2 at {again}"),
             format!("heartbeat 2: lease to {}", again + 10_000),
         ];
-        for (k, at) in (3..=7).zip((3_001..).step_by(3_000)) {
+        for (k, at) in (3..=7).zip((3_001 + late..).step_by(3_000)) {
             sent.push(format!("heartbeat {k} at {at}"));
             sent.push(if k == 7 {
                 format!("heartbeat 7: {:?}", Some(Err::<Timestamp, _>(timed_out())))
@@ -2833,6 +2848,84 @@ async fn resends_a_renewal_past_a_deadline_whose_answer_was_lost() {
             "created",
             "claimed 1",
             "1 began 1 lost with a deadline",
+            "1 failed 1, attempt 1, retried: ironflowx.step_timed_out",
+        ]
+    );
+    drop(watched);
+    rig.close(served).await;
+}
+
+/// A renewal past a step's deadline that waits longer than the beat for its answer, sent again,
+/// moves the next one a beat on from its end, rather than sending the missed one at once (D194).
+async fn paces_renewals_past_a_deadline_after_a_slow_one() {
+    let rig = Rig::open().await;
+    rig.put(PutFunctionRequest {
+        step_timeout_seconds: Some(1),
+        // The retry is not due before the engine drains.
+        first_delay_seconds: Some(60),
+        ..function("slow")
+    })
+    .await;
+    let (mut watched, driven) = following(&rig).await;
+    // The first renewal is answered only after the loop has given it up, at a third of the lease.
+    watched.late = Some((1, Duration::ZERO, Duration::from_millis(5_000)));
+    let watched = Arc::new(watched);
+    let origin = driven.origin;
+    let executor = executor_on(Arc::clone(&watched), &rig)
+        .lease_seconds(10)
+        // Two seconds on from the engine's, as when `BeginStep`'s answer was that long coming.
+        .clock(move || Timestamp::from_millis(START + millis(origin.elapsed()) + 2_000))
+        .function("slow", "v1", |mut execution| async move {
+            execution
+                .step("slow", None, |_| async { Ok(b"1".to_vec()) })
+                .await
+        });
+    // Due before the loop claims, so its first claim does not wait.
+    let run_id = rig.start("slow").await;
+    let served = rig.serve(executor);
+    drive_to(&watched, &driven, "heartbeat 5's answer", |noted| {
+        noted.starts_with("heartbeat 5: ")
+    })
+    .await;
+    watched.follow_clock();
+    assert_eq!(rig.hands().fire().await, 1, "the step's timeout fires");
+    drive_to(&watched, &driven, "heartbeat 6's answer", |noted| {
+        noted.starts_with("heartbeat 6: ")
+    })
+    .await;
+    let noted = renewals(&watched);
+    let sent: Vec<i64> = noted
+        .iter()
+        .filter_map(|n| {
+            n.strip_prefix("heartbeat ")?
+                .split_once(" at ")?
+                .1
+                .parse()
+                .ok()
+        })
+        .collect();
+    // The first at once; the second once the first is given up, at a third of the lease, and a
+    // pause; then each a beat on from the one before. Tokio rounds each timer up to its next
+    // millisecond, or not, as the clock stands when it is set.
+    assert!(
+        matches!(sent[..], [1, again, ..] if (3_251..=3_254).contains(&again)),
+        "the slow renewal was given up and sent again: {noted:?}"
+    );
+    assert!(
+        sent[1..]
+            .windows(2)
+            .all(|w| (3_000..=3_001).contains(&(w[1] - w[0]))),
+        "each renewal after the slow one came a beat on, none at once: {noted:?}"
+    );
+    assert_eq!(sent.len(), 6, "{noted:?}");
+    reported_nothing(&watched, |_| noted[noted.len() - 1..].to_vec());
+    driven.release();
+    assert_eq!(
+        rig.journal(&run_id).await,
+        [
+            "created",
+            "claimed 1",
+            "1 began 1 slow with a deadline",
             "1 failed 1, attempt 1, retried: ironflowx.step_timed_out",
         ]
     );
@@ -3140,6 +3233,7 @@ macro_rules! each_scenario {
             leaves_a_step_past_its_deadline_to_the_reopened_engine,
             resends_a_renewal_past_a_deadline_whose_answer_was_lost,
             hands_back_a_run_past_a_deadline_whose_renewals_go_unanswered,
+            paces_renewals_past_a_deadline_after_a_slow_one,
             retries_a_body_whose_own_call_is_unavailable,
             retries_a_body_whose_error_message_is_unreportable,
             sends_no_report_once_its_budget_is_spent,

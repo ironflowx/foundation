@@ -301,8 +301,9 @@ impl<O: Operations + 'static> Executor<O> {
     /// `Unavailable` with the reason [`OpError::ENGINE_STOPPING`] once the engine drains, which an
     /// app reads as the end rather than a fault. A run in hand is finished before the next claim.
     /// It also ends, answering the refusal, when a run's report is refused for a reason other
-    /// than `Conflict` or `Invalid`, or left without an answer for about a lease's length, after
-    /// handing the run back: the next claim would likely meet the same refusal. Through the proto
+    /// than `Conflict` or `Invalid`, or left without an answer for about a lease's length, as a
+    /// step's renewals past its deadline may be too, after handing the run back: the next claim
+    /// would likely meet the same refusal. Through the proto
     /// client a lost connection answers `Unavailable` too, and ends it: an app that wants to ride
     /// one out calls `serve` again.
     pub async fn serve(&self) -> OpError {
@@ -484,6 +485,7 @@ impl<O: Operations + 'static> Execution<O> {
         let deadline = attempt.timeout_at;
         // Passed while `BeginStep`'s answer was on its way: the work does not start.
         let worked = if deadline.is_some_and(|at| (self.now)() >= at) {
+            drop(work);
             None
         } else {
             self.renewing(work(attempt), deadline).await?
@@ -593,20 +595,20 @@ impl<O: Operations + 'static> Execution<O> {
     }
 
     /// Past a step's deadline, with the work dropped: reports nothing, and renews the lease at
-    /// once and then every `renew_after`, until the engine's timeout, or any other end of the
+    /// once and then every `renew_after`, or a `renew_after` after a renewal that took longer,
+    /// rather than at once, its lease being new, until the engine's timeout, or any other end of the
     /// execution, makes a renewal answer `Conflict` (D194). Each renewal is a lease call like
     /// any other, sent again while its answer is lost ([`resend`]): one refused for another
     /// reason ends the wait, and the body's failure is reported, since no report follows to meet
     /// the refusal; one left without an answer for about the lease's length hands the run back
     /// and ends the loop. Answers how the wait ended.
     async fn outlast(&self) -> Stop {
-        let mut ticks = tokio::time::interval(self.renew_after);
-        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut next = tokio::time::Instant::now();
         let request = HeartbeatRequest {
             leases: vec![self.lease.clone()],
         };
         loop {
-            ticks.tick().await;
+            tokio::time::sleep_until(next).await;
             let send = || {
                 let request = request.clone();
                 async move {
@@ -620,6 +622,11 @@ impl<O: Operations + 'static> Execution<O> {
             };
             if let Err(stop) = lease_call(resend(self.resend_for(), send).await) {
                 return stop;
+            }
+            next += self.renew_after;
+            let now = tokio::time::Instant::now();
+            if next <= now {
+                next = now + self.renew_after;
             }
         }
     }
