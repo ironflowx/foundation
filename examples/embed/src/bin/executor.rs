@@ -121,6 +121,22 @@ impl Rig {
         }
     }
 
+    /// Waits until the run's journal holds `entry`.
+    async fn until_noted(&self, run_id: &str, entry: &str) {
+        let deadline = tokio::time::Instant::now() + PATIENCE;
+        loop {
+            let journal = self.journal(run_id).await;
+            if journal.iter().any(|noted| noted == entry) {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "run {run_id}'s journal has no {entry:?} after {PATIENCE:?}: {journal:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     /// The run's journal, an entry a line.
     async fn journal(&self, run_id: &str) -> Vec<String> {
         let request = GetRunJournalRequest {
@@ -1143,6 +1159,16 @@ async fn following(rig: &Rig) -> (watched::Watched, Driven) {
 /// at the engine, until the watched engine notes `until`. The run must be due before the loop
 /// claims: a claim that waits is a call out, so the clock would not move.
 async fn drive(watched: &watched::Watched, driven: &Driven, until: &str) {
+    drive_to(watched, driven, until, |noted| noted == until).await;
+}
+
+/// Drives as [`drive`] does, until the watched engine notes what `ends` holds for, `until`.
+async fn drive_to(
+    watched: &watched::Watched,
+    driven: &Driven,
+    until: &str,
+    ends: impl Fn(&str) -> bool,
+) {
     let started = std::time::Instant::now();
     loop {
         let seen = loop {
@@ -1152,7 +1178,7 @@ async fn drive(watched: &watched::Watched, driven: &Driven, until: &str) {
             let seen = watched.seen.all();
             // In the order noted: the first that ends the drive decides it.
             for noted in &seen {
-                if noted == until {
+                if ends(noted) {
                     return;
                 }
                 assert!(
@@ -1185,6 +1211,25 @@ async fn drive(watched: &watched::Watched, driven: &Driven, until: &str) {
         );
         tokio::time::advance(Duration::from_millis(1)).await;
     }
+}
+
+/// Checks that the watched loop sent nothing on its lease but renewals once the step began, and
+/// renewed it, answered, at least `past` milliseconds after the begin.
+fn reported_nothing(watched: &watched::Watched, past: i64) {
+    let noted = renewals(watched);
+    assert!(
+        noted[1..].iter().all(|n| n.starts_with("heartbeat ")),
+        "only renewals followed the begin: {noted:?}"
+    );
+    let renewed = noted.iter().filter_map(|n| {
+        let (_, to) = n.split_once(": lease to ")?;
+        to.parse::<i64>().ok()
+    });
+    // A lease runs 10 seconds from its renewal.
+    assert!(
+        renewed.max().is_some_and(|to| to - 10_000 > past),
+        "the lease was renewed past {past}: {noted:?}"
+    );
 }
 
 /// What a rival's claim notes when it takes the run, which ends a [`drive`].
@@ -2113,13 +2158,16 @@ async fn fails_a_step_whose_output_is_refused() {
     rig.close(served).await;
 }
 
-/// A step's work that outlasts its `timeout_at` is stopped there, on the engine's clock, with
-/// no timeout fired: the loop fails the attempt itself.
+/// A step's work that outlasts its `timeout_at` is stopped there, on the engine's clock, and the
+/// loop reports nothing: it renews the lease past the deadline until the engine's timeout, fired
+/// later, ends the execution with `Conflict`, and the attempt fails with the engine's code (D194).
 async fn stops_a_step_at_its_deadline() {
     let rig = Rig::open().await;
     rig.put(PutFunctionRequest {
         // Off the renewals' three-second beat, which also wakes the loop to read the clock.
         step_timeout_seconds: Some(31),
+        // The retry is not due before the engine drains.
+        first_delay_seconds: Some(60),
         ..function("simmer")
     })
     .await;
@@ -2145,17 +2193,28 @@ async fn stops_a_step_at_its_deadline() {
     // Due before the loop claims, so its first claim does not wait.
     let run_id = rig.start("simmer").await;
     let served = rig.serve(executor);
-    drive(&watched, &driven, "fail_step answered").await;
-    let noted = renewals(&watched);
-    // Tokio rounds the step's begin, which the times are counted from, to its millisecond, or
-    // not, as the clock stands: the deadline's timer falls on 31000 or 31001 after it.
-    assert!(
-        ["fail_step at 31000", "fail_step at 31001"].contains(&noted[noted.len() - 1].as_str()),
-        "the work was stopped at its deadline: {noted:?}"
-    );
-    assert!(
-        matches!(answers.all()[..], [Err(Stop::Over(Over::Retry(_)))]),
-        "the stopped attempt was answered with its retry"
+    // The first renewal past the deadline, answered: the engine has not fired the timeout.
+    drive_to(&watched, &driven, "heartbeat 11's answer", |noted| {
+        noted.starts_with("heartbeat 11: ")
+    })
+    .await;
+    watched.follow_clock();
+    assert_eq!(rig.hands().fire().await, 1, "the step's timeout fires");
+    drive_to(&watched, &driven, "heartbeat 12's answer", |noted| {
+        noted.starts_with("heartbeat 12: ")
+    })
+    .await;
+    reported_nothing(&watched, 31_001);
+    driven.release();
+    assert_eq!(
+        answers.wait(1).await,
+        [Err(Stop::Over(Over::Conflict(OpError {
+            kind: ErrorKind::Conflict,
+            message: "this execution timed out".to_owned(),
+            hint: Some("this execution timed out: stop working on this run".to_owned()),
+            reason: None,
+        })))],
+        "the renewal after the fire ended the execution"
     );
     assert_eq!(
         rig.journal(&run_id).await,
@@ -2163,10 +2222,9 @@ async fn stops_a_step_at_its_deadline() {
             "created",
             "claimed 1",
             "1 began 1 simmer with a deadline",
-            "1 failed 1, attempt 1, retried: step_deadline_passed",
+            "1 failed 1, attempt 1, retried: ironflowx.step_timed_out",
         ]
     );
-    driven.release();
     drop(watched);
     rig.close(served).await;
 }
@@ -2372,7 +2430,8 @@ async fn keeps_working_while_the_engines_clock_stands() {
 }
 
 /// A step whose deadline has passed on the engine's clock by the time `BeginStep` is answered
-/// fails without its work starting.
+/// does not start its work, and the loop reports nothing: it renews the lease until the engine's
+/// timeout ends the execution, which fails the attempt (D194).
 async fn skips_the_work_of_a_step_whose_deadline_passed() {
     let rig = Rig::open().await;
     rig.put(PutFunctionRequest {
@@ -2380,27 +2439,43 @@ async fn skips_the_work_of_a_step_whose_deadline_passed() {
         ..function("late")
     })
     .await;
-    let works = Count::default();
-    let worked = works.clone();
+    let (works, answers) = (Count::default(), Log::new());
+    let (worked, answered) = (works.clone(), answers.clone());
     let clock = rig.clock.clone();
     let executor = executor(&rig)
+        // Renewed every three seconds, so the renewal after the fire comes soon.
+        .lease_seconds(10)
         // Two seconds on from the engine's, as when `BeginStep`'s answer was that long coming.
         .clock(move || Timestamp::from_millis(clock.now().as_millis() + 2_000))
         .function("late", "v1", move |mut execution| {
-            let worked = worked.clone();
+            let (worked, answered) = (worked.clone(), answered.clone());
             async move {
-                execution
+                let answer = execution
                     .step("late", None, |_| {
                         // Counted as the work is started, before its future is polled.
                         worked.add();
                         async { Ok(b"1".to_vec()) }
                     })
-                    .await
+                    .await;
+                answered.push(answer.clone());
+                answer
             }
         });
     let served = rig.serve(executor);
     let run_id = rig.start("late").await;
+    rig.until_noted(&run_id, "1 began 1 late with a deadline")
+        .await;
+    // Past the deadline and the open plus the lease's length, where the engine fires it.
+    rig.clock.step(11_000);
+    assert_eq!(rig.hands().fire().await, 1, "the step's timeout fires");
     rig.until(&run_id, "retry_delay").await;
+    assert!(
+        matches!(
+            answers.wait(1).await[..],
+            [Err(Stop::Over(Over::Conflict(_)))]
+        ),
+        "a renewal's Conflict ended the execution"
+    );
     assert_eq!(works.get(), 0, "the work never started");
     assert_eq!(
         rig.journal(&run_id).await,
@@ -2408,7 +2483,7 @@ async fn skips_the_work_of_a_step_whose_deadline_passed() {
             "created",
             "claimed 1",
             "1 began 1 late with a deadline",
-            "1 failed 1, attempt 1, retried: step_deadline_passed",
+            "1 failed 1, attempt 1, retried: ironflowx.step_timed_out",
         ]
     );
     rig.close(served).await;
@@ -2427,13 +2502,16 @@ async fn does_not_resume_work_past_its_deadline() {
 }
 
 /// A step's work that moves the loop's reading of the engine's clock past its deadline, with no
-/// timeout fired, then, if `waits`, yields and notes that it resumed; and checks the attempt
-/// failed for its deadline. On the driven clock, which stands still unless driven, so the
-/// loop's own wait between reads of the clock cannot end first.
+/// timeout fired, then, if `waits`, yields and notes that it resumed; and checks the work went no
+/// further and the loop reported nothing until the engine fired the timeout. On the driven
+/// clock, which stands still unless driven, so the loop's own wait between reads of the clock
+/// cannot end first.
 async fn deadline_passes_in_the_work(name: &'static str, waits: bool) {
     let rig = Rig::open().await;
     rig.put(PutFunctionRequest {
         step_timeout_seconds: Some(1),
+        // The retry is not due before the engine drains.
+        first_delay_seconds: Some(60),
         ..function(name)
     })
     .await;
@@ -2443,6 +2521,8 @@ async fn deadline_passes_in_the_work(name: &'static str, waits: bool) {
     let resumed = Log::new();
     let (moving, resuming) = (Arc::clone(&ahead), resumed.clone());
     let executor = executor_on(Arc::clone(&watched), &rig)
+        // The engine fires the timeout once the open plus the lease's length has passed.
+        .lease_seconds(10)
         // The engine's clock as the watched calls set it, read between them too, and as far
         // ahead as the work moved it.
         .clock(move || {
@@ -2467,7 +2547,19 @@ async fn deadline_passes_in_the_work(name: &'static str, waits: bool) {
     // Due before the loop claims, so its first claim does not wait.
     let run_id = rig.start(name).await;
     let served = rig.serve(executor);
-    drive(&watched, &driven, "fail_step answered").await;
+    // The first renewal past where the engine fires, answered.
+    drive_to(&watched, &driven, "heartbeat 4's answer", |noted| {
+        noted.starts_with("heartbeat 4: ")
+    })
+    .await;
+    watched.follow_clock();
+    assert_eq!(rig.hands().fire().await, 1, "the step's timeout fires");
+    drive_to(&watched, &driven, "heartbeat 5's answer", |noted| {
+        noted.starts_with("heartbeat 5: ")
+    })
+    .await;
+    // The engine fires at the open plus the lease's length, the later.
+    reported_nothing(&watched, 10_000);
     assert!(
         resumed.all().is_empty(),
         "the work did not go on past its deadline"
@@ -2478,7 +2570,7 @@ async fn deadline_passes_in_the_work(name: &'static str, waits: bool) {
             "created".to_owned(),
             "claimed 1".to_owned(),
             format!("1 began 1 {name} with a deadline"),
-            "1 failed 1, attempt 1, retried: step_deadline_passed".to_owned(),
+            "1 failed 1, attempt 1, retried: ironflowx.step_timed_out".to_owned(),
         ],
         "the work's output past its deadline did not count"
     );

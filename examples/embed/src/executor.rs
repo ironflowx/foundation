@@ -14,7 +14,8 @@
 //! - every `BeginStep` answer: run the work, replay a recorded output or failure, stop on an
 //!   ended run or a sleep;
 //! - renewing the lease every `renew_after_seconds` while a step's work runs, and stopping the
-//!   work at the step's `timeout_at`;
+//!   work at the step's `timeout_at`, then reporting nothing and renewing until the engine's
+//!   timeout ends the execution with `Conflict` (D194);
 //! - reporting each step and the run, sending a report again whose answer was lost, never came
 //!   or met `Unavailable`: a step's output over the limit or refused as invalid fails the step;
 //!   a run's, or a run report refused as invalid, fails the run; a report refused for another
@@ -48,9 +49,6 @@ use ironflowx::proto::{
 /// before 0.6 ignores the sleep fields, or the position was begun as work by another code label.
 /// The wait must not pass as done (T14).
 pub const SLEEP_UNSUPPORTED: &str = "sleep_unsupported";
-
-/// The code a step fails with when its work is stopped at its `timeout_at`.
-pub const STEP_DEADLINE_PASSED: &str = "step_deadline_passed";
 
 /// How many renewals of one lease may wait for their answers at once: the engine asks for one
 /// every third of the lease, so a lease's worth. At the limit, the oldest, out for a lease's
@@ -443,16 +441,21 @@ impl<O: Operations + 'static> Execution<O> {
 
     /// The next step, named `name`. Its work runs only when the engine answers `run`, with the
     /// lease renewed while it does, and is stopped once the step's `timeout_at` has passed:
-    /// it is not polled again, and a result it returns past it is discarded; either fails the
-    /// attempt with [`STEP_DEADLINE_PASSED`]. A poll begun before the deadline runs as long
-    /// as the work does not wait. A recorded output or failure is replayed without it. An
+    /// it is not polled again, or not started, and a result it returns past it is discarded. A
+    /// poll begun before the deadline runs as long as the work does not wait. Then the loop
+    /// reports nothing: the engine fails the attempt with `ironflowx.step_timed_out` when its
+    /// timer driver fires the timeout, which may come a lease's length late, so the loop goes
+    /// on renewing the lease until a renewal answers `Conflict` (D194). An engine that runs no
+    /// driver, or one draining, which ends its driver, never fires it: the step then waits
+    /// until the engine is back. A recorded output or failure is replayed without the work. An
     /// output over the limit, or one the engine refuses as invalid, fails the attempt. Answers
     /// the step's recorded output.
     ///
     /// # Errors
     ///
     /// [`Stop::StepFailed`] for the step's final failure, recorded now or before; any other
-    /// [`Stop`] ends the execution, and the body passes it on.
+    /// [`Stop`] ends the execution, and the body passes it on: past the deadline,
+    /// [`Over::Conflict`].
     pub async fn step<W, Fut>(
         &mut self,
         name: &str,
@@ -473,23 +476,11 @@ impl<O: Operations + 'static> Execution<O> {
             Begun::Recorded(recorded) => return recorded,
         };
         let deadline = attempt.timeout_at;
-        let passed = |at: Timestamp| {
-            let failure = Failure {
-                code: Some(STEP_DEADLINE_PASSED.to_owned()),
-                message: format!(
-                    "the step's work was stopped at its deadline, {} ms after the epoch",
-                    at.as_millis()
-                ),
-                final_failure: false,
-            };
-            self.fail_step(position, failure)
-        };
         // Passed while `BeginStep`'s answer was on its way: the work does not start.
-        if let Some(at) = deadline.filter(|at| (self.now)() >= *at) {
-            return passed(at).await;
-        }
-        let Some(worked) = self.renewing(work(attempt), deadline).await? else {
-            return passed(deadline.expect("only a deadline stops the work")).await;
+        let worked = if deadline.is_some_and(|at| (self.now)() >= at) {
+            self.renewing(std::future::pending(), deadline).await?
+        } else {
+            self.renewing(work(attempt), deadline).await?
         };
         let output = match worked {
             // Sized before it is sent, as the run's output is.
@@ -591,26 +582,28 @@ impl<O: Operations + 'static> Execution<O> {
         Ok(begun)
     }
 
-    /// Runs `work`, renewing the lease every `renew_after`, until it is done, or the engine's
-    /// clock reaches `deadline` (`None`), read every [`CLOCK_CHECK`] at most. The renewals run
-    /// beside the work, so a renewal still waiting for its answer does not hold back work that is
-    /// done, nor the next renewal: each is sent on time, and a slow one is not given up until
-    /// [`RENEWALS_IN_FLIGHT`] are out. A renewal refused `Conflict`
-    /// drops the work: the execution is over, and nothing it reports would count. Any other
-    /// refusal, such as a lost connection through the proto client, leaves the lease to the next
-    /// renewal. Renewals still out when the work ends are dropped.
+    /// Runs `work`, renewing the lease every `renew_after`, until it is done. Once the engine's
+    /// clock, read every [`CLOCK_CHECK`] at most, reaches `deadline`, the work is dropped and the
+    /// renewals go on until one answers `Conflict`: past its deadline, a step ends only by the
+    /// engine's timeout or another end of the execution (D194). The renewals run beside the
+    /// work, so a renewal still waiting for its answer does not hold back work that is done, nor
+    /// the next renewal: each is sent on time, and a slow one is not given up until
+    /// [`RENEWALS_IN_FLIGHT`] are out. A renewal refused `Conflict` drops the work: the
+    /// execution is over, and nothing it reports would count. Any other refusal, such as a lost
+    /// connection through the proto client, leaves the lease to the next renewal. Renewals still
+    /// out when the work ends are dropped.
     async fn renewing<T>(
         &self,
         work: impl Future<Output = T>,
         deadline: Option<Timestamp>,
-    ) -> Result<Option<T>, Stop> {
+    ) -> Result<T, Stop> {
         let period = self.renew_after;
         let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         let mut out: Vec<Renewal<'_>> = Vec::new();
         // Each renewal sent on its tick, and every one out polled, until one answers `Conflict`.
         // Answers are read before a tick gives up the oldest renewal, so a `Conflict` it holds
         // is not dropped with it.
-        let renewals = std::future::poll_fn(|cx| {
+        let mut renewals = std::pin::pin!(std::future::poll_fn(|cx| {
             loop {
                 let mut i = 0;
                 while i < out.len() {
@@ -638,7 +631,7 @@ impl<O: Operations + 'static> Execution<O> {
                 };
                 out.push(Box::pin(self.ops.heartbeat(&self.call, request)));
             }
-        });
+        }));
         let reached = async {
             let Some(at) = deadline else {
                 return std::future::pending().await;
@@ -653,25 +646,35 @@ impl<O: Operations + 'static> Execution<O> {
             }
         };
         let past = || deadline.is_some_and(|at| (self.now)() >= at);
-        // The clock is read before each poll of the work and once it is done: a poll that starts
-        // past the deadline does not happen, and output from one that ends past it does not
-        // count. A poll begun before it runs until the work waits, which a future that is
-        // already ready does not make it do; `reached` wakes work that waits.
-        let mut work = std::pin::pin!(work);
-        let timed = std::future::poll_fn(|cx| {
-            if past() {
-                return Poll::Ready(None);
+        // In a block, so the work is dropped once its deadline is reached, before the wait for
+        // the engine's timeout.
+        let worked = {
+            // The clock is read before each poll of the work and once it is done: a poll that
+            // starts past the deadline does not happen, and output from one that ends past it
+            // does not count. A poll begun before it runs until the work waits, which a future
+            // that is already ready does not make it do; `reached` wakes work that waits.
+            let mut work = std::pin::pin!(work);
+            let timed = std::future::poll_fn(|cx| {
+                if past() {
+                    return Poll::Ready(None);
+                }
+                let done = std::task::ready!(work.as_mut().poll(cx));
+                Poll::Ready(if past() { None } else { Some(done) })
+            });
+            // In this order when more than one is ready: a `Conflict` ends the execution, and a
+            // deadline reached stops the work even if it is done.
+            tokio::select! {
+                biased;
+                over = &mut renewals => return Err(Stop::Over(Over::Conflict(over))),
+                () = reached => None,
+                done = timed => done,
             }
-            let done = std::task::ready!(work.as_mut().poll(cx));
-            Poll::Ready(if past() { None } else { Some(done) })
-        });
-        // In this order when more than one is ready: a `Conflict` ends the execution, and a
-        // deadline reached stops the work even if it is done.
-        tokio::select! {
-            biased;
-            over = renewals => Err(Stop::Over(Over::Conflict(over))),
-            () = reached => Ok(None),
-            done = timed => Ok(done),
+        };
+        match worked {
+            Some(done) => Ok(done),
+            // Nothing is reported: the engine records the timeout, and a report it took first
+            // would stand in its place.
+            None => Err(Stop::Over(Over::Conflict(renewals.await))),
         }
     }
 
