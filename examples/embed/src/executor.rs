@@ -303,9 +303,8 @@ impl<O: Operations + 'static> Executor<O> {
     /// It also ends, answering the refusal, when a run's report is refused for a reason other
     /// than `Conflict` or `Invalid`, or left without an answer for about a lease's length, as a
     /// step's renewals past its deadline may be too, after handing the run back: the next claim
-    /// would likely meet the same refusal. Through the proto
-    /// client a lost connection answers `Unavailable` too, and ends it: an app that wants to ride
-    /// one out calls `serve` again.
+    /// would likely meet the same refusal. Through the proto client a lost connection answers
+    /// `Unavailable` too, and ends it: an app that wants to ride one out calls `serve` again.
     pub async fn serve(&self) -> OpError {
         let functions: Vec<String> = self.bodies.keys().cloned().collect();
         loop {
@@ -596,8 +595,8 @@ impl<O: Operations + 'static> Execution<O> {
 
     /// Past a step's deadline, with the work dropped: reports nothing, and renews the lease at
     /// once and then every `renew_after`, or a `renew_after` after a renewal that took longer,
-    /// rather than at once, its lease being new, until the engine's timeout, or any other end of the
-    /// execution, makes a renewal answer `Conflict` (D194). Each renewal is a lease call like
+    /// rather than at once, its lease being new, until the engine's timeout, or any other end of
+    /// the execution, makes a renewal answer `Conflict` (D194). Each renewal is a lease call like
     /// any other, sent again while its answer is lost ([`resend`]): one refused for another
     /// reason ends the wait, and the body's failure is reported, since no report follows to meet
     /// the refusal; one left without an answer for about the lease's length hands the run back

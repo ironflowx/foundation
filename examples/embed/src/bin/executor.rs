@@ -2508,8 +2508,8 @@ async fn skips_the_work_of_a_step_whose_deadline_passed() {
         noted.starts_with("heartbeat 6: ")
     })
     .await;
-    reported_nothing(&watched, |late| {
-        let mut noted = renewed_until_fired(late);
+    reported_nothing(&watched, |_| {
+        let mut noted = renewed_until_fired(0);
         noted.insert(1, WORK_DROPPED.to_owned());
         noted
     });
@@ -2625,8 +2625,9 @@ async fn deadline_passes_in_the_work(name: &'static str, waits: bool) {
         noted.starts_with("heartbeat 6: ")
     })
     .await;
+    // Only work that yields lets the loop read the clock a millisecond later.
     reported_nothing(&watched, |late| {
-        let mut noted = renewed_until_fired(late);
+        let mut noted = renewed_until_fired(if waits { late } else { 0 });
         noted.insert(1, WORK_DROPPED.to_owned());
         noted
     });
@@ -2749,7 +2750,7 @@ async fn leaves_a_step_past_its_deadline_to_the_reopened_engine() {
         noted.starts_with("heartbeat 6: ")
     })
     .await;
-    reported_nothing(&watched, |late| renewed(6, None, late));
+    reported_nothing(&watched, |_| renewed(6, None, 0));
     assert!(!served.is_finished(), "the loop renews on");
     served.abort();
     let _ = served.await;
@@ -2822,16 +2823,16 @@ async fn resends_a_renewal_past_a_deadline_whose_answer_was_lost() {
         (251..=253).contains(&again),
         "the lost renewal was sent again after a pause: {noted:?}"
     );
-    reported_nothing(&watched, |late| {
+    reported_nothing(&watched, |_| {
         let mut sent = vec![
             "begin_step at 0".to_owned(),
             "heartbeat Unknown".to_owned(),
-            format!("heartbeat 1 at {}", 1 + late),
-            format!("heartbeat 1: lease to {}", 10_001 + late),
+            "heartbeat 1 at 1".to_owned(),
+            "heartbeat 1: lease to 10001".to_owned(),
             format!("heartbeat 2 at {again}"),
             format!("heartbeat 2: lease to {}", again + 10_000),
         ];
-        for (k, at) in (3..=7).zip((3_001 + late..).step_by(3_000)) {
+        for (k, at) in (3..=7).zip((3_001..).step_by(3_000)) {
             sent.push(format!("heartbeat {k} at {at}"));
             sent.push(if k == 7 {
                 format!("heartbeat 7: {:?}", Some(Err::<Timestamp, _>(timed_out())))
@@ -2887,12 +2888,6 @@ async fn paces_renewals_past_a_deadline_after_a_slow_one() {
         noted.starts_with("heartbeat 5: ")
     })
     .await;
-    watched.follow_clock();
-    assert_eq!(rig.hands().fire().await, 1, "the step's timeout fires");
-    drive_to(&watched, &driven, "heartbeat 6's answer", |noted| {
-        noted.starts_with("heartbeat 6: ")
-    })
-    .await;
     let noted = renewals(&watched);
     let sent: Vec<i64> = noted
         .iter()
@@ -2905,20 +2900,25 @@ async fn paces_renewals_past_a_deadline_after_a_slow_one() {
         })
         .collect();
     // The first at once; the second once the first is given up, at a third of the lease, and a
-    // pause; then each a beat on from the one before. Tokio rounds each timer up to its next
-    // millisecond, or not, as the clock stands when it is set.
-    assert!(
-        matches!(sent[..], [1, again, ..] if (3_251..=3_254).contains(&again)),
-        "the slow renewal was given up and sent again: {noted:?}"
-    );
-    assert!(
-        sent[1..]
-            .windows(2)
-            .all(|w| (3_000..=3_001).contains(&(w[1] - w[0]))),
+    // pause; then each a beat on from the one before, the first of them a millisecond late as
+    // tokio rounds its timer up.
+    assert_eq!(
+        sent,
+        [1, 3_253, 6_254, 9_254, 12_254],
         "each renewal after the slow one came a beat on, none at once: {noted:?}"
     );
-    assert_eq!(sent.len(), 6, "{noted:?}");
-    reported_nothing(&watched, |_| noted[noted.len() - 1..].to_vec());
+    watched.follow_clock();
+    assert_eq!(rig.hands().fire().await, 1, "the step's timeout fires");
+    drive_to(&watched, &driven, "heartbeat 6's answer", |noted| {
+        noted.starts_with("heartbeat 6: ")
+    })
+    .await;
+    reported_nothing(&watched, |_| {
+        vec![
+            "heartbeat 6 at 15254".to_owned(),
+            format!("heartbeat 6: {:?}", Some(Err::<Timestamp, _>(timed_out()))),
+        ]
+    });
     driven.release();
     assert_eq!(
         rig.journal(&run_id).await,
