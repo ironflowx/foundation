@@ -14,7 +14,10 @@
 //! - every `BeginStep` answer: run the work, replay a recorded output or failure, stop on an
 //!   ended run or a sleep;
 //! - renewing the lease every `renew_after_seconds` while a step's work runs, and stopping the
-//!   work at the step's `timeout_at`;
+//!   work at the step's `timeout_at`, then reporting nothing and renewing until a `Conflict`,
+//!   which the engine's timeout brings once something fires it (D194): an app that copies the
+//!   loop runs `Engine::drive_timers` beside it, as `ironflowx-host`'s `serve` does, or calls
+//!   `fire_due` itself;
 //! - reporting each step and the run, sending a report again whose answer was lost, never came
 //!   or met `Unavailable`: a step's output over the limit or refused as invalid fails the step;
 //!   a run's, or a run report refused as invalid, fails the run; a report refused for another
@@ -22,7 +25,11 @@
 //!   attempt charged to the body, and ends the loop;
 //! - stopping work on a run at the first `Conflict`: superseded, relabelled or timed out;
 //! - ending when a claim is refused, which is how a drain shows, by the reason `engine_stopping`:
-//!   the run in hand is finished first, since a drain ends only claims.
+//!   the run in hand is finished first, since a drain ends only claims. A drain also ends the
+//!   timer driver, so a step past its deadline does not finish while the engine drains: an app
+//!   that drains drops `serve`'s task once it has waited as long as it will, and the engine
+//!   fires the timeout after it opens again, unless a claim takes the run first, its lease
+//!   lapsed, which counts a lost lease and no attempt of the step.
 //!
 //! A step's work that shows a reader pieces of its output checks [`Attempt::holds`] before it
 //! forwards each piece or batch (D184).
@@ -48,9 +55,6 @@ use ironflowx::proto::{
 /// before 0.6 ignores the sleep fields, or the position was begun as work by another code label.
 /// The wait must not pass as done (T14).
 pub const SLEEP_UNSUPPORTED: &str = "sleep_unsupported";
-
-/// The code a step fails with when its work is stopped at its `timeout_at`.
-pub const STEP_DEADLINE_PASSED: &str = "step_deadline_passed";
 
 /// How many renewals of one lease may wait for their answers at once: the engine asks for one
 /// every third of the lease, so a lease's worth. At the limit, the oldest, out for a lease's
@@ -297,10 +301,10 @@ impl<O: Operations + 'static> Executor<O> {
     /// `Unavailable` with the reason [`OpError::ENGINE_STOPPING`] once the engine drains, which an
     /// app reads as the end rather than a fault. A run in hand is finished before the next claim.
     /// It also ends, answering the refusal, when a run's report is refused for a reason other
-    /// than `Conflict` or `Invalid`, or left without an answer for about a lease's length, after
-    /// handing the run back: the next claim would likely meet the same refusal. Through the proto
-    /// client a lost connection answers `Unavailable` too, and ends it: an app that wants to ride
-    /// one out calls `serve` again.
+    /// than `Conflict` or `Invalid`, or left without an answer for about a lease's length, as a
+    /// step's renewals past its deadline may be too, after handing the run back: the next claim
+    /// would likely meet the same refusal. Through the proto client a lost connection answers
+    /// `Unavailable` too, and ends it: an app that wants to ride one out calls `serve` again.
     pub async fn serve(&self) -> OpError {
         let functions: Vec<String> = self.bodies.keys().cloned().collect();
         loop {
@@ -443,16 +447,21 @@ impl<O: Operations + 'static> Execution<O> {
 
     /// The next step, named `name`. Its work runs only when the engine answers `run`, with the
     /// lease renewed while it does, and is stopped once the step's `timeout_at` has passed:
-    /// it is not polled again, and a result it returns past it is discarded; either fails the
-    /// attempt with [`STEP_DEADLINE_PASSED`]. A poll begun before the deadline runs as long
-    /// as the work does not wait. A recorded output or failure is replayed without it. An
+    /// it is not polled again, or not started, and a result it returns past it is discarded. A
+    /// poll begun before the deadline runs as long as the work does not wait. The work is then
+    /// dropped, and the loop reports nothing: the engine fails the attempt with
+    /// `ironflowx.step_timed_out` when the timeout is fired, which may be a lease's length late,
+    /// so the loop renews the lease until a renewal answers `Conflict` (D194). Only a call of
+    /// `fire_due`, the timer driver's or the app's, fires it: see the module's notes on the
+    /// driver and on a drain. A recorded output or failure is replayed without the work. An
     /// output over the limit, or one the engine refuses as invalid, fails the attempt. Answers
     /// the step's recorded output.
     ///
     /// # Errors
     ///
     /// [`Stop::StepFailed`] for the step's final failure, recorded now or before; any other
-    /// [`Stop`] ends the execution, and the body passes it on.
+    /// [`Stop`] ends the execution, and the body passes it on: past the deadline, the
+    /// renewal's `Conflict`, or the refusal that ended the wait.
     pub async fn step<W, Fut>(
         &mut self,
         name: &str,
@@ -473,23 +482,16 @@ impl<O: Operations + 'static> Execution<O> {
             Begun::Recorded(recorded) => return recorded,
         };
         let deadline = attempt.timeout_at;
-        let passed = |at: Timestamp| {
-            let failure = Failure {
-                code: Some(STEP_DEADLINE_PASSED.to_owned()),
-                message: format!(
-                    "the step's work was stopped at its deadline, {} ms after the epoch",
-                    at.as_millis()
-                ),
-                final_failure: false,
-            };
-            self.fail_step(position, failure)
-        };
         // Passed while `BeginStep`'s answer was on its way: the work does not start.
-        if let Some(at) = deadline.filter(|at| (self.now)() >= *at) {
-            return passed(at).await;
-        }
-        let Some(worked) = self.renewing(work(attempt), deadline).await? else {
-            return passed(deadline.expect("only a deadline stops the work")).await;
+        let worked = if deadline.is_some_and(|at| (self.now)() >= at) {
+            drop(work);
+            None
+        } else {
+            self.renewing(work(attempt), deadline).await?
+        };
+        // The work, if it started, is dropped by now.
+        let Some(worked) = worked else {
+            return Err(self.outlast().await);
         };
         let output = match worked {
             // Sized before it is sent, as the run's output is.
@@ -589,6 +591,43 @@ impl<O: Operations + 'static> Execution<O> {
         };
         self.steps.store(position, Ordering::SeqCst);
         Ok(begun)
+    }
+
+    /// Past a step's deadline, with the work dropped: reports nothing, and renews the lease at
+    /// once and then every `renew_after`, or a `renew_after` after a renewal that took longer,
+    /// rather than at once, its lease being new, until the engine's timeout, or any other end of
+    /// the execution, makes a renewal answer `Conflict` (D194). Each renewal is a lease call like
+    /// any other, sent again while its answer is lost ([`resend`]): one refused for another
+    /// reason ends the wait, and the body's failure is reported, since no report follows to meet
+    /// the refusal; one left without an answer for about the lease's length hands the run back
+    /// and ends the loop. Answers how the wait ended.
+    async fn outlast(&self) -> Stop {
+        let mut next = tokio::time::Instant::now();
+        let request = HeartbeatRequest {
+            leases: vec![self.lease.clone()],
+        };
+        loop {
+            tokio::time::sleep_until(next).await;
+            let send = || {
+                let request = request.clone();
+                async move {
+                    let mut answer = self.ops.heartbeat(&self.call, request).await?;
+                    // One result, for the one lease named.
+                    answer
+                        .results
+                        .pop()
+                        .map_or(Ok(()), |renewed| renewed.map(|_| ()))
+                }
+            };
+            if let Err(stop) = lease_call(resend(self.resend_for(), send).await) {
+                return stop;
+            }
+            next += self.renew_after;
+            let now = tokio::time::Instant::now();
+            if next <= now {
+                next = now + self.renew_after;
+            }
+        }
     }
 
     /// Runs `work`, renewing the lease every `renew_after`, until it is done, or the engine's
