@@ -1,13 +1,13 @@
 # Protocol
 
-What a client of the engine must do. A client is a program that calls the engine's operations over the wire: an **executor**, which claims runs and performs their code, or a caller, which emits events, starts runs and reads them. This page is for whoever writes one, by hand or by generating it. It states what a client does with each answer and links the rule it follows from. The rules themselves are in [`architecture.md`](architecture.md), and this page restates none of them: where the two seem to differ, the rule wins and this page is wrong.
+What a client of the engine must do. A client is a program that calls the engine's operations over the wire: an **executor**, which claims runs and performs their code, or a caller, which emits events, starts runs and reads them. This page is for whoever writes one, by hand or by generating it. It states what a client does with each answer and links the rule it follows from. The rules themselves are in [`architecture.md`](architecture.md), and this page restates only what a client needs at hand: where the two seem to differ, the rule wins and this page is wrong.
 
 The executor's loop as pseudocode, and the reference executors, are `ironflowx/ironflow`'s ([`docs/executors.md`](https://github.com/ironflowx/ironflow/blob/main/docs/executors.md)), as is the `ironflowx` binary that serves an engine (D85, D119). An app that runs its functions' code in the engine's own process copies a reference loop in Rust, [`examples/embed/src/executor.rs`](../examples/embed/src/executor.rs), which calls the same operations in process (D189).
 
 ## Scope
 
 - **The schema.** Package `ironflowx.v1`, the `.proto` files in [`crates/ironflowx-proto/proto/ironflowx/v1/`](../crates/ironflowx-proto/proto/ironflowx/v1/). Generate the types from them; each field's comment there says its range and what its absence means. JSON field names are the proto's snake_case names, and a `json_text` field is a string holding JSON text ([Proto](architecture.md#proto)).
-- **The wire.** Connect over HTTP, JSON or binary; gRPC and gRPC-Web are served too ([Wire](architecture.md#wire)). The key goes in `Authorization: Bearer <key>` and nowhere else. A failure carries `ErrorInfo { kind, message, hint, reason }` as a detail; branch on `kind`, then on `reason` where this page names one, never on `message` or `hint`, which are for people ([Errors](architecture.md#errors), [Refusal reasons](architecture.md#refusal-reasons)). The one exception is a drain from an engine of 0.7.0 or earlier, which names no reason and says it only in text ([Stop claiming on a drain](#ending)).
+- **The wire.** Connect over HTTP, JSON or binary; gRPC and gRPC-Web are served too ([Wire](architecture.md#wire)). The key goes in `Authorization: Bearer <key>` and nowhere else. A failure carries `ErrorInfo { kind, message, hint, reason }` as a detail ([this page's Errors](#errors)); branch on `kind`, then on `reason` where this page names one, never on `message` or `hint`, which are for people ([Errors](architecture.md#errors), [Refusal reasons](architecture.md#refusal-reasons)). The one exception is a drain from an engine of 0.7.0 or earlier, which names no reason and says it only in text ([Stop claiming on a drain](#ending)).
 - **The version.** A client targets a foundation release. Each release only adds to the one before: what `ExecutionService` sends and answers keeps its shape, byte for byte, but for the optional fields a release lists (D163, D167), and every other field of the proto keeps its number, name and type (TMR-11, `ci/proto-fields.sh`). So a client written for a release from 0.4 on still decodes a later engine's answers, provided it skips fields it does not know, as binary Protobuf does and a JSON parser does only when told to (`ignore_unknown_fields` or its like); 0.4 itself changed answers a 0.3 client reads (Protocol changes, 0.4). What it does with a value a later release allows is its own: 0.5's event data may be other than JSON (Protocol changes, 0.5). No field of the wire carries the version: a client declares the release it targets, as "protocol 0.6", and an engine of that release or a later one serves it, from 0.4 on (D190). What each release added is under [Protocol changes](#protocol-changes).
 
 ## Calls and scopes
@@ -36,6 +36,36 @@ Every operation, the scope its key must hold ([Keys](architecture.md#keys)), and
 | `ExecutionService` | `ReleaseRun` | `execute` | Yes: it answers the same `due_at` |
 
 An executor's key needs `execute`, and nothing else for the loop ([Keys](architecture.md#keys)); one that forwards partial output also needs `read`, to check the fence first ([Partial output](#partial-output)).
+
+<a id="errors"></a>
+
+## Errors
+
+A refusal carries the engine's `ErrorInfo` as a detail of type `ironflowx.v1.ErrorInfo`: every refusal of the engine does, on every protocol ([Wire](architecture.md#wire)). Over Connect it is a status other than 200 with Connect's error object, `{"code", "message", "details"}`; over gRPC and gRPC-Web, a 200 whose trailers carry `grpc-status` and the detail. A refusal inside an answer, a `Heartbeat` item's or an `EmitBatch` item's `error`, is an `ErrorInfo` alone. Each kind has one Connect code, and over Connect one HTTP status:
+
+| Kind | `ErrorInfo.kind` | Connect code | HTTP status |
+|---|---|---|---|
+| `Invalid` | `invalid` | `invalid_argument` | 400 |
+| `NotFound` | `not_found` | `not_found` | 404 |
+| `Unknown` | `unknown` | `unknown` | 500 |
+| `Unavailable` | `unavailable` | `unavailable` | 503 |
+| `Unauthenticated` | `unauthenticated` | `unauthenticated` | 401 |
+| `PermissionDenied` | `permission_denied` | `permission_denied` | 403 |
+| `ResourceExhausted` | `resource_exhausted` | `resource_exhausted` | 429 |
+| `Internal` | `internal` | `internal` | 500 |
+| `Conflict` | `conflict` | `failed_precondition` | 400 |
+
+- **Branch on `ErrorInfo.kind`** (D193), not on the status: kinds that ask for different handling share one, `Invalid` and `Conflict` 400, `Unknown` and `Internal` 500.
+- **A kind the table does not name**, from a later engine, is handled as a lost answer ([`#lost-answer`](#lost-answer)), as `Client` handles it: it takes only an `ErrorInfo` of a kind it knows ([Wire](architecture.md#wire), rule 1). A release that adds a kind lists it under [Protocol changes](#protocol-changes).
+- **An answer without `ErrorInfo` is not the engine's**, but for these refusals of Connect's library, made before the engine reads the request, with no detail:
+
+| Connect code | When | Handle as |
+|---|---|---|
+| `invalid_argument` or `out_of_range`, 400 | The request does not decode, or its Connect headers are not ones the library takes | `Invalid` |
+| `resource_exhausted`, 429 | A message over 16 MiB | `ResourceExhausted` |
+| `unimplemented`, under 501 or 404 | The server does not have what the request asks for: a compressed request, which the engine never takes, or, from a server whose fallback answers so, a method | `Internal`: do not send it again |
+
+Anything else without `ErrorInfo` is a lost answer, a proxy's or the library's ([Wire](architecture.md#wire), rules 2 and 4): a proxy's 502; a bare 401, 403, 404 or 503; a `failed_precondition` without `ErrorInfo`; a code under another status than its own; or, over Connect, a success other than a 200 of the type the request was sent in. The engine's door answers a method it does not have with a bare 404, so an engine older than the client shows as a lost answer there, not as `unimplemented`.
 
 ## The executor's loop
 
@@ -113,14 +143,14 @@ One row per answer an executor can get and per refusal it must handle. `ci/proto
 | <a id="release-due-at"></a>`ReleaseRun` | `due_at` | Done with the run |
 | <a id="conflict-lease"></a>Any call naming a lease | `Conflict` | Stop, at once. The execution was superseded by a later claim, another key holds the lease, or the execution is over: its run ended, was released, slept, was queued for a retry, was relabelled or timed out (D106, [The fence](architecture.md#execution-rules), [Step timeouts](architecture.md#step-timeouts)). These carry no reason: the kind alone says stop. Stop forwarding partial output too |
 | <a id="not-found-lease"></a>Any call naming a lease | `NotFound`, `run not found` | The lease does not parse or names no run: the executor sent something it did not get from a claim. Stop |
-| <a id="invalid"></a>Any call | `Invalid` | The request breaks a rule; the same request is refused the same way, so do not send it again unchanged. A step's output the rules refuse (`value_too_large`, `json_duplicate_key`, `json_nul`, `data_reserved_key`, `invalid_json`) is the code's failure: report it with `FailStep`, so that the run does not wait on a lease nobody renews. A sleep's `sleep_out_of_range` or `sleep_with_step_fields`, or a begin of step `p + 1` with `p` open, is the executor's own mistake |
+| <a id="invalid"></a>Any call | `Invalid` | The request breaks a rule; the same request is refused the same way, so do not send it again unchanged. A step's output the rules refuse (`value_too_large`, `json_duplicate_key`, `json_nul`, `data_reserved_key`, `invalid_json`) is the code's failure: report it with `FailStep`, so that the run does not wait on a lease nobody renews. A sleep's `sleep_out_of_range` or `sleep_with_step_fields`, or a begin of step `p + 1` with `p` open, is the executor's own mistake. Any lease call refused so, those mistakes included, but a step's output or a `Heartbeat`, which is left to the next renewal, leaves the run held: report the body's failure with `FailRun` (D193). Not final, as the reference loop in `examples/embed` sends it, the run is retried under its policy, and code that sends the same request again fails it once its attempts run out; `final` ends it now, as for a `CompleteRun` refused so, by its output, its `steps` or a step left open. A `FailRun` refused so is sent once more, final, with a message the rules take and no `code` ([Ending](#ending)), and if that is refused too, the run is given back with `ReleaseRun` and the executor stops claiming. Do not otherwise release it: a release counts nothing, so each later claim would meet the same refusal. Nor leave its lease to lapse: each lapse counts a lost lease, and the tenth fails the run with `ironflowx.executor_lost` ([Lost leases](architecture.md#execution-rules)) |
 | <a id="unavailable-drain"></a>`ClaimRun` | `Unavailable`, `engine_stopping` | The engine is draining, or its door has stopped serving. Claim no more; finish or release the runs held ([Ending](#ending)). From an engine of 0.7.0 or earlier, with no reason: the message or the hint `the engine is stopping` |
 | <a id="unavailable"></a>Any call | `Unavailable`, otherwise | Nothing ran, or a read went unanswered, or the engine is starting or its ledger failed. Send it again after a pause: every call an executor makes but a claim is safe to resend, and a claim simply claims again |
-| <a id="lost-answer"></a>Any call | No answer, or `Unknown` | The call may have run. Send a lease call again, unchanged, with the same lease: it repeats no work. Do not resend a claim: claim again, and the run the lost answer took comes back once its lease lapses ([Calls and scopes](#calls-and-scopes)) |
+| <a id="lost-answer"></a>Any call | No answer, or `Unknown` | The call may have run. Send a lease call again, unchanged, with the same lease: it repeats no work. Do not resend a claim: claim again, and the run the lost answer took comes back once its lease lapses ([Calls and scopes](#calls-and-scopes)). A `Heartbeat` may go out before the resend, or while it waits: a renewal changes nothing the resend answers (D193). The reference loop in `examples/embed` sends none, and gives up on a resend after about a lease's length. A heartbeat item answered `Conflict` then means the execution is over, whether the lost call ended it, by a retry, a sleep, a release or the run's end, or something else did: stop, as for any `Conflict` |
 | <a id="unauthenticated"></a>Any call | `Unauthenticated` | The key is missing, malformed, revoked or expired. Stop claiming; nothing about the request will change it |
 | <a id="permission-denied"></a>Any call | `PermissionDenied` | The key lacks the scope ([Calls and scopes](#calls-and-scopes)). Stop claiming |
 | <a id="resource-exhausted"></a>Any execution call | `ResourceExhausted` | A message over 16 MiB, which the value limits above keep an executor from sending. Do not send it again |
-| <a id="internal"></a>Any call | `Internal` | An engine fault, or, with the hint `the engine is older than this client`, an operation the engine does not have. Do not send it again |
+| <a id="internal"></a>Any call | `Internal` | An engine fault, or, from `Client`, which adds the hint `the engine is older than this client`, an operation the engine does not have ([Errors](#errors)). Do not send it again. A lease call refused so, but a `Heartbeat`, which is left to the next renewal, leaves the run held: report the body's failure with `FailRun`, as for `Invalid`; a `CompleteRun` or `FailRun` refused so has the run given back with `ReleaseRun`, and the executor stops claiming, since the next claim would likely meet the same fault. A release refused too leaves the run to come back once its lease lapses |
 
 A caller meets these refusals by reason:
 

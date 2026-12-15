@@ -2511,19 +2511,6 @@ fn read_time(at: WireTime) -> Result<Timestamp, Undecodable> {
     Ok(Timestamp::from_millis(millis))
 }
 
-/// Every kind (architecture.md, Errors).
-const KINDS: [ErrorKind; 9] = [
-    ErrorKind::Invalid,
-    ErrorKind::NotFound,
-    ErrorKind::Unknown,
-    ErrorKind::Unavailable,
-    ErrorKind::Unauthenticated,
-    ErrorKind::PermissionDenied,
-    ErrorKind::ResourceExhausted,
-    ErrorKind::Internal,
-    ErrorKind::Conflict,
-];
-
 #[cfg(feature = "server")]
 const fn connect_code(kind: ErrorKind) -> ErrorCode {
     match kind {
@@ -2557,7 +2544,10 @@ impl TryFrom<ErrorInfo> for OpError {
     fn try_from(info: ErrorInfo) -> Result<Self, Undecodable> {
         let of_text = |k: &ErrorKind| k.as_str() == info.kind;
         Ok(Self {
-            kind: KINDS.into_iter().find(of_text).ok_or(Undecodable)?,
+            kind: ErrorKind::ALL
+                .into_iter()
+                .find(of_text)
+                .ok_or(Undecodable)?,
             message: info.message,
             hint: info.hint,
             reason: info.reason,

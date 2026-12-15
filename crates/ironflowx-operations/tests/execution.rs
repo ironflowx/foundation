@@ -2063,6 +2063,186 @@ async fn a_retried_execution_only_repeats_its_retry_or_a_recorded_step_outcome()
     }
 }
 
+/// protocol.md's lost answer (#416): a `Heartbeat` sent before a lease call's resend changes
+/// nothing the resend answers, and once the lost call has ended the execution, as a retry does,
+/// the heartbeat answers `Conflict` while the resend still answers what the call did.
+#[tokio::test]
+async fn a_heartbeat_before_a_resend_changes_nothing_it_answers() {
+    use ironflowx_proto::{BeginStepResponse, CompleteStepResponse, FailStepResponse};
+
+    let f = fixture().await;
+    let id = f.start().await;
+    let lease = f.claim(&id).await.to_string();
+
+    let begin = BeginStepRequest {
+        lease: lease.clone(),
+        position: 1,
+        name: "pay".into(),
+        timeout_seconds: Some(30),
+        ..BeginStepRequest::default()
+    };
+    let begun = f
+        .engine
+        .begin_step(&f.executor, begin.clone())
+        .await
+        .unwrap();
+    let timeout_at = Some(Timestamp::from_millis(T + 30_000));
+    assert_eq!(
+        begun,
+        BeginStepResponse::Run {
+            attempt: 1,
+            timeout_at
+        }
+    );
+    f.clock.step(5_000);
+    assert_eq!(
+        heartbeat(&f, &lease).await,
+        Ok(Timestamp::from_millis(T + 65_000))
+    );
+    assert_eq!(
+        f.engine.begin_step(&f.executor, begin).await.unwrap(),
+        begun
+    );
+
+    let complete = CompleteStepRequest {
+        lease: lease.clone(),
+        position: 1,
+        output: Some(b"7".to_vec()),
+    };
+    let completed = CompleteStepResponse::Completed {
+        output: b"7".to_vec(),
+    };
+    let first = f.engine.complete_step(&f.executor, complete.clone());
+    assert_eq!(first.await.unwrap(), completed);
+    f.clock.step(5_000);
+    assert_eq!(
+        heartbeat(&f, &lease).await,
+        Ok(Timestamp::from_millis(T + 70_000))
+    );
+    let again = f.engine.complete_step(&f.executor, complete);
+    assert_eq!(again.await.unwrap(), completed);
+
+    let begin = BeginStepRequest {
+        lease: lease.clone(),
+        position: 2,
+        name: "notify".into(),
+        ..BeginStepRequest::default()
+    };
+    f.engine.begin_step(&f.executor, begin).await.unwrap();
+    let fail = FailStepRequest {
+        lease: lease.clone(),
+        position: 2,
+        message: "later".into(),
+        retry_after_seconds: Some(5),
+        ..FailStepRequest::default()
+    };
+    let retry = FailStepResponse::Retry {
+        due_at: Timestamp::from_millis(T + 15_000),
+    };
+    let first = f.engine.fail_step(&f.executor, fail.clone());
+    assert_eq!(first.await.unwrap(), retry);
+    f.clock.step(1_000);
+    let over = OpError {
+        reason: None,
+        kind: ErrorKind::Conflict,
+        message: "the execution is over".into(),
+        hint: Some("this execution is over".into()),
+    };
+    assert_eq!(heartbeat(&f, &lease).await, Err(over.clone()));
+    let again = f.engine.fail_step(&f.executor, fail);
+    assert_eq!(again.await.unwrap(), retry);
+
+    // The calls that end an execution: each first answer, then a heartbeat, refused, then the
+    // resend, which answers the same.
+    f.clock.step(10_000);
+    let lease = f.claim(&id).await.to_string();
+    let release = ReleaseRunRequest {
+        lease: lease.clone(),
+    };
+    let released = f.engine.release_run(&f.executor, release.clone()).await;
+    let released = released.unwrap();
+    assert_eq!(heartbeat(&f, &lease).await, Err(over.clone()));
+    let again = f.engine.release_run(&f.executor, release).await;
+    assert_eq!(again.unwrap(), released);
+
+    let lease = f.claim(&id).await.to_string();
+    let body = FailRunRequest {
+        lease: lease.clone(),
+        message: Some("later".into()),
+        retry_after_seconds: Some(5),
+        ..FailRunRequest::default()
+    };
+    let retried = f.engine.fail_run(&f.executor, body.clone()).await.unwrap();
+    assert_eq!(heartbeat(&f, &lease).await, Err(over.clone()));
+    let again = f.engine.fail_run(&f.executor, body).await;
+    assert_eq!(again.unwrap(), retried);
+
+    f.clock.step(10_000);
+    let lease = f.claim(&id).await.to_string();
+    for (position, name) in [(1, "pay"), (2, "notify")] {
+        let begin = BeginStepRequest {
+            lease: lease.clone(),
+            position,
+            name: name.into(),
+            ..BeginStepRequest::default()
+        };
+        f.engine.begin_step(&f.executor, begin).await.unwrap();
+    }
+    let complete = CompleteStepRequest {
+        lease: lease.clone(),
+        position: 2,
+        output: None,
+    };
+    f.engine.complete_step(&f.executor, complete).await.unwrap();
+    // A sleep's resend answers `Conflict`, as its execution is over, with a heartbeat between or
+    // without.
+    let sleep = BeginStepRequest {
+        lease: lease.clone(),
+        position: 3,
+        name: "wait".into(),
+        sleep_seconds: Some(10),
+        ..BeginStepRequest::default()
+    };
+    let slept = f.engine.begin_step(&f.executor, sleep.clone()).await;
+    let due_at = Timestamp::from_millis(T + 41_000);
+    assert_eq!(slept.unwrap(), BeginStepResponse::Sleeping { due_at });
+    assert_eq!(heartbeat(&f, &lease).await, Err(over.clone()));
+    let again = f.engine.begin_step(&f.executor, sleep).await;
+    assert_eq!(again, Err(over.clone()));
+
+    f.clock.step(10_000);
+    let lease = f.claim(&id).await.to_string();
+    for (position, name) in [(1, "pay"), (2, "notify"), (3, "wait")] {
+        let begin = BeginStepRequest {
+            lease: lease.clone(),
+            position,
+            name: name.into(),
+            ..BeginStepRequest::default()
+        };
+        f.engine.begin_step(&f.executor, begin).await.unwrap();
+    }
+    let done = CompleteRunRequest {
+        lease: lease.clone(),
+        steps: 3,
+        output: None,
+    };
+    let completed = f.engine.complete_run(&f.executor, done.clone()).await;
+    let completed = completed.unwrap();
+    assert_eq!(heartbeat(&f, &lease).await, Err(over.clone()));
+    let again = f.engine.complete_run(&f.executor, done).await;
+    assert_eq!(again.unwrap(), completed);
+    f.engine.close().await;
+}
+
+/// The one result of a heartbeat naming `lease` alone.
+async fn heartbeat(f: &Fixture, lease: &str) -> Result<Timestamp, OpError> {
+    let req = HeartbeatRequest {
+        leases: vec![lease.to_owned()],
+    };
+    let mut renewed = f.engine.heartbeat(&f.executor, req).await.unwrap();
+    renewed.results.pop().unwrap()
+}
+
 #[tokio::test]
 async fn ending_with_a_recorded_step_failure_resets_lost_leases() {
     use ironflowx_proto::{FailRunResponse, FailStepResponse};
