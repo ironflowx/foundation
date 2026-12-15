@@ -1324,7 +1324,7 @@ shutdown. The runtime must remain alive for it to finish.
 Foundation publishes the reusable libraries and the `ironflowx` facade at one version (D125).
 0.4.0 first released `ironflowx-execution` (execution rules), `ironflowx-doors` (including the
 `http` feature) and `ironflowx-codegen` (build-time CLI generation); 0.5.0 first released
-`ironflowx-host` (D164); 0.6.0 adds no crate (D183), nor does 0.7.0. Every published crate is at the workspace version, and every
+`ironflowx-host` (D164); 0.6.0 adds no crate (D183), nor do 0.7.0 and 0.7.1. Every published crate is at the workspace version, and every
 requirement on one names it, as the `doc-pins` job checks. Cargo publishes the workspace's library packages in dependency order. The behavior
 runner and crash-test harness stay in the workspace for verification.
 
