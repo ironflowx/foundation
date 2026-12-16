@@ -149,13 +149,16 @@ impl Engine {
     }
 
     /// Closes the ledger and waits for submitted control-plane work before releasing the root.
-    /// What [`Engine::faulted`] gave stays pending unless the ledger has failed or does before
-    /// this returns.
+    /// Then it closes the control plane's connection, which can checkpoint and sync its WAL, and
+    /// releases the root, in that order, on a blocking thread: the task that awaits close yields
+    /// while they finish. What [`Engine::faulted`] gave stays pending unless the ledger has failed
+    /// or does before this returns.
     ///
     /// # Panics
     ///
     /// Outside a tokio runtime, or on one that has shut down: the engine is dropped then, its
-    /// ledger's queue already ended.
+    /// ledger's queue already ended. If a part of the engine panics as it drops, its clock for
+    /// example, the parts after it drop, then the panic reaches the caller.
     pub async fn close(self) {
         self.close_with_state().await;
     }
@@ -169,8 +172,26 @@ impl Engine {
     ///
     /// As [`Self::close`].
     pub async fn close_with_state(self) -> LedgerState {
-        let at_start = self.ledger.close_with_state().await;
-        self.control_jobs.closed().await;
+        let Self {
+            ledger,
+            control,
+            env: _,
+            clock,
+            drain,
+            control_jobs,
+            lock,
+        } = self;
+        let at_start = ledger.close_with_state().await;
+        control_jobs.closed().await;
+        // The rest drops in the fields' order, as the engine's own drop would, but off the
+        // runtime: the control plane's connection first, the root's lock last.
+        let rest = (control, clock, drain, control_jobs, lock);
+        if let Err(e) = tokio::task::spawn_blocking(move || drop(rest)).await
+            && let Ok(panic) = e.try_into_panic()
+        {
+            std::panic::resume_unwind(panic);
+        }
+        // Otherwise the runtime has shut down, and has dropped the rest before it answered.
         at_start
     }
 

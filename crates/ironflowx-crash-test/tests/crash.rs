@@ -1031,6 +1031,8 @@ const _: fn(FaultPoint) = |p| match p {
     | FaultPoint::BeforeAdminKeyLink
     | FaultPoint::AfterAdminKeyLink
     | FaultPoint::ReadWaitingForFold => {}
+    // An observation only: `ironflowx-operations`' `tests/close_yields.rs` waits there.
+    FaultPoint::ControlPlaneClosing => {}
 };
 
 /// splitmix64: the seed is all a run depends on, so a run replays.

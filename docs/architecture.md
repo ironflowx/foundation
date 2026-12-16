@@ -244,7 +244,8 @@ impl Engine {
                              // sample the drain before reading; a submitted claim returns any run
                              // the writer gives it. See Waiting (D113). A waiting read
                              // answers the run as it is (D186).
-    async fn close(self);
+    async fn close(self);   // the ledger, then submitted control-plane work; then, on a blocking
+                            // thread, the control plane's connection and last the root's lock
     async fn close_with_state(self) -> LedgerState;   // ledger state at the start of close
     async fn fire_due(&self, limit: FireLimit) -> Result<Fired, FireError>;   // not an operation (D171)
     async fn drive_timers(&self) -> Result<(), Fault>;   // the timer driver: Ok at a drain (D179)
