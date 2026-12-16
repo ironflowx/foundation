@@ -8,9 +8,13 @@
 # changed: with commit times, an older commit's sources look older than a newer commit's build,
 # and Cargo keeps that build. The build and Cargo's registry stay in the volumes
 # ironflowx-linux-target and ironflowx-linux-cargo for the next run; remove them with
-# `docker volume rm` to start cold. One run at a time uses them: a lock in the target volume is
-# held from before the extraction until the command ends, as a run that extracts first and builds
-# after another run would take that run's build. The container and the copy end with the command.
+# `docker volume rm` to start cold. A run cut short while docker creates its container can leave
+# it created, holding the volumes: `docker ps -a --filter volume=ironflowx-linux-target` lists it,
+# and `docker rm` removes it. One run at a time uses the volumes: `flock`, a process of its own
+# that the command cannot reach, locks the target volume from before the extraction until the
+# command ends, as a run that extracts first and builds after another run would take that run's
+# build. The build is in a directory under the volume, so `cargo clean` leaves the volume and the
+# lock. The container and the copy end with the command.
 set -euo pipefail
 [ $# -ge 2 ] || { echo "usage: ci/linux.sh <commit> <command> [<arg>...]"; exit 2; }
 # The commit's ID, read once: a branch that moves during the run does not change what is copied.
@@ -23,11 +27,10 @@ image=ironflowx-linux:$channel
 # Docker keeps the layer, so only the first run for a channel installs jq.
 printf 'FROM rust:%s\nRUN apt-get update && apt-get install -y --no-install-recommends jq \\\n  && rm -rf /var/lib/apt/lists/*\n' \
   "$channel" | docker build -q -t "$image" - >/dev/null
-# The tree comes on stdin, so no copy is left on this machine. The command keeps descriptor 9, and
-# with it the lock, until it ends.
+# The tree comes on stdin, so no copy is left on this machine. `flock -o` closes the lock's
+# descriptor in the command, and holds the lock until the command ends.
 # shellcheck disable=SC2016 # the container's shell expands it
 git archive "$commit" | docker run --rm -i --init \
   -v ironflowx-linux-target:/target -v ironflowx-linux-cargo:/usr/local/cargo/registry \
-  -e CARGO_TARGET_DIR=/target "$image" \
-  bash -c 'exec 9>/target/.linux.lock && flock 9 && mkdir /src && tar -x -m -C /src && cd /src &&
-    exec "$@"' linux "$@"
+  -e CARGO_TARGET_DIR=/target/build "$image" \
+  flock -o /target bash -c 'mkdir /src && tar -x -m -C /src && cd /src && exec "$@"' linux "$@"

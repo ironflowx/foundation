@@ -98,7 +98,7 @@ step ci/public-api.sh
 step ci/doc-pins.sh
 # clippy-macos's doc-pins steps, on macOS's bash 3.2, which a newer bash first on PATH would hide.
 if [ "$(uname -s)" = Darwin ]; then
-  step ci/must-reject.sh "none[@]: unbound variable" -- \
+  step ci/must-reject.sh ": none[@]: unbound variable" -- \
     ci/bash32.sh ci/fixtures/bash32/empty-array.sh
   step ci/bash32.sh ci/doc-pins.sh
 fi
