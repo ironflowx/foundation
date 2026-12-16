@@ -589,12 +589,16 @@ fn past_the_bound(dir: &Path) {
     let failure = |bound| {
         let failed = std::panic::catch_unwind(|| files_within(&root, bound));
         let failed = failed.expect_err("the copy ended");
-        failed.downcast::<String>().expect("a message")
+        // A message with arguments is a `String`, and one without a `&str`.
+        match failed.downcast::<String>() {
+            Ok(message) => *message,
+            Err(failed) => (*failed.downcast::<&str>().expect("a message")).to_owned(),
+        }
     };
     stand_in("exit 1");
     let failed = failure(Duration::from_secs(60));
     let root_shown = root.display();
-    assert_eq!(*failed, format!("cp -R {root_shown}: exit status: 1"));
+    assert_eq!(failed, format!("cp -R {root_shown}: exit status: 1"));
     // It sleeps for 2 minutes, past the parent's bound, so a `cp` that is not killed outlives a
     // failed test, but not by much.
     stand_in("exec sleep 120");
@@ -602,7 +606,7 @@ fn past_the_bound(dir: &Path) {
     let failed = failure(bound);
     let took = started.elapsed();
     let message = format!("the copy of {root_shown} did not end within {bound:?}");
-    assert_eq!(*failed, message);
+    assert_eq!(failed, message);
     let in_time = took >= bound && took < bound + bound / 2;
     assert!(
         in_time,
