@@ -6166,8 +6166,8 @@ fn the_protos_and_the_protocol_page_state_what_the_rules_take() {
     let shorter = first_millis - jittered(0);
     assert!(shorter > 0, "the lowest draw shortens a delay");
     assert_eq!(
-        first_millis - jittered(16_384),
-        jittered(49_152) - first_millis,
+        first_millis - jittered(1),
+        jittered(u16::MAX) - first_millis,
         "a draw lengthens a delay as far as its mirror shortens it"
     );
     assert_eq!(first_millis % shorter, 0, "{shorter}");
