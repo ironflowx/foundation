@@ -2,24 +2,21 @@
 
 Each release lists what it adds and changes. All published crates share one version. Foundation crates are 0.x with no semver-stability promise.
 
-## Unreleased
-
-- **Each range and default where a client reads it** ([#416](https://github.com/ironflowx/foundation/issues/416)): the protos' comments state the range, limit or default of each field a client sends that had none, or that pointed to `architecture.md`: the retry policy, the run and step timeouts, a sleep, a run's input, a step's position, `FailRun`'s report fields, an event's name, data, metadata and key, a batch, a key's label and a fork's `from_step` and `code`. The docs of `ironflowx-proto`'s types state the same for the policy, the timeouts, a sleep and a run's input. `docs/protocol.md` states under Scope the policy's defaults, the timeouts' and a sleep's ranges, and a run's input limit. `ironflowx-events` exports `OWNED_ROOTS`, the roots of the event names the engine owns, which `check_name` reads. A test finds each value from what the rules take, or from `ironflowx_core::limits` and `OWNED_ROOTS`, and fails when a comment or the page says otherwise. No rule changes.
-
 ## 0.7.1 - Contract patch
 
 A patch on 0.7.0. The ledger's log moves to segment-log-core 0.4.1, with its read and recovery
 fixes. A drain says so by a reason a client can branch on, a transport failure names the system
 error under it when there is one, and `docs/protocol.md` says what a client does where the rules
-leave it to the client and that a client reports nothing at a step's `timeout_at`. No format
-changes: the ledger stays at format 3 and the control plane at format 2, so 0.7.1 opens a 0.7.0
-data directory as it is. A rollback to 0.7.0 or 0.6.0 can fail at a read of a sound sealed segment
-(segment-log-core 0.4.1, below): after one 70,000-byte event, a clean stop and a roll on 0.7.1 at
-`51f019f`, v0.6.0 and v0.7.0 opened the directory and answered `Corrupt` as they rebuilt `read.db`,
-and 0.7.1 read every event. Try a rollback on a copy of the whole data directory, and keep the
-original (D153).
+leave it to the client and that a client reports nothing at a step's `timeout_at`. The protos and
+`docs/protocol.md` state each range and default a client must meet. No format changes: the ledger
+stays at format 3 and the control plane at format 2, so 0.7.1 opens a 0.7.0 data directory as it is.
+A rollback to 0.7.0 or 0.6.0 can fail at a read of a sound sealed segment (segment-log-core 0.4.1,
+below): after one 70,000-byte event, a clean stop and a roll on 0.7.1 at `51f019f`, v0.6.0 and
+v0.7.0 opened the directory and answered `Corrupt` as they rebuilt `read.db`, and 0.7.1 read every
+event. Try a rollback on a copy of the whole data directory, and keep the original (D153).
 
 - **Release prep** ([#424](https://github.com/ironflowx/foundation/issues/424)). Foundation crates and the `ironflowx` facade share 0.7.1; 0.7.1 adds no crate. Every lockfile that holds this checkout's foundation crates moves with them, but `ci/client-05`'s, which pins the v0.5.0 release; `protocol.md`'s drain reason is listed under 0.7.1.
+- **Each range and default where a client reads it** ([#416](https://github.com/ironflowx/foundation/issues/416)): the protos' comments state the range, limit or default of each field a client sends that had none, or that pointed to `architecture.md`: the retry policy, the run and step timeouts, a sleep, a run's input, a step's position, `FailRun`'s report fields, an event's name, data, metadata and key, a batch, a key's label and a fork's `from_step` and `code`. The docs of `ironflowx-proto`'s types state the same for the policy, the timeouts, a sleep and a run's input. `docs/protocol.md` states under Scope the policy's defaults, the timeouts' and a sleep's ranges, and a run's input limit. `ironflowx-events` exports `OWNED_ROOTS`, the roots of the event names the engine owns, which `check_name` reads. A test finds each value from what the rules take, or from `ironflowx_core::limits` and `OWNED_ROOTS`, and fails when a comment or the page says otherwise. No rule changes.
 - **At a step's `timeout_at`, a client reports nothing** ([#416](https://github.com/ironflowx/foundation/issues/416), D194): `docs/protocol.md` says to stop the step's work, send no `FailStep` or `ReleaseRun`, and renew the lease until a call answers `Conflict`, as ironflowx/ironflow's reference executors do. `examples/embed`'s loop does so: it no longer fails the attempt itself with `step_deadline_passed`, and `STEP_DEADLINE_PASSED` is gone; the engine's fired timeout records the failure as `ironflowx.step_timed_out`. An app that copies the loop runs `Engine::drive_timers` beside it, since only the engine's fire records the timeout, and drops `serve`'s task if it drains with a step waiting.
 - **serde 1.0.230 in the lockfiles**: crates.io yanked serde, serde_core and serde_derive 1.0.229. Every lockfile that held them now uses 1.0.230. No crate changes: the requirements stay `1.0.229`, a caret range, and a new resolve takes 1.0.230 (D26).
 - **What a client does where the rules leave it to the client** ([#416](https://github.com/ironflowx/foundation/issues/416), D193): `docs/protocol.md` gains an Errors section, with each kind's `ErrorInfo.kind`, Connect code and HTTP status, and says which answers are no answer: a kind it does not name, and one without `ErrorInfo` but Connect's library's own refusals. Its rows say what becomes of a run held after an `Invalid` or `Internal` that must not be sent again, and that a `Heartbeat` may go out between a lost answer and its resend. `ErrorKind::ALL` lists every kind. No behavior changes.
