@@ -39,6 +39,7 @@ message CreateKeyRequest {
   repeated string scopes = 1;
   // In whole milliseconds. Absent: no expiry, which a key with none may ask for.
   optional google.protobuf.Timestamp expires_at = 2 [json_name = "expires_at"];
+  // At most 128 bytes, with no control character. Absent: none.
   optional string label = 3;
   // Require a label and refuse with conflict if it is held by an unrevoked key without
   // recorded expiry. Absent: false.

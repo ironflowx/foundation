@@ -121,7 +121,8 @@ message Claim {
 
 message BeginStepRequest {
   string lease = 1;
-  // From 1: the executor's count of its step calls.
+  // From 1: the executor's count of its step calls. A begin past 1,000 fails the run with
+  // ironflowx.too_many_steps.
   uint32 position = 2;
   // 1 to 256 bytes, no control character.
   string name = 3;
@@ -132,15 +133,16 @@ message BeginStepRequest {
   // A sleep: the step's work is to wait, holding no lease. Begun new, the run is queued until
   // then and the execution is over; begun once that time has passed, it completes with null.
   oneof sleep {
-    // Seconds after the begin. Out of range: Invalid, reason sleep_out_of_range.
+    // Seconds after the begin, 1 to 31,622,400 (366 days). Out of range: Invalid, reason
+    // sleep_out_of_range.
     uint32 sleep_seconds = 6 [json_name = "sleep_seconds"];
     // Until then; as far ahead as sleep_seconds may be. A time that has passed completes the step
     // at once, and the execution goes on.
     google.protobuf.Timestamp sleep_until = 7 [json_name = "sleep_until"];
   }
-  // Seconds this begin may take, in the range of architecture.md's Step timeouts, with the
-  // function's step timeout: the lower one applies. 0 or absent: none of its own. A sleep takes
-  // none: Invalid, reason sleep_with_step_fields.
+  // Seconds this begin may take, 1 to 86,400, with the function's step timeout: the lower one
+  // applies. 0 or absent: none of its own. A sleep takes none: Invalid, reason
+  // sleep_with_step_fields.
   optional uint32 timeout_seconds = 8 [json_name = "timeout_seconds"];
 }
 
@@ -191,6 +193,7 @@ message StepFailed {
 
 message CompleteStepRequest {
   string lease = 1;
+  // From 1: the position the step's BeginStep named.
   uint32 position = 2;
   // JSON text, at most 524,288 bytes. Absent: null.
   optional string output = 3 [(ironflowx.v1.json_text) = true];
@@ -207,10 +210,11 @@ message CompleteStepResponse {
 
 message FailStepRequest {
   string lease = 1;
+  // From 1: the position the step's BeginStep named.
   uint32 position = 2;
   // 1 to 128 bytes with no NUL; cannot begin with "ironflowx.".
   optional string code = 3;
-  // 1 to 8192 bytes with no NUL.
+  // 1 to 8,192 bytes with no NUL.
   string message = 4;
   bool final = 5;
   // 0 to 86,400 seconds; a lower bound on the retry delay.
@@ -243,11 +247,17 @@ message CompleteRunResponse {
 
 message FailRunRequest {
   string lease = 1;
-  // Either failed_step alone, or a message and its optional report fields.
+  // Either failed_step alone, or a message and its optional report fields: with failed_step, any
+  // of the four fields below sent, even final false or retry_after_seconds 0, is Invalid. failed_step: the
+  // position, from 1, of a step whose failure is on record; the run ends with that error exactly.
   optional uint32 failed_step = 2 [json_name = "failed_step"];
+  // Under FailStepRequest.code's rules. Absent: none.
   optional string code = 3;
+  // Under FailStepRequest.message's rules; required without failed_step.
   optional string message = 4;
+  // Absent: false.
   optional bool final = 5;
+  // Under FailStepRequest.retry_after_seconds' rules. Absent: 0.
   optional uint32 retry_after_seconds = 6 [json_name = "retry_after_seconds"];
 }
 

@@ -5947,6 +5947,736 @@ fn the_docs_state_the_engines_reserve() {
     }
 }
 
+/// The highest value `taken` takes, from `low`, which it takes, below `refused`, which it does not:
+/// each range of the rules is one span, so bisection finds where it ends.
+fn highest(low: u32, refused: u32, taken: impl Fn(u32) -> bool) -> u32 {
+    assert!(
+        taken(low) && !taken(refused),
+        "{low} taken, {refused} refused"
+    );
+    let (mut low, mut refused) = (low, refused);
+    while refused - low > 1 {
+        let mid = low + (refused - low) / 2;
+        if taken(mid) {
+            low = mid;
+        } else {
+            refused = mid;
+        }
+    }
+    low
+}
+
+/// `n` as the docs write a number: a comma between each three digits.
+fn commas(n: impl TryInto<u64, Error: std::fmt::Debug>) -> String {
+    let digits = n.try_into().unwrap().to_string();
+    let mut out = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+/// The comment above the line of the block that opens with `open` that holds `field`, its lines
+/// joined by spaces: `//` in a `.proto`, `///` in Rust. The block ends at its closing brace.
+fn comment_above(source: &str, open: &str, field: &str) -> String {
+    let block = source
+        .split(open)
+        .nth(1)
+        .and_then(|rest| rest.split("\n}").next())
+        .unwrap_or_else(|| panic!("{open}"));
+    let lines: Vec<&str> = block.lines().map(str::trim).collect();
+    let at = lines
+        .iter()
+        .position(|l| !l.starts_with("//") && l.contains(field))
+        .unwrap_or_else(|| panic!("{open} {field}"));
+    let mut comment: Vec<&str> = lines[..at]
+        .iter()
+        .rev()
+        .take_while(|l| l.starts_with("//"))
+        .map(|l| l.trim_start_matches('/').trim())
+        .collect();
+    comment.reverse();
+    comment.join(" ")
+}
+
+/// Whether `text` holds `phrase` as a whole: not inside a longer number, as `11 to` holds `1 to`
+/// and `20,000` holds `20,`.
+fn states(text: &str, phrase: &str) -> bool {
+    let digit = |c: char| c.is_ascii_digit();
+    let number = |c: Option<char>| c.is_some_and(|c| digit(c) || c == ',');
+    // A phrase that ends in a number, or in a number and its comma, ends before any digit.
+    let open = phrase.trim_end_matches(',').ends_with(digit);
+    text.match_indices(phrase).any(|(at, _)| {
+        let (before, after) = (&text[..at], &text[at + phrase.len()..]);
+        let starts = !(phrase.starts_with(digit) && number(before.chars().last()));
+        let ends = !(open && after.trim_start_matches(',').starts_with(digit));
+        starts && ends
+    })
+}
+
+/// Each retry's delay in milliseconds, failing the body of a run of `d` until a failure is final,
+/// each with the jitter draw `draw`: the middle of its range, 32,768, leaves a delay as the policy
+/// sets it.
+fn retry_delays(d: Definition, draw: u16) -> Vec<i64> {
+    let mut s = Store {
+        time: T,
+        ..Store::default()
+    };
+    put_def(&mut s, d).unwrap();
+    s.outcome(start(), &key(1)).unwrap();
+    let mut delays = Vec::new();
+    loop {
+        let lease = claim_due(&mut s, &key(1));
+        let draws = Draws {
+            run_ids: &mut std::iter::empty(),
+            retry_jitter: &mut std::iter::once(draw),
+        };
+        let failure = fail_body(&lease, false);
+        let decision = decide(
+            &s.tables,
+            &failure,
+            &key(1),
+            now(s.time),
+            now(s.opened),
+            draws,
+        );
+        match decision.unwrap().into_parts().0 {
+            Outcome::Retried { due_at } => delays.push(due_at.as_millis() - s.time),
+            Outcome::RunEnded(_) => return delays,
+            other => panic!("a failure answered {other:?}"),
+        }
+        s.outcome(failure, &key(1)).unwrap();
+    }
+}
+
+/// #416: "A value or list has one source". Each range and default the execution rules decide,
+/// found by what they take, each limit of `ironflowx_core::limits` a client meets, and the event
+/// names `ironflowx_events::check_name` refuses as the engine's, is what the protos' comments, the
+/// Rust types' docs and the protocol page state: a client written from those does not read
+/// `architecture.md`. A claim's default wait is the engine's, not the rules'.
+#[test]
+fn the_protos_and_the_protocol_page_state_what_the_rules_take() {
+    use ironflowx_core::limits::{
+        MAX_BATCH_BYTES, MAX_BATCH_EVENTS, MAX_ERROR_CODE_BYTES, MAX_ERROR_MESSAGE_BYTES,
+        MAX_EVENT_NAME_BYTES, MAX_KEY_LABEL_BYTES, MAX_METADATA_BYTES, MAX_STEP_INPUT_BYTES,
+        MAX_STEP_NAME_BYTES, MAX_STEPS,
+    };
+    fn put(set: fn(&mut Definition, u32)) -> impl Fn(u32) -> bool {
+        move |v| {
+            let mut d = definition();
+            set(&mut d, v);
+            put_def(&mut Store::default(), d).is_ok()
+        }
+    }
+    fn begun(cmd: fn(&str, u32) -> Command) -> impl Fn(u32) -> bool {
+        move |v| {
+            let (mut s, lease) = claimed();
+            s.outcome(cmd(&lease.to_string(), v), &key(1)).is_ok()
+        }
+    }
+    fn decided(cmd: fn(u32) -> Command) -> impl Fn(u32) -> bool {
+        move |v| {
+            let mut s = Store::default();
+            put_def(&mut s, definition()).unwrap();
+            s.outcome(cmd(v), &key(1)).is_ok()
+        }
+    }
+
+    // The function's policy and timeouts.
+    let policy = [
+        put(|d, v| d.max_attempts = Some(v)),
+        put(|d, v| d.first_delay_seconds = Some(v)),
+        put(|d, v| d.max_delay_seconds = Some(v)),
+    ];
+    assert!(
+        policy.iter().all(|taken| !taken(0)),
+        "a policy field is 1 or more"
+    );
+    let [attempts, first, longest] = policy.map(|taken| highest(1, u32::MAX, taken));
+    let both = |first, longest| {
+        let d = Definition {
+            first_delay_seconds: Some(first),
+            max_delay_seconds: Some(longest),
+            ..definition()
+        };
+        put_def(&mut Store::default(), d).is_ok()
+    };
+    assert!(
+        both(2, 2) && !both(2, 1),
+        "not below the first delay when both are put"
+    );
+    let timeouts = [
+        put(|d, v| d.run_timeout_seconds = Some(v)),
+        put(|d, v| d.step_timeout_seconds = Some(v)),
+    ];
+    let own_taken = begun(|lease, v| begin_timed(lease, Some(v)));
+    assert!(
+        timeouts.iter().all(|taken| taken(0)) && own_taken(0),
+        "0 is no timeout"
+    );
+    let [run, step] = timeouts.map(|taken| highest(1, u32::MAX, taken));
+    let own = highest(1, u32::MAX, own_taken);
+
+    // The retry: its defaults, its doubling and its jitter.
+    let tried = u32::try_from(retry_delays(definition(), 32_768).len()).unwrap() + 1;
+    let delays = retry_delays(
+        Definition {
+            max_attempts: Some(attempts),
+            ..definition()
+        },
+        32_768,
+    );
+    let (default_first, default_longest) =
+        (delays[0] / 1_000, delays.iter().max().unwrap() / 1_000);
+    for pair in delays.windows(2) {
+        assert_eq!(
+            pair[1],
+            (pair[0] * 2).min(default_longest * 1_000),
+            "doubling up to the longest: {delays:?}"
+        );
+    }
+    let over = u32::try_from(default_longest).unwrap() + 1;
+    let past = retry_delays(
+        Definition {
+            max_attempts: Some(3),
+            first_delay_seconds: Some(over),
+            ..definition()
+        },
+        32_768,
+    );
+    assert_eq!(
+        past,
+        [i64::from(over) * 1_000; 2],
+        "the first delay, if longer, is the longest"
+    );
+    let jittered = |draw| {
+        let d = Definition {
+            max_attempts: Some(2),
+            first_delay_seconds: Some(first),
+            ..definition()
+        };
+        retry_delays(d, draw)[0]
+    };
+    let first_millis = i64::from(first) * 1_000;
+    // The lowest draw shortens a delay by the part; draws as far either side of the middle move
+    // it as far each way.
+    let shorter = first_millis - jittered(0);
+    assert!(shorter > 0, "the lowest draw shortens a delay");
+    assert_eq!(
+        first_millis - jittered(1),
+        jittered(u16::MAX) - first_millis,
+        "a draw lengthens a delay as far as its mirror shortens it"
+    );
+    assert_eq!(first_millis % shorter, 0, "{shorter}");
+    let part = match first_millis / shorter {
+        10 => "a tenth",
+        other => panic!("give or take 1/{other}"),
+    };
+
+    // A claim, a step, a report, a heartbeat, a sleep and a fork.
+    fn claiming(pairs: u32, lease_seconds: Option<u32>, wait_seconds: Option<u32>) -> Command {
+        Command::Claim {
+            functions: (0..pairs).map(|i| format!("f{i}@v1")).collect(),
+            lease_seconds,
+            wait_seconds,
+        }
+    }
+    let pairs_taken = decided(|n| claiming(n, None, None));
+    assert!(!pairs_taken(0), "a claim names a pair or more");
+    let pairs = highest(1, 1_000, pairs_taken);
+    let lease_taken = decided(|v| claiming(1, Some(v), None));
+    let shortest = (0..=ironflowx_execution::MAX_LEASE_SECONDS)
+        .find(|&v| lease_taken(v))
+        .expect("a lease length is taken");
+    let longest_lease = highest(shortest, u32::MAX, lease_taken);
+    let wait = highest(0, u32::MAX, decided(|v| claiming(1, None, Some(v))));
+    let held = the_run(&claimed().0).lease_until.unwrap();
+    let default_lease = (held.as_millis() - T) / 1_000;
+    let leases_taken = decided(|n| {
+        let leases: Vec<String> = (0..n)
+            .map(|i| format!("0190b5f0-0000-7000-8000-{i:012}.1"))
+            .collect();
+        heartbeat(&leases.iter().map(String::as_str).collect::<Vec<_>>())
+    });
+    assert!(!leases_taken(0), "a heartbeat names a lease or more");
+    let leases = highest(1, 1_000, leases_taken);
+    // The event names the engine owns: each root and what is under it, in exact case.
+    let roots = ironflowx_events::OWNED_ROOTS;
+    for root in roots {
+        let owned = [root.to_owned(), format!("{root}.x")];
+        let free = [format!("{root}x"), root.to_uppercase()];
+        assert!(
+            owned
+                .iter()
+                .all(|n| ironflowx_events::check_name(n).is_err())
+                && free.iter().all(|n| ironflowx_events::check_name(n).is_ok()),
+            "{root} is owned, with the names under it, in exact case"
+        );
+    }
+    let nap_taken = begun(|lease, v| sleep(lease, 1, "nap", v));
+    assert!(!nap_taken(0), "a sleep is 1 second or more");
+    let nap = highest(1, u32::MAX, nap_taken);
+    let retry_after = highest(
+        0,
+        u32::MAX,
+        begun(|lease, v| Command::FailRun {
+            lease: lease.to_owned(),
+            failed_step: None,
+            code: None,
+            message: Some("later".into()),
+            final_failure: None,
+            retry_after_seconds: Some(v),
+        }),
+    );
+    let fork_taken = |from_step| {
+        let refused = claimed()
+            .0
+            .outcome(
+                Command::Fork {
+                    run_id: "missing".into(),
+                    from_step,
+                    code: None,
+                    idempotency_key: None,
+                },
+                &key(1),
+            )
+            .unwrap_err();
+        refused.reason() != Some("from_step_out_of_range")
+    };
+    assert!(!fork_taken(0), "a fork is from step 1");
+    let fork = highest(1, u32::MAX, fork_taken);
+
+    // The edges of each value of JSON text: taken at a limit, refused one byte past it.
+    fn edge(limit: usize, taken: &dyn Fn(&[u8]) -> bool) -> usize {
+        let json = |n: usize| format!("\"{}\"", "x".repeat(n - 2)).into_bytes();
+        let (at, past) = (taken(&json(limit)), taken(&json(limit + 1)));
+        assert_eq!(
+            (at, past),
+            (true, false),
+            "{limit} bytes taken, a byte more refused"
+        );
+        limit
+    }
+    fn in_run(calls: &dyn Fn(&str) -> Vec<Command>) -> bool {
+        let (mut s, lease) = claimed();
+        calls(&lease.to_string())
+            .into_iter()
+            .all(|c| s.outcome(c, &key(1)).is_ok())
+    }
+    let run_input = edge(MAX_DATA_BYTES, &|value| {
+        let mut s = Store::default();
+        put_def(&mut s, definition()).unwrap();
+        s.outcome(start_with("charge", Some(value), None), &key(1))
+            .is_ok()
+    });
+    let step_input = edge(MAX_STEP_INPUT_BYTES, &|value| {
+        in_run(&|lease| vec![begin_with(lease, 1, "a", false, Some(value))])
+    });
+    let step_output = edge(MAX_DATA_BYTES, &|value| {
+        in_run(&|lease| vec![begin(lease, 1, "a"), complete_step(lease, 1, value)])
+    });
+    let run_output = edge(MAX_DATA_BYTES, &|value| {
+        in_run(&|lease| {
+            vec![Command::Complete {
+                lease: lease.to_owned(),
+                steps: 0,
+                output: Some(value.to_vec()),
+            }]
+        })
+    });
+    // A report's position: the first a step began at, so the first a report names.
+    let complete_from = (0..=2)
+        .find(|&v| in_run(&|lease| vec![begin(lease, 1, "a"), complete_step(lease, v, b"1")]))
+        .expect("a report at the begun position is taken");
+    let fail_from = (0..=2)
+        .find(|&v| {
+            in_run(&|lease| {
+                vec![
+                    begin(lease, 1, "a"),
+                    Command::FailStep {
+                        lease: lease.to_owned(),
+                        position: v,
+                        code: None,
+                        message: "later".into(),
+                        final_failure: false,
+                        retry_after_seconds: None,
+                    },
+                ]
+            })
+        })
+        .expect("a report at the begun position is taken");
+    assert_eq!(
+        (step, run),
+        (own, nap),
+        "the page gives both step timeouts one range, and a run timeout and a sleep one"
+    );
+
+    let days = |seconds: u32| {
+        assert_eq!(seconds % 86_400, 0, "{seconds} is whole days");
+        format!("{} ({} days)", commas(seconds), seconds / 86_400)
+    };
+    let [
+        attempts,
+        first,
+        longest,
+        step,
+        own,
+        retry_after,
+        fork,
+        wait,
+        shortest,
+    ] = [
+        attempts,
+        first,
+        longest,
+        step,
+        own,
+        retry_after,
+        fork,
+        wait,
+        shortest,
+    ]
+    .map(commas);
+    let [pairs, leases, longest_lease] = [pairs, leases, longest_lease].map(commas);
+    let [default_first, default_longest, default_lease] =
+        [default_first, default_longest, default_lease].map(commas);
+    let second = if default_first == "1" {
+        "second"
+    } else {
+        "seconds"
+    };
+    let [run_input, step_input, step_output, run_output] =
+        [run_input, step_input, step_output, run_output].map(commas);
+    let [
+        message,
+        code,
+        steps,
+        step_name,
+        name,
+        data,
+        metadata,
+        label,
+        batch,
+    ] = [
+        MAX_ERROR_MESSAGE_BYTES,
+        MAX_ERROR_CODE_BYTES,
+        usize::try_from(MAX_STEPS).unwrap(),
+        MAX_STEP_NAME_BYTES,
+        MAX_EVENT_NAME_BYTES,
+        MAX_DATA_BYTES,
+        MAX_METADATA_BYTES,
+        MAX_KEY_LABEL_BYTES,
+        MAX_BATCH_EVENTS,
+    ]
+    .map(commas);
+    assert_eq!(
+        MAX_BATCH_BYTES % (1 << 20),
+        0,
+        "a batch's bytes are whole MiB"
+    );
+    let batch_mib = MAX_BATCH_BYTES >> 20;
+    let key_bytes = commas(MAX_IDEMPOTENCY_KEY_BYTES);
+
+    let proto = |file: &str| match file {
+        "function" => {
+            include_str!("../../../crates/ironflowx-proto/proto/ironflowx/v1/function.proto")
+        }
+        "execution" => {
+            include_str!("../../../crates/ironflowx-proto/proto/ironflowx/v1/execution.proto")
+        }
+        "run" => include_str!("../../../crates/ironflowx-proto/proto/ironflowx/v1/run.proto"),
+        "event" => include_str!("../../../crates/ironflowx-proto/proto/ironflowx/v1/event.proto"),
+        "key" => include_str!("../../../crates/ironflowx-proto/proto/ironflowx/v1/key.proto"),
+        _ => unreachable!(),
+    };
+    let field = |file: &str, message: &str, field: &str| {
+        comment_above(
+            proto(file),
+            &format!("message {message} {{"),
+            &format!(" {field} = "),
+        )
+    };
+    let types = include_str!("../../../crates/ironflowx-proto/src/lib.rs");
+    let rust = |type_: &str, field: &str| {
+        comment_above(
+            types,
+            &format!("pub struct {type_} {{"),
+            &format!("pub {field}:"),
+        )
+    };
+    let page = include_str!("../../../docs/protocol.md");
+    let architecture = include_str!("../../../docs/architecture.md");
+    let row = |start: &str| {
+        page.lines()
+            .find(|l| l.starts_with(start))
+            .unwrap_or_else(|| panic!("{start}"))
+            .to_owned()
+    };
+    let jitter = format!("give or take {part}.");
+    let whole = [
+        (
+            field("function", "PutFunctionRequest", "first_delay_seconds"),
+            format!("1 to {first}. Absent: {default_first}."),
+        ),
+        (
+            field("function", "PutFunctionRequest", "max_delay_seconds"),
+            format!(
+                "1 to {longest}, and not below first_delay_seconds when both are put. Absent: \
+                 {default_longest}, or first_delay_seconds if longer."
+            ),
+        ),
+        (
+            rust("PutFunctionRequest", "first_delay_seconds"),
+            format!("1 to {first}; `None`: {default_first}."),
+        ),
+        (
+            rust("PutFunctionRequest", "max_delay_seconds"),
+            format!(
+                "1 to {longest}, and not below `first_delay_seconds` when both are put; `None`: \
+                 {default_longest}, or `first_delay_seconds` if longer."
+            ),
+        ),
+    ];
+    for (text, expected) in whole {
+        assert_eq!(text, expected);
+    }
+    let stated = [
+        (
+            field("function", "PutFunctionRequest", "max_attempts"),
+            format!("{jitter} "),
+        ),
+        (
+            field("function", "PutFunctionRequest", "max_attempts"),
+            format!("1 to {attempts} attempts. Absent: {tried}."),
+        ),
+        (
+            field("function", "PutFunctionRequest", "run_timeout_seconds"),
+            format!(
+                "in seconds, 1 to {}. 0 or absent: no run timeout.",
+                days(run)
+            ),
+        ),
+        (
+            field("function", "PutFunctionRequest", "step_timeout_seconds"),
+            format!(
+                "in seconds, 1 to {step}, unless the begin asks for less. 0 or absent: no step \
+                 timeout."
+            ),
+        ),
+        (
+            rust("PutFunctionRequest", "max_attempts"),
+            format!("{jitter} "),
+        ),
+        (
+            rust("PutFunctionRequest", "max_attempts"),
+            format!("1 to {attempts} attempts; `None`: {tried}."),
+        ),
+        (
+            rust("PutFunctionRequest", "run_timeout_seconds"),
+            format!("1 to {}; `Some(0)` or `None`: none.", days(run)),
+        ),
+        (
+            rust("PutFunctionRequest", "step_timeout_seconds"),
+            format!("1 to {step}, unless the begin asks for less; `Some(0)` or `None`: none."),
+        ),
+        (
+            field("execution", "ClaimRunRequest", "functions"),
+            format!("1 to {pairs} different name@code pairs."),
+        ),
+        (
+            field("execution", "ClaimRunRequest", "lease_seconds"),
+            format!("{shortest} to {longest_lease}. Absent: {default_lease}."),
+        ),
+        (
+            field("execution", "ClaimRunRequest", "wait_seconds"),
+            format!("0 to {wait}."),
+        ),
+        (
+            field("execution", "BeginStepRequest", "position"),
+            format!("A begin past {steps} fails the run with ironflowx.too_many_steps."),
+        ),
+        (
+            field("execution", "BeginStepRequest", "name"),
+            format!("1 to {step_name} bytes,"),
+        ),
+        (
+            field("execution", "BeginStepRequest", "input"),
+            format!("JSON text, at most {step_input} bytes."),
+        ),
+        (
+            field("execution", "BeginStepRequest", "sleep_seconds"),
+            format!("Seconds after the begin, 1 to {}.", days(nap)),
+        ),
+        (
+            field("execution", "BeginStepRequest", "timeout_seconds"),
+            format!(
+                "Seconds this begin may take, 1 to {own}, with the function's step timeout: the \
+                 lower one applies. 0 or absent: none of its own."
+            ),
+        ),
+        (
+            rust("BeginStepRequest", "sleep_seconds"),
+            format!("1 to {}:", days(nap)),
+        ),
+        (
+            rust("BeginStepRequest", "timeout_seconds"),
+            format!(
+                "Seconds this begin may take, 1 to {own}, with the function's step timeout: the \
+                 lower one applies. `Some(0)` or `None`: none of its own."
+            ),
+        ),
+        (
+            field("execution", "CompleteStepRequest", "position"),
+            format!("From {complete_from}: the position the step's BeginStep named."),
+        ),
+        (
+            field("execution", "FailStepRequest", "position"),
+            format!("From {fail_from}: the position the step's BeginStep named."),
+        ),
+        (
+            field("execution", "CompleteStepRequest", "output"),
+            format!("JSON text, at most {step_output} bytes."),
+        ),
+        (
+            field("execution", "CompleteRunRequest", "output"),
+            format!("JSON text, at most {run_output} bytes."),
+        ),
+        (
+            field("execution", "FailStepRequest", "code"),
+            format!("1 to {code} bytes with no NUL;"),
+        ),
+        (
+            field("execution", "FailStepRequest", "message"),
+            format!("1 to {message} bytes with no NUL."),
+        ),
+        (
+            field("execution", "FailStepRequest", "retry_after_seconds"),
+            format!("0 to {retry_after} seconds;"),
+        ),
+        (
+            field("execution", "HeartbeatRequest", "leases"),
+            format!("1 to {leases} different leases."),
+        ),
+        (
+            field("run", "StartRunRequest", "input"),
+            format!("JSON text under event data's rules, at most {run_input} bytes."),
+        ),
+        (
+            field("run", "ForkRunRequest", "from_step"),
+            format!("1 to {fork}:"),
+        ),
+        (
+            field("event", "EmitRequest", "name"),
+            format!("1 to {name} bytes of UTF-8"),
+        ),
+        (
+            field("event", "EmitRequest", "name"),
+            format!(
+                "in exact case: {}, and any name that starts with either and a '.'.",
+                roots.join(", ")
+            ),
+        ),
+        (
+            architecture
+                .lines()
+                .find(|l| l.starts_with("| Name | Owned"))
+                .unwrap()
+                .to_owned(),
+            format!(
+                "in exact case: {} |",
+                roots.map(|r| format!("`{r}`, `{r}.…`")).join(", ")
+            ),
+        ),
+        (
+            field("event", "EmitRequest", "data"),
+            format!("At most {data} bytes as sent."),
+        ),
+        (
+            field("event", "EmitRequest", "metadata"),
+            format!("at most {metadata} bytes."),
+        ),
+        (
+            field("event", "EmitRequest", "idempotency_key"),
+            format!("1 to {key_bytes} bytes, no NUL."),
+        ),
+        (
+            field("event", "EmitBatchRequest", "items"),
+            format!("At most {batch}, else the whole batch is refused."),
+        ),
+        (
+            field("event", "EmitBatchRequest", "items"),
+            format!("total at most {batch_mib} MiB as sent,"),
+        ),
+        (
+            field("key", "CreateKeyRequest", "label"),
+            format!("At most {label} bytes,"),
+        ),
+        (
+            row("- **Values.**"),
+            format!("a run's input is at most {run_input} bytes,"),
+        ),
+        (
+            row("- **Values.**"),
+            format!(
+                "A step timeout, a function's or a begin's, is 1 to {step} seconds; a run \
+                 timeout and a sleep, 1 to {}.",
+                days(run)
+            ),
+        ),
+        (
+            row("- **Values.**"),
+            format!(
+                "are {tried} attempts, a first delay of {default_first} {second} and a longest \
+                 delay of {default_longest} seconds or the first delay if longer:"
+            ),
+        ),
+        (row("- **Values.**"), format!(", {jitter} ")),
+        (
+            row("- **Name the pairs it runs.**"),
+            format!("`ClaimRun` names 1–{pairs} different"),
+        ),
+        (
+            row("- **Claim again when nothing came.**"),
+            format!("`wait_seconds` (0–{wait},"),
+        ),
+        (
+            row("- **Pick a lease length.**"),
+            format!("`lease_seconds` is {shortest}–{longest_lease}, {default_lease} when absent:"),
+        ),
+        (
+            row("- **Renew only its own leases.**"),
+            format!("A heartbeat names 1–{leases} different leases"),
+        ),
+        (
+            row("- **One step at a time.**"),
+            format!("A run has at most {steps} steps."),
+        ),
+        (
+            row("- **Send the step's input at most"),
+            format!(
+                "at most {step_input} bytes**, JSON text, and its output at most {step_output} ("
+            ),
+        ),
+        (
+            row("- **Complete the run**"),
+            format!("its output at most {run_output} bytes."),
+        ),
+        (
+            row("- **Fail the body**"),
+            format!(
+                "a `message` (1–{message} bytes), an optional `code` (1–{code} bytes, not \
+                 starting `ironflowx.`), `final` and `retry_after_seconds` (0–{retry_after})"
+            ),
+        ),
+    ];
+    for (text, phrase) in stated {
+        assert!(states(&text, &phrase), "{phrase}: {text}");
+    }
+}
+
 /// "A value or list has one source": each line of the docs that states the journal numbers a fire
 /// needs free states the fewest a fire takes a timeout with: a run's, a step's on its last
 /// attempt, and one that would be retried, which needs as many (D188). The line that says how many

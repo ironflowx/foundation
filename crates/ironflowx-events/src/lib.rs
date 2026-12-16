@@ -529,6 +529,10 @@ fn check_json(what: &str, value: &[u8], field: json::Checked) -> Result<(), Refu
     })
 }
 
+/// The roots of the event names the engine owns (D104): each root, and any name that starts with
+/// it and a `.`, in exact case. [`check_name`] refuses them.
+pub const OWNED_ROOTS: [&str; 2] = ["ironflowx", "$system"];
+
 /// An event name's rules, as [`decide`] checks one, and execution rules a trigger: 1 to
 /// [`MAX_EVENT_NAME_BYTES`] bytes, no empty segment, whitespace or control character, and no name
 /// the engine owns (D104).
@@ -559,7 +563,7 @@ pub fn check_name(name: &str) -> Result<(), Refusal> {
     }
     let owned =
         |root: &str| name == root || name.strip_prefix(root).is_some_and(|r| r.starts_with('.'));
-    if owned("ironflowx") || owned("$system") {
+    if OWNED_ROOTS.into_iter().any(owned) {
         return Err(
             Refusal::invalid("event name is owned by the engine").with_reason("name_reserved")
         );

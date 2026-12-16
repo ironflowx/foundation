@@ -698,14 +698,21 @@ pub struct PutFunctionRequest {
     pub code: String,
     /// At most 10 exact event names the engine does not own, none repeated.
     pub triggers: Vec<String>,
+    /// The retry policy: a failure that is not final, and not of a once step, is retried while
+    /// attempts are left, after a delay that doubles from the first to the longest, give or take
+    /// a tenth. A field that is `None` takes its default when the policy is used. 1 to 100
+    /// attempts; `None`: 10.
     pub max_attempts: Option<u32>,
+    /// 1 to 3,600; `None`: 1.
     pub first_delay_seconds: Option<u32>,
+    /// 1 to 86,400, and not below `first_delay_seconds` when both are put; `None`: 300, or
+    /// `first_delay_seconds` if longer.
     pub max_delay_seconds: Option<u32>,
-    /// Seconds from a run's creation to its deadline, in the range of architecture.md's Functions
-    /// table; `Some(0)` or `None`: none.
+    /// Seconds from a run's creation to its deadline, 1 to 31,622,400 (366 days); `Some(0)` or
+    /// `None`: none.
     pub run_timeout_seconds: Option<u32>,
-    /// Seconds one begin of a step may take, unless the begin asks for less, in the range of
-    /// architecture.md's Functions table; `Some(0)` or `None`: none.
+    /// Seconds one begin of a step may take, 1 to 86,400, unless the begin asks for less;
+    /// `Some(0)` or `None`: none.
     pub step_timeout_seconds: Option<u32>,
 }
 
@@ -764,7 +771,8 @@ pub struct Function {
 pub struct StartRunRequest {
     /// The function's name; one that does not exist is answered `NotFound`.
     pub function: String,
-    /// The run's input, JSON text under event data's rules; `None`: `null`.
+    /// The run's input, JSON text under event data's rules, at most [`limits::MAX_DATA_BYTES`]
+    /// bytes; `None`: `null`.
     pub input: Option<Vec<u8>>,
     /// 1 to 256 bytes, no NUL. A start again with it answers the run it started or a fork made,
     /// of the same function; of another function it is `Conflict`. Start keys do not meet
@@ -1233,15 +1241,16 @@ pub struct BeginStepRequest {
     pub position: u32,
     pub name: String,
     pub once: bool,
-    /// JSON text.
+    /// JSON text, at most [`limits::MAX_STEP_INPUT_BYTES`] bytes.
     pub input: Option<Vec<u8>>,
-    /// A sleep of this many seconds after the begin: the step's work is to wait, holding no lease.
+    /// A sleep of this many seconds after the begin, 1 to 31,622,400 (366 days): the step's work
+    /// is to wait, holding no lease.
     pub sleep_seconds: Option<u32>,
     /// A sleep until then, in place of `sleep_seconds`. A time that has passed completes the step
     /// at once.
     pub sleep_until: Option<Timestamp>,
-    /// Seconds this begin may take, with the function's step timeout: the lower one applies.
-    /// `Some(0)` or `None`: none of its own. A sleep takes none.
+    /// Seconds this begin may take, 1 to 86,400, with the function's step timeout: the lower one
+    /// applies. `Some(0)` or `None`: none of its own. A sleep takes none.
     pub timeout_seconds: Option<u32>,
 }
 

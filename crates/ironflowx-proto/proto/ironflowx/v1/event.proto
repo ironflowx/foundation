@@ -48,15 +48,18 @@ service EventService {
 }
 
 message EmitRequest {
+  // 1 to 256 bytes of UTF-8, in segments split on '.', none empty, with no Unicode whitespace or
+  // control character. The names the engine owns are refused, in exact case: ironflowx, $system,
+  // and any name that starts with either and a '.'.
   string name = 1;
   // The text of one JSON value, stored and returned byte for byte (D54). Absent: null. Under a
-  // content type, that type's text instead, likewise; absent: none.
+  // content type, that type's text instead, likewise; absent: none. At most 524,288 bytes as sent.
   optional string data = 2 [(ironflowx.v1.json_text) = true];
-  // The text of one JSON object, likewise. Absent: none.
+  // The text of one JSON object, likewise, at most 65,536 bytes. Absent: none.
   optional string metadata = 3 [(ironflowx.v1.json_text) = true];
   // 1 to 2,147,483,647. Absent: 1.
   optional int64 version = 4;
-  // Absent: none, so this event is stored again each time it is sent.
+  // 1 to 256 bytes, no NUL. Absent: none, so this event is stored again each time it is sent.
   optional string idempotency_key = 5 [json_name = "idempotency_key"];
   // What the data is (D138): "text/event-stream", UTF-8 without NUL, which nothing reads inside.
   // Absent: JSON, its one spelling. Any other value is refused.
@@ -70,6 +73,10 @@ message EmitResponse {
 }
 
 message EmitBatchRequest {
+  // At most 100, else the whole batch is refused. Each is checked as an Emit, and refused on its
+  // own, but a content_type the engine does not know refuses the whole batch, reason
+  // content_type_unknown. The data and metadata of those that pass total at most 4 MiB as sent,
+  // else the whole batch is refused. None: no results.
   repeated EmitRequest items = 1;
 }
 
