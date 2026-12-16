@@ -119,6 +119,8 @@ if [ -d "$root/examples" ]; then
   done <<<"$list"
 fi
 list=$(jq -s -r 'map(.packages[].manifest_path) | unique | .[]' <<<"$json")
+# A fixture can list no package. Bash 3.2, macOS's, refuses an empty array under `set -u`, so
+# the list is expanded only when it has an item.
 paths=()
 while IFS= read -r path; do [ -z "$path" ] || paths+=("$path"); done <<<"$list"
 # Each manifest's dependency keys that write a wildcard, `*`, `x` or `X`, in any table. Not scoped
@@ -135,7 +137,7 @@ for path in sys.argv[1:]:
         for key, d in t.get(s, {}).items()
         if isinstance(d, dict) and str(d.get("version", "")).strip() in ("*", "x", "X")})
 print(json.dumps(out))
-' "${paths[@]}")
+' ${paths[@]+"${paths[@]}"})
 deps=$(jq -s -c --argjson m "$members" --argjson s "$starred" 'map(.packages[]) | unique_by(.id)
   | [.[] as $p | $p.dependencies[] | select(.name as $n | $m | index($n))
   | . + {from: "\($p.manifest_path): \($p.name)", published: ($p.publish != []),

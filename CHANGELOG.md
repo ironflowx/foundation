@@ -2,6 +2,8 @@
 
 Each release lists what it adds and changes. All published crates share one version. Foundation crates are 0.x with no semver-stability promise.
 
+A change gets an entry under `## Unreleased` when it changes a published crate or a lockfile, or changes what a file that ironflowx/ironflow vendors does for the app. A change to CI, to the docs, to this repository's own tests, or to a vendored file that does the same as before, gets none. A change that merges after a release's prep and before its tag gets its entry in that release's section, the notes `release.yml` publishes.
+
 ## 0.7.2 - Test helpers for the app
 
 A patch on 0.7.1 for the app's tests: ironflowx/ironflow vendors the behaviors' run steps and `ironflowx-operations`' `tests/leak/mod.rs` from this version's tag. Only tests change, and the versions. The run steps are in `ironflowx-behaviors`, which is not published. `ironflowx-operations` ships its tests, so its package holds #436's two changed files, `tests/leak/mod.rs` and `tests/secrets.rs`, and the eight crates whose readme is the root README ship its one changed line, which names 0.7.2. No format, API or behavior changes: no published crate's `src/` changes, so 0.7.2 opens what 0.7.1 wrote, and 0.7.1 opens what 0.7.2 writes.

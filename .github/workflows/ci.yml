@@ -69,6 +69,13 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # doc-pins again on macOS's /bin/bash, bash 3.2, the bash ci/check.sh gets on a Mac with no
+      # newer one: the runner's own bash can be newer, and take what 3.2 refuses. The log shows both.
+      - run: |
+          bash --version | sed -n 1p
+          ci/bash32.sh bash --version | sed -n 1p
+          ci/must-reject.sh "unbound variable" -- ci/bash32.sh ci/fixtures/bash32/empty-array.sh
+      - run: ci/bash32.sh ci/doc-pins.sh
 
   test:
     strategy:
