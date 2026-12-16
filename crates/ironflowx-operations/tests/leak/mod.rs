@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 /// The 256 bits a key's secret part encodes.
 fn bits(secret: &str) -> Vec<u8> {
@@ -95,25 +96,62 @@ pub fn leak_in<'a>(
     leak(&format!("{}\n{raw}\n{bytes}", path.display()), keys)
 }
 
-/// Every file and directory under `root`, by its path there, a directory empty. Copied by another
-/// process: closing a file this one opened would drop the locks SQLite holds on it here.
+/// How long [`files`] gives `cp` to copy a directory: over 30 times the longest of 6,512 copies of
+/// TEN-3 data directories timed on a Mac under load, 1.8 s. They were the copies of this crate's
+/// `secrets` test, 400 runs 20 at once, and of ironflowx/ironflow's suite, run at the same time.
+const COPY_BOUND: Duration = Duration::from_secs(60);
+
+/// Every file and directory under `root`, by its path there, with the bytes of each regular file:
+/// a directory, or a file of another kind, is empty. A FIFO is such a file: `cp -R` copies it as a
+/// FIFO, and a read of it would wait for a writer. Copied by another process: closing a file this
+/// one opened would drop the locks SQLite holds on it here.
 pub fn files(root: &Path) -> Vec<(PathBuf, String)> {
     let copy = tempfile::tempdir().unwrap();
     let copied = copy.path().join("root");
-    let cp = Command::new("cp").arg("-R").arg(root).arg(&copied).status();
-    assert!(cp.unwrap().success());
+    copy_within(root, &copied, COPY_BOUND);
     let (mut out, mut stack) = (Vec::new(), vec![copied.clone()]);
     while let Some(dir) = stack.pop() {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
             let mut bytes = String::new();
-            if path.is_dir() {
+            // It follows a link, as the read does.
+            let kind = std::fs::metadata(&path).unwrap();
+            if kind.is_dir() {
                 stack.push(path.clone());
-            } else {
+            } else if kind.is_file() {
                 bytes = latin1(&std::fs::read(&path).unwrap());
             }
             out.push((path.strip_prefix(&copied).unwrap().to_owned(), bytes));
         }
     }
     out
+}
+
+/// Copies `root` to `to` with `cp -R`. If `cp` has not ended within `bound`, kills and reaps it,
+/// so none is left, and fails with a message that names `root` and `bound`. `cp` gets this
+/// process's stdio, so its start opens no pipe: on macOS, std makes a pipe and only then sets
+/// close-on-exec on its ends, so a child that another thread starts in between would hold them.
+pub fn copy_within(root: &Path, to: &Path, bound: Duration) {
+    let deadline = Instant::now() + bound;
+    let mut cp = Command::new("cp")
+        .arg("-R")
+        .arg(root)
+        .arg(to)
+        .spawn()
+        .unwrap();
+    loop {
+        // Read before the look at `cp`: a `cp` is killed only when it was seen past the deadline.
+        let late = Instant::now() >= deadline;
+        if let Some(status) = cp.try_wait().unwrap() {
+            assert!(status.success(), "cp -R {}: {status}", root.display());
+            return;
+        }
+        if late {
+            cp.kill().unwrap();
+            cp.wait().unwrap();
+            let root = root.display();
+            panic!("the copy of {root} did not end within {bound:?}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }

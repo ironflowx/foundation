@@ -9,9 +9,11 @@ mod leak;
 
 use std::collections::BTreeSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::path::Path;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use ironflowx_authz::{mint, parse};
 use ironflowx_cell::{ManualClock, new_env_ref};
@@ -23,12 +25,15 @@ use ironflowx_proto::{
     RevokeKeyRequest, WhoamiRequest,
 };
 use ironflowx_store::{Bootstrap, BootstrapState, ControlPlane, RecoverError};
-use leak::{files, latin1, leak, leak_in};
+use leak::{copy_within, files, latin1, leak, leak_in};
 
 const T: i64 = 1_800_000_000_000;
 const HOUR: i64 = 3_600_000;
 /// Where the child writes its secrets for its parent.
 const TOLD: &str = "IRONFLOWX_TEST_TOLD_SECRETS";
+/// The directory of the child of `a_copy_ends_or_fails_in_time`, whose `bin` is first on its
+/// `PATH`.
+const STAND_IN: &str = "IRONFLOWX_TEST_STAND_IN";
 
 const fn at(ms: i64) -> Timestamp {
     Timestamp::from_millis(ms)
@@ -519,4 +524,95 @@ fn no_secret_is_stored_or_logged() {
         assert!(logs.contains(&announced(key)), "{}", &key[4..40]);
     }
     assert_eq!(leak(&logs, keys), None, "the logs hold a secret");
+}
+
+/// `files` ends, or fails, in time. A FIFO in the directory is listed with no bytes: `cp -R` copies
+/// it as a FIFO, with macOS's `cp` and GNU's alike, and a read of it waits for a writer. And a copy
+/// that does not end within its bound fails, with a message that names the root and the bound, and
+/// leaves no `cp`. No file makes `cp -R` wait, so a child of this test finds a `cp` that never
+/// ends first on its `PATH`.
+#[test]
+fn a_copy_ends_or_fails_in_time() {
+    if let Some(dir) = std::env::var_os(STAND_IN) {
+        return past_the_bound(Path::new(&dir));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let made = Command::new("mkfifo").arg(dir.path().join("fifo")).status();
+    assert!(made.unwrap().success());
+    std::fs::write(dir.path().join("file"), "bytes").unwrap();
+    let (send, listed) = mpsc::channel();
+    let root = dir.path().to_owned();
+    std::thread::spawn(move || send.send(files(&root)).unwrap());
+    let listed = listed.recv_timeout(Duration::from_secs(60));
+    let mut listed = listed.expect("files did not end within 60 s");
+    listed.sort();
+    let expected = [("fifo", ""), ("file", "bytes")];
+    assert_eq!(
+        listed,
+        expected.map(|(path, bytes)| (PathBuf::from(path), bytes.to_owned()))
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("bin")).unwrap();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let path = [dir.path().join("bin")]
+        .into_iter()
+        .chain(std::env::split_paths(&path));
+    let log = std::fs::File::create(dir.path().join("log")).unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "a_copy_ends_or_fails_in_time", "--nocapture"])
+        .env(STAND_IN, dir.path())
+        .env("PATH", std::env::join_paths(path).unwrap())
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
+        .spawn()
+        .unwrap();
+    // Its own wait, not `copy_within`'s, so a defect there fails here and does not hang.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let logs = std::fs::read_to_string(dir.path().join("log")).unwrap();
+    let status = status.unwrap_or_else(|| panic!("the child did not end within 60 s: {logs}"));
+    assert!(status.success(), "{logs}");
+}
+
+/// The child of `a_copy_ends_or_fails_in_time`. Its `cp` writes its process ID and then sleeps for
+/// 2 minutes, past the parent's bound, so a `cp` that is not killed outlives the test but not by
+/// much.
+fn past_the_bound(dir: &Path) {
+    let (pid, cp) = (dir.join("pid"), dir.join("bin").join("cp"));
+    let script = format!("#!/bin/sh\necho $$ > '{}'\nexec sleep 120\n", pid.display());
+    std::fs::write(&cp, script).unwrap();
+    std::fs::set_permissions(&cp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (root, bound) = (dir.join("root"), Duration::from_secs(5));
+    let failed = std::panic::catch_unwind(|| copy_within(&root, &dir.join("to"), bound));
+    let failed = failed.expect_err("the copy ended");
+    let message = failed.downcast_ref::<String>().expect("a message");
+    let root = root.display();
+    assert_eq!(
+        *message,
+        format!("the copy of {root} did not end within {bound:?}")
+    );
+    let pid = std::fs::read_to_string(pid).expect("cp wrote no process ID");
+    let pid = pid.trim();
+    // `kill -0` also finds a process that has ended but that its parent has not reaped.
+    let left = Command::new("sh")
+        .args(["-c", r#"kill -0 "$0" 2>/dev/null"#, pid])
+        .status();
+    if left.unwrap().success() {
+        let kill = Command::new("sh")
+            .args(["-c", r#"kill -KILL "$0""#, pid])
+            .status();
+        assert!(kill.unwrap().success());
+        panic!("cp {pid} is left");
+    }
 }

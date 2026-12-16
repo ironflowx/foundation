@@ -2,6 +2,10 @@
 
 Each release lists what it adds and changes. All published crates share one version. Foundation crates are 0.x with no semver-stability promise.
 
+## Unreleased
+
+- **The TEN-3 copy of a data directory has an end** ([ironflowx/ironflow#105](https://github.com/ironflowx/ironflow/pull/105)): `ironflowx-operations`' test helper `leak::files`, which ironflowx/ironflow vendors, gives its `cp -R` 60 seconds. At the bound it kills and reaps `cp`, and fails with a message that names the directory and the bound. It reads only regular files: a FIFO, which `cp -R` copies as a FIFO, is listed with no bytes, where its read waited for a writer for good. Its signature does not change, and the app takes the change at its next foundation pin. No published behavior changes.
+
 ## 0.7.1 - Contract patch
 
 A patch on 0.7.0. The ledger's log moves to segment-log-core 0.4.1, with its read and recovery fixes. A drain says so by a reason a client can branch on, a transport failure names the system error under it when there is one, and `docs/protocol.md` says what a client does where the rules leave it to the client and that a client reports nothing at a step's `timeout_at`. The protos state the ranges, limits and defaults of what a client sends. No format changes: the ledger stays at format 3 and the control plane at format 2, so 0.7.1 opens a 0.7.0 data directory as it is. A rollback to 0.7.0 or 0.6.0 can fail at a read of a sound sealed segment (segment-log-core 0.4.1, below): after one 70,000-byte event, a clean stop and a roll on 0.7.1 at `51f019f`, v0.6.0 and v0.7.0 opened the directory and answered `Corrupt` as they rebuilt `read.db`, and 0.7.1 read every event. Try a rollback on a copy of the whole data directory, and keep the original (D153).
