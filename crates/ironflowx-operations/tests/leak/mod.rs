@@ -99,7 +99,7 @@ pub fn leak_in<'a>(
 /// How long [`files`] gives `cp` to copy a directory: over 30 times the longest of 6,512 copies of
 /// TEN-3 data directories timed on a Mac under load, 1.8 s. They were the copies of this crate's
 /// `secrets` test, 400 runs 20 at once, and of ironflowx/ironflow's suite, run at the same time.
-const COPY_BOUND: Duration = Duration::from_secs(60);
+pub const COPY_BOUND: Duration = Duration::from_secs(60);
 
 /// Every file and directory under `root`, by its path there, with the bytes of each regular file:
 /// a directory, or a file of another kind, is empty. A FIFO is such a file: `cp -R` copies it as a

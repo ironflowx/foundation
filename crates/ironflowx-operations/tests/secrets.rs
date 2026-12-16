@@ -25,7 +25,7 @@ use ironflowx_proto::{
     RevokeKeyRequest, WhoamiRequest,
 };
 use ironflowx_store::{Bootstrap, BootstrapState, ControlPlane, RecoverError};
-use leak::{files, files_within, latin1, leak, leak_in};
+use leak::{COPY_BOUND, files, files_within, latin1, leak, leak_in};
 
 const T: i64 = 1_800_000_000_000;
 const HOUR: i64 = 3_600_000;
@@ -527,10 +527,13 @@ fn no_secret_is_stored_or_logged() {
 }
 
 /// `files` ends, or fails, in time. A FIFO in the directory is listed with no bytes: `cp -R` copies
-/// it as a FIFO, with macOS's `cp` and GNU's alike, and a read of it waits for a writer. And a copy
-/// fails with a message: one that fails names the root and the exit status, and one that does not
-/// end within its bound names the root and the bound, ends then, and leaves no `cp`. No file makes
-/// `cp -R` wait, so a child of this test finds a `cp` of its own first on its `PATH`.
+/// it as a FIFO, with macOS's `cp` and GNU's alike, and a read of it waits for a writer. A file in
+/// a directory under the root is listed, and a link with the bytes of its target. And a copy fails
+/// with a message: one that fails names the root and the exit status, and one that does not end
+/// within its bound names the root and the bound, ends then, and leaves no `cp`. No file makes
+/// `cp -R` wait, so a child of this test finds a `cp` of its own first on its `PATH`. Each wait of
+/// this test is longer than the waits in it together, so each process is killed by the wait that
+/// started it, and a wait that ends leaves no process.
 #[test]
 fn a_copy_ends_or_fails_in_time() {
     if let Some(dir) = std::env::var_os(STAND_IN) {
@@ -541,13 +544,27 @@ fn a_copy_ends_or_fails_in_time() {
     let made = ended(mkfifo.unwrap(), Duration::from_secs(60));
     assert!(made.expect("mkfifo did not end within 60 s").success());
     std::fs::write(dir.path().join("file"), "bytes").unwrap();
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    std::fs::write(dir.path().join("sub").join("inner"), "inner").unwrap();
+    // Relative, so the link in the copy is to the file in the copy.
+    std::os::unix::fs::symlink("file", dir.path().join("link")).unwrap();
     let (send, listed) = mpsc::channel();
     let root = dir.path().to_owned();
     std::thread::spawn(move || send.send(files(&root)).unwrap());
-    let listed = listed.recv_timeout(Duration::from_secs(60));
-    let mut listed = listed.expect("files did not end within 60 s");
+    // Past the copy's bound, so `files` has killed a `cp` that does not end. A copy that fails
+    // drops `send`, and the wait ends at once.
+    let wait = COPY_BOUND + Duration::from_secs(30);
+    let listed = listed.recv_timeout(wait);
+    let mut listed = listed
+        .unwrap_or_else(|error| panic!("files failed, or did not end within {wait:?}: {error}"));
     listed.sort();
-    let expected = [("fifo", ""), ("file", "bytes")];
+    let expected = [
+        ("fifo", ""),
+        ("file", "bytes"),
+        ("link", "bytes"),
+        ("sub", ""),
+        ("sub/inner", "inner"),
+    ];
     assert_eq!(
         listed,
         expected.map(|(path, bytes)| (PathBuf::from(path), bytes.to_owned()))
@@ -569,6 +586,7 @@ fn a_copy_ends_or_fails_in_time() {
         .stdout(log.try_clone().unwrap())
         .stderr(log)
         .spawn();
+    // The child's waits take 10 s, 4.5 s, 7.5 s and 10 s at most: 32 s.
     let status = ended(child.unwrap(), Duration::from_secs(60));
     let logs = std::fs::read_to_string(dir.path().join("log")).unwrap();
     let status = status.unwrap_or_else(|| panic!("the child did not end within 60 s: {logs}"));
@@ -596,22 +614,26 @@ fn past_the_bound(dir: &Path) {
         }
     };
     stand_in("exit 1");
-    let failed = failure(Duration::from_secs(60));
+    let failed = failure(Duration::from_secs(10));
     let root_shown = root.display();
     assert_eq!(failed, format!("cp -R {root_shown}: exit status: 1"));
     // It sleeps for 2 minutes, past the parent's bound, so a `cp` that is not killed outlives a
     // failed test, but not by much.
     stand_in("exec sleep 120");
-    let (bound, started) = (Duration::from_secs(5), Instant::now());
-    let failed = failure(bound);
-    let took = started.elapsed();
-    let message = format!("the copy of {root_shown} did not end within {bound:?}");
-    assert_eq!(failed, message);
-    let in_time = took >= bound && took < bound + bound / 2;
-    assert!(
-        in_time,
-        "the copy failed after {took:?}, with a bound of {bound:?}"
-    );
+    // Two bounds, each out of the time of the other: a deadline that is not the bound its caller
+    // names fails at one of them.
+    for bound in [3, 5].map(Duration::from_secs) {
+        let started = Instant::now();
+        let failed = failure(bound);
+        let took = started.elapsed();
+        let message = format!("the copy of {root_shown} did not end within {bound:?}");
+        assert_eq!(failed, message);
+        let in_time = took >= bound && took < bound + bound / 2;
+        assert!(
+            in_time,
+            "the copy failed after {took:?}, with a bound of {bound:?}"
+        );
+    }
     // No child of this process is left, not even one that has ended and is not reaped: `ps` lists
     // that one too. By its path: macOS's search of `PATH` tries each directory with a new process,
     // and `ps` can list one that failed while the system still ends it.
@@ -622,8 +644,8 @@ fn past_the_bound(dir: &Path) {
         .spawn()
         .unwrap();
     let ps_id = ps.id().to_string();
-    let read = ended(ps, Duration::from_secs(60));
-    assert!(read.expect("ps did not end within 60 s").success());
+    let read = ended(ps, Duration::from_secs(10));
+    assert!(read.expect("ps did not end within 10 s").success());
     let (listed, me) = (std::fs::read_to_string(listed).unwrap(), std::process::id());
     let me = me.to_string();
     let children: Vec<Vec<&str>> = listed
