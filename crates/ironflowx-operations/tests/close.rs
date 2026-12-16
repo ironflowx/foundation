@@ -145,7 +145,8 @@ async fn a_panic_as_close_drops_the_engine_reaches_its_caller() {
     let panic = closed.expect_err("close passes on the panic").into_panic();
     assert_eq!(
         panic.downcast_ref::<&str>(),
-        Some(&"the clock's last copy drops")
+        Some(&"the clock's last copy drops"),
+        "close passes on the clock's own panic"
     );
     Engine::open(dir.path(), HostClock, None)
         .await

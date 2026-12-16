@@ -172,20 +172,18 @@ impl Engine {
     ///
     /// As [`Self::close`].
     pub async fn close_with_state(self) -> LedgerState {
-        let Self {
-            ledger,
-            control,
-            env: _,
-            clock,
-            drain,
-            control_jobs,
-            lock,
-        } = self;
-        let at_start = ledger.close_with_state().await;
-        control_jobs.closed().await;
-        // The rest drops in the fields' order, as the engine's own drop would, but off the
-        // runtime: the control plane's connection first, the root's lock last.
-        let rest = (control, clock, drain, control_jobs, lock);
+        // The other fields stay in `self` until both waits end: a close dropped part way, or a
+        // panic, drops them in their order, the control plane before the root's lock.
+        let at_start = self.ledger.close_with_state().await;
+        self.control_jobs.closed().await;
+        // The rest drops in the same order, but off the runtime.
+        let rest = (
+            self.control,
+            self.clock,
+            self.drain,
+            self.control_jobs,
+            self.lock,
+        );
         if let Err(e) = tokio::task::spawn_blocking(move || drop(rest)).await
             && let Ok(panic) = e.try_into_panic()
         {
