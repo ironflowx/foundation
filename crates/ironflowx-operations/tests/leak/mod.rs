@@ -132,11 +132,12 @@ pub fn files_within(root: &Path, bound: Duration) -> Vec<(PathBuf, String)> {
     out
 }
 
-/// Copies `root` to `to` with `cp -R`, and fails if `cp` fails. If `cp` has not ended within
-/// `bound`, kills and reaps it, so none is left, and fails with a message that names `root` and
-/// `bound`. `cp` gets this process's stdio, so its start opens no pipe: on macOS, std makes a pipe
-/// and only then sets close-on-exec on its ends, so a child that another thread starts in between
-/// would hold them.
+/// Copies `root` to `to` with `cp -R`, and fails if `cp` fails. It looks at `cp` each 10 ms. If
+/// `cp` is still running at the first look at or after `bound`, it kills and reaps `cp`, so none is
+/// left, and fails with a message that names `root` and `bound`. A `cp` that ended before that
+/// look, after `bound` or not, is not killed: its copy is complete, and is used. `cp` gets this
+/// process's stdio, so its start opens no pipe: on macOS, std makes a pipe and only then sets
+/// close-on-exec on its ends, so a child that another thread starts in between would hold them.
 fn copy_within(root: &Path, to: &Path, bound: Duration) {
     let deadline = Instant::now() + bound;
     let mut cp = Command::new("cp")

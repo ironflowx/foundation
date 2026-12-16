@@ -530,10 +530,11 @@ fn no_secret_is_stored_or_logged() {
 /// it as a FIFO, with macOS's `cp` and GNU's alike, and a read of it waits for a writer. A file in
 /// a directory under the root is listed, and a link with the bytes of its target. And a copy fails
 /// with a message: one that fails names the root and the exit status, and one that does not end
-/// within its bound names the root and the bound, ends then, and leaves no `cp`. No file makes
-/// `cp -R` wait, so a child of this test finds a `cp` of its own first on its `PATH`. Each wait of
-/// this test is longer than the waits in it together, so each process is killed by the wait that
-/// started it, and a wait that ends leaves no process.
+/// within its bound names the root and the bound, ends then, and leaves no `cp`. `cp` gets the
+/// stdin, stdout and stderr of its caller. No file makes `cp -R` wait, so a child of this test
+/// finds a `cp` of its own first on its `PATH`. Each wait of this test is longer than the waits in
+/// it together, and that `cp` ends by itself within 12 s. So a wait that ends leaves no process,
+/// also when `files` does not kill `cp`.
 #[test]
 fn a_copy_ends_or_fails_in_time() {
     if let Some(dir) = std::env::var_os(STAND_IN) {
@@ -576,6 +577,8 @@ fn a_copy_ends_or_fails_in_time() {
     let path = [dir.path().join("bin")]
         .into_iter()
         .chain(std::env::split_paths(&path));
+    std::fs::write(dir.path().join("in"), "in\n").unwrap();
+    let input = std::fs::File::open(dir.path().join("in")).unwrap();
     let log = std::fs::File::create(dir.path().join("log")).unwrap();
     let child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "a_copy_ends_or_fails_in_time", "--nocapture"])
@@ -583,6 +586,7 @@ fn a_copy_ends_or_fails_in_time() {
         .env("PATH", std::env::join_paths(path).unwrap())
         // A backtrace would lengthen the panic the child times.
         .env("RUST_BACKTRACE", "0")
+        .stdin(input)
         .stdout(log.try_clone().unwrap())
         .stderr(log)
         .spawn();
@@ -594,6 +598,14 @@ fn a_copy_ends_or_fails_in_time() {
     // A filter that names no test passes too.
     let done = dir.path().join("done").exists();
     assert!(done, "the child did not get to its end: {logs}");
+    // `cp` read the child's stdin and wrote to its stdout and stderr: no pipe was between them.
+    let read = logs.contains("cp read in\n");
+    assert!(
+        read,
+        "cp did not read the child's stdin and write its stdout: {logs}"
+    );
+    let wrote = logs.contains("cp wrote\n");
+    assert!(wrote, "cp did not write the child's stderr: {logs}");
 }
 
 /// The child of `a_copy_ends_or_fails_in_time`.
@@ -613,15 +625,15 @@ fn past_the_bound(dir: &Path) {
             Err(failed) => (*failed.downcast::<&str>().expect("a message")).to_owned(),
         }
     };
-    stand_in("exit 1");
+    stand_in("read -r line; echo \"cp read $line\"; echo 'cp wrote' >&2; exit 1");
     let failed = failure(Duration::from_secs(10));
     let root_shown = root.display();
     assert_eq!(failed, format!("cp -R {root_shown}: exit status: 1"));
-    // It sleeps for 2 minutes, past the parent's bound, so a `cp` that is not killed outlives a
-    // failed test, but not by much.
-    stand_in("exec sleep 120");
-    // Two bounds, each out of the time of the other: a deadline that is not the bound its caller
-    // names fails at one of them.
+    // It sleeps for 12 s: past 1.5 times the longer bound, so a `cp` that is not killed fails the
+    // time check, and short of the parent's wait, so it ends before that wait does.
+    stand_in("exec sleep 12");
+    // Two bounds, each out of the window of the other: a deadline fixed at one value fails at one
+    // of them. A deadline late by less than half its bound passes: that is the margin for load.
     for bound in [3, 5].map(Duration::from_secs) {
         let started = Instant::now();
         let failed = failure(bound);
