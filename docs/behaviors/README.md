@@ -85,16 +85,16 @@ The behavior runner and its feature files are workspace test inputs.
 | Left out | Where |
 |---|---|
 | Emits attributed to a run, paging back toward newer events, event totals, listing distinct event names | After 0.4 |
-| Cancelling a run, waiting for an event, invoking a function from a step | 0.7 |
-| WASM FaaS containers and pure WASM plugins | 0.8 |
-| Keys limited to some functions | 0.9 |
-| Concurrency limits, cron, debounce, priorities | 0.10 |
-| Wildcard and metadata-filtered triggers; event filters other than one exact name | 0.14 |
-| Deleting a run or its data | 0.15 |
+| Cancelling a run, waiting for an event, invoking a function from a step | 0.8 |
+| WASM FaaS containers and pure WASM plugins | 0.9 |
+| Keys limited to some functions | 0.10 |
+| Concurrency limits, cron, debounce, priorities | 0.11 |
+| Wildcard and metadata-filtered triggers; event filters other than one exact name | 0.15 |
+| Deleting a run or its data | 0.16 |
 | Payloads over 512 KiB: data stored beside an event or run and referenced from it | After M0, a release of its own |
 | Parallel steps; deleting a function; triggers on the engine's own events | Not scheduled |
 | HTTP push executors; approval requests as an engine feature; language SDKs; code stored in the ledger | Not planned |
-| Users, roles, policies, audit, a key's last use, more than one environment | 0.9 |
+| Users, roles, policies, audit, a key's last use, more than one environment | 0.10 |
 | A key in a live-stream handshake | 0.15 |
 | Durability under abrupt process death | [The crash test](../invariants.md#crash-test) proves it |
 | The execution service as 0.4 has it: an executor cannot tell a fork or a relabelled run, but that a `ReleaseRun` from an execution a relabel ended is `Conflict` (FRK-040) | OPR-9 in [Invariants](../invariants.md): `ci/execution-descriptor.sh`, and the app's `executors.feature` |

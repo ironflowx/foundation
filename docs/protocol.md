@@ -227,6 +227,6 @@ No execution request or answer changed shape but by two fields executors read: `
 - **Waiting for a run** (D186): `GetRunRequest.seen_journal_length` (2) and `wait_seconds` (3), and `Run.journal_length` (22); reason `wait_without_seen_journal_length`.
 - **Room for a run to end** (D188): a call that would number a journal entry past `u32::MAX`, or a call naming a live run, and leaving it live, that would number one into the engine's reserve ([The journal](architecture.md#the-journal)), is `Invalid`, `journal numbers are used up`.
 
-### Next release, unreleased
+### 0.7.1
 
 - **A drain says so by reason** (D192): reason `engine_stopping`, `Unavailable`, on a claim once the engine drains and on any call once a door has stopped serving. The message and hint are as before, so a client that matched them still works; one written from this page branches on the reason.
