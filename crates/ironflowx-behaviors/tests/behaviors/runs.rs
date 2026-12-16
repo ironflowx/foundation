@@ -173,9 +173,10 @@ impl Served for Runs {
     }
 }
 
-/// A World of a run file, whose engine writes to a directory of the World's own. [`run`]'s After
-/// hook removes it [`aside`], once the engine is closed. Otherwise the World's drop removes it on
-/// the thread that polls the scenarios.
+/// A World of a run file, whose engine writes to a directory of the World's own, which
+/// [`scratch_dir`] makes. [`run`]'s After hook removes it [`aside`] once the engine is closed. If
+/// the hook does not get that far, the World's drop removes it, on the thread that polls the
+/// scenarios.
 pub trait Scratch {
     fn dir(&mut self) -> &mut TempDir;
 }
@@ -184,6 +185,12 @@ impl Scratch for Runs {
     fn dir(&mut self) -> &mut TempDir {
         &mut self.dir
     }
+}
+
+/// A new directory for a [`Scratch`] World, made [`aside`].
+pub(super) async fn scratch_dir() -> TempDir {
+    let what = "the creation of the scenario's directory";
+    aside(what, || tempfile::tempdir().unwrap()).await
 }
 
 impl fmt::Debug for Runs {
@@ -257,12 +264,12 @@ async fn aside<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'st
 }
 
 impl Runs {
-    fn new() -> Self {
+    async fn new() -> Self {
         Self {
             remote: false,
             clock: ManualClock::new(Timestamp::from_millis(T)),
             ops: None,
-            dir: tempfile::tempdir().unwrap(),
+            dir: scratch_dir().await,
             bootstrap: None,
             builder: None,
             executor: None,

@@ -80,13 +80,13 @@ fn by(key: &str) -> Emitter {
 }
 
 impl ForkWorld {
-    fn new() -> Self {
+    async fn new() -> Self {
         Self {
             fork: fork::Fork::default(),
             remote: false,
             clock: ManualClock::new(Timestamp::from_millis(T)),
             ops: None,
-            dir: tempfile::tempdir().unwrap(),
+            dir: super::runs::scratch_dir().await,
             bootstrap: None,
             operator: None,
             executor: None,
