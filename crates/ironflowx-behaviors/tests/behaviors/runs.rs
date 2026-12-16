@@ -281,7 +281,9 @@ impl<T: Send + 'static> Aside<T> {
     /// What the work returns. The step fails, and names `what`, if the work takes longer than
     /// [`ASIDE`]. Each time, the clock is read before the thread is asked, so work that is not
     /// done when asked was not done in the time read. Work that ends past the bound, before the
-    /// next ask, fails by its thread's own time. Its value is then dropped [`aside_drop`].
+    /// next ask, fails by its thread's own time. Its value is then dropped [`aside_drop`]. The
+    /// bound is on the work: the join after it waits for the thread to end, which it does not
+    /// bound.
     async fn wait(mut self, what: &str) -> T {
         let thread = loop {
             let waited = self.started.elapsed();
@@ -322,26 +324,27 @@ static ASIDE_CHECKED: AtomicBool = AtomicBool::new(false);
 /// How long [`aside_yields`] lets the work's wait go on before it releases it.
 const ASIDE_HELD: Duration = Duration::from_millis(500);
 
-/// How long the work of [`aside_yields`] waits for its release, and each check of the work's
-/// threads for what it needs to see: past it, the check fails.
+/// How long each wait of [`aside_yields`] and [`aside_hands_over`] for what it needs goes on:
+/// past it, the check fails.
 const BACKSTOP: Duration = Duration::from_secs(10);
 
 /// A step that awaits [`aside`] lets its thread run while the work waits. The work tells, from
 /// its own thread, that its wait began. A future joined with the step, on the step's thread, then
 /// lets [`ASIDE_HELD`] pass, sees one more poll of `aside` that answers Pending, and only then
-/// releases the work. An `aside` that runs its work on the step's thread holds that thread until
-/// the work gives up after [`BACKSTOP`], and then fails. One that joins at once, or that yields
-/// for less than `ASIDE_HELD` and then blocks, holds the step's thread, and the work gives up
-/// after `BACKSTOP`. This check does not find an `aside` that yields for longer and only then
-/// blocks, or one whose every poll holds the thread for a time and then answers Pending: it does
-/// not time each poll.
+/// releases the work. Each of that future's two waits ends [`BACKSTOP`] after its own start; the
+/// work waits twice as long for its release, so it outlasts both. An `aside` that runs its work
+/// on the step's thread, that joins at once, or that yields for less than `ASIDE_HELD` and then
+/// blocks, holds the step's thread until the work gives up, and then fails. This check does not
+/// time a poll: it does not find an `aside` whose poll holds the step's thread for a time that
+/// ends before the work gives up, such as one that yields for longer than `ASIDE_HELD` and only
+/// then blocks.
 async fn aside_yields() {
     let here = std::thread::current().id();
     let (began, wait_began) = std::sync::mpsc::channel();
     let (release, released) = std::sync::mpsc::channel::<()>();
     let waits = aside("the wait of aside's check", move || {
         began.send(std::thread::current().id()).unwrap();
-        released.recv_timeout(BACKSTOP).is_ok()
+        released.recv_timeout(2 * BACKSTOP).is_ok()
     });
     let pending = &AtomicUsize::new(0);
     let mut waits = std::pin::pin!(waits);
@@ -397,14 +400,19 @@ async fn aside_hands_over() {
     let here = std::thread::current().id();
     let (tell, dropped) = std::sync::mpsc::channel();
     let work = Aside::start(move || Tells(tell));
+    // The clock is read before the thread is asked, as in `Aside::wait`.
     let start = Instant::now();
-    while !work
-        .thread
-        .as_ref()
-        .is_some_and(|thread| thread.is_finished())
-    {
+    loop {
+        let waited = start.elapsed();
+        if work
+            .thread
+            .as_ref()
+            .is_some_and(|thread| thread.is_finished())
+        {
+            break;
+        }
         assert!(
-            start.elapsed() < BACKSTOP,
+            waited < BACKSTOP,
             "the work of aside's check of its drop: not done in {BACKSTOP:?}"
         );
         tokio::time::sleep(Duration::from_millis(1)).await;
