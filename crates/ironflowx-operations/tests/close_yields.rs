@@ -7,7 +7,6 @@
 use std::cell::Cell;
 use std::fs::{File, TryLockError};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::thread::{self, ThreadId};
 use std::time::Duration;
@@ -33,14 +32,15 @@ struct Armed {
     root: PathBuf,
     seen: oneshot::Sender<Seen>,
     release: mpsc::Receiver<()>,
+    /// Whether the test's release came while the hook held the close.
+    released: oneshot::Sender<bool>,
 }
 
 static ARMED: Mutex<Option<Armed>> = Mutex::new(None);
-/// Whether the test's release came while the hook held the close.
-static RELEASED: AtomicBool = AtomicBool::new(false);
 
 /// Once armed, at the control plane's close: tells the test the thread and whether the root is
-/// still held, then holds the close until the test releases it, at most `HOLD`.
+/// still held, then holds the close until the test releases it, at most `HOLD`, and tells the
+/// test whether it did.
 fn hold_the_close(point: FaultPoint) {
     if point != FaultPoint::ControlPlaneClosing {
         return;
@@ -56,7 +56,7 @@ fn hold_the_close(point: FaultPoint) {
         root_held,
     });
     let released = armed.release.recv_timeout(HOLD).is_ok();
-    RELEASED.store(released, Ordering::SeqCst);
+    let _ = armed.released.send(released);
 }
 
 /// On a current-thread runtime, whose one thread awaits close: the control plane's connection
@@ -77,10 +77,12 @@ fn close_lets_its_thread_run_while_the_control_plane_closes() {
             .engine;
         let (seen, at_close) = oneshot::channel();
         let (release, held) = mpsc::channel();
+        let (released, hook_ended) = oneshot::channel();
         *ARMED.lock().unwrap() = Some(Armed {
             root: dir.path().to_owned(),
             seen,
             release: held,
+            released,
         });
         let returned = Cell::new(false);
         let close = async {
@@ -94,15 +96,19 @@ fn close_lets_its_thread_run_while_the_control_plane_closes() {
             let _ = release.send(());
             (seen, returned_first)
         };
-        let ((), released) = tokio::join!(close, timeout(Duration::from_secs(30), release));
-        let (seen, returned_first) = released.expect("close reaches the control plane's close");
+        let ((), checked) = tokio::join!(close, timeout(Duration::from_secs(30), release));
+        let (seen, returned_first) = checked.expect("close reaches the control plane's close");
+        let released = timeout(Duration::from_secs(30), hook_ended)
+            .await
+            .expect("the hook ends")
+            .expect("the hook tells whether it was released");
         assert_ne!(
             seen.thread,
             thread::current().id(),
             "the control plane closes on the thread that awaits close"
         );
         assert!(
-            RELEASED.load(Ordering::SeqCst),
+            released,
             "close holds its thread while the control plane closes"
         );
         assert!(
