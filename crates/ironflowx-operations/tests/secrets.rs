@@ -692,9 +692,11 @@ fn past_the_bound(dir: &Path) {
 /// while the leader is not reaped, no other group can have its ID, so a kill by that ID gets only
 /// this group. When it is dropped, also in a panic, it kills each process in the group, and then
 /// reaps the child and the leader. So no process of the group is left running. A process that the
-/// child did not reap is a child of PID 1 once the child ends, and PID 1 reaps it. If this test is
-/// killed from outside, the leader is left for 90 s at most, and the child until its waits end:
-/// with no defect in `files`, the times that they allow add up to 32 s.
+/// child did not reap is a child of PID 1 once the child ends. Only PID 1 can reap it, and if PID 1
+/// does not, it stays as a zombie, which uses a slot of a limit on processes: in a container, start
+/// an init as PID 1, as `docker run --init` does. If this test is killed from outside, the leader
+/// is left for 90 s at most, and the child until its waits end: with no defect in `files`, the
+/// times that they allow add up to 32 s.
 struct Group {
     leader: Child,
     child: Option<Child>,
