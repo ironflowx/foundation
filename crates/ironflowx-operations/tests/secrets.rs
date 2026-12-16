@@ -8,8 +8,9 @@
 mod leak;
 
 use std::collections::BTreeSet;
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{BuildHasher, DefaultHasher, Hash, Hasher, RandomState};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
 use std::sync::{Mutex, mpsc};
@@ -532,9 +533,10 @@ fn no_secret_is_stored_or_logged() {
 /// with a message: one that fails names the root and the exit status, and one that does not end
 /// within its bound names the root and the bound, ends then, and leaves no `cp`. `cp` gets the
 /// stdin, stdout and stderr of its caller. No file makes `cp -R` wait, so a child of this test
-/// finds a `cp` of its own first on its `PATH`. Each wait of this test is longer than the waits in
-/// it together, and that `cp` ends by itself within 12 s. So a wait that ends leaves no process,
-/// also when `files` does not kill `cp`.
+/// finds a `cp` of its own first on its `PATH`. Each wait of this test is longer than the times
+/// that the waits in it allow together. The child, and each process that it starts, are in a
+/// [`Group`] that this test kills before it checks what the child did, also when `files` does not
+/// kill `cp`.
 #[test]
 fn a_copy_ends_or_fails_in_time() {
     if let Some(dir) = std::env::var_os(STAND_IN) {
@@ -577,9 +579,13 @@ fn a_copy_ends_or_fails_in_time() {
     let path = [dir.path().join("bin")]
         .into_iter()
         .chain(std::env::split_paths(&path));
-    std::fs::write(dir.path().join("in"), "in\n").unwrap();
+    // A value of this run, so no path or message holds it.
+    let token = RandomState::new().hash_one(std::process::id());
+    std::fs::write(dir.path().join("in"), format!("{token:x}\n")).unwrap();
     let input = std::fs::File::open(dir.path().join("in")).unwrap();
-    let log = std::fs::File::create(dir.path().join("log")).unwrap();
+    let out = std::fs::File::create(dir.path().join("out")).unwrap();
+    let err = std::fs::File::create(dir.path().join("err")).unwrap();
+    let group = Group::new();
     let child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "a_copy_ends_or_fails_in_time", "--nocapture"])
         .env(STAND_IN, dir.path())
@@ -587,24 +593,31 @@ fn a_copy_ends_or_fails_in_time() {
         // A backtrace would lengthen the panic the child times.
         .env("RUST_BACKTRACE", "0")
         .stdin(input)
-        .stdout(log.try_clone().unwrap())
-        .stderr(log)
+        .stdout(out)
+        .stderr(err)
+        .process_group(group.id())
         .spawn();
-    // The child's waits take 10 s, 4.5 s, 7.5 s and 10 s at most: 32 s.
+    // The times that the child's waits allow add up to 32 s: 10 s, 3 s and 5 s with half of each
+    // again, and 10 s.
     let status = ended(child.unwrap(), Duration::from_secs(60));
-    let logs = std::fs::read_to_string(dir.path().join("log")).unwrap();
+    // Before a check can fail: what the child left does not outlive the test.
+    drop(group);
+    let out = std::fs::read_to_string(dir.path().join("out")).unwrap();
+    let err = std::fs::read_to_string(dir.path().join("err")).unwrap();
+    let logs = format!("stdout:\n{out}\nstderr:\n{err}");
     let status = status.unwrap_or_else(|| panic!("the child did not end within 60 s: {logs}"));
     assert!(status.success(), "{logs}");
     // A filter that names no test passes too.
     let done = dir.path().join("done").exists();
     assert!(done, "the child did not get to its end: {logs}");
-    // `cp` read the child's stdin and wrote to its stdout and stderr: no pipe was between them.
-    let read = logs.contains("cp read in\n");
+    // `cp` read the child's stdin and wrote to its stdout and to its stderr, each line to its own
+    // file: no pipe was between them.
+    let read = out.contains(&format!("cp read {token:x}\n"));
     assert!(
         read,
         "cp did not read the child's stdin and write its stdout: {logs}"
     );
-    let wrote = logs.contains("cp wrote\n");
+    let wrote = err.contains(&format!("cp wrote {token:x}\n"));
     assert!(wrote, "cp did not write the child's stderr: {logs}");
 }
 
@@ -625,7 +638,7 @@ fn past_the_bound(dir: &Path) {
             Err(failed) => (*failed.downcast::<&str>().expect("a message")).to_owned(),
         }
     };
-    stand_in("read -r line; echo \"cp read $line\"; echo 'cp wrote' >&2; exit 1");
+    stand_in("read -r line; echo \"cp read $line\"; echo \"cp wrote $line\" >&2; exit 1");
     let failed = failure(Duration::from_secs(10));
     let root_shown = root.display();
     assert_eq!(failed, format!("cp -R {root_shown}: exit status: 1"));
@@ -668,6 +681,49 @@ fn past_the_bound(dir: &Path) {
     // `ps` is the one child, and so the list is read right.
     assert_eq!(children, [[ps_id.as_str(), me.as_str()]]);
     std::fs::write(dir.join("done"), "").unwrap();
+}
+
+/// A process group that this test owns. Its leader is a `sleep` of 90 s that this test starts
+/// first and reaps last: while the leader is not reaped, no other group can have its ID, so a kill
+/// by that ID gets only this group. When it is dropped, it kills each process in the group, and
+/// then reaps the leader. If this test is killed from outside, the leader is left for 90 s at most,
+/// and the child for the times that its waits allow, 32 s.
+struct Group(Child);
+
+impl Group {
+    fn new() -> Self {
+        let leader = Command::new("/bin/sleep")
+            .arg("90")
+            .process_group(0)
+            .spawn();
+        Group(leader.unwrap())
+    }
+
+    fn id(&self) -> i32 {
+        i32::try_from(self.0.id()).unwrap()
+    }
+}
+
+impl Drop for Group {
+    /// It does not panic: a panic in a drop during a panic would stop the whole test binary.
+    fn drop(&mut self) {
+        let group = format!("-{}", self.0.id());
+        // Its status is not read: macOS's `kill` exits 1 when the group has no process.
+        let kill = Command::new("/bin/kill")
+            .args(["-KILL", "--", &group])
+            .spawn();
+        if let Ok(mut kill) = kill {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while matches!(kill.try_wait(), Ok(None)) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let _ = kill.kill();
+            let _ = kill.wait();
+        }
+        // The kill of the group killed it, or this does: the wait then ends at once.
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
 /// `child`'s status, once it ends within `bound`; at `bound`, it is killed and reaped. A wait of

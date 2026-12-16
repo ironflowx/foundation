@@ -139,7 +139,7 @@ pub fn files_within(root: &Path, bound: Duration) -> Vec<(PathBuf, String)> {
 /// process's stdio, so its start opens no pipe: on macOS, std makes a pipe and only then sets
 /// close-on-exec on its ends, so a child that another thread starts in between would hold them.
 fn copy_within(root: &Path, to: &Path, bound: Duration) {
-    let deadline = Instant::now() + bound;
+    let started = Instant::now();
     let mut cp = Command::new("cp")
         .arg("-R")
         .arg(root)
@@ -147,8 +147,9 @@ fn copy_within(root: &Path, to: &Path, bound: Duration) {
         .spawn()
         .unwrap();
     loop {
-        // Read before the look at `cp`: a `cp` is killed only when it was seen past the deadline.
-        let late = Instant::now() >= deadline;
+        // Read before the look at `cp`: a `cp` is killed only when it was seen running past
+        // `bound`. No sum of an `Instant` and `bound`, so a bound up to `Duration::MAX` works.
+        let late = started.elapsed() >= bound;
         if let Some(status) = cp.try_wait().unwrap() {
             assert!(status.success(), "cp -R {}: {status}", root.display());
             return;
