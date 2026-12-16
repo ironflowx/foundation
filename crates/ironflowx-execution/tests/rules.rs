@@ -6053,9 +6053,10 @@ fn retry_delays(d: Definition, draw: u16) -> Vec<i64> {
 }
 
 /// #416: "A value or list has one source". Each range and default the execution rules decide,
-/// found by what they take, and each limit of `ironflowx_core::limits` a client meets, is what
-/// the protos' comments, the Rust types' docs and the protocol page state: a client written from
-/// those does not read `architecture.md`. A claim's default wait is the engine's, not the rules'.
+/// found by what they take, each limit of `ironflowx_core::limits` a client meets, and the event
+/// names `ironflowx_events::check_name` refuses as the engine's, is what the protos' comments, the
+/// Rust types' docs and the protocol page state: a client written from those does not read
+/// `architecture.md`. A claim's default wait is the engine's, not the rules'.
 #[test]
 fn the_protos_and_the_protocol_page_state_what_the_rules_take() {
     use ironflowx_core::limits::{
@@ -6160,19 +6161,19 @@ fn the_protos_and_the_protocol_page_state_what_the_rules_take() {
         retry_delays(d, draw)[0]
     };
     let first_millis = i64::from(first) * 1_000;
-    let (shorter, longer) = (
-        first_millis - jittered(0),
-        jittered(u16::MAX) - first_millis,
-    );
-    assert!(
-        shorter > 0 && longer > 0,
-        "a draw shortens a delay or lengthens it: {shorter}, {longer}"
+    // The lowest draw shortens a delay by the part; draws as far either side of the middle move
+    // it as far each way.
+    let shorter = first_millis - jittered(0);
+    assert!(shorter > 0, "the lowest draw shortens a delay");
+    assert_eq!(
+        first_millis - jittered(16_384),
+        jittered(49_152) - first_millis,
+        "a draw lengthens a delay as far as its mirror shortens it"
     );
     assert_eq!(first_millis % shorter, 0, "{shorter}");
-    let parts = (first_millis / shorter, first_millis / longer);
-    let part = match parts {
-        (10, 10) => "a tenth",
-        _ => panic!("give or take {parts:?}"),
+    let part = match first_millis / shorter {
+        10 => "a tenth",
+        other => panic!("give or take 1/{other}"),
     };
 
     // A claim, a step, a report, a heartbeat, a sleep and a fork.
@@ -6187,7 +6188,9 @@ fn the_protos_and_the_protocol_page_state_what_the_rules_take() {
     assert!(!pairs_taken(0), "a claim names a pair or more");
     let pairs = highest(1, 1_000, pairs_taken);
     let lease_taken = decided(|v| claiming(1, Some(v), None));
-    let shortest = (0..).find(|&v| lease_taken(v)).unwrap();
+    let shortest = (0..=ironflowx_execution::MAX_LEASE_SECONDS)
+        .find(|&v| lease_taken(v))
+        .expect("a lease length is taken");
     let longest_lease = highest(shortest, u32::MAX, lease_taken);
     let wait = highest(0, u32::MAX, decided(|v| claiming(1, None, Some(v))));
     let held = the_run(&claimed().0).lease_until.unwrap();
@@ -6201,7 +6204,7 @@ fn the_protos_and_the_protocol_page_state_what_the_rules_take() {
     assert!(!leases_taken(0), "a heartbeat names a lease or more");
     let leases = highest(1, 1_000, leases_taken);
     // The event names the engine owns: each root and what is under it, in exact case.
-    let roots = ["ironflowx", "$system"];
+    let roots = ironflowx_events::OWNED_ROOTS;
     for root in roots {
         let owned = [root.to_owned(), format!("{root}.x")];
         let free = [format!("{root}x"), root.to_uppercase()];
@@ -6285,10 +6288,10 @@ fn the_protos_and_the_protocol_page_state_what_the_rules_take() {
         })
     });
     // A report's position: the first a step began at, so the first a report names.
-    let complete_from = (0..)
+    let complete_from = (0..=2)
         .find(|&v| in_run(&|lease| vec![begin(lease, 1, "a"), complete_step(lease, v, b"1")]))
-        .unwrap();
-    let fail_from = (0..)
+        .expect("a report at the begun position is taken");
+    let fail_from = (0..=2)
         .find(|&v| {
             in_run(&|lease| {
                 vec![
@@ -6304,7 +6307,7 @@ fn the_protos_and_the_protocol_page_state_what_the_rules_take() {
                 ]
             })
         })
-        .unwrap();
+        .expect("a report at the begun position is taken");
     assert_eq!(
         (step, run),
         (own, nap),
@@ -6405,6 +6408,7 @@ fn the_protos_and_the_protocol_page_state_what_the_rules_take() {
         )
     };
     let page = include_str!("../../../docs/protocol.md");
+    let architecture = include_str!("../../../docs/architecture.md");
     let row = |start: &str| {
         page.lines()
             .find(|l| l.starts_with(start))
@@ -6526,11 +6530,11 @@ fn the_protos_and_the_protocol_page_state_what_the_rules_take() {
         ),
         (
             field("execution", "CompleteStepRequest", "position"),
-            format!("From {complete_from}: the position its BeginStep began."),
+            format!("From {complete_from}: the position the step's BeginStep named."),
         ),
         (
             field("execution", "FailStepRequest", "position"),
-            format!("From {fail_from}: the position its BeginStep began."),
+            format!("From {fail_from}: the position the step's BeginStep named."),
         ),
         (
             field("execution", "CompleteStepRequest", "output"),
@@ -6571,8 +6575,19 @@ fn the_protos_and_the_protocol_page_state_what_the_rules_take() {
         (
             field("event", "EmitRequest", "name"),
             format!(
-                "in exact case: {}, {}, and any name that starts with either and a '.'.",
-                roots[0], roots[1]
+                "in exact case: {}, and any name that starts with either and a '.'.",
+                roots.join(", ")
+            ),
+        ),
+        (
+            architecture
+                .lines()
+                .find(|l| l.starts_with("| Name | Owned"))
+                .unwrap()
+                .to_owned(),
+            format!(
+                "in exact case: {} |",
+                roots.map(|r| format!("`{r}`, `{r}.…`")).join(", ")
             ),
         ),
         (

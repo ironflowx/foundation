@@ -202,6 +202,7 @@ pub fn ironflowx_events::Refusal::fmt(&self, &mut core::fmt::Formatter<'_>) -> c
 impl core::fmt::Display for ironflowx_events::Refusal
 pub fn ironflowx_events::Refusal::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for ironflowx_events::Refusal
+pub const ironflowx_events::OWNED_ROOTS: [&str; 2]
 pub trait ironflowx_events::EventTables
 pub type ironflowx_events::EventTables::Error
 pub fn ironflowx_events::EventTables::insert(&mut self, ironflowx_events::Event) -> core::result::Result<(), Self::Error>

@@ -193,7 +193,7 @@ message StepFailed {
 
 message CompleteStepRequest {
   string lease = 1;
-  // From 1: the position its BeginStep began.
+  // From 1: the position the step's BeginStep named.
   uint32 position = 2;
   // JSON text, at most 524,288 bytes. Absent: null.
   optional string output = 3 [(ironflowx.v1.json_text) = true];
@@ -210,7 +210,7 @@ message CompleteStepResponse {
 
 message FailStepRequest {
   string lease = 1;
-  // From 1: the position its BeginStep began.
+  // From 1: the position the step's BeginStep named.
   uint32 position = 2;
   // 1 to 128 bytes with no NUL; cannot begin with "ironflowx.".
   optional string code = 3;
@@ -248,7 +248,7 @@ message CompleteRunResponse {
 message FailRunRequest {
   string lease = 1;
   // Either failed_step alone, or a message and its optional report fields: with failed_step, any
-  // other field sent, even final false or retry_after_seconds 0, is Invalid. failed_step: the
+  // of the four fields below sent, even final false or retry_after_seconds 0, is Invalid. failed_step: the
   // position, from 1, of a step whose failure is on record; the run ends with that error exactly.
   optional uint32 failed_step = 2 [json_name = "failed_step"];
   // Under FailStepRequest.code's rules. Absent: none.
