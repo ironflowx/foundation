@@ -58,8 +58,10 @@ and literals, a ban-shaped line inside a TOML multiline string, and a broken out
 ### Running the checks
 
 `ci/check.sh` runs every job below but `soak` locally, in order, and stops at the first failure: run it
-before you push. After a failure, `ci/check.sh --from '<the step's == line>'` goes on from that
-step: it starts at the first step whose line starts with the text, and fails if none does.
+before you push. After a failure, `ci/check.sh --from <line>` goes on from that step, `<line>`
+being its `== ` line, quoted, with or without the `== `: for one, `ci/check.sh --from
+ci/doc-pins.sh`. It starts at the first step whose line starts with the text, and fails if none
+does.
 `git config core.hooksPath .githooks` makes `git push` run it. Over SSH, also
 `git config core.sshCommand 'ssh -o ServerAliveInterval=30'`: GitHub closes the push's connection
 while the checks run, and git then dies of SIGPIPE with nothing pushed, so the hook refuses an SSH
@@ -73,7 +75,8 @@ which puts `/bin/bash` first on `PATH`, since the runner's own bash can be newer
 
 `ci/linux.sh <commit> <command>` runs a command on Linux, in docker, in a copy of a commit's tree,
 for a fixture or check that can fail on Linux only (`CODING_STANDARDS.md`, "A platform's fixture
-is red on that platform"). Its build stays in docker volumes for the next run.
+is red on that platform"). Its build stays in docker volumes for the next run, and one run at a
+time uses them.
 
 A release is `make release VERSION=X.Y.Z` (`ci/release.sh`): from a clean `main` that matches
 `origin/main` with green CI, it publishes every crate without `publish = false`, then tags and

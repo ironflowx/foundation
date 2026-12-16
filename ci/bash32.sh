@@ -5,6 +5,7 @@
 # bash. A CI runner's own bash can be newer, and a newer bash takes what 3.2 refuses: an empty
 # array expanded under `set -u`, for one. Fails unless /bin/bash is bash 3.
 set -euo pipefail
+[ $# -ge 1 ] || { echo "usage: ci/bash32.sh <command> [<arg>...]"; exit 2; }
 major=$(/bin/bash -c 'echo "${BASH_VERSINFO[0]}"')
 [ "$major" = 3 ] || { echo "bash32: /bin/bash is bash $major, not bash 3"; exit 2; }
 shim=$(mktemp -d)

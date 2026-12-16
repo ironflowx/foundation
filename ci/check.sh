@@ -2,8 +2,8 @@
 # Usage: ci/check.sh [--from <text>]
 # Runs every CI job but `soak` locally, in .github/workflows/ci.yml's order, and stops at the
 # first failure. With --from, it starts at the first step whose `== ` line starts with <text>, so
-# a failed step's line, copied, goes on from that step without the ones before it. It fails if no
-# step's line starts with <text>.
+# a failed step's line, copied with or without its `== `, goes on from that step without the ones
+# before it. It fails if no step's line starts with <text>.
 # The tools come from ci/install-tools.sh; actionlint, shellcheck and gh (logged in) from your
 # package manager.
 # Commit first: public-api compares the snapshots with git.
@@ -11,9 +11,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 from=
 if [ $# -gt 0 ]; then
-  [ $# -eq 2 ] && [ "$1" = --from ] && [ -n "$2" ] ||
+  [ $# -eq 2 ] && [ "$1" = --from ] && [ -n "${2#== }" ] ||
     { echo "usage: ci/check.sh [--from <text>]"; exit 2; }
-  from=$2
+  from=${2#== }
 fi
 # Each step's output is shown only if it fails, so a passing run stays a few lines long. A step
 # before the one --from names is listed, not run.
@@ -98,7 +98,8 @@ step ci/public-api.sh
 step ci/doc-pins.sh
 # clippy-macos's doc-pins steps, on macOS's bash 3.2, which a newer bash first on PATH would hide.
 if [ "$(uname -s)" = Darwin ]; then
-  step ci/must-reject.sh "unbound variable" -- ci/bash32.sh ci/fixtures/bash32/empty-array.sh
+  step ci/must-reject.sh "none[@]: unbound variable" -- \
+    ci/bash32.sh ci/fixtures/bash32/empty-array.sh
   step ci/bash32.sh ci/doc-pins.sh
 fi
 step actionlint
@@ -106,7 +107,7 @@ step shellcheck -x ci/*.sh .githooks/*
 step ci/required-checks.sh
 [ -z "$from" ] || { echo "check: no step's line starts with '$from'"; exit 2; }
 if [ $# -gt 0 ]; then
-  echo "== the CI checks from '$2' on passed"
+  echo "== the CI checks from '${2#== }' on passed"
 else
   echo "== all CI checks passed"
 fi
