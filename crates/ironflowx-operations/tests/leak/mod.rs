@@ -104,11 +104,16 @@ const COPY_BOUND: Duration = Duration::from_secs(60);
 /// Every file and directory under `root`, by its path there, with the bytes of each regular file:
 /// a directory, or a file of another kind, is empty. A FIFO is such a file: `cp -R` copies it as a
 /// FIFO, and a read of it would wait for a writer. Copied by another process: closing a file this
-/// one opened would drop the locks SQLite holds on it here.
+/// one opened would drop the locks SQLite holds on it here. The copy has [`COPY_BOUND`].
 pub fn files(root: &Path) -> Vec<(PathBuf, String)> {
+    files_within(root, COPY_BOUND)
+}
+
+/// As [`files`], with `bound` for the copy.
+pub fn files_within(root: &Path, bound: Duration) -> Vec<(PathBuf, String)> {
     let copy = tempfile::tempdir().unwrap();
     let copied = copy.path().join("root");
-    copy_within(root, &copied, COPY_BOUND);
+    copy_within(root, &copied, bound);
     let (mut out, mut stack) = (Vec::new(), vec![copied.clone()]);
     while let Some(dir) = stack.pop() {
         for entry in std::fs::read_dir(dir).unwrap() {
@@ -127,11 +132,12 @@ pub fn files(root: &Path) -> Vec<(PathBuf, String)> {
     out
 }
 
-/// Copies `root` to `to` with `cp -R`. If `cp` has not ended within `bound`, kills and reaps it,
-/// so none is left, and fails with a message that names `root` and `bound`. `cp` gets this
-/// process's stdio, so its start opens no pipe: on macOS, std makes a pipe and only then sets
-/// close-on-exec on its ends, so a child that another thread starts in between would hold them.
-pub fn copy_within(root: &Path, to: &Path, bound: Duration) {
+/// Copies `root` to `to` with `cp -R`, and fails if `cp` fails. If `cp` has not ended within
+/// `bound`, kills and reaps it, so none is left, and fails with a message that names `root` and
+/// `bound`. `cp` gets this process's stdio, so its start opens no pipe: on macOS, std makes a pipe
+/// and only then sets close-on-exec on its ends, so a child that another thread starts in between
+/// would hold them.
+fn copy_within(root: &Path, to: &Path, bound: Duration) {
     let deadline = Instant::now() + bound;
     let mut cp = Command::new("cp")
         .arg("-R")

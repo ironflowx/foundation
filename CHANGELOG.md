@@ -4,7 +4,7 @@ Each release lists what it adds and changes. All published crates share one vers
 
 ## Unreleased
 
-- **The TEN-3 copy of a data directory has an end** ([ironflowx/ironflow#105](https://github.com/ironflowx/ironflow/pull/105)): `ironflowx-operations`' test helper `leak::files`, which ironflowx/ironflow vendors, gives its `cp -R` 60 seconds. At the bound it kills and reaps `cp`, and fails with a message that names the directory and the bound. It reads only regular files: a FIFO, which `cp -R` copies as a FIFO, is listed with no bytes, where its read waited for a writer for good. Its signature does not change, and the app takes the change at its next foundation pin. No published behavior changes.
+- **The TEN-3 copy of a data directory has an end** ([ironflowx/ironflow#105](https://github.com/ironflowx/ironflow/pull/105)): `ironflowx-operations`' test helper `leak::files`, which ironflowx/ironflow vendors, gives its `cp -R` 60 seconds, and `leak::files_within` the bound its caller names. At the bound it kills and reaps `cp`, and fails with a message that names the directory and the bound. It reads only regular files: a FIFO, which `cp -R` copies as a FIFO, is listed with no bytes, where its read waited for a writer for good. Its signature does not change, and the app takes the change at its next foundation pin. No published behavior changes.
 
 ## 0.7.1 - Contract patch
 
