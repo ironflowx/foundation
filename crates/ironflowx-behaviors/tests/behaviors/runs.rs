@@ -9,7 +9,7 @@ mod ledger_log;
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -175,9 +175,9 @@ impl Served for Runs {
 }
 
 /// A World of a run file, whose engine writes to a directory of the World's own, which
-/// [`scratch_dir`] makes. [`run`]'s After hook removes it [`aside`] once the engine is closed. If
-/// the hook does not get that far, the World's drop removes it, on the thread that polls the
-/// scenarios.
+/// [`scratch_dir`] makes. [`run`]'s After hook removes it on a thread of its own ([`Aside`]) once
+/// the engine is closed. If the hook does not start that thread, the World's drop removes it, on
+/// the thread that polls the scenarios.
 pub trait Scratch {
     fn dir(&mut self) -> &mut TempDir;
 }
@@ -243,49 +243,118 @@ fn scopes(text: &str) -> BTreeSet<Scope> {
         .collect()
 }
 
-/// How long [`aside`] gives its work: far more than a loaded machine takes to read or remove a
+/// How long [`Aside`] gives its work: far more than a loaded machine takes to read or remove a
 /// scenario's files.
 const ASIDE: Duration = Duration::from_secs(60);
 
-/// What `f` returns, run on a thread of its own. One thread polls all of a feature's scenarios,
-/// so a step that waits on it holds the calls of the others: a host closes a connection that
-/// sends nothing for 10 seconds (the app's issue #11). The step fails, and names `what`, if `f`
-/// takes longer than [`ASIDE`]. The thread of `f` times `f`, so a step that is polled late does
-/// not take work that ended late. The thread is not one of the runtime's blocking pool, because
-/// the runtime waits for those when it shuts down: a thread left behind here ends with the
-/// process. [`aside_yields`] checks that the step lets the thread run while `f` waits.
+/// What `f` returns, run on a thread of its own: [`Aside::start`], then [`Aside::wait`].
 async fn aside<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
-    let started = Instant::now();
-    let thread = std::thread::spawn(move || (f(), started.elapsed()));
-    while !thread.is_finished() {
-        assert!(started.elapsed() < ASIDE, "{what}: not done in {ASIDE:?}");
-        tokio::time::sleep(Duration::from_millis(5)).await;
+    Aside::start(f).wait(what).await
+}
+
+/// Work on a thread of its own. One thread polls all of a feature's scenarios, so a step that
+/// waits on it holds the calls of the others: a host closes a connection that sends nothing for
+/// 10 seconds (the app's issue #11). The thread is not one of the runtime's blocking pool,
+/// because the runtime waits for those when it shuts down: a thread left behind here ends with
+/// the process. [`aside_yields`] checks that a step lets its thread run while the work waits.
+struct Aside<T> {
+    thread: std::thread::JoinHandle<(T, Duration)>,
+    started: Instant,
+}
+
+impl<T: Send + 'static> Aside<T> {
+    /// Starts `f` on its thread, which times `f`.
+    fn start(f: impl FnOnce() -> T + Send + 'static) -> Self {
+        let started = Instant::now();
+        let thread = std::thread::spawn(move || (f(), started.elapsed()));
+        Self { thread, started }
     }
-    let (value, took) = thread
-        .join()
-        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-    assert!(took < ASIDE, "{what}: done in {took:?}, over {ASIDE:?}");
-    value
+
+    /// What the work returns. The step fails, and names `what`, if the work takes longer than
+    /// [`ASIDE`]. Each time, the clock is read before the thread is asked, so work that is not
+    /// done when asked was not done in the time read. Work that ends past the bound, before the
+    /// next ask, fails by its thread's own time. Its value is then dropped on a thread of its
+    /// own, because its drop can wait too.
+    async fn wait(self, what: &str) -> T {
+        let Self { thread, started } = self;
+        loop {
+            let waited = started.elapsed();
+            if thread.is_finished() {
+                break;
+            }
+            assert!(waited < ASIDE, "{what}: not done in {ASIDE:?}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let (value, took) = thread
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        if took >= ASIDE {
+            std::thread::spawn(move || drop(value));
+            panic!("{what}: not done in {ASIDE:?}: it took {took:?}");
+        }
+        value
+    }
 }
 
 /// Whether [`run`] has checked [`aside`] in this process.
 static ASIDE_CHECKED: AtomicBool = AtomicBool::new(false);
 
-/// The step that awaits [`aside`] lets its thread run while `f` waits: a future joined with it,
-/// on the same thread, releases `f` after a timer. An `aside` that runs `f` on that thread, or
-/// that yields at first and then blocks, holds the thread by then, and `f` gives up after 5
-/// seconds.
+/// How long [`aside_yields`] lets the work's wait go on before it releases it.
+const ASIDE_HELD: Duration = Duration::from_millis(500);
+
+/// How long the work of [`aside_yields`] waits for its release, and the check for what it needs
+/// to see: past it, the check fails.
+const BACKSTOP: Duration = Duration::from_secs(10);
+
+/// A step that awaits [`aside`] lets its thread run while the work waits. The work tells, from
+/// its own thread, that its wait began. A future joined with the step, on the step's thread, then
+/// lets [`ASIDE_HELD`] pass, sees one more poll of `aside` that answers Pending, and only then
+/// releases the work. An `aside` that runs its work on the step's thread fails at once. One that
+/// joins at once, or that yields for less than `ASIDE_HELD` and then blocks, holds the step's
+/// thread, and the work gives up after [`BACKSTOP`]. One that yields for longer and only then
+/// blocks passes this check.
 async fn aside_yields() {
+    let here = std::thread::current().id();
+    let (began, wait_began) = std::sync::mpsc::channel();
     let (release, released) = std::sync::mpsc::channel::<()>();
     let waits = aside("the wait of aside's check", move || {
-        released.recv_timeout(Duration::from_secs(5)).is_ok()
+        began.send(std::thread::current().id()).unwrap();
+        released.recv_timeout(BACKSTOP).is_ok()
     });
-    let releases = async move {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        // f is gone if it gave up: the assert below then names the fault.
+    let pending = AtomicUsize::new(0);
+    let mut waits = std::pin::pin!(waits);
+    let counted = std::future::poll_fn(|cx| {
+        let poll = waits.as_mut().poll(cx);
+        if poll.is_pending() {
+            pending.fetch_add(1, Ordering::Relaxed);
+        }
+        poll
+    });
+    let releases = async {
+        let started = Instant::now();
+        let ended = || started.elapsed() >= BACKSTOP;
+        let thread = loop {
+            if let Ok(thread) = wait_began.try_recv() {
+                break thread;
+            }
+            // The assert below then names the fault.
+            if ended() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        };
+        assert_ne!(thread, here, "aside runs its work on a thread of its own");
+        tokio::time::sleep(ASIDE_HELD).await;
+        let seen = pending.load(Ordering::Relaxed);
+        while pending.load(Ordering::Relaxed) == seen {
+            if ended() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
         let _ = release.send(());
     };
-    let (was_released, ()) = tokio::join!(biased; waits, releases);
+    let (was_released, ()) = tokio::join!(biased; counted, releases);
     assert!(
         was_released,
         "the step that awaits aside yields while its work waits"
@@ -2672,13 +2741,16 @@ pub async fn run<W: World + cucumber::codegen::WorldInventory + Served + Scratch
                         assert_eq!(matches!(ops, Adapter::Door(..)), remote, "the adapter");
                         ops.close().await;
                     }
-                    // The engine is closed, so its directory can go. An error is ignored, as the
-                    // directory's drop ignores it. The drop's own removal is turned off only
-                    // after: if `aside` fails, the drop still removes the directory.
+                    // The engine is closed, so its directory can go. Once its thread has
+                    // started, the removal is that thread's: the drop does not do it again on
+                    // this thread, whatever the wait finds. If the thread cannot start, the drop
+                    // still removes the directory. An error is ignored, as the drop ignores it.
                     let path = world.dir().path().to_owned();
-                    let what = "the removal of the scenario's directory";
-                    let _ = aside(what, move || std::fs::remove_dir_all(path)).await;
+                    let removal = Aside::start(move || std::fs::remove_dir_all(path));
                     world.dir().disable_cleanup(true);
+                    let _ = removal
+                        .wait("the removal of the scenario's directory")
+                        .await;
                 })
             })
             .max_concurrent_scenarios(if remote { SERVED } else { 64 });
