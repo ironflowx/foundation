@@ -9,6 +9,7 @@ mod ledger_log;
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -249,18 +250,46 @@ const ASIDE: Duration = Duration::from_secs(60);
 /// What `f` returns, run on a thread of its own. One thread polls all of a feature's scenarios,
 /// so a step that waits on it holds the calls of the others: a host closes a connection that
 /// sends nothing for 10 seconds (the app's issue #11). The step fails, and names `what`, if `f`
-/// takes longer than [`ASIDE`]. The thread is not one of the runtime's blocking pool, because the
-/// runtime waits for those when it shuts down: a thread left behind here ends with the process.
+/// takes longer than [`ASIDE`]. The thread of `f` times `f`, so a step that is polled late does
+/// not take work that ended late. The thread is not one of the runtime's blocking pool, because
+/// the runtime waits for those when it shuts down: a thread left behind here ends with the
+/// process. [`aside_yields`] checks that the step lets the thread run while `f` waits.
 async fn aside<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
-    let thread = std::thread::spawn(f);
     let started = Instant::now();
+    let thread = std::thread::spawn(move || (f(), started.elapsed()));
     while !thread.is_finished() {
         assert!(started.elapsed() < ASIDE, "{what}: not done in {ASIDE:?}");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    thread
+    let (value, took) = thread
         .join()
-        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    assert!(took < ASIDE, "{what}: done in {took:?}, over {ASIDE:?}");
+    value
+}
+
+/// Whether [`run`] has checked [`aside`] in this process.
+static ASIDE_CHECKED: AtomicBool = AtomicBool::new(false);
+
+/// The step that awaits [`aside`] lets its thread run while `f` waits: a future joined with it,
+/// on the same thread, releases `f` after a timer. An `aside` that runs `f` on that thread, or
+/// that yields at first and then blocks, holds the thread by then, and `f` gives up after 5
+/// seconds.
+async fn aside_yields() {
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let waits = aside("the wait of aside's check", move || {
+        released.recv_timeout(Duration::from_secs(5)).is_ok()
+    });
+    let releases = async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // f is gone if it gave up: the assert below then names the fault.
+        let _ = release.send(());
+    };
+    let (was_released, ()) = tokio::join!(biased; waits, releases);
+    assert!(
+        was_released,
+        "the step that awaits aside yields while its work waits"
+    );
 }
 
 impl Runs {
@@ -2620,11 +2649,15 @@ async fn first_completes(w: &mut Runs) {
 }
 
 /// Runs `file` through the door or on the engine, its pending cases apart: whether a case failed,
-/// how many passed, and how many pending cases ran without passing.
+/// how many passed, and how many pending cases ran without passing. The first call in a process
+/// first checks [`aside`] ([`aside_yields`]).
 pub async fn run<W: World + cucumber::codegen::WorldInventory + Served + Scratch + fmt::Debug>(
     file: &'static str,
     remote: bool,
 ) -> (bool, usize, usize) {
+    if !ASIDE_CHECKED.swap(true, Ordering::Relaxed) {
+        aside_yields().await;
+    }
     let pass = async |pending: bool| {
         let cucumber = W::cucumber::<&str>()
             .with_parser(super::Unescaped)
@@ -2640,12 +2673,12 @@ pub async fn run<W: World + cucumber::codegen::WorldInventory + Served + Scratch
                         ops.close().await;
                     }
                     // The engine is closed, so its directory can go. An error is ignored, as the
-                    // directory's drop ignores it.
-                    let dir = world.dir();
-                    dir.disable_cleanup(true);
-                    let path = dir.path().to_owned();
+                    // directory's drop ignores it. The drop's own removal is turned off only
+                    // after: if `aside` fails, the drop still removes the directory.
+                    let path = world.dir().path().to_owned();
                     let what = "the removal of the scenario's directory";
                     let _ = aside(what, move || std::fs::remove_dir_all(path)).await;
+                    world.dir().disable_cleanup(true);
                 })
             })
             .max_concurrent_scenarios(if remote { SERVED } else { 64 });
