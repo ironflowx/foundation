@@ -170,7 +170,10 @@ message RelabelRunResponse {
 
 message ForkRunRequest {
   string run_id = 1 [json_name = "run_id"];
+  // 1 to 1,001: the step the fork starts from. It carries the source's steps before it, each of
+  // which must have an outcome.
   uint32 from_step = 2 [json_name = "from_step"];
+  // The fork's code label, under a put's rules for one. Absent: the function's label.
   optional string code = 3;
   // 1 to 256 bytes, no NUL, in StartRun's key space. A fork again with it that passes the
   // request's rules and the source's recorded steps answers the run it made, whatever from_step

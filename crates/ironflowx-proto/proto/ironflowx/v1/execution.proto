@@ -121,7 +121,8 @@ message Claim {
 
 message BeginStepRequest {
   string lease = 1;
-  // From 1: the executor's count of its step calls.
+  // From 1: the executor's count of its step calls. A begin past 1,000 fails the run with
+  // ironflowx.too_many_steps.
   uint32 position = 2;
   // 1 to 256 bytes, no control character.
   string name = 3;
@@ -244,11 +245,16 @@ message CompleteRunResponse {
 
 message FailRunRequest {
   string lease = 1;
-  // Either failed_step alone, or a message and its optional report fields.
+  // Either failed_step alone, or a message and its optional report fields. failed_step: the
+  // position, from 1, of a step whose failure is on record; the run ends with that error exactly.
   optional uint32 failed_step = 2 [json_name = "failed_step"];
+  // Under FailStepRequest.code's rules. Absent: none.
   optional string code = 3;
+  // Under FailStepRequest.message's rules; required without failed_step.
   optional string message = 4;
+  // Absent: false.
   optional bool final = 5;
+  // Under FailStepRequest.retry_after_seconds' rules. Absent: 0.
   optional uint32 retry_after_seconds = 6 [json_name = "retry_after_seconds"];
 }
 
