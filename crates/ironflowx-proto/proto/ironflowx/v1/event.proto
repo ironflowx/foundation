@@ -48,9 +48,9 @@ service EventService {
 }
 
 message EmitRequest {
-  // 1 to 256 bytes of UTF-8, in segments split on '.', none empty, with no whitespace or control
-  // character. The names the engine owns are refused, in exact case: ironflowx, $system, and any
-  // name that starts with either and a '.'.
+  // 1 to 256 bytes of UTF-8, in segments split on '.', none empty, with no Unicode whitespace or
+  // control character. The names the engine owns are refused, in exact case: ironflowx, $system,
+  // and any name that starts with either and a '.'.
   string name = 1;
   // The text of one JSON value, stored and returned byte for byte (D54). Absent: null. Under a
   // content type, that type's text instead, likewise; absent: none. At most 524,288 bytes as sent.
@@ -74,8 +74,9 @@ message EmitResponse {
 
 message EmitBatchRequest {
   // At most 100, else the whole batch is refused. Each is checked as an Emit, and refused on its
-  // own; the data and metadata of those that pass total at most 4 MiB as sent, else the whole
-  // batch is refused. None: no results.
+  // own, but a content_type the engine does not know refuses the whole batch, reason
+  // content_type_unknown. The data and metadata of those that pass total at most 4 MiB as sent,
+  // else the whole batch is refused. None: no results.
   repeated EmitRequest items = 1;
 }
 

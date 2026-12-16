@@ -6002,18 +6002,17 @@ fn comment_above(source: &str, open: &str, field: &str) -> String {
     comment.join(" ")
 }
 
-/// Whether `text` holds `phrase` as a whole: not inside a longer number, as `11 to` holds `1 to`.
+/// Whether `text` holds `phrase` as a whole: not inside a longer number, as `11 to` holds `1 to`
+/// and `20,000` holds `20,`.
 fn states(text: &str, phrase: &str) -> bool {
-    let number = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit() || c == ',');
+    let digit = |c: char| c.is_ascii_digit();
+    let number = |c: Option<char>| c.is_some_and(|c| digit(c) || c == ',');
+    // A phrase that ends in a number, or in a number and its comma, ends before any digit.
+    let open = phrase.trim_end_matches(',').ends_with(digit);
     text.match_indices(phrase).any(|(at, _)| {
         let (before, after) = (&text[..at], &text[at + phrase.len()..]);
-        let starts =
-            !(phrase.starts_with(|c: char| c.is_ascii_digit()) && number(before.chars().last()));
-        let ends = !(phrase.ends_with(|c: char| c.is_ascii_digit())
-            && after
-                .strip_prefix(',')
-                .unwrap_or(after)
-                .starts_with(|c: char| c.is_ascii_digit()));
+        let starts = !(phrase.starts_with(digit) && number(before.chars().last()));
+        let ends = !(open && after.trim_start_matches(',').starts_with(digit));
         starts && ends
     })
 }
@@ -6152,22 +6151,28 @@ fn the_protos_and_the_protocol_page_state_what_the_rules_take() {
         [i64::from(over) * 1_000; 2],
         "the first delay, if longer, is the longest"
     );
-    let lowest = retry_delays(
-        Definition {
+    let jittered = |draw| {
+        let d = Definition {
             max_attempts: Some(2),
             first_delay_seconds: Some(first),
             ..definition()
-        },
-        0,
-    );
+        };
+        retry_delays(d, draw)[0]
+    };
     let first_millis = i64::from(first) * 1_000;
-    let part = first_millis / (first_millis - lowest[0]);
-    assert_eq!(first_millis % (first_millis - lowest[0]), 0, "{lowest:?}");
-    let part = match part {
-        10 => "a tenth",
-        5 => "a fifth",
-        4 => "a quarter",
-        _ => panic!("give or take 1/{part}"),
+    let (shorter, longer) = (
+        first_millis - jittered(0),
+        jittered(u16::MAX) - first_millis,
+    );
+    assert!(
+        shorter > 0 && longer > 0,
+        "a draw shortens a delay or lengthens it: {shorter}, {longer}"
+    );
+    assert_eq!(first_millis % shorter, 0, "{shorter}");
+    let parts = (first_millis / shorter, first_millis / longer);
+    let part = match parts {
+        (10, 10) => "a tenth",
+        _ => panic!("give or take {parts:?}"),
     };
 
     // A claim, a step, a report, a heartbeat, a sleep and a fork.
@@ -6178,23 +6183,36 @@ fn the_protos_and_the_protocol_page_state_what_the_rules_take() {
             wait_seconds,
         }
     }
-    let pairs = highest(1, 1_000, decided(|n| claiming(n, None, None)));
+    let pairs_taken = decided(|n| claiming(n, None, None));
+    assert!(!pairs_taken(0), "a claim names a pair or more");
+    let pairs = highest(1, 1_000, pairs_taken);
     let lease_taken = decided(|v| claiming(1, Some(v), None));
-    let shortest = (1..).find(|&v| lease_taken(v)).unwrap();
+    let shortest = (0..).find(|&v| lease_taken(v)).unwrap();
     let longest_lease = highest(shortest, u32::MAX, lease_taken);
     let wait = highest(0, u32::MAX, decided(|v| claiming(1, None, Some(v))));
     let held = the_run(&claimed().0).lease_until.unwrap();
     let default_lease = (held.as_millis() - T) / 1_000;
-    let leases = highest(
-        1,
-        1_000,
-        decided(|n| {
-            let leases: Vec<String> = (0..n)
-                .map(|i| format!("0190b5f0-0000-7000-8000-{i:012}.1"))
-                .collect();
-            heartbeat(&leases.iter().map(String::as_str).collect::<Vec<_>>())
-        }),
-    );
+    let leases_taken = decided(|n| {
+        let leases: Vec<String> = (0..n)
+            .map(|i| format!("0190b5f0-0000-7000-8000-{i:012}.1"))
+            .collect();
+        heartbeat(&leases.iter().map(String::as_str).collect::<Vec<_>>())
+    });
+    assert!(!leases_taken(0), "a heartbeat names a lease or more");
+    let leases = highest(1, 1_000, leases_taken);
+    // The event names the engine owns: each root and what is under it, in exact case.
+    let roots = ["ironflowx", "$system"];
+    for root in roots {
+        let owned = [root.to_owned(), format!("{root}.x")];
+        let free = [format!("{root}x"), root.to_uppercase()];
+        assert!(
+            owned
+                .iter()
+                .all(|n| ironflowx_events::check_name(n).is_err())
+                && free.iter().all(|n| ironflowx_events::check_name(n).is_ok()),
+            "{root} is owned, with the names under it, in exact case"
+        );
+    }
     let nap_taken = begun(|lease, v| sleep(lease, 1, "nap", v));
     assert!(!nap_taken(0), "a sleep is 1 second or more");
     let nap = highest(1, u32::MAX, nap_taken);
@@ -6266,6 +6284,27 @@ fn the_protos_and_the_protocol_page_state_what_the_rules_take() {
             }]
         })
     });
+    // A report's position: the first a step began at, so the first a report names.
+    let complete_from = (0..)
+        .find(|&v| in_run(&|lease| vec![begin(lease, 1, "a"), complete_step(lease, v, b"1")]))
+        .unwrap();
+    let fail_from = (0..)
+        .find(|&v| {
+            in_run(&|lease| {
+                vec![
+                    begin(lease, 1, "a"),
+                    Command::FailStep {
+                        lease: lease.to_owned(),
+                        position: v,
+                        code: None,
+                        message: "later".into(),
+                        final_failure: false,
+                        retry_after_seconds: None,
+                    },
+                ]
+            })
+        })
+        .unwrap();
     assert_eq!(
         (step, run),
         (own, nap),
@@ -6397,8 +6436,8 @@ fn the_protos_and_the_protocol_page_state_what_the_rules_take() {
             ),
         ),
     ];
-    for (text, states) in whole {
-        assert_eq!(text, states);
+    for (text, expected) in whole {
+        assert_eq!(text, expected);
     }
     let stated = [
         (
@@ -6486,6 +6525,14 @@ fn the_protos_and_the_protocol_page_state_what_the_rules_take() {
             ),
         ),
         (
+            field("execution", "CompleteStepRequest", "position"),
+            format!("From {complete_from}: the position its BeginStep began."),
+        ),
+        (
+            field("execution", "FailStepRequest", "position"),
+            format!("From {fail_from}: the position its BeginStep began."),
+        ),
+        (
             field("execution", "CompleteStepRequest", "output"),
             format!("JSON text, at most {step_output} bytes."),
         ),
@@ -6520,6 +6567,13 @@ fn the_protos_and_the_protocol_page_state_what_the_rules_take() {
         (
             field("event", "EmitRequest", "name"),
             format!("1 to {name} bytes of UTF-8"),
+        ),
+        (
+            field("event", "EmitRequest", "name"),
+            format!(
+                "in exact case: {}, {}, and any name that starts with either and a '.'.",
+                roots[0], roots[1]
+            ),
         ),
         (
             field("event", "EmitRequest", "data"),
