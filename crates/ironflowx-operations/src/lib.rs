@@ -150,15 +150,16 @@ impl Engine {
 
     /// Closes the ledger and waits for submitted control-plane work before releasing the root.
     /// Then it closes the control plane's connection, which can checkpoint and sync its WAL, and
-    /// releases the root, in that order, on a blocking thread: the task that awaits close yields
-    /// while they finish. What [`Engine::faulted`] gave stays pending unless the ledger has failed
-    /// or does before this returns.
+    /// releases the root, in that order, on one of the runtime's blocking threads: the task that
+    /// awaits close yields while they finish. If the runtime has shut down by then, they finish on
+    /// the thread that awaits close. What [`Engine::faulted`] gave stays pending unless the ledger
+    /// has failed or does before this returns.
     ///
     /// # Panics
     ///
-    /// Outside a tokio runtime, or on one that has shut down: the engine is dropped then, its
-    /// ledger's queue already ended. If a part of the engine panics as it drops, its clock for
-    /// example, the parts after it drop, then the panic reaches the caller.
+    /// Outside a tokio runtime, or on one that has shut down before the close starts: the engine
+    /// is dropped then, its ledger's queue already ended. If a part of the engine panics as it
+    /// drops, its clock for example, the parts after it drop, then the panic reaches the caller.
     pub async fn close(self) {
         self.close_with_state().await;
     }

@@ -96,6 +96,16 @@ fn close_waits_for_a_cancelled_key_write() {
             .unwrap()
             .unwrap();
         assert!(poll_fn(|cx| Poll::Ready(close.as_mut().poll(cx).is_pending())).await);
+        // A close that did not wait for the key write has queued the drop of its last parts by
+        // now. This job finishes on the same thread only after that drop.
+        timeout(Duration::from_secs(5), tokio::task::spawn_blocking(|| {}))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            poll_fn(|cx| Poll::Ready(close.as_mut().poll(cx).is_pending())).await,
+            "close waits for the cancelled key write"
+        );
 
         resume.send(()).unwrap();
         timeout(Duration::from_secs(5), close).await.unwrap();

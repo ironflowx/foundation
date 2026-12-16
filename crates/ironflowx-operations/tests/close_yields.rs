@@ -41,8 +41,14 @@ struct Armed {
 }
 
 static ARMED: Mutex<Option<Armed>> = Mutex::new(None);
-/// If set, the writer's next append tells the test it is there, then waits for its release.
-static AT_APPEND: Mutex<Option<(oneshot::Sender<()>, mpsc::Receiver<()>)>> = Mutex::new(None);
+type AtAppend = (
+    oneshot::Sender<()>,
+    mpsc::Receiver<()>,
+    oneshot::Sender<bool>,
+);
+/// If set, the writer's next append tells the test it is there, then waits for its release and
+/// tells whether it got it.
+static AT_APPEND: Mutex<Option<AtAppend>> = Mutex::new(None);
 static TURN: Mutex<()> = Mutex::new(());
 
 /// Once armed, at the control plane's close: tells the test the thread and whether the root is
@@ -63,11 +69,11 @@ fn hook(point: FaultPoint) {
             }
         }
         FaultPoint::BeforeAppend => {
-            let Some((reached, go)) = AT_APPEND.lock().unwrap().take() else {
+            let Some((reached, go, went)) = AT_APPEND.lock().unwrap().take() else {
                 return;
             };
             let _ = reached.send(());
-            let _ = go.recv_timeout(HOLD);
+            let _ = went.send(go.recv_timeout(HOLD).is_ok());
         }
         _ => {}
     }
@@ -76,7 +82,11 @@ fn hook(point: FaultPoint) {
 /// Whether a second lock of `root`'s lock file would block. A lock it takes goes at once.
 fn root_held(root: &Path) -> bool {
     let lock = File::open(root.join("engine.lock")).unwrap();
-    matches!(lock.try_lock(), Err(TryLockError::WouldBlock))
+    match lock.try_lock() {
+        Ok(()) => false,
+        Err(TryLockError::WouldBlock) => true,
+        Err(TryLockError::Error(e)) => panic!("the root's lock file: {e}"),
+    }
 }
 
 /// One test at a time, with the hook set.
@@ -175,7 +185,8 @@ fn a_dropped_close_closes_the_control_plane_before_it_releases_the_root() {
             .engine;
         let (reached, at_append) = oneshot::channel();
         let (go, held) = mpsc::channel();
-        *AT_APPEND.lock().unwrap() = Some((reached, held));
+        let (went, append_ended) = oneshot::channel();
+        *AT_APPEND.lock().unwrap() = Some((reached, held, went));
         let call = engine.embedder_call("close-test").unwrap();
         let req = EmitRequest {
             content_type: None,
@@ -209,6 +220,14 @@ fn a_dropped_close_closes_the_control_plane_before_it_releases_the_root() {
         let seen = seen
             .expect("the dropped close closes the control plane")
             .expect("the hook tells what it saw");
+        let went = timeout(Duration::from_secs(10), append_ended)
+            .await
+            .expect("the append ends")
+            .expect("the hook tells whether it was released");
+        assert!(
+            went,
+            "the writer held its append until the test released it"
+        );
         assert!(
             seen.root_held,
             "a dropped close releases the root before the control plane closes"
