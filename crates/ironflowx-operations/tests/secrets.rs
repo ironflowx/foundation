@@ -613,9 +613,10 @@ fn past_the_bound(dir: &Path) {
         "the copy failed after {took:?}, with a bound of {bound:?}"
     );
     // No child of this process is left, not even one that has ended and is not reaped: `ps` lists
-    // that one too.
+    // that one too. By its path: macOS's search of `PATH` tries each directory with a new process,
+    // and `ps` can list one that failed while the system still ends it.
     let listed = dir.join("ps");
-    let ps = Command::new("ps")
+    let ps = Command::new("/bin/ps")
         .args(["-A", "-o", "pid=", "-o", "ppid="])
         .stdout(std::fs::File::create(&listed).unwrap())
         .spawn()
