@@ -257,8 +257,13 @@ async fn aside<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'st
 /// 10 seconds (the app's issue #11). The thread is not one of the runtime's blocking pool,
 /// because the runtime waits for those when it shuts down: a thread left behind here ends with
 /// the process. [`aside_yields`] checks that a step lets its thread run while the work waits.
-struct Aside<T> {
-    thread: std::thread::JoinHandle<(T, Duration)>,
+///
+/// An `Aside` that is dropped before its work is joined (its wait failed, or was dropped) gives
+/// the thread's handle to a new thread ([`aside_drop`]). Work that is done holds its value in
+/// that handle, and the handle's drop drops the value: on the step's thread, its drop could wait
+/// too. [`aside_hands_over`] checks this.
+struct Aside<T: Send + 'static> {
+    thread: Option<std::thread::JoinHandle<(T, Duration)>>,
     started: Instant,
 }
 
@@ -267,33 +272,48 @@ impl<T: Send + 'static> Aside<T> {
     fn start(f: impl FnOnce() -> T + Send + 'static) -> Self {
         let started = Instant::now();
         let thread = std::thread::spawn(move || (f(), started.elapsed()));
-        Self { thread, started }
+        Self {
+            thread: Some(thread),
+            started,
+        }
     }
 
     /// What the work returns. The step fails, and names `what`, if the work takes longer than
     /// [`ASIDE`]. Each time, the clock is read before the thread is asked, so work that is not
     /// done when asked was not done in the time read. Work that ends past the bound, before the
-    /// next ask, fails by its thread's own time. Its value is then dropped on a thread of its
-    /// own, because its drop can wait too.
-    async fn wait(self, what: &str) -> T {
-        let Self { thread, started } = self;
-        loop {
-            let waited = started.elapsed();
-            if thread.is_finished() {
-                break;
+    /// next ask, fails by its thread's own time. Its value is then dropped [`aside_drop`].
+    async fn wait(mut self, what: &str) -> T {
+        let thread = loop {
+            let waited = self.started.elapsed();
+            if let Some(thread) = self.thread.take_if(|thread| thread.is_finished()) {
+                break thread;
             }
             assert!(waited < ASIDE, "{what}: not done in {ASIDE:?}");
             tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        };
         let (value, took) = thread
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
         if took >= ASIDE {
-            std::thread::spawn(move || drop(value));
+            aside_drop(value);
             panic!("{what}: not done in {ASIDE:?}: it took {took:?}");
         }
         value
     }
+}
+
+impl<T: Send + 'static> Drop for Aside<T> {
+    fn drop(&mut self) {
+        if let Some(thread) = self.thread.take() {
+            aside_drop(thread);
+        }
+    }
+}
+
+/// Drops `value` on a thread of its own, because its drop can wait. If that thread cannot start,
+/// `value` is dropped here.
+fn aside_drop(value: impl Send + 'static) {
+    let _ = std::thread::Builder::new().spawn(move || drop(value));
 }
 
 /// Whether [`run`] has checked [`aside`] in this process.
@@ -302,17 +322,19 @@ static ASIDE_CHECKED: AtomicBool = AtomicBool::new(false);
 /// How long [`aside_yields`] lets the work's wait go on before it releases it.
 const ASIDE_HELD: Duration = Duration::from_millis(500);
 
-/// How long the work of [`aside_yields`] waits for its release, and the check for what it needs
-/// to see: past it, the check fails.
+/// How long the work of [`aside_yields`] waits for its release, and each check of the work's
+/// threads for what it needs to see: past it, the check fails.
 const BACKSTOP: Duration = Duration::from_secs(10);
 
 /// A step that awaits [`aside`] lets its thread run while the work waits. The work tells, from
 /// its own thread, that its wait began. A future joined with the step, on the step's thread, then
 /// lets [`ASIDE_HELD`] pass, sees one more poll of `aside` that answers Pending, and only then
-/// releases the work. An `aside` that runs its work on the step's thread fails at once. One that
-/// joins at once, or that yields for less than `ASIDE_HELD` and then blocks, holds the step's
-/// thread, and the work gives up after [`BACKSTOP`]. One that yields for longer and only then
-/// blocks passes this check.
+/// releases the work. An `aside` that runs its work on the step's thread holds that thread until
+/// the work gives up after [`BACKSTOP`], and then fails. One that joins at once, or that yields
+/// for less than `ASIDE_HELD` and then blocks, holds the step's thread, and the work gives up
+/// after `BACKSTOP`. This check does not find an `aside` that yields for longer and only then
+/// blocks, or one whose every poll holds the thread for a time and then answers Pending: it does
+/// not time each poll.
 async fn aside_yields() {
     let here = std::thread::current().id();
     let (began, wait_began) = std::sync::mpsc::channel();
@@ -321,7 +343,7 @@ async fn aside_yields() {
         began.send(std::thread::current().id()).unwrap();
         released.recv_timeout(BACKSTOP).is_ok()
     });
-    let pending = AtomicUsize::new(0);
+    let pending = &AtomicUsize::new(0);
     let mut waits = std::pin::pin!(waits);
     let counted = std::future::poll_fn(|cx| {
         let poll = waits.as_mut().poll(cx);
@@ -330,24 +352,25 @@ async fn aside_yields() {
         }
         poll
     });
-    let releases = async {
-        let started = Instant::now();
-        let ended = || started.elapsed() >= BACKSTOP;
+    // Each of its two waits ends `BACKSTOP` after its own start. If one ends, `release` is
+    // dropped, which ends the work's wait, and the assert after the join names the fault.
+    let releases = async move {
+        let start = Instant::now();
         let thread = loop {
             if let Ok(thread) = wait_began.try_recv() {
                 break thread;
             }
-            // The assert below then names the fault.
-            if ended() {
+            if start.elapsed() >= BACKSTOP {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(1)).await;
         };
         assert_ne!(thread, here, "aside runs its work on a thread of its own");
+        let began = Instant::now();
         tokio::time::sleep(ASIDE_HELD).await;
         let seen = pending.load(Ordering::Relaxed);
         while pending.load(Ordering::Relaxed) == seen {
-            if ended() {
+            if began.elapsed() >= BACKSTOP {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -358,6 +381,41 @@ async fn aside_yields() {
     assert!(
         was_released,
         "the step that awaits aside yields while its work waits"
+    );
+}
+
+/// An [`Aside`] that is dropped before its work is joined does not drop the work's value on the
+/// step's thread. The work is done before the drop, so its value is in the thread's handle; the
+/// value tells the thread that drops it.
+async fn aside_hands_over() {
+    struct Tells(Sender<std::thread::ThreadId>);
+    impl Drop for Tells {
+        fn drop(&mut self) {
+            let _ = self.0.send(std::thread::current().id());
+        }
+    }
+    let here = std::thread::current().id();
+    let (tell, dropped) = std::sync::mpsc::channel();
+    let work = Aside::start(move || Tells(tell));
+    let start = Instant::now();
+    while !work
+        .thread
+        .as_ref()
+        .is_some_and(|thread| thread.is_finished())
+    {
+        assert!(
+            start.elapsed() < BACKSTOP,
+            "the work of aside's check of its drop: not done in {BACKSTOP:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    drop(work);
+    let on = dropped
+        .recv_timeout(BACKSTOP)
+        .expect("the value of a dropped aside is dropped");
+    assert_ne!(
+        on, here,
+        "an aside dropped before its join drops its work's value on a thread of its own"
     );
 }
 
@@ -2719,13 +2777,14 @@ async fn first_completes(w: &mut Runs) {
 
 /// Runs `file` through the door or on the engine, its pending cases apart: whether a case failed,
 /// how many passed, and how many pending cases ran without passing. The first call in a process
-/// first checks [`aside`] ([`aside_yields`]).
+/// first checks [`aside`] ([`aside_yields`], [`aside_hands_over`]).
 pub async fn run<W: World + cucumber::codegen::WorldInventory + Served + Scratch + fmt::Debug>(
     file: &'static str,
     remote: bool,
 ) -> (bool, usize, usize) {
     if !ASIDE_CHECKED.swap(true, Ordering::Relaxed) {
         aside_yields().await;
+        aside_hands_over().await;
     }
     let pass = async |pending: bool| {
         let cucumber = W::cucumber::<&str>()
