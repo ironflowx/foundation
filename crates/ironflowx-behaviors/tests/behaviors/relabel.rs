@@ -51,7 +51,7 @@ impl Runs {
     /// The ledger's log; a read before it makes the engine fold what it committed.
     pub(super) async fn folded_log(&self) -> Vec<(OsString, Vec<u8>)> {
         let _ = self.run().await;
-        self.log()
+        self.log().await
     }
 
     /// The next record's time: a second after the last.

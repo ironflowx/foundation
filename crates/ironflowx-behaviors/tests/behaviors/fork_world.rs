@@ -64,6 +64,12 @@ impl Served for ForkWorld {
     }
 }
 
+impl super::runs::Scratch for ForkWorld {
+    fn dir(&mut self) -> &mut TempDir {
+        &mut self.dir
+    }
+}
+
 fn call(key: &str) -> Call {
     Call::with_key(Secret::new(key.to_owned()))
 }

@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cucumber::writer::Stats as _;
 use cucumber::{World, given, then, when};
@@ -173,6 +173,19 @@ impl Served for Runs {
     }
 }
 
+/// A World of a run file, whose engine writes to a directory of the World's own. [`run`]'s After
+/// hook removes it [`aside`], once the engine is closed. Otherwise the World's drop removes it on
+/// the thread that polls the scenarios.
+pub trait Scratch {
+    fn dir(&mut self) -> &mut TempDir;
+}
+
+impl Scratch for Runs {
+    fn dir(&mut self) -> &mut TempDir {
+        &mut self.dir
+    }
+}
+
 impl fmt::Debug for Runs {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Runs")
@@ -220,6 +233,27 @@ fn scopes(text: &str) -> BTreeSet<Scope> {
         .filter(|s| !s.is_empty() && *s != "and")
         .map(|s| s.parse().expect("a scope"))
         .collect()
+}
+
+/// How long [`aside`] gives its work: far more than a loaded machine takes to read or remove a
+/// scenario's files.
+const ASIDE: Duration = Duration::from_secs(60);
+
+/// What `f` returns, run on a thread of its own. One thread polls all of a feature's scenarios,
+/// so a step that waits on it holds the calls of the others: a host closes a connection that
+/// sends nothing for 10 seconds (the app's issue #11). The step fails, and names `what`, if `f`
+/// takes longer than [`ASIDE`]. The thread is not one of the runtime's blocking pool, because the
+/// runtime waits for those when it shuts down: a thread left behind here ends with the process.
+async fn aside<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let thread = std::thread::spawn(f);
+    let started = Instant::now();
+    while !thread.is_finished() {
+        assert!(started.elapsed() < ASIDE, "{what}: not done in {ASIDE:?}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    thread
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
 impl Runs {
@@ -528,13 +562,17 @@ impl Runs {
 
     /// Both adapters own their engine's directory. After GetRun's fold barrier, a repeat cannot
     /// have changed its log, even if it would have written the same values to the read store.
-    fn log(&self) -> Vec<(std::ffi::OsString, Vec<u8>)> {
+    /// The files are read [`aside`].
+    async fn log(&self) -> Vec<(std::ffi::OsString, Vec<u8>)> {
         let root = if self.remote {
             self.dir.path().join("data")
         } else {
             self.dir.path().to_path_buf()
         };
-        ledger_log::log(&root)
+        aside("the read of the ledger's log", move || {
+            ledger_log::log(&root)
+        })
+        .await
     }
 
     /// The builder emits `req`, which must be taken: its answer.
@@ -2576,7 +2614,7 @@ async fn first_completes(w: &mut Runs) {
 
 /// Runs `file` through the door or on the engine, its pending cases apart: whether a case failed,
 /// how many passed, and how many pending cases ran without passing.
-pub async fn run<W: World + cucumber::codegen::WorldInventory + Served + fmt::Debug>(
+pub async fn run<W: World + cucumber::codegen::WorldInventory + Served + Scratch + fmt::Debug>(
     file: &'static str,
     remote: bool,
 ) -> (bool, usize, usize) {
@@ -2589,10 +2627,18 @@ pub async fn run<W: World + cucumber::codegen::WorldInventory + Served + fmt::De
             })
             .after(move |_, _, _, _, world| {
                 Box::pin(async move {
-                    if let Some(ops) = world.and_then(Served::take_ops) {
+                    let Some(world) = world else { return };
+                    if let Some(ops) = world.take_ops() {
                         assert_eq!(matches!(ops, Adapter::Door(..)), remote, "the adapter");
                         ops.close().await;
                     }
+                    // The engine is closed, so its directory can go. An error is ignored, as the
+                    // directory's drop ignores it.
+                    let dir = world.dir();
+                    dir.disable_cleanup(true);
+                    let path = dir.path().to_owned();
+                    let what = "the removal of the scenario's directory";
+                    let _ = aside(what, move || std::fs::remove_dir_all(path)).await;
                 })
             })
             .max_concurrent_scenarios(if remote { SERVED } else { 64 });
@@ -3164,11 +3210,11 @@ async fn execution_that(w: &mut Runs, did: String) {
 #[when("it sends the same call again")]
 async fn repeats_call(w: &mut Runs) {
     let run = w.run().await;
-    let before = w.log();
+    let before = w.log().await;
     w.clock.step(1);
     let second = w.repeated_call.as_ref().unwrap().send(w).await;
     assert_eq!(w.run().await, run);
-    assert!(w.log() == before, "the repeat appended a record");
+    assert!(w.log().await == before, "the repeat appended a record");
     w.repeated_again = Some(second);
 }
 
