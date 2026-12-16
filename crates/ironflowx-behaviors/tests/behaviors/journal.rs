@@ -816,11 +816,15 @@ async fn read_each(w: &mut Runs) {
 pub(super) async fn rebuilt(w: &mut Runs) {
     assert!(!w.remote, "a restart is @local");
     w.ops.take().expect("an engine").close().await;
-    let stores = read_stores(w.dir.path());
-    assert!(!stores.is_empty(), "a read store");
-    for db in stores {
-        std::fs::remove_file(db).unwrap();
-    }
+    let dir = w.dir.path().to_owned();
+    super::aside("the removal of the read store", move || {
+        let stores = read_stores(&dir);
+        assert!(!stores.is_empty(), "a read store");
+        for db in stores {
+            std::fs::remove_file(db).unwrap();
+        }
+    })
+    .await;
     super::open_again(w).await;
 }
 

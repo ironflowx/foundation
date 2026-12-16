@@ -9,9 +9,10 @@ mod ledger_log;
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cucumber::writer::Stats as _;
 use cucumber::{World, given, then, when};
@@ -173,6 +174,26 @@ impl Served for Runs {
     }
 }
 
+/// A World of a run file, whose engine writes to a directory of the World's own, which
+/// [`scratch_dir`] makes. [`run`]'s After hook removes it on a thread of its own ([`Aside`]) once
+/// the engine is closed. If the hook does not start that thread, the World's drop removes it, on
+/// the thread that polls the scenarios.
+pub trait Scratch {
+    fn dir(&mut self) -> &mut TempDir;
+}
+
+impl Scratch for Runs {
+    fn dir(&mut self) -> &mut TempDir {
+        &mut self.dir
+    }
+}
+
+/// A new directory for a [`Scratch`] World, made [`aside`].
+pub(super) async fn scratch_dir() -> TempDir {
+    let what = "the creation of the scenario's directory";
+    aside(what, || tempfile::tempdir().unwrap()).await
+}
+
 impl fmt::Debug for Runs {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Runs")
@@ -222,13 +243,197 @@ fn scopes(text: &str) -> BTreeSet<Scope> {
         .collect()
 }
 
+/// How long [`Aside`] gives its work: far more than a loaded machine takes to read or remove a
+/// scenario's files.
+const ASIDE: Duration = Duration::from_secs(60);
+
+/// What `f` returns, run on a thread of its own: [`Aside::start`], then [`Aside::wait`].
+async fn aside<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+    Aside::start(f).wait(what).await
+}
+
+/// Work on a thread of its own. One thread polls all of a feature's scenarios, so a step that
+/// waits on it holds the calls of the others: a host closes a connection that sends nothing for
+/// 10 seconds (the app's issue #11). The thread is not one of the runtime's blocking pool,
+/// because the runtime waits for those when it shuts down: a thread left behind here ends with
+/// the process. [`aside_yields`] checks that a step lets its thread run while the work waits.
+///
+/// An `Aside` that is dropped before its work is joined (its wait failed, or was dropped) gives
+/// the thread's handle to a new thread ([`aside_drop`]). Work that is done holds its value in
+/// that handle, and the handle's drop drops the value: on the step's thread, its drop could wait
+/// too. [`aside_hands_over`] checks this.
+struct Aside<T: Send + 'static> {
+    thread: Option<std::thread::JoinHandle<(T, Duration)>>,
+    started: Instant,
+}
+
+impl<T: Send + 'static> Aside<T> {
+    /// Starts `f` on its thread, which times `f`.
+    fn start(f: impl FnOnce() -> T + Send + 'static) -> Self {
+        let started = Instant::now();
+        let thread = std::thread::spawn(move || (f(), started.elapsed()));
+        Self {
+            thread: Some(thread),
+            started,
+        }
+    }
+
+    /// What the work returns. The step fails, and names `what`, if the work takes longer than
+    /// [`ASIDE`]. Each time, the clock is read before the thread is asked, so work that is not
+    /// done when asked was not done in the time read. Work that ends past the bound, before the
+    /// next ask, fails by its thread's own time. Its value is then dropped [`aside_drop`]. The
+    /// bound is on the work: the join after it waits for the thread to end, which it does not
+    /// bound.
+    async fn wait(mut self, what: &str) -> T {
+        let thread = loop {
+            let waited = self.started.elapsed();
+            if let Some(thread) = self.thread.take_if(|thread| thread.is_finished()) {
+                break thread;
+            }
+            assert!(waited < ASIDE, "{what}: not done in {ASIDE:?}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        let (value, took) = thread
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        if took >= ASIDE {
+            aside_drop(value);
+            panic!("{what}: not done in {ASIDE:?}: it took {took:?}");
+        }
+        value
+    }
+}
+
+impl<T: Send + 'static> Drop for Aside<T> {
+    fn drop(&mut self) {
+        if let Some(thread) = self.thread.take() {
+            aside_drop(thread);
+        }
+    }
+}
+
+/// Drops `value` on a thread of its own, because its drop can wait. If that thread cannot start,
+/// `value` is dropped here.
+fn aside_drop(value: impl Send + 'static) {
+    let _ = std::thread::Builder::new().spawn(move || drop(value));
+}
+
+/// Whether [`run`] has checked [`aside`] in this process.
+static ASIDE_CHECKED: AtomicBool = AtomicBool::new(false);
+
+/// How long [`aside_yields`] lets the work's wait go on before it releases it.
+const ASIDE_HELD: Duration = Duration::from_millis(500);
+
+/// How long each wait of [`aside_yields`] and [`aside_hands_over`] for what it needs goes on:
+/// past it, the check fails.
+const BACKSTOP: Duration = Duration::from_secs(10);
+
+/// A step that awaits [`aside`] lets its thread run while the work waits. The work tells, from
+/// its own thread, that its wait began. A future joined with the step, on the step's thread, then
+/// lets [`ASIDE_HELD`] pass, sees one more poll of `aside` that answers Pending, and only then
+/// releases the work. Each of that future's two waits ends [`BACKSTOP`] after its own start; the
+/// work waits twice as long for its release, so it outlasts both. An `aside` that runs its work
+/// on the step's thread, that joins at once, or that yields for less than `ASIDE_HELD` and then
+/// blocks, holds the step's thread until the work gives up, and then fails. This check does not
+/// time a poll: it does not find an `aside` whose poll holds the step's thread for a time that
+/// ends before the work gives up, such as one that yields for longer than `ASIDE_HELD` and only
+/// then blocks.
+async fn aside_yields() {
+    let here = std::thread::current().id();
+    let (began, wait_began) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let waits = aside("the wait of aside's check", move || {
+        began.send(std::thread::current().id()).unwrap();
+        released.recv_timeout(2 * BACKSTOP).is_ok()
+    });
+    let pending = &AtomicUsize::new(0);
+    let mut waits = std::pin::pin!(waits);
+    let counted = std::future::poll_fn(|cx| {
+        let poll = waits.as_mut().poll(cx);
+        if poll.is_pending() {
+            pending.fetch_add(1, Ordering::Relaxed);
+        }
+        poll
+    });
+    // Each of its two waits ends `BACKSTOP` after its own start. If one ends, `release` is
+    // dropped, which ends the work's wait, and the assert after the join names the fault.
+    let releases = async move {
+        let start = Instant::now();
+        let thread = loop {
+            if let Ok(thread) = wait_began.try_recv() {
+                break thread;
+            }
+            if start.elapsed() >= BACKSTOP {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        };
+        assert_ne!(thread, here, "aside runs its work on a thread of its own");
+        let began = Instant::now();
+        tokio::time::sleep(ASIDE_HELD).await;
+        let seen = pending.load(Ordering::Relaxed);
+        while pending.load(Ordering::Relaxed) == seen {
+            if began.elapsed() >= BACKSTOP {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let _ = release.send(());
+    };
+    let (was_released, ()) = tokio::join!(biased; counted, releases);
+    assert!(
+        was_released,
+        "the step that awaits aside yields while its work waits"
+    );
+}
+
+/// An [`Aside`] that is dropped before its work is joined does not drop the work's value on the
+/// step's thread. The work is done before the drop, so its value is in the thread's handle; the
+/// value tells the thread that drops it.
+async fn aside_hands_over() {
+    struct Tells(Sender<std::thread::ThreadId>);
+    impl Drop for Tells {
+        fn drop(&mut self) {
+            let _ = self.0.send(std::thread::current().id());
+        }
+    }
+    let here = std::thread::current().id();
+    let (tell, dropped) = std::sync::mpsc::channel();
+    let work = Aside::start(move || Tells(tell));
+    // The clock is read before the thread is asked, as in `Aside::wait`.
+    let start = Instant::now();
+    loop {
+        let waited = start.elapsed();
+        if work
+            .thread
+            .as_ref()
+            .is_some_and(|thread| thread.is_finished())
+        {
+            break;
+        }
+        assert!(
+            waited < BACKSTOP,
+            "the work of aside's check of its drop: not done in {BACKSTOP:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    drop(work);
+    let on = dropped
+        .recv_timeout(BACKSTOP)
+        .expect("the value of a dropped aside is dropped");
+    assert_ne!(
+        on, here,
+        "an aside dropped before its join drops its work's value on a thread of its own"
+    );
+}
+
 impl Runs {
-    fn new() -> Self {
+    async fn new() -> Self {
         Self {
             remote: false,
             clock: ManualClock::new(Timestamp::from_millis(T)),
             ops: None,
-            dir: tempfile::tempdir().unwrap(),
+            dir: scratch_dir().await,
             bootstrap: None,
             builder: None,
             executor: None,
@@ -528,13 +733,17 @@ impl Runs {
 
     /// Both adapters own their engine's directory. After GetRun's fold barrier, a repeat cannot
     /// have changed its log, even if it would have written the same values to the read store.
-    fn log(&self) -> Vec<(std::ffi::OsString, Vec<u8>)> {
+    /// The files are read [`aside`].
+    async fn log(&self) -> Vec<(std::ffi::OsString, Vec<u8>)> {
         let root = if self.remote {
             self.dir.path().join("data")
         } else {
             self.dir.path().to_path_buf()
         };
-        ledger_log::log(&root)
+        aside("the read of the ledger's log", move || {
+            ledger_log::log(&root)
+        })
+        .await
     }
 
     /// The builder emits `req`, which must be taken: its answer.
@@ -2575,11 +2784,16 @@ async fn first_completes(w: &mut Runs) {
 }
 
 /// Runs `file` through the door or on the engine, its pending cases apart: whether a case failed,
-/// how many passed, and how many pending cases ran without passing.
-pub async fn run<W: World + cucumber::codegen::WorldInventory + Served + fmt::Debug>(
+/// how many passed, and how many pending cases ran without passing. The first call in a process
+/// first checks [`aside`] ([`aside_yields`], [`aside_hands_over`]).
+pub async fn run<W: World + cucumber::codegen::WorldInventory + Served + Scratch + fmt::Debug>(
     file: &'static str,
     remote: bool,
 ) -> (bool, usize, usize) {
+    if !ASIDE_CHECKED.swap(true, Ordering::Relaxed) {
+        aside_yields().await;
+        aside_hands_over().await;
+    }
     let pass = async |pending: bool| {
         let cucumber = W::cucumber::<&str>()
             .with_parser(super::Unescaped)
@@ -2589,10 +2803,21 @@ pub async fn run<W: World + cucumber::codegen::WorldInventory + Served + fmt::De
             })
             .after(move |_, _, _, _, world| {
                 Box::pin(async move {
-                    if let Some(ops) = world.and_then(Served::take_ops) {
+                    let Some(world) = world else { return };
+                    if let Some(ops) = world.take_ops() {
                         assert_eq!(matches!(ops, Adapter::Door(..)), remote, "the adapter");
                         ops.close().await;
                     }
+                    // The engine is closed, so its directory can go. Once its thread has
+                    // started, the removal is that thread's: the drop does not do it again on
+                    // this thread, whatever the wait finds. If the thread cannot start, the drop
+                    // still removes the directory. An error is ignored, as the drop ignores it.
+                    let path = world.dir().path().to_owned();
+                    let removal = Aside::start(move || std::fs::remove_dir_all(path));
+                    world.dir().disable_cleanup(true);
+                    let _ = removal
+                        .wait("the removal of the scenario's directory")
+                        .await;
                 })
             })
             .max_concurrent_scenarios(if remote { SERVED } else { 64 });
@@ -3164,11 +3389,11 @@ async fn execution_that(w: &mut Runs, did: String) {
 #[when("it sends the same call again")]
 async fn repeats_call(w: &mut Runs) {
     let run = w.run().await;
-    let before = w.log();
+    let before = w.log().await;
     w.clock.step(1);
     let second = w.repeated_call.as_ref().unwrap().send(w).await;
     assert_eq!(w.run().await, run);
-    assert!(w.log() == before, "the repeat appended a record");
+    assert!(w.log().await == before, "the repeat appended a record");
     w.repeated_again = Some(second);
 }
 
