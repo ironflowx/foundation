@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cucumber::writer::Stats as _;
@@ -20,6 +20,7 @@ use ironflowx_proto::{
 use tempfile::TempDir;
 
 use super::adapter::{Adapter, SERVED, selected};
+use super::runs::{aside, remove_aside, scratch_dir};
 
 /// How many scenarios run on the engine, and through the door, an outline once per example, so no
 /// example goes unnoticed.
@@ -35,8 +36,10 @@ pub struct Tenancy {
     remote: bool,
     // Before `dir`: the engine must close before its directory goes.
     engine: Option<Adapter>,
-    /// A second engine, with its own directory (ACC-009).
-    other: Option<(Engine, TempDir)>,
+    /// A second engine (ACC-009, ACC-024), before its directory.
+    other: Option<Engine>,
+    /// The second engine's directory.
+    other_dir: Option<TempDir>,
     dir: TempDir,
     clock: ManualClock,
     /// The bootstrap key's text, as the first open returned it.
@@ -112,13 +115,33 @@ fn scopes(text: &str) -> BTreeSet<Scope> {
         .collect()
 }
 
+/// Every path in `root`, with a file's bytes.
+fn read_directory(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    let mut out = BTreeMap::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path.clone());
+                out.insert(path, None);
+            } else {
+                let bytes = std::fs::read(&path).unwrap();
+                out.insert(path, Some(bytes));
+            }
+        }
+    }
+    out
+}
+
 impl Tenancy {
-    fn new() -> Self {
+    async fn new() -> Self {
         Self {
             remote: false,
             engine: None,
             other: None,
-            dir: tempfile::tempdir().unwrap(),
+            other_dir: None,
+            dir: scratch_dir().await,
             clock: clock(),
             bootstrap_key: None,
             returned: None,
@@ -147,23 +170,11 @@ impl Tenancy {
         }
     }
 
-    /// Every path in the directory, with a file's bytes.
-    fn read_directory(&self) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
-        let mut out = BTreeMap::new();
-        let mut stack = vec![self.dir.path().to_path_buf()];
-        while let Some(dir) = stack.pop() {
-            for entry in std::fs::read_dir(dir).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    stack.push(path.clone());
-                    out.insert(path, None);
-                } else {
-                    let bytes = std::fs::read(&path).unwrap();
-                    out.insert(path, Some(bytes));
-                }
-            }
-        }
-        out
+    /// Every path in the directory, with a file's bytes, read [`aside`].
+    async fn read_directory(&self) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+        let root = self.dir.path().to_owned();
+        let what = "the read of the scenario's directory";
+        aside(what, move || read_directory(&root)).await
     }
 
     async fn open(&mut self) {
@@ -187,6 +198,16 @@ impl Tenancy {
         }
         self.engine = Some(Adapter::Engine(opened.engine));
         Ok(())
+    }
+
+    /// Opens a second engine in a new directory, and returns the text of the key it minted. The
+    /// World holds the directory before the open, and the engine before a step checks it. So the
+    /// After hook closes the engine and removes the directory, also when a step fails.
+    async fn open_other(&mut self) -> Option<String> {
+        let dir = self.other_dir.insert(scratch_dir().await).path().to_owned();
+        let Opened { engine, minted, .. } = Engine::open(&dir, clock(), None).await.unwrap();
+        self.other = Some(engine);
+        minted.map(|key| key.expose().to_owned())
     }
 
     /// Closes the engine, if it is open, and opens it again, keeping how the open ended.
@@ -431,16 +452,17 @@ async fn same_environment(w: &mut Tenancy) {
 #[when("two engines are opened in two fresh directories")]
 async fn two_engines(w: &mut Tenancy) {
     w.open().await;
-    let dir = tempfile::tempdir().unwrap();
-    let Opened { engine, minted, .. } = Engine::open(dir.path(), clock(), None).await.unwrap();
-    let key = call(minted.expect("the second engine's bootstrap key").expose());
-    let mut envs = engine
+    let minted = w.open_other().await;
+    let key = call(&minted.expect("the second engine's bootstrap key"));
+    let mut envs = w
+        .other
+        .as_ref()
+        .unwrap()
         .list_environments(&key, ListEnvironmentsRequest {})
         .await
         .unwrap();
     assert_eq!(envs.len(), 1, "{envs:?}");
     w.other_env = envs.pop();
-    w.other = Some((engine, dir));
 }
 
 #[then("their environments have different IDs and different project IDs")]
@@ -493,10 +515,8 @@ async fn lists_presenting(w: &mut Tenancy, key: String) {
 #[given("a second engine opened in another fresh directory, and its bootstrap key")]
 async fn second_engine(w: &mut Tenancy) {
     w.open().await;
-    let dir = tempfile::tempdir().unwrap();
-    let Opened { engine, minted, .. } = Engine::open(dir.path(), clock(), None).await.unwrap();
-    w.other_key = Some(minted.unwrap().expose().to_owned());
-    w.other = Some((engine, dir));
+    let minted = w.open_other().await;
+    w.other_key = Some(minted.expect("the second engine's bootstrap key"));
 }
 
 #[when("a client presenting that key lists events on the first engine")]
@@ -1305,30 +1325,33 @@ async fn emitted_and_closed(w: &mut Tenancy, name: String) {
 #[when(
     regex = r"^the (control plane file is deleted|control plane file and the lock file are deleted|environment's ledger directory is deleted|environment's ledger directory is emptied)$"
 )]
-fn lost(w: &mut Tenancy, what: String) {
-    let root = w.dir.path();
-    let entries = std::fs::read_dir(root.join("ledgers")).unwrap();
-    let ledgers: Vec<_> = entries.map(|e| e.unwrap().path()).collect();
-    let [ledger] = ledgers.as_slice() else {
-        panic!("one ledger: {ledgers:?}");
-    };
-    match what.as_str() {
-        "control plane file is deleted" => {
-            std::fs::remove_file(root.join("control.db")).unwrap();
+async fn lost(w: &mut Tenancy, what: String) {
+    let root = w.dir.path().to_owned();
+    aside("the loss in the scenario's directory", move || {
+        let entries = std::fs::read_dir(root.join("ledgers")).unwrap();
+        let ledgers: Vec<_> = entries.map(|e| e.unwrap().path()).collect();
+        let [ledger] = ledgers.as_slice() else {
+            panic!("one ledger: {ledgers:?}");
+        };
+        match what.as_str() {
+            "control plane file is deleted" => {
+                std::fs::remove_file(root.join("control.db")).unwrap();
+            }
+            "control plane file and the lock file are deleted" => {
+                std::fs::remove_file(root.join("control.db")).unwrap();
+                std::fs::remove_file(root.join("engine.lock")).unwrap();
+            }
+            "environment's ledger directory is deleted" => {
+                std::fs::remove_dir_all(ledger).unwrap();
+            }
+            _ => {
+                std::fs::remove_dir_all(ledger).unwrap();
+                std::fs::create_dir(ledger).unwrap();
+            }
         }
-        "control plane file and the lock file are deleted" => {
-            std::fs::remove_file(root.join("control.db")).unwrap();
-            std::fs::remove_file(root.join("engine.lock")).unwrap();
-        }
-        "environment's ledger directory is deleted" => {
-            std::fs::remove_dir_all(ledger).unwrap();
-        }
-        _ => {
-            std::fs::remove_dir_all(ledger).unwrap();
-            std::fs::create_dir(ledger).unwrap();
-        }
-    }
-    w.contents = Some(w.read_directory());
+    })
+    .await;
+    w.contents = Some(w.read_directory().await);
 }
 
 #[when("the engine is opened again")]
@@ -1349,11 +1372,11 @@ fn layout_refused(w: &mut Tenancy, refusal: String) {
 }
 
 #[then("no key is returned, and nothing in the directory changed but the lock file")]
-fn only_the_lock_changed(w: &mut Tenancy) {
+async fn only_the_lock_changed(w: &mut Tenancy) {
     assert_eq!(w.returned, None);
     let lock = w.dir.path().join("engine.lock");
     let mut before = w.contents.take().unwrap();
-    let mut after = w.read_directory();
+    let mut after = w.read_directory().await;
     before.remove(&lock);
     after.remove(&lock);
     assert!(after == before, "{:?}", after.keys());
@@ -1363,13 +1386,13 @@ fn only_the_lock_changed(w: &mut Tenancy) {
 async fn ledger_alone(w: &mut Tenancy) {
     let ledger = Ledger::open(w.dir.path(), new_env_ref(), w.clock.clone()).await;
     ledger.expect("a ledger opens").close().await;
-    w.contents = Some(w.read_directory());
+    w.contents = Some(w.read_directory().await);
 }
 
 #[then("nothing in the directory changed")]
-fn nothing_changed(w: &mut Tenancy) {
+async fn nothing_changed(w: &mut Tenancy) {
     let before = w.contents.take().unwrap();
-    let after = w.read_directory();
+    let after = w.read_directory().await;
     assert!(after == before, "{:?}", after.keys());
 }
 
@@ -1410,8 +1433,10 @@ async fn bootstrap_revoked_itself(w: &mut Tenancy) {
 }
 
 #[when(regex = r"^an admin key is recovered from the (?:fresh )?engine directory$")]
-fn recovers(w: &mut Tenancy) {
-    match recover_admin_key(w.dir.path(), w.clock.clone()) {
+async fn recovers(w: &mut Tenancy) {
+    let (root, clock) = (w.dir.path().to_owned(), w.clock.clone());
+    let what = "the recovery of an admin key";
+    match aside(what, move || recover_admin_key(&root, clock)).await {
         Ok(key) => {
             w.texts.insert("R".into(), key.expose().to_owned());
         }
@@ -1454,8 +1479,8 @@ fn recovery_not_ready(w: &mut Tenancy) {
 }
 
 #[then("the directory is still empty")]
-fn still_empty(w: &mut Tenancy) {
-    assert_eq!(w.read_directory(), BTreeMap::new());
+async fn still_empty(w: &mut Tenancy) {
+    assert_eq!(w.read_directory().await, BTreeMap::new());
 }
 
 /// Runs every tenancy scenario, through the door or on the engine: whether any failed, and how
@@ -1473,15 +1498,16 @@ pub async fn run(parser: super::Unescaped, remote: bool) -> (bool, usize) {
         })
         .after(move |_, _, _, _, world| {
             Box::pin(async move {
-                if let Some(w) = world {
-                    if let Some(engine) = w.engine.take() {
-                        assert_eq!(matches!(engine, Adapter::Door(..)), remote, "the adapter");
-                        engine.close().await;
-                    }
-                    if let Some((engine, _dir)) = w.other.take() {
-                        engine.close().await;
-                    }
+                let Some(w) = world else { return };
+                if let Some(engine) = w.engine.take() {
+                    assert_eq!(matches!(engine, Adapter::Door(..)), remote, "the adapter");
+                    engine.close().await;
                 }
+                if let Some(engine) = w.other.take() {
+                    engine.close().await;
+                }
+                // Both engines are closed, so their directories can go.
+                remove_aside(std::iter::once(&mut w.dir).chain(&mut w.other_dir)).await;
             })
         })
         .max_concurrent_scenarios(if remote { SERVED } else { 64 })
