@@ -273,6 +273,14 @@ pub struct ControlPlane {
     conn: Mutex<Connection>,
 }
 
+/// Tells the hook before the connection closes.
+#[cfg(feature = "__fault-points")]
+impl Drop for ControlPlane {
+    fn drop(&mut self) {
+        ironflowx_core::reach_fault_point(ironflowx_core::FaultPoint::ControlPlaneClosing);
+    }
+}
+
 impl ControlPlane {
     /// Opens `path`, creating it with an empty schema if missing.
     ///

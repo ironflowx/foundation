@@ -71,6 +71,9 @@ pub enum FaultPoint {
     BeforeAdminKeyLink,
     /// The final name is linked, before the temporary name is removed or the directory synced.
     AfterAdminKeyLink,
+    /// The control plane's connection is about to close, which can checkpoint its WAL and sync
+    /// it. An observation only.
+    ControlPlaneClosing,
 }
 
 impl FaultPoint {
@@ -107,6 +110,7 @@ impl FaultPoint {
             Self::AfterRecoveredCommit => "after-recovered-commit",
             Self::BeforeAdminKeyLink => "before-admin-key-link",
             Self::AfterAdminKeyLink => "after-admin-key-link",
+            Self::ControlPlaneClosing => "control-plane-closing",
         }
     }
 }

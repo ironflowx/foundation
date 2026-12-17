@@ -1,4 +1,5 @@
 use std::future::poll_fn;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::task::Poll;
 use std::time::Duration;
@@ -95,6 +96,16 @@ fn close_waits_for_a_cancelled_key_write() {
             .unwrap()
             .unwrap();
         assert!(poll_fn(|cx| Poll::Ready(close.as_mut().poll(cx).is_pending())).await);
+        // A close that did not wait for the key write has queued the drop of its last parts by
+        // now. This job finishes on the same thread only after that drop.
+        timeout(Duration::from_secs(5), tokio::task::spawn_blocking(|| {}))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            poll_fn(|cx| Poll::Ready(close.as_mut().poll(cx).is_pending())).await,
+            "close waits for the cancelled key write"
+        );
 
         resume.send(()).unwrap();
         timeout(Duration::from_secs(5), close).await.unwrap();
@@ -105,4 +116,52 @@ fn close_waits_for_a_cancelled_key_write() {
             .close()
             .await;
     });
+}
+
+/// A clock whose last copy panics as it drops, once armed: the engine's, which close drops.
+#[derive(Clone)]
+struct PanicsLast {
+    armed: Arc<AtomicBool>,
+    copies: Arc<()>,
+}
+
+impl Clock for PanicsLast {
+    fn now(&self) -> Timestamp {
+        HostClock.now()
+    }
+}
+
+impl Drop for PanicsLast {
+    fn drop(&mut self) {
+        if Arc::strong_count(&self.copies) == 1 && self.armed.load(Ordering::SeqCst) {
+            panic!("the clock's last copy drops");
+        }
+    }
+}
+
+/// A panic as close drops the engine's last parts reaches the caller of close, and the root is
+/// released all the same.
+#[tokio::test]
+async fn a_panic_as_close_drops_the_engine_reaches_its_caller() {
+    let dir = tempfile::tempdir().unwrap();
+    let armed = Arc::new(AtomicBool::new(false));
+    let clock = PanicsLast {
+        armed: armed.clone(),
+        copies: Arc::new(()),
+    };
+    let engine = Engine::open(dir.path(), clock, None).await.unwrap().engine;
+    armed.store(true, Ordering::SeqCst);
+    let closed = tokio::spawn(engine.close()).await;
+    let panic = closed.expect_err("close passes on the panic").into_panic();
+    assert_eq!(
+        panic.downcast_ref::<&str>(),
+        Some(&"the clock's last copy drops"),
+        "close passes on the clock's own panic"
+    );
+    Engine::open(dir.path(), HostClock, None)
+        .await
+        .expect("the root is released")
+        .engine
+        .close()
+        .await;
 }

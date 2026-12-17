@@ -149,13 +149,17 @@ impl Engine {
     }
 
     /// Closes the ledger and waits for submitted control-plane work before releasing the root.
-    /// What [`Engine::faulted`] gave stays pending unless the ledger has failed or does before
-    /// this returns.
+    /// Then it closes the control plane's connection, which can checkpoint and sync its WAL, and
+    /// releases the root, in that order, on one of the runtime's blocking threads: the task that
+    /// awaits close yields while they finish. If the runtime has shut down by then, they finish on
+    /// the thread that awaits close. What [`Engine::faulted`] gave stays pending unless the ledger
+    /// has failed or does before this returns.
     ///
     /// # Panics
     ///
-    /// Outside a tokio runtime, or on one that has shut down: the engine is dropped then, its
-    /// ledger's queue already ended.
+    /// Outside a tokio runtime, or on one that has shut down before the close starts: the engine
+    /// is dropped then, its ledger's queue already ended. If a part of the engine panics as it
+    /// drops, its clock for example, the parts after it drop, then the panic reaches the caller.
     pub async fn close(self) {
         self.close_with_state().await;
     }
@@ -169,8 +173,24 @@ impl Engine {
     ///
     /// As [`Self::close`].
     pub async fn close_with_state(self) -> LedgerState {
+        // The other fields stay in `self` until both waits end: a close dropped part way, or a
+        // panic, drops them in their order, the control plane before the root's lock.
         let at_start = self.ledger.close_with_state().await;
         self.control_jobs.closed().await;
+        // The rest drops in the same order, but off the runtime.
+        let rest = (
+            self.control,
+            self.clock,
+            self.drain,
+            self.control_jobs,
+            self.lock,
+        );
+        if let Err(e) = tokio::task::spawn_blocking(move || drop(rest)).await
+            && let Ok(panic) = e.try_into_panic()
+        {
+            std::panic::resume_unwind(panic);
+        }
+        // Otherwise the runtime has shut down, and has dropped the rest before it answered.
         at_start
     }
 
