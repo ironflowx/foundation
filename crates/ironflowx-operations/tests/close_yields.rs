@@ -23,6 +23,9 @@ use tokio::time::timeout;
 
 /// How long the hook holds a close or an append for the test's release.
 const HOLD: Duration = Duration::from_secs(20);
+/// How long the test waits for the end of a hold: `HOLD` and 10 s for a loaded machine, so that a
+/// hold the test did not release ends first and the test fails with the hook's answer.
+const HOLD_ENDS: Duration = HOLD.saturating_add(Duration::from_secs(10));
 
 /// What the hook saw at the control plane's close.
 struct Seen {
@@ -140,7 +143,7 @@ fn close_lets_its_thread_run_while_the_control_plane_closes() {
         };
         let ((), checked) = tokio::join!(close, timeout(Duration::from_secs(30), release));
         let (seen, returned_first) = checked.expect("close reaches the control plane's close");
-        let released = timeout(Duration::from_secs(30), hook_ended)
+        let released = timeout(HOLD_ENDS, hook_ended)
             .await
             .expect("the hook ends")
             .expect("the hook tells whether it was released");
@@ -220,7 +223,7 @@ fn a_dropped_close_closes_the_control_plane_before_it_releases_the_root() {
         let seen = seen
             .expect("the dropped close closes the control plane")
             .expect("the hook tells what it saw");
-        let went = timeout(Duration::from_secs(10), append_ended)
+        let went = timeout(HOLD_ENDS, append_ended)
             .await
             .expect("the append ends")
             .expect("the hook tells whether it was released");
