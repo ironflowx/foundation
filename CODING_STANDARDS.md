@@ -31,6 +31,19 @@ Judgement rules for review. Anything a tool can check belongs in CI instead (`ci
   default. One that fails there is fixed to wait for an event or given a bound a loaded machine
   meets, never a lower `P`; when the bound is a documented promise, the failure is a product
   finding.
+- **Inner waits end first.** A bound on a wait that holds other bounded waits (a thread's, a child
+  process's, a poll loop's) is longer than the sum of their bounds, a wait a loop repeats counted
+  each time and the cleanup after each counted too, with the margin a loaded machine needs. The
+  inner wait then fails first, with its own message, and stops what it started; an outer bound that
+  ends first leaves that running. A comment at the outer bound states the sum.
+- **A test's processes end with it.** A test that starts a process gives it to a guard as soon as
+  `spawn` returns, before anything that can panic, and waits for it with a bound. The guard kills
+  and reaps it however the test ends, a panic included, from its `Drop`. The guard does not panic,
+  since a panic in `Drop` while a panic unwinds aborts the test binary; it waits with a bound for
+  anything it did not kill, and writes to stderr a kill that fails or a process that does not end.
+  When the process can start processes of its own, the test starts it in a process group of its own
+  and the guard kills the group: killing the child alone leaves the child's children running
+  (`ironflowx-operations`' `tests/secrets.rs` shows `Group`).
 - **Claims say how they are known.** A finding, or a line of a PR, that a test cannot pass or that
   something never happens is marked *run* or *read*. A probe that met no error says how many times
   it tried.
