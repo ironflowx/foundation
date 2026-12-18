@@ -7,11 +7,13 @@
 
 mod leak;
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::hash::{BuildHasher, DefaultHasher, Hash, Hasher, RandomState};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
 use std::sync::{Mutex, mpsc};
@@ -27,7 +29,7 @@ use ironflowx_proto::{
     RevokeKeyRequest, WhoamiRequest,
 };
 use ironflowx_store::{Bootstrap, BootstrapState, ControlPlane, RecoverError};
-use leak::{COPY_BOUND, files, files_within, latin1, leak, leak_in};
+use leak::{COPY_BOUND, files, files_timed, files_within, latin1, leak, leak_in};
 
 const T: i64 = 1_800_000_000_000;
 const HOUR: i64 = 3_600_000;
@@ -549,14 +551,15 @@ fn no_secret_is_stored_or_logged() {
 /// link to the FIFO waits for a writer. So a `files` that reads through links fails this test at
 /// its wait, also one that does not use what it reads. A root that is a link is listed from the
 /// copy, not read through the link. A relative root that starts with `-` is listed: `cp` gets it as
-/// a path, not as an option. And a copy fails with a message: one that fails names the root
-/// and the exit status, and one that does not end within its bound names the root and the bound,
-/// ends then, and leaves no `cp`. `cp` gets the stdin, stdout and stderr of its caller. No file
-/// makes `cp -R` wait, and only `cp` can change the original between the copy and the read, so a
-/// child of this test finds a `cp` of its own first on its `PATH`. Each wait of this test is longer
-/// than the times that the waits in it allow together. The child, and each process that it starts,
-/// are in a [`Group`] that this test kills before it checks what the child did, also when `files`
-/// does not kill `cp`.
+/// a path, not as an option. And a copy fails with a message: one that fails names the root and
+/// the exit status, and one that does not end within its bound names the root and the bound, ends
+/// at the first look at `cp` at or after the bound, on a clock that the test scripts, and not
+/// before the bound on the real clock, and leaves no `cp`. `cp` gets the stdin, stdout and stderr
+/// of its caller. No file makes `cp -R` wait, and only `cp` can change the original between the
+/// copy and the read, so a child of this test finds a `cp` of its own first on its `PATH`. Each
+/// wait of this test is longer than the times that the waits in it allow together. The child, and
+/// each process that it starts, are in a [`Group`] that this test kills before it checks what the
+/// child did, also when `files` does not kill `cp`.
 #[test]
 fn a_copy_ends_or_fails_in_time() {
     if let Some(dir) = std::env::var_os(STAND_IN) {
@@ -645,15 +648,16 @@ fn a_copy_ends_or_fails_in_time() {
             // whether `TMPDIR` was relative, empty or not set.
             .current_dir(dir.path())
             .env("TMPDIR", dir.path().parent().unwrap())
-            // A backtrace would lengthen the panic the child times.
+            // A backtrace would lengthen each panic that the child catches.
             .env("RUST_BACKTRACE", "0")
             .stdin(input)
             .stdout(out)
             .stderr(err),
     );
-    // The times that the child's waits allow add up to 98 s: the bounds of its five copies, 10 s
-    // three times, 3 s and 5 s, each with the 10 s of `REAP_BOUND` for its `cp`, and 10 s for `ps`.
-    // Only this wait stops a copy that hangs.
+    // The times that the child's waits allow add up to 103 s: the bounds of its four copies on the
+    // real clock, 10 s three times and 3 s, the 10 s of `REAP_BOUND` for the `cp` of each of its
+    // six copies, and 10 s for `ps`. Its two copies on a scripted clock end at their third look at
+    // `cp`, which comes two 10 ms sleeps after the first. Only this wait stops a copy that hangs.
     let bound = Duration::from_secs(120);
     let status = ended(child, bound);
     // Before a check can fail: what the child left running does not outlive the test.
@@ -710,8 +714,8 @@ fn past_the_bound(dir: &Path) {
     let listed = files_within(Path::new("-root"), Duration::from_secs(10));
     assert_eq!(listed, [(PathBuf::from("file"), "dashed".to_owned())]);
     let root = dir.join("root");
-    let failure = |bound| {
-        let failed = std::panic::catch_unwind(|| files_within(&root, bound));
+    let failure = |copy: &dyn Fn() -> Vec<(PathBuf, String)>| {
+        let failed = std::panic::catch_unwind(AssertUnwindSafe(copy));
         let failed = failed.expect_err("the copy ended");
         // A message with arguments is a `String`, and one without a `&str`.
         match failed.downcast::<String>() {
@@ -720,28 +724,56 @@ fn past_the_bound(dir: &Path) {
         }
     };
     stand_in("read -r line; echo \"cp read $line\"; echo \"cp wrote $line\" >&2; exit 1");
-    let failed = failure(Duration::from_secs(10));
+    let failed = failure(&|| files_within(&root, Duration::from_secs(10)));
     let root_shown = root.display();
     assert_eq!(failed, format!("cp -R -H -- {root_shown}: exit status: 1"));
-    // It sleeps for 12 s: past 1.5 times the longer bound, so a `cp` that is not killed fails the
-    // time check, and short of the parent's wait, so it ends before that wait does.
-    // By its path: the child's directory is not this test's, so a relative entry of `PATH` would
-    // not find it.
+    // It sleeps for 12 s: past each bound below, so a `cp` that is not killed ends with its copy
+    // complete, and the copy does not fail; and short of the parent's wait, so it ends before that
+    // wait does. By its path: the child's directory is not this test's, so a relative entry of
+    // `PATH` would not find it.
     stand_in("exec /bin/sleep 12");
-    // Two bounds, each out of the window of the other: a deadline fixed at one value fails at one
-    // of them. A deadline late by less than half its bound passes: that is the margin for load.
+    let message =
+        |bound: Duration| format!("the copy of {root_shown} did not end within {bound:?}");
+    // On a clock that this test scripts, the copy reads the time as it starts `cp`, and then before
+    // each look at `cp`: at the start, 1 ms short of the bound, and at the bound. The looks are 10
+    // ms apart and `cp` sleeps 12 s, so `cp` is running at each, and the copy kills it at the third
+    // and fails, with four readings. A copy that waited past the bound would read a fifth, an hour
+    // on. Two bounds: a deadline fixed at one of them reads the wrong number of times at the other.
+    let (ms, hour) = (Duration::from_millis(1), Duration::from_secs(3_600));
     for bound in [3, 5].map(Duration::from_secs) {
-        let started = Instant::now();
-        let failed = failure(bound);
-        let took = started.elapsed();
-        let message = format!("the copy of {root_shown} did not end within {bound:?}");
-        assert_eq!(failed, message);
-        let in_time = took >= bound && took < bound + bound / 2;
-        assert!(
-            in_time,
-            "the copy failed after {took:?}, with a bound of {bound:?}"
+        let start = Instant::now();
+        let script = [
+            start,
+            start,
+            start + bound - ms,
+            start + bound,
+            start + bound + hour,
+        ];
+        let read = Cell::new(0);
+        let clock = || {
+            let at = script[read.get()];
+            read.set(read.get() + 1);
+            at
+        };
+        let failed = failure(&|| files_timed(&root, bound, clock));
+        assert_eq!(failed, message(bound));
+        let read = read.get();
+        assert_eq!(
+            read, 4,
+            "the copy read its clock {read} times, with a bound of {bound:?}"
         );
     }
+    // On the real clock, not before the bound: the copy is late only once that much time has
+    // passed. How long the kill, the reap and the panic take after that is not bounded here.
+    let bound = Duration::from_secs(3);
+    let started = Instant::now();
+    let failed = failure(&|| files_within(&root, bound));
+    let took = started.elapsed();
+    assert_eq!(failed, message(bound));
+    assert!(
+        took >= bound,
+        "the copy failed after {took:?}, with a bound of {bound:?}"
+    );
     // No child of this process is left, not even one that has ended and is not reaped: `ps` lists
     // that one too. By its path: macOS's search of `PATH` tries each directory with a new process,
     // and `ps` can list one that failed while the system still ends it.
@@ -776,7 +808,7 @@ fn past_the_bound(dir: &Path) {
 /// does not, it stays as a zombie, which uses a slot of a limit on processes: in a container, start
 /// an init as PID 1, as `docker run --init` does. If this test is killed from outside, the leader
 /// is left for 150 s at most, and the child until its waits end: with no defect in `files`, the
-/// times that they allow add up to 98 s.
+/// times that they allow add up to 103 s.
 struct Group {
     leader: Child,
     child: Option<Child>,

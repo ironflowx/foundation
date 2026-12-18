@@ -124,9 +124,20 @@ pub fn files(root: &Path) -> Vec<(PathBuf, String)> {
 
 /// As [`files`], with `bound` for the copy.
 pub fn files_within(root: &Path, bound: Duration) -> Vec<(PathBuf, String)> {
+    files_timed(root, bound, Instant::now)
+}
+
+/// As [`files_within`], with `now` as the copy's clock: the copy reads it once as it starts `cp`,
+/// and once before each look at `cp`. A test gives it a clock of its own to choose at which look
+/// the copy is past `bound`.
+pub fn files_timed(
+    root: &Path,
+    bound: Duration,
+    now: impl FnMut() -> Instant,
+) -> Vec<(PathBuf, String)> {
     let copy = tempfile::tempdir().unwrap();
     let copied = copy.path().join("root");
-    copy_within(root, &copied, bound);
+    copy_within(root, &copied, bound, now);
     let (mut out, mut stack) = (Vec::new(), vec![copied.clone()]);
     while let Some(dir) = stack.pop() {
         for entry in std::fs::read_dir(dir).unwrap() {
@@ -150,14 +161,14 @@ pub fn files_within(root: &Path, bound: Duration) -> Vec<(PathBuf, String)> {
 /// Copies `root` to `to` with `cp -R -H --`: `cp` follows `root` if it is a link, and copies each
 /// link in it as a link. `--` ends the options, so a `root` that starts with `-` is a path. It
 /// fails if `cp` fails. It looks at `cp` each 10 ms. If `cp` is still running at the first look at
-/// or after `bound`, it drops its [`Copying`], which kills `cp` and tries to reap it, and fails
-/// with a message that names `root` and `bound`. A `cp` that ended before that look, after `bound`
-/// or not, is not killed: its copy is complete, and is used. From its start, `cp` is in a
+/// or after `bound`, by `now`, it drops its [`Copying`], which kills `cp` and tries to reap it, and
+/// fails with a message that names `root` and `bound`. A `cp` that ended before that look, after
+/// `bound` or not, is not killed: its copy is complete, and is used. From its start, `cp` is in a
 /// [`Copying`], which also does so when a look at `cp` fails. `cp` gets this process's stdio, so
 /// its start opens no pipe: on macOS, std makes a pipe and only then sets close-on-exec on its
 /// ends, so a child that another thread starts in between would hold them.
-fn copy_within(root: &Path, to: &Path, bound: Duration) {
-    let started = Instant::now();
+fn copy_within(root: &Path, to: &Path, bound: Duration, mut now: impl FnMut() -> Instant) {
+    let started = now();
     let cp = Command::new("cp")
         .arg("-R")
         .arg("-H")
@@ -169,7 +180,7 @@ fn copy_within(root: &Path, to: &Path, bound: Duration) {
     loop {
         // Read before the look at `cp`: a `cp` is killed only when it was seen running past
         // `bound`. No sum of an `Instant` and `bound`, so a bound up to `Duration::MAX` works.
-        let late = started.elapsed() >= bound;
+        let late = now().saturating_duration_since(started) >= bound;
         if let Some(status) = cp.0.try_wait().unwrap() {
             assert!(status.success(), "cp -R -H -- {}: {status}", root.display());
             return;
