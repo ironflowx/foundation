@@ -130,7 +130,7 @@ fn timed_out(run: &Run) -> bool {
 /// the driver reads again at once, woken by the commit: a driver that missed the commit after its
 /// read would read again only when its sleep to "slow"'s deadline ends, 4 s on, as a sleep never
 /// ends early. The window holds no commit and no fire: the driver's wake and the start of its
-/// read. Then the clock is moved to "quick"'s deadline: the driver fires "quick" at it, and "slow",
+/// read, timed by the reading itself. Then the clock is moved to "quick"'s deadline: the driver fires "quick" at it, and "slow",
 /// 3 s ahead of the clock, stays queued.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_commit_that_sets_an_earlier_deadline_is_fired_on_time() {
@@ -146,11 +146,12 @@ async fn a_commit_that_sets_an_earlier_deadline_is_fired_on_time() {
     timeout(WATCHDOG, held).await.expect("held").unwrap();
     let quick = o.start("quick").await;
     // The test reads nothing until the driver has: the next reading is the driver's.
-    let next = o.clock.off_writer() + 1;
+    let read = o.clock.instant_of(o.clock.off_writer() + 1);
     let released = Instant::now();
     release.send(()).unwrap();
-    o.clock.read_off_writer(next).await;
-    let took = released.elapsed();
+    let read = timeout(WATCHDOG, read).await;
+    let read = read.expect("the driver read again").unwrap();
+    let took = read.saturating_duration_since(released);
     assert!(
         took < Duration::from_secs(4),
         "the driver read again {took:?} after it was let go"
@@ -166,7 +167,12 @@ async fn a_commit_that_sets_an_earlier_deadline_is_fired_on_time() {
         }
     });
     let run = fired.await.expect("the driver fired quick");
-    assert_eq!(run.ended_at, run.deadline, "fired at its deadline: {run:?}");
+    let at = Some(Timestamp::from_millis(T + 1_000));
+    assert_eq!(
+        (run.deadline, run.ended_at),
+        (at, at),
+        "fired at its deadline: {run:?}"
+    );
     let run = o.run(&slow).await;
     assert_eq!(run.status, RunStatus::Queued, "{run:?}");
     o.close(driver).await;

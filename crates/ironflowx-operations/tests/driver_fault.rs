@@ -29,8 +29,8 @@ static LOSE_APPEND: AtomicBool = AtomicBool::new(false);
 /// Once set, the next commit holds the writer once it has answered, before its fold, until the
 /// sender is dropped.
 static HOLD_FOLD: Mutex<Option<mpsc::Receiver<()>>> = Mutex::new(None);
-/// Once set, the next hold of a fold sends the instant it begins.
-static HOLD_BEGAN: Mutex<Option<oneshot::Sender<Instant>>> = Mutex::new(None);
+/// Once set, the next commit sends the instant its append is synced, before it answers.
+static SYNCED: Mutex<Option<oneshot::Sender<Instant>>> = Mutex::new(None);
 /// Whether a read waiting for a fold tells `READ_WAITING`.
 static TELL_READ: AtomicBool = AtomicBool::new(false);
 static READ_WAITING: Notify = Notify::const_new();
@@ -40,12 +40,14 @@ static READ_WAITS: Mutex<Option<oneshot::Sender<Instant>>> = Mutex::new(None);
 static ALONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn lose_the_writer(point: FaultPoint) {
+    if point == FaultPoint::AfterFsync
+        && let Some(synced) = SYNCED.lock().unwrap().take()
+    {
+        let _ = synced.send(Instant::now());
+    }
     if point == FaultPoint::AfterAck {
         let held = HOLD_FOLD.lock().unwrap().take();
         if let Some(go) = held {
-            if let Some(began) = HOLD_BEGAN.lock().unwrap().take() {
-                let _ = began.send(Instant::now());
-            }
             let _ = go.recv();
         }
     }
@@ -227,12 +229,12 @@ const WATCHDOG: Duration = Duration::from_secs(10);
 /// `T + 3 s`, ahead of the engine's clock but passed at the event time the next read judges at:
 /// the driver reads again at once, and fires it, and the last run fails. The writer is held once
 /// it has answered the first fire, before its fold, so the driver's next read waits for that fold:
-/// it begins to wait less than 4 s after the hold begins. The window holds the driver's wake on
-/// the answer and the start of its read, not the fire of 500 runs nor its fold, which take seconds
-/// on a loaded machine. A driver that slept after the fire, to its next wake-up, would begin that
-/// read 5 s after the answer at the least, as a sleep never ends early: 1 s is left for the
-/// writer's step from its answer to the hold. One that slept to that deadline by the clock would
-/// never fire it.
+/// it begins to wait less than 4 s after the fire's append is synced. The window holds the
+/// writer's answer, the driver's wake on it and the start of its read, not the decision and append
+/// of 500 runs nor their fold, which take seconds on a loaded machine. A driver that slept after
+/// the fire, to its next wake-up, would begin that read 5 s after the answer at the least, as a
+/// sleep never ends early, and the answer comes after the sync. One that slept to that deadline by
+/// the clock would never fire it.
 #[tokio::test]
 async fn after_a_full_batch_the_driver_fires_again_at_once() {
     let _alone = ALONE.lock().await;
@@ -279,23 +281,22 @@ async fn after_a_full_batch_the_driver_fires_again_at_once() {
     let submitted = clock.on_writer();
     let (let_go, go) = mpsc::channel();
     *HOLD_FOLD.lock().unwrap() = Some(go);
-    let (began, hold_began) = oneshot::channel();
-    *HOLD_BEGAN.lock().unwrap() = Some(began);
+    let (synced, fire_synced) = oneshot::channel();
+    *SYNCED.lock().unwrap() = Some(synced);
     let (waits, read_waits) = oneshot::channel();
     *READ_WAITS.lock().unwrap() = Some(waits);
     let driver = tokio::spawn({
         let engine = engine.clone();
         async move { engine.drive_timers().await }
     });
-    let held = timeout(WATCHDOG, hold_began).await;
-    let held = held.expect("the writer held the fire's fold").unwrap();
+    let synced = timeout(WATCHDOG, fire_synced).await;
+    let synced = synced.expect("the fire's append was synced").unwrap();
     let read = timeout(WATCHDOG, read_waits).await;
     let read = read.expect("the driver's read waits for the fold").unwrap();
-    // The driver may begin its read before the writer reaches the hold, after its answer.
-    let took = read.saturating_duration_since(held);
+    let took = read.saturating_duration_since(synced);
     assert!(
         took < Duration::from_secs(4),
-        "the driver read again {took:?} after the writer held the full batch's fold"
+        "the driver read again {took:?} after the full batch's append was synced"
     );
     drop(let_go);
     let fired = timeout(WATCHDOG, async {
