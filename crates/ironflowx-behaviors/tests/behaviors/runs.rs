@@ -175,9 +175,9 @@ impl Served for Runs {
 }
 
 /// A World of a run file, whose engine writes to a directory of the World's own, which
-/// [`scratch_dir`] makes. [`run`]'s After hook removes it on a thread of its own ([`Aside`]) once
-/// the engine is closed. If the hook does not start that thread, the World's drop removes it, on
-/// the thread that polls the scenarios.
+/// [`scratch_dir`] makes. [`run`]'s After hook removes it with [`remove_aside`] once the engine is
+/// closed. If the hook does not start that removal, the World's drop removes it, on the thread that
+/// polls the scenarios.
 pub trait Scratch {
     fn dir(&mut self) -> &mut TempDir;
 }
@@ -192,6 +192,37 @@ impl Scratch for Runs {
 pub(super) async fn scratch_dir() -> TempDir {
     let what = "the creation of the scenario's directory";
     aside(what, || tempfile::tempdir().unwrap()).await
+}
+
+/// Removes each of `dirs` on a thread of its own ([`Aside`]), and waits for each removal as
+/// [`aside`] does. Once its thread has started, a removal is that thread's: the directory's drop
+/// does not do it again on the step's thread, whatever the wait finds. Every removal starts before
+/// the first wait, so a wait that fails leaves no directory to a drop. If a thread cannot start,
+/// the drop still removes that directory. An error is ignored, as the drop ignores it.
+///
+/// The first removal that does not end within [`ASIDE`] fails the step or hook that waits. Its
+/// message names that directory. Then `remove_aside` does not wait for the other removals. Each
+/// removal that has not ended goes on in its thread, until it ends or the process ends. What it has
+/// not removed by then stays: the directory, in the system's temporary directory, and what is still
+/// in it. No later run reads it, uses it or removes it. `tempfile` gives each directory a new
+/// random name, and makes it only where no file has that name. The directory stays until a person,
+/// or the system's cleaning of its temporary directory, removes it. Nothing here tries again. A
+/// second removal would wait as the first one does, and on the step's thread it would hold every
+/// scenario.
+pub(super) async fn remove_aside<'a>(dirs: impl IntoIterator<Item = &'a mut TempDir>) {
+    let removals: Vec<_> = dirs
+        .into_iter()
+        .map(|dir| {
+            let path = dir.path().to_owned();
+            let what = format!("the removal of the directory {}", path.display());
+            let removal = Aside::start(move || std::fs::remove_dir_all(path));
+            dir.disable_cleanup(true);
+            (what, removal)
+        })
+        .collect();
+    for (what, removal) in removals {
+        let _ = removal.wait(&what).await;
+    }
 }
 
 impl fmt::Debug for Runs {
@@ -248,7 +279,10 @@ fn scopes(text: &str) -> BTreeSet<Scope> {
 const ASIDE: Duration = Duration::from_secs(60);
 
 /// What `f` returns, run on a thread of its own: [`Aside::start`], then [`Aside::wait`].
-async fn aside<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+pub(super) async fn aside<T: Send + 'static>(
+    what: &str,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> T {
     Aside::start(f).wait(what).await
 }
 
@@ -2808,16 +2842,8 @@ pub async fn run<W: World + cucumber::codegen::WorldInventory + Served + Scratch
                         assert_eq!(matches!(ops, Adapter::Door(..)), remote, "the adapter");
                         ops.close().await;
                     }
-                    // The engine is closed, so its directory can go. Once its thread has
-                    // started, the removal is that thread's: the drop does not do it again on
-                    // this thread, whatever the wait finds. If the thread cannot start, the drop
-                    // still removes the directory. An error is ignored, as the drop ignores it.
-                    let path = world.dir().path().to_owned();
-                    let removal = Aside::start(move || std::fs::remove_dir_all(path));
-                    world.dir().disable_cleanup(true);
-                    let _ = removal
-                        .wait("the removal of the scenario's directory")
-                        .await;
+                    // The engine is closed, so its directory can go.
+                    remove_aside([world.dir()]).await;
                 })
             })
             .max_concurrent_scenarios(if remote { SERVED } else { 64 });

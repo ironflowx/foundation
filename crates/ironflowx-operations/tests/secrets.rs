@@ -464,7 +464,7 @@ fn no_secret_is_stored_or_logged() {
     assert_eq!(leak(&unknown, [high_key.expose()]), Some("a key's text"));
     assert_eq!(leak("ixk_<key-id>_<secret>", [high_key.expose()]), None);
     // It reads a file, and the path of one and of a directory, also one that is raw bits, or bits
-    // written as the characters of those numbers.
+    // written as the characters of those numbers; and the target of a link, as it reads a path.
     let accents = "\u{e9}".repeat(16);
     let id = "019a9f3e-7c2b-7d41-8a3e-2000000000ff".parse().unwrap();
     let accented = mint(id, accents.as_bytes().try_into().unwrap()).0;
@@ -475,6 +475,15 @@ fn no_secret_is_stored_or_logged() {
     std::fs::write(dir.path().join(&text[..21]), "").unwrap();
     std::fs::write(dir.path().join("file"), text).unwrap();
     std::fs::write(dir.path().join("fine"), "fine").unwrap();
+    let high_chars = latin1(&high[..16]);
+    for (link, to) in [
+        ("text_link", text),
+        ("bits_link", &accents[..16]),
+        ("chars_link", &high_chars),
+        ("fine_link", "fine"),
+    ] {
+        std::os::unix::fs::symlink(to, dir.path().join(link)).unwrap();
+    }
     let held = files(dir.path());
     let keys = || [high_key.expose(), accented.expose()];
     let held = held
@@ -485,9 +494,13 @@ fn no_secret_is_stored_or_logged() {
     let expected = [
         (&text[..21], true),
         (text, true),
+        ("bits_link", true),
+        ("chars_link", true),
         ("file", true),
         ("fine", false),
-        (&latin1(&high[..16]), true),
+        ("fine_link", false),
+        ("text_link", true),
+        (&high_chars, true),
         (&accents[..16], true),
     ];
     assert_eq!(held, expected.map(|(path, held)| (Path::new(path), held)));
@@ -530,31 +543,52 @@ fn no_secret_is_stored_or_logged() {
 
 /// `files` ends, or fails, in time. A FIFO in the directory is listed with no bytes: `cp -R` copies
 /// it as a FIFO, with macOS's `cp` and GNU's alike, and a read of it waits for a writer. A file in
-/// a directory under the root is listed, and a link with the bytes of its target. And a copy fails
-/// with a message: one that fails names the root and the exit status, and one that does not end
-/// within its bound names the root and the bound, ends then, and leaves no `cp`. `cp` gets the
-/// stdin, stdout and stderr of its caller. No file makes `cp -R` wait, so a child of this test
-/// finds a `cp` of its own first on its `PATH`. Each wait of this test is longer than the times
-/// that the waits in it allow together. The child, and each process that it starts, are in a
-/// [`Group`] that this test kills before it checks what the child did, also when `files` does not
-/// kill `cp`.
+/// a directory under the root is listed. A link is listed with its target, whether it leads to a
+/// file in the root, to a file, a directory or a FIFO out of it, or to nothing: never with the
+/// bytes of a file it leads to, nor with what is under a directory it leads to. A read through the
+/// link to the FIFO waits for a writer. So a `files` that reads through links fails this test at
+/// its wait, also one that does not use what it reads. A root that is a link is listed from the
+/// copy, not read through the link. And a copy fails with a message: one that fails names the root
+/// and the exit status, and one that does not end within its bound names the root and the bound,
+/// ends then, and leaves no `cp`. `cp` gets the stdin, stdout and stderr of its caller. No file
+/// makes `cp -R` wait, and only `cp` can change the original between the copy and the read, so a
+/// child of this test finds a `cp` of its own first on its `PATH`. Each wait of this test is longer
+/// than the times that the waits in it allow together. The child, and each process that it starts,
+/// are in a [`Group`] that this test kills before it checks what the child did, also when `files`
+/// does not kill `cp`.
 #[test]
 fn a_copy_ends_or_fails_in_time() {
     if let Some(dir) = std::env::var_os(STAND_IN) {
         return past_the_bound(Path::new(&dir));
     }
+    // Each `mkfifo` is in a `Group` from its start, so it ends with this test.
+    let mkfifo = |at: &Path| {
+        let mut group = Group::new();
+        let made = ended(
+            group.start(Command::new("mkfifo").arg(at)),
+            Duration::from_secs(60),
+        );
+        drop(group);
+        assert!(made.expect("mkfifo did not end within 60 s").success());
+    };
     let dir = tempfile::tempdir().unwrap();
-    let mut mkfifo = Command::new("mkfifo")
-        .arg(dir.path().join("fifo"))
-        .spawn()
-        .unwrap();
-    let made = ended(&mut mkfifo, Duration::from_secs(60));
-    assert!(made.expect("mkfifo did not end within 60 s").success());
+    mkfifo(&dir.path().join("fifo"));
     std::fs::write(dir.path().join("file"), "bytes").unwrap();
     std::fs::create_dir(dir.path().join("sub")).unwrap();
     std::fs::write(dir.path().join("sub").join("inner"), "inner").unwrap();
     // Relative, so the link in the copy is to the file in the copy.
     std::os::unix::fs::symlink("file", dir.path().join("link")).unwrap();
+    // Out of the root: a file whose bytes are not its path, the directory that holds it, and a
+    // FIFO.
+    let away = tempfile::tempdir().unwrap();
+    std::fs::write(away.path().join("file"), "away").unwrap();
+    let (to_file, to_dir) = (away.path().join("file"), away.path().to_owned());
+    let to_fifo = away.path().join("fifo");
+    mkfifo(&to_fifo);
+    std::os::unix::fs::symlink(&to_file, dir.path().join("to_file")).unwrap();
+    std::os::unix::fs::symlink(&to_dir, dir.path().join("to_dir")).unwrap();
+    std::os::unix::fs::symlink(&to_fifo, dir.path().join("to_fifo")).unwrap();
+    std::os::unix::fs::symlink("nothing", dir.path().join("to_nothing")).unwrap();
     let (send, listed) = mpsc::channel();
     let root = dir.path().to_owned();
     std::thread::spawn(move || send.send(files(&root)).unwrap());
@@ -565,16 +599,25 @@ fn a_copy_ends_or_fails_in_time() {
     let mut listed = listed
         .unwrap_or_else(|error| panic!("files failed, or did not end within {wait:?}: {error}"));
     listed.sort();
+    // A link's target, in the two forms of a path: as text, and a character for each byte.
+    let target = |to: &Path| {
+        let raw = latin1(to.as_os_str().as_encoded_bytes());
+        format!("{}\n{raw}", to.display())
+    };
     let expected = [
-        ("fifo", ""),
-        ("file", "bytes"),
-        ("link", "bytes"),
-        ("sub", ""),
-        ("sub/inner", "inner"),
+        ("fifo", String::new()),
+        ("file", "bytes".to_owned()),
+        ("link", target(Path::new("file"))),
+        ("sub", String::new()),
+        ("sub/inner", "inner".to_owned()),
+        ("to_dir", target(&to_dir)),
+        ("to_fifo", target(&to_fifo)),
+        ("to_file", target(&to_file)),
+        ("to_nothing", target(Path::new("nothing"))),
     ];
     assert_eq!(
         listed,
-        expected.map(|(path, bytes)| (PathBuf::from(path), bytes.to_owned()))
+        expected.map(|(path, bytes)| (PathBuf::from(path), bytes))
     );
 
     let dir = tempfile::tempdir().unwrap();
@@ -601,8 +644,8 @@ fn a_copy_ends_or_fails_in_time() {
             .stdout(out)
             .stderr(err),
     );
-    // The times that the child's waits allow add up to 32 s: 10 s, 3 s and 5 s with half of each
-    // again, and 10 s. Only this wait stops a copy that hangs.
+    // The times that the child's waits allow add up to 42 s: 10 s twice, 3 s and 5 s with half of
+    // each again, and 10 s. Only this wait stops a copy that hangs.
     let status = ended(child, Duration::from_secs(60));
     // Before a check can fail: what the child left running does not outlive the test.
     drop(group);
@@ -632,6 +675,24 @@ fn past_the_bound(dir: &Path) {
         std::fs::write(&cp, format!("#!/bin/sh\n{script}\n")).unwrap();
         std::fs::set_permissions(&cp, std::fs::Permissions::from_mode(0o755)).unwrap();
     };
+    // A root that is a link: the stand-in copies, and then changes the original. So a read
+    // through the link finds the change, and a read of the copy does not.
+    let original = dir.join("original");
+    std::fs::create_dir(&original).unwrap();
+    std::fs::write(original.join("file"), "copied").unwrap();
+    // By the variable, so no character of the path is read by the shell.
+    stand_in(&format!(
+        "/bin/cp \"$@\" && echo changed > \"${STAND_IN}/original/file\""
+    ));
+    let linked = dir.join("linked");
+    std::os::unix::fs::symlink(&original, &linked).unwrap();
+    let listed = files_within(&linked, Duration::from_secs(10));
+    assert_eq!(listed, [(PathBuf::from("file"), "copied".to_owned())]);
+    let changed = std::fs::read_to_string(original.join("file")).unwrap();
+    assert_eq!(
+        changed, "changed\n",
+        "the stand-in did not change the original"
+    );
     let root = dir.join("root");
     let failure = |bound| {
         let failed = std::panic::catch_unwind(|| files_within(&root, bound));
@@ -645,7 +706,7 @@ fn past_the_bound(dir: &Path) {
     stand_in("read -r line; echo \"cp read $line\"; echo \"cp wrote $line\" >&2; exit 1");
     let failed = failure(Duration::from_secs(10));
     let root_shown = root.display();
-    assert_eq!(failed, format!("cp -R {root_shown}: exit status: 1"));
+    assert_eq!(failed, format!("cp -R -H {root_shown}: exit status: 1"));
     // It sleeps for 12 s: past 1.5 times the longer bound, so a `cp` that is not killed fails the
     // time check, and short of the parent's wait, so it ends before that wait does.
     stand_in("exec sleep 12");
@@ -687,16 +748,17 @@ fn past_the_bound(dir: &Path) {
     std::fs::write(dir.join("done"), "").unwrap();
 }
 
-/// A process group that this test owns, for its child: the child, and each process that the child
-/// starts, are in it. Its leader is a `sleep` of 90 s that this test starts first and reaps last:
-/// while the leader is not reaped, no other group can have its ID, so a kill by that ID gets only
-/// this group. When it is dropped, also in a panic, it kills each process in the group, and then
-/// reaps the child and the leader. So no process of the group is left running. A process that the
-/// child did not reap is a child of PID 1 once the child ends. Only PID 1 can reap it, and if PID 1
+/// A process group that this test owns, for one process that this test starts: its child, or a
+/// `mkfifo`. That process, and each process that it starts, are in the group. Its leader is a
+/// `sleep` of 90 s that this test starts first and reaps last: while the leader is not reaped, no
+/// other group can have its ID, so a kill by that ID gets only this group. When it is dropped, also
+/// in a panic, it kills each process in the group, and then reaps the process that it started and
+/// the leader. So no process of the group is left running. A process that the started process did
+/// not reap is a child of PID 1 once the started process ends. Only PID 1 can reap it, and if PID 1
 /// does not, it stays as a zombie, which uses a slot of a limit on processes: in a container, start
 /// an init as PID 1, as `docker run --init` does. If this test is killed from outside, the leader
 /// is left for 90 s at most, and the child until its waits end: with no defect in `files`, the
-/// times that they allow add up to 32 s.
+/// times that they allow add up to 42 s.
 struct Group {
     leader: Child,
     child: Option<Child>,

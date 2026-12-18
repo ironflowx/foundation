@@ -92,8 +92,14 @@ pub fn leak_in<'a>(
     (path, bytes): &(PathBuf, String),
     keys: impl IntoIterator<Item = &'a str>,
 ) -> Option<&'static str> {
+    leak(&format!("{}\n{bytes}", path_text(path)), keys)
+}
+
+/// A path as [`leak_in`] searches it: as text, and as its bytes, each byte the character of that
+/// number.
+fn path_text(path: &Path) -> String {
     let raw = latin1(path.as_os_str().as_encoded_bytes());
-    leak(&format!("{}\n{raw}\n{bytes}", path.display()), keys)
+    format!("{}\n{raw}", path.display())
 }
 
 /// How long [`files`] gives `cp` to copy a directory: over 30 times the longest of 6,512 copies of
@@ -101,10 +107,16 @@ pub fn leak_in<'a>(
 /// `secrets` test, 400 runs 20 at once, and of ironflowx/ironflow's suite, run at the same time.
 pub const COPY_BOUND: Duration = Duration::from_secs(60);
 
-/// Every file and directory under `root`, by its path there, with the bytes of each regular file:
-/// a directory, or a file of another kind, is empty. A FIFO is such a file: `cp -R` copies it as a
-/// FIFO, and a read of it would wait for a writer. Copied by another process: closing a file this
-/// one opened would drop the locks SQLite holds on it here. The copy has [`COPY_BOUND`].
+/// Every file and directory under `root`, by its path there. A regular file is listed with its
+/// bytes. A link is listed with its target, in the two forms in which [`leak_in`] searches a path.
+/// A directory, or a file of another kind, is listed with no bytes. A FIFO is such a file: `cp -R`
+/// copies it as a FIFO, and a read of it would wait for a writer.
+///
+/// A link is not followed: nothing is read or listed through it. A read through a link would open
+/// the original file, in this process. A target in `root` is listed at its own path, and a target
+/// out of `root` is not in the directory. Copied by another process, which follows `root` itself if
+/// it is a link, so no path in the copy goes through a link: closing a file that this process
+/// opened would drop the locks SQLite holds on it here. The copy has [`COPY_BOUND`].
 pub fn files(root: &Path) -> Vec<(PathBuf, String)> {
     files_within(root, COPY_BOUND)
 }
@@ -119,12 +131,14 @@ pub fn files_within(root: &Path, bound: Duration) -> Vec<(PathBuf, String)> {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
             let mut bytes = String::new();
-            // It follows a link, as the read does.
-            let kind = std::fs::metadata(&path).unwrap();
+            // Of the entry itself: a link is not followed.
+            let kind = std::fs::symlink_metadata(&path).unwrap();
             if kind.is_dir() {
                 stack.push(path.clone());
             } else if kind.is_file() {
                 bytes = latin1(&std::fs::read(&path).unwrap());
+            } else if kind.is_symlink() {
+                bytes = path_text(&std::fs::read_link(&path).unwrap());
             }
             out.push((path.strip_prefix(&copied).unwrap().to_owned(), bytes));
         }
@@ -132,16 +146,18 @@ pub fn files_within(root: &Path, bound: Duration) -> Vec<(PathBuf, String)> {
     out
 }
 
-/// Copies `root` to `to` with `cp -R`, and fails if `cp` fails. It looks at `cp` each 10 ms. If
-/// `cp` is still running at the first look at or after `bound`, it kills and reaps `cp`, so none is
-/// left, and fails with a message that names `root` and `bound`. A `cp` that ended before that
-/// look, after `bound` or not, is not killed: its copy is complete, and is used. `cp` gets this
-/// process's stdio, so its start opens no pipe: on macOS, std makes a pipe and only then sets
-/// close-on-exec on its ends, so a child that another thread starts in between would hold them.
+/// Copies `root` to `to` with `cp -R -H`: `cp` follows `root` if it is a link, and copies each link
+/// in it as a link. It fails if `cp` fails. It looks at `cp` each 10 ms. If `cp` is still running
+/// at the first look at or after `bound`, it kills and reaps `cp`, so none is left, and fails with
+/// a message that names `root` and `bound`. A `cp` that ended before that look, after `bound` or
+/// not, is not killed: its copy is complete, and is used. `cp` gets this process's stdio, so its
+/// start opens no pipe: on macOS, std makes a pipe and only then sets close-on-exec on its ends, so
+/// a child that another thread starts in between would hold them.
 fn copy_within(root: &Path, to: &Path, bound: Duration) {
     let started = Instant::now();
     let mut cp = Command::new("cp")
         .arg("-R")
+        .arg("-H")
         .arg(root)
         .arg(to)
         .spawn()
@@ -151,7 +167,7 @@ fn copy_within(root: &Path, to: &Path, bound: Duration) {
         // `bound`. No sum of an `Instant` and `bound`, so a bound up to `Duration::MAX` works.
         let late = started.elapsed() >= bound;
         if let Some(status) = cp.try_wait().unwrap() {
-            assert!(status.success(), "cp -R {}: {status}", root.display());
+            assert!(status.success(), "cp -R -H {}: {status}", root.display());
             return;
         }
         if late {
