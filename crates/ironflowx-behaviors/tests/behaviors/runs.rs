@@ -1903,16 +1903,17 @@ fn waiting(w: &mut Runs) {
     w.waiting = true;
 }
 
-/// The claim asks for a 20 s wait, the longest a claim may ask (D90). The run is started once the
-/// engine clock has told of the claim's admission and its read, so the claim has found nothing
-/// and waits. The step checks that the claim returns that run, and times nothing: the first thing
-/// a woken claim does that a test can see is its next reading of the clock, which comes after its
-/// read's query, and a loaded machine can make that query take longer than the 5 s that a claim
-/// that missed the commit sleeps (architecture.md, "Waiting"). `ironflowx-operations`'
-/// `claims.rs` times the wake: `a_waiting_claim_takes_the_run_an_emit_creates` for a claim that
-/// already waits, and `a_commit_between_the_read_and_the_wait_wakes_the_claim` for a commit
-/// between the read and the wait. The start's write and fold must end before the claim's wait
-/// does: in 1000 runs at P=20 on a loaded Mac, and 1000 in Linux, the claim's read, the start's
+/// The claim sends no wait, so it waits 20 s, the default and the longest a claim may ask (D90).
+/// The run is started once the engine clock has told of the claim's admission and its read, so the
+/// claim has found nothing and waits. The step checks that the claim returns that run, and times
+/// nothing: the first thing a woken claim does that a test can see is its next reading of the
+/// clock, which comes after its read's query, and a loaded machine can make that query take
+/// longer than the 5 s that a claim that missed the commit sleeps (architecture.md, "Waiting").
+/// `ironflowx-operations`' `claims.rs` times the wake:
+/// `a_waiting_claim_takes_the_run_an_emit_creates` for an emit after the claim's read found
+/// nothing, and `a_commit_between_the_read_and_the_wait_wakes_the_claim` for a commit between the
+/// read and the wait. The start's fold must come before the claim's last read, at the end of its
+/// wait: in 1000 runs at P=20 on a loaded Mac, and 1000 in Linux, the claim's read, the start's
 /// write and its fold took less than 15 s together.
 #[when(regex = r#"^the builder starts "charge"$"#)]
 async fn builder_starts(w: &mut Runs) {
@@ -1921,7 +1922,6 @@ async fn builder_starts(w: &mut Runs) {
     let (ops, executor) = (w.ops(), w.executor());
     let req = ClaimRunRequest {
         functions: vec!["charge@v1".into()],
-        wait_seconds: Some(20),
         ..ClaimRunRequest::default()
     };
     let (tx, readings) = std::sync::mpsc::channel();
