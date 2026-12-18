@@ -548,7 +548,8 @@ fn no_secret_is_stored_or_logged() {
 /// bytes of a file it leads to, nor with what is under a directory it leads to. A read through the
 /// link to the FIFO waits for a writer. So a `files` that reads through links fails this test at
 /// its wait, also one that does not use what it reads. A root that is a link is listed from the
-/// copy, not read through the link. And a copy fails with a message: one that fails names the root
+/// copy, not read through the link. A relative root that starts with `-` is listed: `cp` gets it as
+/// a path, not as an option. And a copy fails with a message: one that fails names the root
 /// and the exit status, and one that does not end within its bound names the root and the bound,
 /// ends then, and leaves no `cp`. `cp` gets the stdin, stdout and stderr of its caller. No file
 /// makes `cp -R` wait, and only `cp` can change the original between the copy and the read, so a
@@ -592,8 +593,9 @@ fn a_copy_ends_or_fails_in_time() {
     let (send, listed) = mpsc::channel();
     let root = dir.path().to_owned();
     std::thread::spawn(move || send.send(files(&root)).unwrap());
-    // Past the copy's bound, so `files` has killed a `cp` that does not end. A copy that fails
-    // drops `send`, and the wait ends at once.
+    // Past the copy's bound and the 10 s of `REAP_BOUND`, with 20 s more: by then `files` has
+    // killed a `cp` that does not end, and tried to reap it. A copy that fails drops `send`, and
+    // the wait ends at once.
     let wait = COPY_BOUND + Duration::from_secs(30);
     let listed = listed.recv_timeout(wait);
     let mut listed = listed
@@ -638,21 +640,28 @@ fn a_copy_ends_or_fails_in_time() {
             .args(["--exact", "a_copy_ends_or_fails_in_time", "--nocapture"])
             .env(STAND_IN, dir.path())
             .env("PATH", std::env::join_paths(path).unwrap())
+            // So a relative root is under `dir`. `TMPDIR` is the directory that holds `dir`, which
+            // `tempfile` made absolute: the child's temporary directories go where this test's go,
+            // whether `TMPDIR` was relative, empty or not set.
+            .current_dir(dir.path())
+            .env("TMPDIR", dir.path().parent().unwrap())
             // A backtrace would lengthen the panic the child times.
             .env("RUST_BACKTRACE", "0")
             .stdin(input)
             .stdout(out)
             .stderr(err),
     );
-    // The times that the child's waits allow add up to 42 s: 10 s twice, 3 s and 5 s with half of
-    // each again, and 10 s. Only this wait stops a copy that hangs.
-    let status = ended(child, Duration::from_secs(60));
+    // The times that the child's waits allow add up to 98 s: the bounds of its five copies, 10 s
+    // three times, 3 s and 5 s, each with the 10 s of `REAP_BOUND` for its `cp`, and 10 s for `ps`.
+    // Only this wait stops a copy that hangs.
+    let bound = Duration::from_secs(120);
+    let status = ended(child, bound);
     // Before a check can fail: what the child left running does not outlive the test.
     drop(group);
     let out = std::fs::read_to_string(dir.path().join("out")).unwrap();
     let err = std::fs::read_to_string(dir.path().join("err")).unwrap();
     let logs = format!("stdout:\n{out}\nstderr:\n{err}");
-    let status = status.unwrap_or_else(|| panic!("the child did not end within 60 s: {logs}"));
+    let status = status.unwrap_or_else(|| panic!("the child did not end within {bound:?}: {logs}"));
     assert!(status.success(), "{logs}");
     // A filter that names no test passes too.
     let done = dir.path().join("done").exists();
@@ -693,6 +702,13 @@ fn past_the_bound(dir: &Path) {
         changed, "changed\n",
         "the stand-in did not change the original"
     );
+    // A root that starts with `-`, relative to the child's directory: to `cp`, a path and not an
+    // option.
+    std::fs::create_dir(dir.join("-root")).unwrap();
+    std::fs::write(dir.join("-root").join("file"), "dashed").unwrap();
+    stand_in("exec /bin/cp \"$@\"");
+    let listed = files_within(Path::new("-root"), Duration::from_secs(10));
+    assert_eq!(listed, [(PathBuf::from("file"), "dashed".to_owned())]);
     let root = dir.join("root");
     let failure = |bound| {
         let failed = std::panic::catch_unwind(|| files_within(&root, bound));
@@ -706,10 +722,12 @@ fn past_the_bound(dir: &Path) {
     stand_in("read -r line; echo \"cp read $line\"; echo \"cp wrote $line\" >&2; exit 1");
     let failed = failure(Duration::from_secs(10));
     let root_shown = root.display();
-    assert_eq!(failed, format!("cp -R -H {root_shown}: exit status: 1"));
+    assert_eq!(failed, format!("cp -R -H -- {root_shown}: exit status: 1"));
     // It sleeps for 12 s: past 1.5 times the longer bound, so a `cp` that is not killed fails the
     // time check, and short of the parent's wait, so it ends before that wait does.
-    stand_in("exec sleep 12");
+    // By its path: the child's directory is not this test's, so a relative entry of `PATH` would
+    // not find it.
+    stand_in("exec /bin/sleep 12");
     // Two bounds, each out of the window of the other: a deadline fixed at one value fails at one
     // of them. A deadline late by less than half its bound passes: that is the margin for load.
     for bound in [3, 5].map(Duration::from_secs) {
@@ -750,15 +768,15 @@ fn past_the_bound(dir: &Path) {
 
 /// A process group that this test owns, for one process that this test starts: its child, or a
 /// `mkfifo`. That process, and each process that it starts, are in the group. Its leader is a
-/// `sleep` of 90 s that this test starts first and reaps last: while the leader is not reaped, no
+/// `sleep` of 150 s that this test starts first and reaps last: while the leader is not reaped, no
 /// other group can have its ID, so a kill by that ID gets only this group. When it is dropped, also
 /// in a panic, it kills each process in the group, and then reaps the process that it started and
 /// the leader. So no process of the group is left running. A process that the started process did
 /// not reap is a child of PID 1 once the started process ends. Only PID 1 can reap it, and if PID 1
 /// does not, it stays as a zombie, which uses a slot of a limit on processes: in a container, start
 /// an init as PID 1, as `docker run --init` does. If this test is killed from outside, the leader
-/// is left for 90 s at most, and the child until its waits end: with no defect in `files`, the
-/// times that they allow add up to 42 s.
+/// is left for 150 s at most, and the child until its waits end: with no defect in `files`, the
+/// times that they allow add up to 98 s.
 struct Group {
     leader: Child,
     child: Option<Child>,
@@ -767,7 +785,7 @@ struct Group {
 impl Group {
     fn new() -> Self {
         let leader = Command::new("/bin/sleep")
-            .arg("90")
+            .arg("150")
             .process_group(0)
             .spawn();
         Group {
