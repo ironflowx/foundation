@@ -124,20 +124,22 @@ pub fn files(root: &Path) -> Vec<(PathBuf, String)> {
 
 /// As [`files`], with `bound` for the copy.
 pub fn files_within(root: &Path, bound: Duration) -> Vec<(PathBuf, String)> {
-    files_timed(root, bound, Instant::now)
+    files_timed(root, bound, Instant::now, std::thread::sleep)
 }
 
-/// As [`files_within`], with `now` as the copy's clock: the copy reads it once as it starts `cp`,
-/// and once before each look at `cp`. A test gives it a clock of its own to choose at which look
-/// the copy is past `bound`.
+/// As [`files_within`], with `now` as the copy's clock and `sleep` as its sleep: the copy reads
+/// `now` once as it starts `cp`, and once before each look at `cp`, and it calls `sleep` between
+/// two looks. A test gives it a clock of its own to choose at which look the copy is past `bound`,
+/// and a sleep of its own to see how long the copy asks to sleep.
 pub fn files_timed(
     root: &Path,
     bound: Duration,
     now: impl FnMut() -> Instant,
+    sleep: impl FnMut(Duration),
 ) -> Vec<(PathBuf, String)> {
     let copy = tempfile::tempdir().unwrap();
     let copied = copy.path().join("root");
-    copy_within(root, &copied, bound, now);
+    copy_within(root, &copied, bound, now, sleep);
     let (mut out, mut stack) = (Vec::new(), vec![copied.clone()]);
     while let Some(dir) = stack.pop() {
         for entry in std::fs::read_dir(dir).unwrap() {
@@ -160,14 +162,21 @@ pub fn files_timed(
 
 /// Copies `root` to `to` with `cp -R -H --`: `cp` follows `root` if it is a link, and copies each
 /// link in it as a link. `--` ends the options, so a `root` that starts with `-` is a path. It
-/// fails if `cp` fails. It looks at `cp` each 10 ms. If `cp` is still running at the first look at
-/// or after `bound`, by `now`, it drops its [`Copying`], which kills `cp` and tries to reap it, and
-/// fails with a message that names `root` and `bound`. A `cp` that ended before that look, after
+/// fails if `cp` fails. It looks at `cp` each 10 ms: it gives `sleep` 10 ms between two looks. If
+/// `cp` is still running at the first look at or after `bound`, by `now`, it drops its
+/// [`Copying`], which kills `cp` and tries to reap it, and fails with a message that names `root`
+/// and `bound`. A `cp` that ended before that look, after
 /// `bound` or not, is not killed: its copy is complete, and is used. From its start, `cp` is in a
 /// [`Copying`], which also does so when a look at `cp` fails. `cp` gets this process's stdio, so
 /// its start opens no pipe: on macOS, std makes a pipe and only then sets close-on-exec on its
 /// ends, so a child that another thread starts in between would hold them.
-fn copy_within(root: &Path, to: &Path, bound: Duration, mut now: impl FnMut() -> Instant) {
+fn copy_within(
+    root: &Path,
+    to: &Path,
+    bound: Duration,
+    mut now: impl FnMut() -> Instant,
+    mut sleep: impl FnMut(Duration),
+) {
     let started = now();
     let cp = Command::new("cp")
         .arg("-R")
@@ -191,7 +200,7 @@ fn copy_within(root: &Path, to: &Path, bound: Duration, mut now: impl FnMut() ->
             let root = root.display();
             panic!("the copy of {root} did not end within {bound:?}");
         }
-        std::thread::sleep(Duration::from_millis(10));
+        sleep(Duration::from_millis(10));
     }
 }
 
