@@ -184,15 +184,17 @@ fn copy_within(root: &Path, to: &Path, bound: Duration) {
     }
 }
 
-/// How long the drop of a [`Copying`] waits for the `cp` that it killed to end: a killed `cp` ends
-/// at once, and the rest is the margin for a loaded machine.
+/// How long the drop of a [`Copying`] waits for the `cp` that it killed to end. A killed `cp`
+/// usually ends at once, and the rest is the margin for a loaded machine. A `cp` that waits in the
+/// kernel, as on a file system that does not answer, can live on after the kill.
 const REAP_BOUND: Duration = Duration::from_secs(10);
 
 /// The `cp` of [`copy_within`]. Its drop, also in a panic, kills the `cp` if it is not reaped, then
 /// looks at it each 10 ms, for at most [`REAP_BOUND`], until a look reaps it: a look that fails is
-/// tried again. A `cp` that no look reaps within the bound (after a kill that failed, or looks that
-/// keep failing) is left, and the drop writes that to stderr, as it writes a kill that fails. The
-/// drop does not panic: a panic in a drop while a panic unwinds stops the whole process.
+/// tried again. A `cp` that no look reaps within the bound (after a kill that failed or that did
+/// not end it in time, or looks that keep failing) is left, and the drop writes that to stderr, as
+/// it writes a kill that fails. The drop does not panic: a panic in a drop while a panic unwinds
+/// stops the whole process.
 struct Copying(Child);
 
 impl Drop for Copying {
