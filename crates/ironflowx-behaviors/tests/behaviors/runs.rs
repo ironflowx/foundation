@@ -1903,7 +1903,7 @@ fn waiting(w: &mut Runs) {
     w.waiting = true;
 }
 
-/// The claim sends no wait, so it waits 20 s, the default and the longest a claim may ask (D90).
+/// The claim sends no wait, so it uses the default 20 s wait, the longest a claim may ask (D90).
 /// The run is started once the engine clock has told of the claim's admission and its read, so the
 /// claim has found nothing and waits. The step checks that the claim returns that run, and times
 /// nothing: the first thing a woken claim does that a test can see is its next reading of the
