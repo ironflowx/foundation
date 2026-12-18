@@ -594,8 +594,8 @@ fn a_copy_ends_or_fails_in_time() {
     let root = dir.path().to_owned();
     std::thread::spawn(move || send.send(files(&root)).unwrap());
     // Past the copy's bound and the 10 s of `REAP_BOUND`, with 20 s more: by then `files` has
-    // killed and reaped a `cp` that does not end. A copy that fails drops `send`, and the wait ends
-    // at once.
+    // killed a `cp` that does not end, and tried to reap it. A copy that fails drops `send`, and
+    // the wait ends at once.
     let wait = COPY_BOUND + Duration::from_secs(30);
     let listed = listed.recv_timeout(wait);
     let mut listed = listed
@@ -653,13 +653,14 @@ fn a_copy_ends_or_fails_in_time() {
     // The times that the child's waits allow add up to 98 s: the bounds of its five copies, 10 s
     // three times, 3 s and 5 s, each with the 10 s of `REAP_BOUND` for its `cp`, and 10 s for `ps`.
     // Only this wait stops a copy that hangs.
-    let status = ended(child, Duration::from_secs(120));
+    let bound = Duration::from_secs(120);
+    let status = ended(child, bound);
     // Before a check can fail: what the child left running does not outlive the test.
     drop(group);
     let out = std::fs::read_to_string(dir.path().join("out")).unwrap();
     let err = std::fs::read_to_string(dir.path().join("err")).unwrap();
     let logs = format!("stdout:\n{out}\nstderr:\n{err}");
-    let status = status.unwrap_or_else(|| panic!("the child did not end within 120 s: {logs}"));
+    let status = status.unwrap_or_else(|| panic!("the child did not end within {bound:?}: {logs}"));
     assert!(status.success(), "{logs}");
     // A filter that names no test passes too.
     let done = dir.path().join("done").exists();
@@ -723,7 +724,9 @@ fn past_the_bound(dir: &Path) {
     assert_eq!(failed, format!("cp -R -H -- {root_shown}: exit status: 1"));
     // It sleeps for 12 s: past 1.5 times the longer bound, so a `cp` that is not killed fails the
     // time check, and short of the parent's wait, so it ends before that wait does.
-    stand_in("exec sleep 12");
+    // By its path: the child's directory is not this test's, so a relative entry of `PATH` would
+    // not find it.
+    stand_in("exec /bin/sleep 12");
     // Two bounds, each out of the window of the other: a deadline fixed at one value fails at one
     // of them. A deadline late by less than half its bound passes: that is the margin for load.
     for bound in [3, 5].map(Duration::from_secs) {
