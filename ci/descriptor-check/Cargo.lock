@@ -383,6 +383,7 @@ version = "0.7.3"
 dependencies = [
  "base64",
  "buffa",
+ "buffa-codegen",
  "buffa-types",
  "connectrpc",
  "connectrpc-build",

@@ -24,7 +24,7 @@ Event rules, execution rules, credentials and core are pure. Only the ledger, th
 
 Around the engine, beyond the interfaces shown in the diagram:
 
-- `ironflowx-proto`, with a wire feature on: the proto, its generated messages and their mapping, and the proto client. It links `connectrpc` and `buffa`, and at build time `connectrpc-build` and `protox`. With none on, it links only `ironflowx-core`.
+- `ironflowx-proto`, with a wire feature on: the proto, its generated messages and their mapping, and the proto client. It links `connectrpc` and `buffa`, and at build time `connectrpc-build`, `protox` and `buffa-codegen`. With none on, it links only `ironflowx-core`.
 - `ironflowx-doors`: the HTTP door, on `ironflowx-proto` and `ironflowx-core`, and no engine crate (SRV-1). Published from 0.4 (D85).
 - `ironflowx-host`: readiness, access logs, the engine's timer driver and a bounded HTTP drain, on the door and the engine (D133, D179).
 - `ironflowx-codegen`: the generator, which a CLI's `build.rs` calls; on no crate of ours. Published from 0.4 (D85).
@@ -1345,6 +1345,7 @@ runner and crash-test harness stay in the workspace for verification.
 | `connectrpc`, `connectrpc-build` | Caret ranges (0.9.x), without default features: no gzip, no zstd | `ironflowx-proto`'s wire features and `ironflowx-doors`: the server and the client; code from a precompiled descriptor set | Connect, gRPC and gRPC-Web on the same handlers (D50) |
 | `buffa`, `buffa-types` | Caret ranges (0.9.x) | `ironflowx-proto`'s wire features: generated messages, `Timestamp` | |
 | `protox` | A caret range (0.10.x) | `ironflowx-proto`'s build, with a wire feature on | Compiles the proto in Rust; `encode_file_descriptor_set()` keeps custom options (D51) |
+| `buffa-codegen` | A caret range (0.9.x) | `ironflowx-proto`'s build, with a wire feature on | Names the variable that bounds `connectrpc-build`'s decode of the descriptor set. The build script runs again when a proto file or that variable changes, not at each build: `connectrpc-build`'s own rerun directives are off, since they name the set that the script writes |
 | `prost-reflect` | A caret range (0.16.x) | `ironflowx-codegen`: reads the descriptor set and its custom options, at build time | Keeps options it does not know (D52) |
 | `jsonschema` | A caret range, without default features: it fetches nothing | `ironflowx-codegen`: checks each example, at build time | 2020-12, `format` checked (SRV-12) |
 | `base64`, `http`, `serde` | Caret ranges | `ironflowx-proto`'s wire features: an error detail's value, the client's URL and header, the generated JSON | |
