@@ -223,6 +223,10 @@ async fn a_fire_whose_outcome_is_lost_ends_the_driver_with_the_fault() {
 
 const T: i64 = 1_800_000_000_000;
 const WATCHDOG: Duration = Duration::from_secs(10);
+/// The bound on a wait of `after_a_full_batch_the_driver_fires_again_at_once` that holds work no
+/// contract bounds: a fire's decision, append, sync or fold, and the test's reads after it. With
+/// 10 s, its wait for the last run's fire failed at run 5 of 1000 at P=20 on Linux under load.
+const LOADED_WATCHDOG: Duration = Duration::from_secs(60);
 
 /// 500 runs due at `T + 1 s` and one at `T + 7 s`; the event clock stands at `T + 8 s` and the
 /// engine's clock at `T + 2 s`. The first fire takes the 500, a full batch, and leaves the run at
@@ -289,7 +293,7 @@ async fn after_a_full_batch_the_driver_fires_again_at_once() {
         let engine = engine.clone();
         async move { engine.drive_timers().await }
     });
-    let synced = timeout(WATCHDOG, fire_synced).await;
+    let synced = timeout(LOADED_WATCHDOG, fire_synced).await;
     let synced = synced.expect("the fire's append was synced").unwrap();
     let read = timeout(WATCHDOG, read_waits).await;
     let read = read.expect("the driver's read waits for the fold").unwrap();
@@ -299,7 +303,7 @@ async fn after_a_full_batch_the_driver_fires_again_at_once() {
         "the driver read again {took:?} after the full batch's append was synced"
     );
     drop(let_go);
-    let fired = timeout(WATCHDOG, async {
+    let fired = timeout(LOADED_WATCHDOG, async {
         while !timed_out(&run(&engine, &admin, &late).await) {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -308,10 +312,11 @@ async fn after_a_full_batch_the_driver_fires_again_at_once() {
         .await
         .expect("the driver fired the run after the full batch");
     // Three readings on, the driver has read after the last fire and decided, once its 5 s wait
-    // with nothing pending, or two, has passed: a fire it decided then is counted.
+    // with nothing pending, or two, has passed: a fire it decided then is counted. The bound
+    // holds those two waits and the reads.
     let after = clock.off_writer() + 3;
     clock
-        .read_off_writer_within(after, Duration::from_secs(20))
+        .read_off_writer_within(after, Duration::from_secs(10) + LOADED_WATCHDOG)
         .await;
     assert_eq!(clock.on_writer(), submitted + 2, "two fires");
     engine.begin_drain();

@@ -26,6 +26,11 @@ use tokio::time::timeout;
 
 const T: i64 = 1_800_000_000_000;
 const WATCHDOG: Duration = Duration::from_secs(10);
+/// The bound on a wait of `a_commit_that_sets_an_earlier_deadline_is_fired_on_time` that holds
+/// work no contract bounds: the driver's start and first read, or a fire's write and fold and the
+/// test's reads after it. With 10 s, its wait for the fire failed at run 552 of 1000 at P=20 on
+/// Linux under load, in a run that took 90 s.
+const LOADED_WATCHDOG: Duration = Duration::from_secs(60);
 
 struct Opened<C> {
     dir: tempfile::TempDir,
@@ -143,7 +148,7 @@ async fn a_commit_that_sets_an_earlier_deadline_is_fired_on_time() {
     // compare: the second is held.
     let (held, release) = o.clock.hold(o.clock.off_writer() + 2);
     let driver = o.drive();
-    timeout(WATCHDOG, held).await.expect("held").unwrap();
+    timeout(LOADED_WATCHDOG, held).await.expect("held").unwrap();
     let quick = o.start("quick").await;
     // The test reads nothing until the driver has: the next reading is the driver's.
     let read = o.clock.instant_of(o.clock.off_writer() + 1);
@@ -157,7 +162,7 @@ async fn a_commit_that_sets_an_earlier_deadline_is_fired_on_time() {
         "the driver read again {took:?} after it was let go"
     );
     clock.set(Timestamp::from_millis(T + 1_000));
-    let fired = timeout(WATCHDOG, async {
+    let fired = timeout(LOADED_WATCHDOG, async {
         loop {
             let run = o.run(&quick).await;
             if timed_out(&run) {
