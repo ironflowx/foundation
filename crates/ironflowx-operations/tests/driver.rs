@@ -1,10 +1,10 @@
 //! The timer driver at the engine (T12): a commit that sets a deadline earlier than the one it
 //! read, after that read, is fired on time; with nothing due it submits nothing, so appends
 //! nothing, across its wake-ups; a far deadline's wait is cut to 5 s, so a clock moved past it
-//! fires; a deadline passed by the event clock fires with the engine's clock behind it, and so
-//! does the next batch after a full one; and a drain between its read and its fire ends it with
-//! no fault. Its host's spawn and drain are
-//! `ironflowx-host`'s tests, and a ledger fault is `tests/driver_fault.rs`.
+//! fires; a deadline passed by the event clock fires with the engine's clock behind it; and a
+//! drain between its read and its fire ends it with no fault. Its host's spawn and drain are
+//! `ironflowx-host`'s tests; a ledger fault, and the next batch after a full one, which holds the
+//! writer's fold, are `tests/driver_fault.rs`.
 
 #[path = "support/clock.rs"]
 mod clock;
@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use clock::Counted;
 use ironflowx_cell::ManualClock;
 use ironflowx_core::{Clock, Timestamp};
-use ironflowx_operations::{Engine, HostClock};
+use ironflowx_operations::Engine;
 use ironflowx_proto::{
     BeginStepRequest, Call, ClaimRunRequest, EmitBatchRequest, EmitRequest, GetRunRequest,
     ListEventsRequest, Operations, PutFunctionRequest, Run, RunStatus, StartRunRequest,
@@ -125,13 +125,17 @@ fn timed_out(run: &Run) -> bool {
     (run.status, code) == (RunStatus::Failed, Some("ironflowx.run_timed_out"))
 }
 
-/// The driver reads "slow"'s 4 s deadline and is held at its comparison; a run of "quick" commits
-/// a 1 s deadline and is folded; let go, the driver would sleep on "slow"'s. Read 2.5 s later,
-/// "quick" has failed within a second of its deadline, and "slow" has not. A driver that missed
-/// the commit after its read would sleep to "slow"'s deadline.
+/// The driver reads "slow"'s deadline, 4 s ahead of the engine's clock, which stands still, and is
+/// held at its comparison. A run of "quick" commits a deadline 1 s ahead and is folded. Let go,
+/// the driver reads again at once, woken by the commit: a driver that missed the commit after its
+/// read would read again only when its sleep to "slow"'s deadline ends, 4 s on, as a sleep never
+/// ends early. The window holds no commit and no fire: the driver's wake and the start of its
+/// read. Then the clock is moved to "quick"'s deadline: the driver fires "quick" at it, and "slow",
+/// 3 s ahead of the clock, stays queued.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_commit_that_sets_an_earlier_deadline_is_fired_on_time() {
-    let o = open(HostClock).await;
+    let clock = ManualClock::new(Timestamp::from_millis(T));
+    let o = open(clock.clone()).await;
     o.put("slow", 4).await;
     o.put("quick", 1).await;
     let slow = o.start("slow").await;
@@ -141,16 +145,28 @@ async fn a_commit_that_sets_an_earlier_deadline_is_fired_on_time() {
     let driver = o.drive();
     timeout(WATCHDOG, held).await.expect("held").unwrap();
     let quick = o.start("quick").await;
+    // The test reads nothing until the driver has: the next reading is the driver's.
+    let next = o.clock.off_writer() + 1;
+    let released = Instant::now();
     release.send(()).unwrap();
-    tokio::time::sleep(Duration::from_millis(2_500)).await;
-    let run = o.run(&quick).await;
-    assert!(timed_out(&run), "{run:?}");
-    let deadline = run.deadline.expect("a deadline").as_millis();
-    let late = run.ended_at.expect("ended").as_millis() - deadline;
+    o.clock.read_off_writer(next).await;
+    let took = released.elapsed();
     assert!(
-        (0..1_000).contains(&late),
-        "fired {late} ms after its deadline"
+        took < Duration::from_secs(4),
+        "the driver read again {took:?} after it was let go"
     );
+    clock.set(Timestamp::from_millis(T + 1_000));
+    let fired = timeout(WATCHDOG, async {
+        loop {
+            let run = o.run(&quick).await;
+            if timed_out(&run) {
+                break run;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    let run = fired.await.expect("the driver fired quick");
+    assert_eq!(run.ended_at, run.deadline, "fired at its deadline: {run:?}");
     let run = o.run(&slow).await;
     assert_eq!(run.status, RunStatus::Queued, "{run:?}");
     o.close(driver).await;
@@ -190,51 +206,6 @@ async fn with_nothing_due_the_driver_submits_nothing_across_its_wake_ups() {
     // is counted.
     o.clock.read_off_writer(o.clock.off_writer() + 3).await;
     assert_eq!(o.clock.on_writer(), submitted + 1, "one fire");
-    o.close(driver).await;
-}
-
-/// 500 runs due at `T + 1 s` and one at `T + 3 s`; the event clock stands at `T + 5 s` and the
-/// engine's clock at `T + 2 s`. The first fire takes the 500, a full batch, and leaves the run at
-/// `T + 3 s`, ahead of the engine's clock but passed at the event time the next read judges at:
-/// the driver fires again at once, within 4 s of its start, and the last run fails. Waiting for
-/// its next wake-up, it would take 5 s; sleeping to that deadline by the clock, for good.
-#[tokio::test]
-async fn after_a_full_batch_the_driver_fires_again_at_once() {
-    let clock = ManualClock::new(Timestamp::from_millis(T));
-    let o = open(clock.clone()).await;
-    for i in 0..5 {
-        o.put_triggered(&format!("f{i}"), 1, vec!["order.placed".into()])
-            .await;
-    }
-    o.emit("order.placed", 100).await;
-    o.put("late", 3).await;
-    let late = o.start("late").await;
-    clock.set(Timestamp::from_millis(T + 5_000));
-    o.emit("order.noted", 1).await;
-    clock.set(Timestamp::from_millis(T + 2_000));
-    let submitted = o.clock.on_writer();
-    let started = Instant::now();
-    let driver = o.drive();
-    let fired = timeout(WATCHDOG, async {
-        while !timed_out(&o.run(&late).await) {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    });
-    fired
-        .await
-        .expect("the driver fired the run after the full batch");
-    let took = started.elapsed();
-    assert!(
-        took < Duration::from_secs(4),
-        "fired again {took:?} after it started"
-    );
-    // Three readings on, the driver has read after the last fire and decided, once its 5 s wait
-    // with nothing pending, or two, has passed: a fire it decided then is counted.
-    let after = o.clock.off_writer() + 3;
-    o.clock
-        .read_off_writer_within(after, Duration::from_secs(20))
-        .await;
-    assert_eq!(o.clock.on_writer(), submitted + 2, "two fires");
     o.close(driver).await;
 }
 
