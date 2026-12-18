@@ -1,7 +1,8 @@
 //! The search for a key's secret in text and in files (TEN-3). `secrets.rs` tests it.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 /// The 256 bits a key's secret part encodes.
@@ -146,36 +147,79 @@ pub fn files_within(root: &Path, bound: Duration) -> Vec<(PathBuf, String)> {
     out
 }
 
-/// Copies `root` to `to` with `cp -R -H`: `cp` follows `root` if it is a link, and copies each link
-/// in it as a link. It fails if `cp` fails. It looks at `cp` each 10 ms. If `cp` is still running
-/// at the first look at or after `bound`, it kills and reaps `cp`, so none is left, and fails with
-/// a message that names `root` and `bound`. A `cp` that ended before that look, after `bound` or
-/// not, is not killed: its copy is complete, and is used. `cp` gets this process's stdio, so its
-/// start opens no pipe: on macOS, std makes a pipe and only then sets close-on-exec on its ends, so
-/// a child that another thread starts in between would hold them.
+/// Copies `root` to `to` with `cp -R -H --`: `cp` follows `root` if it is a link, and copies each
+/// link in it as a link. `--` ends the options, so a `root` that starts with `-` is a path. It
+/// fails if `cp` fails. It looks at `cp` each 10 ms. If `cp` is still running at the first look at
+/// or after `bound`, it kills and reaps `cp`, so none is left, and fails with a message that names
+/// `root` and `bound`. A `cp` that ended before that look, after `bound` or not, is not killed: its
+/// copy is complete, and is used. From its start, `cp` is in a [`Copying`], which also kills and
+/// reaps it when a look at it fails. `cp` gets this process's stdio, so its start opens no pipe: on
+/// macOS, std makes a pipe and only then sets close-on-exec on its ends, so a child that another
+/// thread starts in between would hold them.
 fn copy_within(root: &Path, to: &Path, bound: Duration) {
     let started = Instant::now();
-    let mut cp = Command::new("cp")
+    let cp = Command::new("cp")
         .arg("-R")
         .arg("-H")
+        .arg("--")
         .arg(root)
         .arg(to)
-        .spawn()
-        .unwrap();
+        .spawn();
+    let mut cp = Copying(cp.unwrap());
     loop {
         // Read before the look at `cp`: a `cp` is killed only when it was seen running past
         // `bound`. No sum of an `Instant` and `bound`, so a bound up to `Duration::MAX` works.
         let late = started.elapsed() >= bound;
-        if let Some(status) = cp.try_wait().unwrap() {
-            assert!(status.success(), "cp -R -H {}: {status}", root.display());
+        if let Some(status) = cp.0.try_wait().unwrap() {
+            assert!(status.success(), "cp -R -H -- {}: {status}", root.display());
             return;
         }
         if late {
-            cp.kill().unwrap();
-            cp.wait().unwrap();
+            // The drop kills and reaps `cp`.
+            drop(cp);
             let root = root.display();
             panic!("the copy of {root} did not end within {bound:?}");
         }
         std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// How long the drop of a [`Copying`] waits for the `cp` that it killed to end: a killed `cp` ends
+/// at once, and the rest is the margin for a loaded machine.
+const REAP_BOUND: Duration = Duration::from_secs(10);
+
+/// The `cp` of [`copy_within`]. Its drop, also in a panic, kills the `cp` if it is not reaped, and
+/// reaps it within [`REAP_BOUND`]. So no `cp` is left running, however the copy ends. The drop does
+/// not panic: a panic in a drop while a panic unwinds stops the whole process. It writes to stderr
+/// a kill that fails, and a `cp` that does not end within the bound.
+struct Copying(Child);
+
+impl Drop for Copying {
+    fn drop(&mut self) {
+        let cp = &mut self.0;
+        // A reaped `cp` gives its status again, and gets no signal.
+        if let Ok(Some(_)) = cp.try_wait() {
+            return;
+        }
+        if let Err(error) = cp.kill() {
+            let _ = writeln!(std::io::stderr(), "the kill of cp {}: {error}", cp.id());
+        }
+        let started = Instant::now();
+        loop {
+            match cp.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) if started.elapsed() < REAP_BOUND => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                looked => {
+                    let id = cp.id();
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "cp {id} did not end within {REAP_BOUND:?}: {looked:?}"
+                    );
+                    return;
+                }
+            }
+        }
     }
 }
