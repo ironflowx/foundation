@@ -658,11 +658,12 @@ fn a_copy_ends_or_fails_in_time() {
     // the child's stdin to its end runs until it is killed, or until this test ends.
     let input = child.stdin.as_mut().unwrap();
     input.write_all(format!("{token:x}\n").as_bytes()).unwrap();
-    // The times that the child's waits allow add up to 113.09 s: the bounds of its five copies on
-    // the real clock, 10 s three times, 3 s and 0 s, each with the 10 ms to its next look at `cp`;
-    // the 10 s of `REAP_BOUND` for the `cp` of each of its seven copies; 10 s for `ps`; and the two
-    // 10 ms sleeps of each of its two copies on a scripted clock. The 6.91 s left are for the
-    // child's start and its work between its waits. Only this wait stops a copy that hangs.
+    // The times that the child's waits allow add up to 115.17 s: the bounds of its five copies on
+    // the real clock, 10 s three times, 5 s and 0 s, each with the 10 ms to its next look at `cp`;
+    // the 10 s of `REAP_BOUND` for the `cp` of each of its seven copies, and 10 s for `ps`, each
+    // with the 10 ms of its last sleep; and the two 10 ms sleeps of each of its two copies on a
+    // scripted clock. The 4.83 s left are for the child's start and its work between its waits.
+    // Only this wait stops a copy that hangs.
     let bound = Duration::from_secs(120);
     let status = ended(child, bound);
     // Before a check can fail: what the child left running does not outlive the test.
@@ -760,7 +761,11 @@ fn past_the_bound(dir: &Path) {
             at
         };
         let failed = failure(&|| files_timed(&root, bound, clock));
-        assert_eq!(failed, message(bound));
+        assert_eq!(
+            failed,
+            message(bound),
+            "the copy on a scripted clock, with a bound of {bound:?}"
+        );
         let read = read.get();
         assert_eq!(
             read, 4,
@@ -768,10 +773,10 @@ fn past_the_bound(dir: &Path) {
         );
     }
     // On the real clock, with two bounds: a `files_within` that gives the copy a bound fixed at one
-    // of them fails with the other's message. Not before the bound: the copy is late only once that
-    // much time has passed. How long the kill, the reap and the panic take after that is not
-    // bounded here.
-    for bound in [0, 3].map(Duration::from_secs) {
+    // of them, or a bound cut to less than 5 s, fails with the other's message. Not before the
+    // bound: the copy is late only once that much time has passed. How long the kill, the reap and
+    // the panic take after that is not bounded here.
+    for bound in [0, 5].map(Duration::from_secs) {
         let started = Instant::now();
         let failed = failure(&|| files_within(&root, bound));
         let took = started.elapsed();
@@ -824,7 +829,9 @@ fn past_the_bound(dir: &Path) {
 /// an init as PID 1, as `docker run --init` does. If this test is killed from outside, the leader
 /// is left for 150 s at most, a stand-in `cp` until the end of this test closes the child's stdin,
 /// and the child until its waits end: with no defect in `files`, the times that they allow add up
-/// to 113.09 s.
+/// to 115.17 s. On macOS, std makes the pipe of the child's stdin and only then sets close-on-exec
+/// on its ends, so a process that the other test of this binary starts in between also holds the
+/// write end: then the stand-in is left until that process ends too.
 struct Group {
     leader: Child,
     child: Option<Child>,
