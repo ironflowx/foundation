@@ -769,7 +769,7 @@ fn past_the_bound(dir: &Path) {
     let started = Instant::now();
     let failed = failure(&|| files_within(&root, bound));
     let took = started.elapsed();
-    assert_eq!(failed, message(bound));
+    assert_eq!(failed, message(bound), "the copy on the real clock");
     assert!(
         took >= bound,
         "the copy failed after {took:?}, with a bound of {bound:?}"
