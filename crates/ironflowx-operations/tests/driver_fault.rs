@@ -224,17 +224,17 @@ async fn a_fire_whose_outcome_is_lost_ends_the_driver_with_the_fault() {
 const T: i64 = 1_800_000_000_000;
 const WATCHDOG: Duration = Duration::from_secs(10);
 
-/// 500 runs due at `T + 1 s` and one at `T + 3 s`; the event clock stands at `T + 5 s` and the
+/// 500 runs due at `T + 1 s` and one at `T + 7 s`; the event clock stands at `T + 8 s` and the
 /// engine's clock at `T + 2 s`. The first fire takes the 500, a full batch, and leaves the run at
-/// `T + 3 s`, ahead of the engine's clock but passed at the event time the next read judges at:
-/// the driver reads again at once, and fires it, and the last run fails. The writer is held once
-/// it has answered the first fire, before its fold, so the driver's next read waits for that fold:
-/// it begins to wait less than 4 s after the fire's append is synced. The window holds the
+/// `T + 7 s`, 5 s ahead of the engine's clock but passed at the event time the next read judges
+/// at: the driver reads again at once, and fires it, and the last run fails. The writer is held
+/// once it has answered the first fire, before its fold, so the driver's next read waits for that
+/// fold: it begins to wait less than 4 s after the fire's append is synced. The window holds the
 /// writer's answer, the driver's wake on it and the start of its read, not the decision and append
 /// of 500 runs nor their fold, which take seconds on a loaded machine. A driver that slept after
-/// the fire, to its next wake-up, would begin that read 5 s after the answer at the least, as a
-/// sleep never ends early, and the answer comes after the sync. One that slept to that deadline by
-/// the clock would never fire it.
+/// the fire, to its next wake-up or to that deadline by the engine's clock, would begin that read
+/// 5 s after the answer at the least, as a sleep never ends early, and the answer comes after the
+/// sync. One that judged that deadline by the engine's clock would never fire it.
 #[tokio::test]
 async fn after_a_full_batch_the_driver_fires_again_at_once() {
     let _alone = ALONE.lock().await;
@@ -261,7 +261,7 @@ async fn after_a_full_batch_the_driver_fires_again_at_once() {
         items: vec![emit(); 100],
     };
     engine.emit_batch(&admin, batch).await.unwrap();
-    let late = put("late".into(), 3, Vec::new());
+    let late = put("late".into(), 7, Vec::new());
     engine.put_function(&admin, late).await.unwrap();
     let start = StartRunRequest {
         function: "late".into(),
@@ -269,7 +269,7 @@ async fn after_a_full_batch_the_driver_fires_again_at_once() {
     };
     let late = engine.start_run(&admin, start).await.unwrap().run_id;
     let late = late.to_string();
-    manual.set(Timestamp::from_millis(T + 5_000));
+    manual.set(Timestamp::from_millis(T + 8_000));
     let noted = EmitRequest {
         name: "order.noted".into(),
         ..emit()
