@@ -165,8 +165,8 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    # A passing run takes about 13 minutes; a hung suite fails the check here, not at GitHub's
-    # six hours (#411).
+    # A passing run takes 15 to 18 minutes on Linux and 22 to 26 on macOS (#437 to #440); a hung
+    # suite fails the check here, not at GitHub's six hours (#411).
     timeout-minutes: 45
     steps:
       # Its code runs here: no token left in either checkout. Depth 2 keeps the PR merge commit's
