@@ -1,21 +1,25 @@
 //! A ledger fault ends the timer driver with that fault (T12), whether a read meets it, its fire
-//! is refused by a failed ledger, or its own fire loses its append; and a drain ends it while its
-//! read waits for a fold. Its own test binary, since the fault hook is process-wide.
+//! is refused by a failed ledger, or its own fire loses its append; a drain ends it while its
+//! read waits for a fold; and after a full batch, its next read begins at once, with the writer
+//! held before that batch's fold. Its own test binary, since the fault hook is process-wide.
 
 #[path = "support/clock.rs"]
-#[allow(dead_code, reason = "this binary holds a reading and counts none")]
+#[allow(dead_code, reason = "this binary uses some of the clock's helpers")]
 mod clock;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clock::Counted;
 use ironflowx_cell::{FaultPoint, ManualClock, set_fault_hook};
 use ironflowx_core::Timestamp;
 use ironflowx_operations::{Engine, Fault};
-use ironflowx_proto::{Call, EmitRequest, Operations, PutFunctionRequest, StartRunRequest};
-use tokio::sync::Notify;
+use ironflowx_proto::{
+    Call, EmitBatchRequest, EmitRequest, GetRunRequest, Operations, PutFunctionRequest, Run,
+    RunStatus, StartRunRequest,
+};
+use tokio::sync::{Notify, oneshot};
 use tokio::time::timeout;
 
 /// Whether the next commit kills the writer once it has answered.
@@ -25,9 +29,13 @@ static LOSE_APPEND: AtomicBool = AtomicBool::new(false);
 /// Once set, the next commit holds the writer once it has answered, before its fold, until the
 /// sender is dropped.
 static HOLD_FOLD: Mutex<Option<mpsc::Receiver<()>>> = Mutex::new(None);
+/// Once set, the next hold of a fold sends the instant it begins.
+static HOLD_BEGAN: Mutex<Option<oneshot::Sender<Instant>>> = Mutex::new(None);
 /// Whether a read waiting for a fold tells `READ_WAITING`.
 static TELL_READ: AtomicBool = AtomicBool::new(false);
 static READ_WAITING: Notify = Notify::const_new();
+/// Once set, the next read that waits for a fold sends the instant it begins to wait.
+static READ_WAITS: Mutex<Option<oneshot::Sender<Instant>>> = Mutex::new(None);
 /// One test at a time arms the hook.
 static ALONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -35,11 +43,19 @@ fn lose_the_writer(point: FaultPoint) {
     if point == FaultPoint::AfterAck {
         let held = HOLD_FOLD.lock().unwrap().take();
         if let Some(go) = held {
+            if let Some(began) = HOLD_BEGAN.lock().unwrap().take() {
+                let _ = began.send(Instant::now());
+            }
             let _ = go.recv();
         }
     }
-    if point == FaultPoint::ReadWaitingForFold && TELL_READ.swap(false, Ordering::SeqCst) {
-        READ_WAITING.notify_one();
+    if point == FaultPoint::ReadWaitingForFold {
+        if let Some(waits) = READ_WAITS.lock().unwrap().take() {
+            let _ = waits.send(Instant::now());
+        }
+        if TELL_READ.swap(false, Ordering::SeqCst) {
+            READ_WAITING.notify_one();
+        }
     }
     let armed = match point {
         FaultPoint::AfterAck => &ARMED,
@@ -201,4 +217,118 @@ async fn a_fire_whose_outcome_is_lost_ends_the_driver_with_the_fault() {
     );
     let engine = Arc::into_inner(engine).expect("only the test holds the engine");
     engine.close().await;
+}
+
+const T: i64 = 1_800_000_000_000;
+const WATCHDOG: Duration = Duration::from_secs(10);
+
+/// 500 runs due at `T + 1 s` and one at `T + 3 s`; the event clock stands at `T + 5 s` and the
+/// engine's clock at `T + 2 s`. The first fire takes the 500, a full batch, and leaves the run at
+/// `T + 3 s`, ahead of the engine's clock but passed at the event time the next read judges at:
+/// the driver reads again at once, and fires it, and the last run fails. The writer is held once
+/// it has answered the first fire, before its fold, so the driver's next read waits for that fold:
+/// it begins to wait less than 4 s after the hold begins. The window holds the driver's wake on
+/// the answer and the start of its read, not the fire of 500 runs nor its fold, which take seconds
+/// on a loaded machine. A driver that slept after the fire, to its next wake-up, would begin that
+/// read 5 s after the answer at the least, as a sleep never ends early: 1 s is left for the
+/// writer's step from its answer to the hold. One that slept to that deadline by the clock would
+/// never fire it.
+#[tokio::test]
+async fn after_a_full_batch_the_driver_fires_again_at_once() {
+    let _alone = ALONE.lock().await;
+    set_fault_hook(lose_the_writer);
+    let dir = tempfile::tempdir().unwrap();
+    let manual = ManualClock::new(Timestamp::from_millis(T));
+    let clock = Counted::new(manual.clone());
+    let opened = Engine::open(dir.path(), clock.clone(), None).await.unwrap();
+    let engine = Arc::new(opened.engine);
+    let admin = Call::with_key(opened.minted.unwrap());
+    let put = |name: String, seconds, triggers| PutFunctionRequest {
+        name,
+        code: "v1".into(),
+        run_timeout_seconds: Some(seconds),
+        triggers,
+        ..PutFunctionRequest::default()
+    };
+    // Five functions on `emit()`'s name, and 100 of it: 500 runs.
+    for i in 0..5 {
+        let triggered = put(format!("f{i}"), 1, vec![emit().name]);
+        engine.put_function(&admin, triggered).await.unwrap();
+    }
+    let batch = EmitBatchRequest {
+        items: vec![emit(); 100],
+    };
+    engine.emit_batch(&admin, batch).await.unwrap();
+    let late = put("late".into(), 3, Vec::new());
+    engine.put_function(&admin, late).await.unwrap();
+    let start = StartRunRequest {
+        function: "late".into(),
+        ..StartRunRequest::default()
+    };
+    let late = engine.start_run(&admin, start).await.unwrap().run_id;
+    let late = late.to_string();
+    manual.set(Timestamp::from_millis(T + 5_000));
+    let noted = EmitRequest {
+        name: "order.noted".into(),
+        ..emit()
+    };
+    engine.emit(&admin, noted).await.unwrap();
+    manual.set(Timestamp::from_millis(T + 2_000));
+    // Read back, so every commit is folded: the driver's first read waits for no fold.
+    run(&engine, &admin, &late).await;
+    let submitted = clock.on_writer();
+    let (let_go, go) = mpsc::channel();
+    *HOLD_FOLD.lock().unwrap() = Some(go);
+    let (began, hold_began) = oneshot::channel();
+    *HOLD_BEGAN.lock().unwrap() = Some(began);
+    let (waits, read_waits) = oneshot::channel();
+    *READ_WAITS.lock().unwrap() = Some(waits);
+    let driver = tokio::spawn({
+        let engine = engine.clone();
+        async move { engine.drive_timers().await }
+    });
+    let held = timeout(WATCHDOG, hold_began).await;
+    let held = held.expect("the writer held the fire's fold").unwrap();
+    let read = timeout(WATCHDOG, read_waits).await;
+    let read = read.expect("the driver's read waits for the fold").unwrap();
+    // The driver may begin its read before the writer reaches the hold, after its answer.
+    let took = read.saturating_duration_since(held);
+    assert!(
+        took < Duration::from_secs(4),
+        "the driver read again {took:?} after the writer held the full batch's fold"
+    );
+    drop(let_go);
+    let fired = timeout(WATCHDOG, async {
+        while !timed_out(&run(&engine, &admin, &late).await) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    fired
+        .await
+        .expect("the driver fired the run after the full batch");
+    // Three readings on, the driver has read after the last fire and decided, once its 5 s wait
+    // with nothing pending, or two, has passed: a fire it decided then is counted.
+    let after = clock.off_writer() + 3;
+    clock
+        .read_off_writer_within(after, Duration::from_secs(20))
+        .await;
+    assert_eq!(clock.on_writer(), submitted + 2, "two fires");
+    engine.begin_drain();
+    let ended = timeout(WATCHDOG, driver).await;
+    assert_eq!(ended.expect("the driver ended").unwrap(), Ok(()));
+    let engine = Arc::into_inner(engine).expect("only the test holds the engine");
+    engine.close().await;
+}
+
+async fn run(engine: &Engine, admin: &Call, run_id: &str) -> Run {
+    let get = GetRunRequest {
+        run_id: run_id.to_owned(),
+        ..GetRunRequest::default()
+    };
+    engine.get_run(admin, get).await.unwrap()
+}
+
+fn timed_out(run: &Run) -> bool {
+    let code = run.error.as_ref().and_then(|e| e.code.as_deref());
+    (run.status, code) == (RunStatus::Failed, Some("ironflowx.run_timed_out"))
 }
