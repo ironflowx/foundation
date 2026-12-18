@@ -662,11 +662,11 @@ fn a_copy_ends_or_fails_in_time() {
     // The times that the child's waits allow add up to 118.13 s: the bounds of its five copies on
     // the real clock, 10 s three times, 3 s and 5 s, each with the 10 ms to its next look at `cp`;
     // and the 10 s of `REAP_BOUND` for the `cp` of each of its seven copies, and 10 s for `ps`,
-    // each with the 10 ms of its last sleep. Its two copies on a scripted clock do not sleep. The
-    // 11.87 s left are for the child's start and its work between its waits. Only this wait stops
-    // a copy that hangs. This wait and the kill of `group` after it, at most 10 s, leave 10 s of
-    // the 150 s of the group's leader for the kill of the child to end it, which is at once but
-    // for a child that waits in the kernel.
+    // each with the 10 ms of its last sleep. Its two copies on a scripted clock do not sleep
+    // between their looks at `cp`. The 11.87 s left are for the child's start and its work between
+    // its waits. Only this wait stops a copy that hangs. This wait and the kill of `group` after
+    // it, at most 10 s, leave 10 s of the 150 s of the group's leader for the kill of the child to
+    // end it, which is at once but for a child that waits in the kernel.
     let bound = Duration::from_secs(130);
     let status = ended(child, bound);
     // Before a check can fail: what the child left running does not outlive the test.
