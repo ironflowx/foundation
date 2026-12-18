@@ -640,10 +640,11 @@ fn a_copy_ends_or_fails_in_time() {
             .args(["--exact", "a_copy_ends_or_fails_in_time", "--nocapture"])
             .env(STAND_IN, dir.path())
             .env("PATH", std::env::join_paths(path).unwrap())
-            // So a relative root is under `dir`. `TMPDIR` goes as an absolute path, so the child's
-            // temporary directories stay where a relative `TMPDIR` put this test's.
+            // So a relative root is under `dir`. `TMPDIR` is the directory that holds `dir`, which
+            // `tempfile` made absolute: the child's temporary directories go where this test's go,
+            // whether `TMPDIR` was relative, empty or not set.
             .current_dir(dir.path())
-            .env("TMPDIR", std::path::absolute(std::env::temp_dir()).unwrap())
+            .env("TMPDIR", dir.path().parent().unwrap())
             // A backtrace would lengthen the panic the child times.
             .env("RUST_BACKTRACE", "0")
             .stdin(input)

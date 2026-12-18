@@ -175,7 +175,7 @@ fn copy_within(root: &Path, to: &Path, bound: Duration) {
             return;
         }
         if late {
-            // The drop kills and reaps `cp`.
+            // The drop kills `cp` and tries to reap it.
             drop(cp);
             let root = root.display();
             panic!("the copy of {root} did not end within {bound:?}");
