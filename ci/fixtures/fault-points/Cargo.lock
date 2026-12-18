@@ -99,7 +99,7 @@ dependencies = [
 
 [[package]]
 name = "ironflowx-cell"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "getrandom",
  "ironflowx-core",
@@ -113,7 +113,7 @@ dependencies = [
 
 [[package]]
 name = "ironflowx-core"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "uuid",
  "zeroize",
@@ -121,7 +121,7 @@ dependencies = [
 
 [[package]]
 name = "ironflowx-events"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "ironflowx-core",
  "serde_core",
@@ -130,7 +130,7 @@ dependencies = [
 
 [[package]]
 name = "ironflowx-execution"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "ironflowx-core",
  "ironflowx-events",

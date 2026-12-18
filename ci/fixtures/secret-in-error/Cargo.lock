@@ -40,7 +40,7 @@ dependencies = [
 
 [[package]]
 name = "ironflowx-core"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "uuid",
  "zeroize",
@@ -48,7 +48,7 @@ dependencies = [
 
 [[package]]
 name = "ironflowx-proto"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "ironflowx-core",
 ]

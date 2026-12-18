@@ -100,7 +100,7 @@ dependencies = [
 
 [[package]]
 name = "ironflowx-authz"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "base64",
  "ironflowx-core",
@@ -110,7 +110,7 @@ dependencies = [
 
 [[package]]
 name = "ironflowx-core"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "uuid",
  "zeroize",
