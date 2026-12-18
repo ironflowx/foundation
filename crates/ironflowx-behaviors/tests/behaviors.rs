@@ -751,6 +751,11 @@ async fn foreign_cursor(w: &mut Env) {
     let other: EnvRef = format!("{}.{}", mine[0].env.id(), new_env_ref().token())
         .parse()
         .unwrap();
+    // A second foreign directory would drop the first on the scenarios' thread.
+    assert!(
+        w.foreign_dir.is_none(),
+        "a scenario makes one foreign ledger"
+    );
     // The World holds the directory before the open, and the ledger before any check: the After
     // hook closes the ledger and removes the directory, also when a step fails.
     let dir = w.foreign_dir.insert(scratch_dir().await).path().to_owned();
@@ -1037,8 +1042,10 @@ async fn events(remote: bool) -> (bool, usize) {
         .after(move |_, _, _, _, world| {
             Box::pin(async move {
                 let Some(w) = world else { return };
+                // The check of the adapter comes after the cleanup: a check that fails first
+                // would leave the engine and the directories to the scenarios' thread.
+                let door = w.ops.as_ref().map(|ops| matches!(ops, Adapter::Door(..)));
                 if let Some(ops) = w.ops.take() {
-                    assert_eq!(matches!(ops, Adapter::Door(..)), remote, "the adapter");
                     ops.close().await;
                 }
                 if let Some(ledger) = w.foreign.take() {
@@ -1046,6 +1053,9 @@ async fn events(remote: bool) -> (bool, usize) {
                 }
                 // The engine and the ledger are closed, so their directories can go.
                 remove_aside(std::iter::once(&mut w.dir).chain(&mut w.foreign_dir)).await;
+                if let Some(door) = door {
+                    assert_eq!(door, remote, "the adapter");
+                }
             })
         })
         .max_concurrent_scenarios(if remote { SERVED } else { 64 })
