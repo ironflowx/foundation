@@ -593,8 +593,9 @@ fn a_copy_ends_or_fails_in_time() {
     let (send, listed) = mpsc::channel();
     let root = dir.path().to_owned();
     std::thread::spawn(move || send.send(files(&root)).unwrap());
-    // Past the copy's bound, so `files` has killed a `cp` that does not end. A copy that fails
-    // drops `send`, and the wait ends at once.
+    // Past the copy's bound and the 10 s of `REAP_BOUND`, with 20 s more: by then `files` has
+    // killed and reaped a `cp` that does not end. A copy that fails drops `send`, and the wait ends
+    // at once.
     let wait = COPY_BOUND + Duration::from_secs(30);
     let listed = listed.recv_timeout(wait);
     let mut listed = listed
@@ -639,8 +640,10 @@ fn a_copy_ends_or_fails_in_time() {
             .args(["--exact", "a_copy_ends_or_fails_in_time", "--nocapture"])
             .env(STAND_IN, dir.path())
             .env("PATH", std::env::join_paths(path).unwrap())
-            // So a relative root is under `dir`.
+            // So a relative root is under `dir`. `TMPDIR` goes as an absolute path, so the child's
+            // temporary directories stay where a relative `TMPDIR` put this test's.
             .current_dir(dir.path())
+            .env("TMPDIR", std::path::absolute(std::env::temp_dir()).unwrap())
             // A backtrace would lengthen the panic the child times.
             .env("RUST_BACKTRACE", "0")
             .stdin(input)

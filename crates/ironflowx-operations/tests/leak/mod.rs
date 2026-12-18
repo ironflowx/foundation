@@ -150,7 +150,7 @@ pub fn files_within(root: &Path, bound: Duration) -> Vec<(PathBuf, String)> {
 /// Copies `root` to `to` with `cp -R -H --`: `cp` follows `root` if it is a link, and copies each
 /// link in it as a link. `--` ends the options, so a `root` that starts with `-` is a path. It
 /// fails if `cp` fails. It looks at `cp` each 10 ms. If `cp` is still running at the first look at
-/// or after `bound`, it kills and reaps `cp`, so none is left, and fails with a message that names
+/// or after `bound`, it kills and reaps `cp` with [`Copying`], and fails with a message that names
 /// `root` and `bound`. A `cp` that ended before that look, after `bound` or not, is not killed: its
 /// copy is complete, and is used. From its start, `cp` is in a [`Copying`], which also kills and
 /// reaps it when a look at it fails. `cp` gets this process's stdio, so its start opens no pipe: on
@@ -189,9 +189,11 @@ fn copy_within(root: &Path, to: &Path, bound: Duration) {
 const REAP_BOUND: Duration = Duration::from_secs(10);
 
 /// The `cp` of [`copy_within`]. Its drop, also in a panic, kills the `cp` if it is not reaped, and
-/// reaps it within [`REAP_BOUND`]. So no `cp` is left running, however the copy ends. The drop does
-/// not panic: a panic in a drop while a panic unwinds stops the whole process. It writes to stderr
-/// a kill that fails, and a `cp` that does not end within the bound.
+/// looks at it each 10 ms until it is reaped, for at most [`REAP_BOUND`]: a look that fails is
+/// tried again. So a `cp` that the kill ends is reaped, however the copy ends. A `cp` that is not
+/// reaped within the bound, after a kill that failed for example, is left, and the drop writes
+/// that to stderr, as it writes a kill that fails. The drop does not panic: a panic in a drop while
+/// a panic unwinds stops the whole process.
 struct Copying(Child);
 
 impl Drop for Copying {
@@ -206,20 +208,19 @@ impl Drop for Copying {
         }
         let started = Instant::now();
         loop {
-            match cp.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) if started.elapsed() < REAP_BOUND => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                looked => {
-                    let id = cp.id();
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "cp {id} did not end within {REAP_BOUND:?}: {looked:?}"
-                    );
-                    return;
-                }
+            let looked = cp.try_wait();
+            if let Ok(Some(_)) = looked {
+                return;
             }
+            if started.elapsed() >= REAP_BOUND {
+                let id = cp.id();
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "cp {id} was not reaped within {REAP_BOUND:?}: {looked:?}"
+                );
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 }
