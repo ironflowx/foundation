@@ -15,6 +15,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 use ironflowx_cell::ManualClock;
@@ -507,9 +508,13 @@ fn client_05(url: &str, key: &str, runs: &[String]) -> (ExitStatus, String) {
     drop(child);
     // The client has ended, or its guard wrote to stderr why not: the pipe's last end closes as
     // the client ends, and the read ends then.
-    let stderr = read
-        .recv_timeout(REAP_BOUND)
-        .unwrap_or_else(|_| panic!("ci/client-05's stderr did not close within {REAP_BOUND:?}"));
+    let stderr = match read.recv_timeout(REAP_BOUND) {
+        Ok(text) => text,
+        Err(RecvTimeoutError::Timeout) => {
+            panic!("ci/client-05's stderr did not close within {REAP_BOUND:?}")
+        }
+        Err(RecvTimeoutError::Disconnected) => panic!("the read of ci/client-05's stderr failed"),
+    };
     let status = status.unwrap_or_else(|| panic!("ci/client-05 took over a minute: {stderr}"));
     (status, stderr)
 }
