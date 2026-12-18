@@ -135,8 +135,8 @@ fn timed_out(run: &Run) -> bool {
 /// the driver reads again at once, woken by the commit: a driver that missed the commit after its
 /// read would read again only when its sleep to "slow"'s deadline ends, 4 s on, as a sleep never
 /// ends early. The window holds no commit and no fire: the driver's wake and the start of its
-/// read, timed by the reading itself. Then the clock is moved to "quick"'s deadline: the driver fires "quick" at it, and "slow",
-/// 3 s ahead of the clock, stays queued.
+/// read, timed by the reading itself. Then the clock is moved to "quick"'s deadline: the driver
+/// fires "quick" at it, and "slow", 3 s ahead of the clock, stays queued.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_commit_that_sets_an_earlier_deadline_is_fired_on_time() {
     let clock = ManualClock::new(Timestamp::from_millis(T));
