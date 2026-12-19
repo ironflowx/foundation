@@ -16,9 +16,9 @@ use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Mutex, MutexGuard, PoisonError, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ironflowx_authz::parse;
 use ironflowx_cell::ManualClock;
@@ -60,7 +60,7 @@ fn alone() -> MutexGuard<'static, ()> {
 /// The child process, stopped at its `crossing`-th pass of `point`. Dropping it kills the
 /// child, so a failed assertion leaves no process parked at a point.
 struct Driver {
-    child: Child,
+    child: Reaped,
     /// The child's stdin, and the channel it tells identities and secrets on.
     socket: UnixStream,
     /// The child's stdout lines, read on their own thread so each read can time out.
@@ -144,17 +144,18 @@ impl Driver {
         obstruct: Option<&str>,
     ) -> Self {
         let (mut socket, theirs) = UnixStream::pair().expect("a socket pair");
-        let mut child = Command::new(env!("CARGO_BIN_EXE_crash-child"))
+        let child = Command::new(env!("CARGO_BIN_EXE_crash-child"))
             .arg(root)
             .arg(point)
             .arg(crossing.to_string())
             .args(obstruct)
             .stdin(OwnedFd::from(theirs))
             .stdout(Stdio::piped())
-            .spawn()
-            .expect("the child starts");
+            .spawn();
+        // In its guard from its start, so a panic below leaves no process.
+        let mut child = Reaped(child.expect("the child starts"));
         writeln!(socket, "{}", seed.unwrap_or("-")).expect("the socket writes");
-        let stdout = BufReader::new(child.stdout.take().expect("piped"));
+        let stdout = BufReader::new(child.0.stdout.take().expect("piped"));
         let (send, lines) = mpsc::channel();
         std::thread::spawn(move || {
             for line in stdout.lines() {
@@ -236,8 +237,13 @@ impl Driver {
 
     /// SIGKILL: no destructor, flush or close runs in the child. What it had told by then.
     fn kill(mut self) -> Vec<Told> {
-        self.child.kill().expect("the child is killed");
-        let status = self.child.wait().expect("the child is reaped");
+        self.child.0.kill().expect("the child is killed");
+        let status = self
+            .child
+            .wait_within(REAP_BOUND)
+            .expect("the child is reaped");
+        let status =
+            status.unwrap_or_else(|| panic!("the child did not end within {REAP_BOUND:?}"));
         assert_eq!(
             status.signal(),
             Some(9),
@@ -263,11 +269,51 @@ impl Driver {
     }
 }
 
-impl Drop for Driver {
+/// How long the drop of a [`Reaped`], and [`Driver::kill`], wait for the child that they killed to
+/// end: a killed child ends at once, and the rest is the margin for a loaded machine.
+const REAP_BOUND: Duration = Duration::from_secs(10);
+
+/// The child process of a [`Driver`]. Its drop, also in a panic, kills the child if it is not
+/// reaped, and reaps it within [`REAP_BOUND`]: after [`Driver::kill`], it does nothing. The drop
+/// does not panic: a panic in a drop while a panic unwinds stops the whole test binary. It writes
+/// to stderr a kill that fails, a wait that fails, and a child that does not end within the bound.
+struct Reaped(Child);
+
+impl Reaped {
+    /// Waits up to `bound` for the child to end: its status, or `None` if it has not ended.
+    fn wait_within(&mut self, bound: Duration) -> std::io::Result<Option<ExitStatus>> {
+        let started = Instant::now();
+        loop {
+            if let Some(status) = self.0.try_wait()? {
+                return Ok(Some(status));
+            }
+            if started.elapsed() >= bound {
+                return Ok(None);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for Reaped {
     fn drop(&mut self) {
-        // Already reaped after `kill`, where this is a no-op.
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        // A reaped child gives its status again, and gets no signal.
+        if let Ok(Some(_)) = self.0.try_wait() {
+            return;
+        }
+        let id = self.0.id();
+        if let Err(error) = self.0.kill() {
+            let _ = writeln!(std::io::stderr(), "the kill of {id}: {error}");
+        }
+        match self.wait_within(REAP_BOUND) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                let _ = writeln!(std::io::stderr(), "{id} did not end within {REAP_BOUND:?}");
+            }
+            Err(error) => {
+                let _ = writeln!(std::io::stderr(), "the wait for {id}: {error}");
+            }
+        }
     }
 }
 
