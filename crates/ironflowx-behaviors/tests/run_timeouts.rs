@@ -15,6 +15,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 use ironflowx_cell::ManualClock;
@@ -427,13 +428,52 @@ async fn a_05_client_reads_fired_entries() {
     Arc::try_unwrap(engine).ok().unwrap().close().await;
 }
 
-/// A child process killed and reaped however its caller leaves, a panic included.
+/// How long the drop of a [`Reaped`] waits for the child that it killed to end, and the test for
+/// the client's stderr to close after that: a killed child ends at once, and the rest is the margin
+/// for a loaded machine.
+const REAP_BOUND: Duration = Duration::from_secs(10);
+
+/// A child process killed and reaped however its caller leaves, a panic included. Its drop kills
+/// the child if it is not reaped, and reaps it within [`REAP_BOUND`]. The drop does not panic: a
+/// panic in a drop while a panic unwinds stops the whole test binary. It writes to stderr a kill
+/// that fails, a wait that fails, and a child that does not end within the bound.
 struct Reaped(Child);
+
+impl Reaped {
+    /// Waits up to `bound` for the child to end: its status, or `None` if it has not ended.
+    fn wait_within(&mut self, bound: Duration) -> std::io::Result<Option<ExitStatus>> {
+        let started = Instant::now();
+        loop {
+            if let Some(status) = self.0.try_wait()? {
+                return Ok(Some(status));
+            }
+            if started.elapsed() >= bound {
+                return Ok(None);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
 
 impl Drop for Reaped {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        // A reaped child gives its status again, and gets no signal.
+        if let Ok(Some(_)) = self.0.try_wait() {
+            return;
+        }
+        let id = self.0.id();
+        if let Err(error) = self.0.kill() {
+            let _ = writeln!(std::io::stderr(), "the kill of {id}: {error}");
+        }
+        match self.wait_within(REAP_BOUND) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                let _ = writeln!(std::io::stderr(), "{id} did not end within {REAP_BOUND:?}");
+            }
+            Err(error) => {
+                let _ = writeln!(std::io::stderr(), "the wait for {id}: {error}");
+            }
+        }
     }
 }
 
@@ -455,26 +495,26 @@ fn client_05(url: &str, key: &str, runs: &[String]) -> (ExitStatus, String) {
     // Started: another run may build over the executable now.
     drop(built);
     let mut pipe = child.0.stderr.take().unwrap();
-    let stderr = std::thread::spawn(move || {
+    let (send, read) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
         let mut text = String::new();
         let _ = pipe.read_to_string(&mut text);
-        text
+        let _ = send.send(text);
     });
     // A client that left first fails without the key, which its status shows; the end is closed
     // as the handle drops.
     let _ = writeln!(child.0.stdin.take().unwrap(), "{key}");
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let status = loop {
-        if let Some(status) = child.0.try_wait().unwrap() {
-            break Some(status);
-        }
-        if Instant::now() > deadline {
-            break None;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
+    let status = child.wait_within(Duration::from_secs(60)).unwrap();
     drop(child);
-    let stderr = stderr.join().unwrap();
+    // The client has ended, or its guard wrote to stderr why not: the pipe's last end closes as
+    // the client ends, and the read ends then.
+    let stderr = match read.recv_timeout(REAP_BOUND) {
+        Ok(text) => text,
+        Err(RecvTimeoutError::Timeout) => {
+            panic!("ci/client-05's stderr did not close within {REAP_BOUND:?}")
+        }
+        Err(RecvTimeoutError::Disconnected) => panic!("the read of ci/client-05's stderr failed"),
+    };
     let status = status.unwrap_or_else(|| panic!("ci/client-05 took over a minute: {stderr}"));
     (status, stderr)
 }
