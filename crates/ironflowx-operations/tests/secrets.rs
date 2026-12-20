@@ -969,9 +969,9 @@ fn past_the_bound(dir: &Path) {
 /// holds each copy, unless its start closes it. A shell can have its own files open from 3 up. So
 /// the copies are made from file 100 up, or lower under a low limit on files. Bash puts its script
 /// at the highest number below both the limit on files and 256, and closes a file that is open
-/// there. So that number is held while the copies are made, and no copy is there. If no number
-/// from there is free, the copies are made again from one number lower. A check of a copy also
-/// checks its type.
+/// there. So that number is held while the copies are made, and no copy is there. If a copy finds
+/// no free number from its start, all the copies are made again from one number lower. A check of
+/// a copy also checks its type.
 fn planted<const N: usize>(files: [BorrowedFd<'_>; N]) -> [OwnedFd; N] {
     let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
     // SAFETY: the call sets `limit`, which is read only when the call returns 0.
