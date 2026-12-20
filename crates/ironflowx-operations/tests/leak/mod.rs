@@ -174,8 +174,9 @@ pub fn files_timed(
 /// and `bound`. A `cp` that ended before that look, after `bound` or not, is not killed: its copy
 /// is complete, and is used. A look at `cp` that fails fails the copy, with a message that names
 /// `root` and the error. From its start, `cp` is in a [`Copying`], which also kills it and tries to
-/// reap it then. `cp` gets this process's stdin, stdout and stderr, and no other file of this
-/// process ([`Copying::start`]).
+/// reap it then, but not a `cp` that a look found ended, as when another waiter reaped it before
+/// the look. `cp` gets this process's stdin, stdout and stderr, and no other file of this process
+/// ([`Copying::start`]).
 fn copy_within(
     root: &Path,
     to: &Path,

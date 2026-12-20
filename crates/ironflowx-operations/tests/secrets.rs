@@ -557,9 +557,10 @@ fn no_secret_is_stored_or_logged() {
 /// the exit status, and one that does not end within its bound names the root and the bound, asks
 /// to sleep 10 ms between two looks at `cp`, ends at the first look at or after the bound, on a
 /// clock and a sleep that the test scripts, and not before the bound on the real clock, and leaves
-/// no `cp`. A copy whose `cp` another waiter reaps fails with the error of its look, and sends no
-/// signal to the ID of `cp`. `cp` gets the stdin, stdout and stderr of its caller, and no other
-/// file of its caller, not even one whose close-on-exec is clear. No file makes `cp -R` wait, and
+/// no `cp`. A copy whose look finds no child with the ID of `cp`, as when another waiter reaped
+/// `cp` before the look, fails with the error of that look, and then sends no signal to that ID.
+/// `cp` gets the stdin, stdout and stderr of its caller, and no other file of its caller, not even
+/// one whose close-on-exec is clear. No file makes `cp -R` wait, and
 /// only `cp` can change the original between the copy and the read, so a child of this test finds
 /// a `cp` of its own first on its `PATH`. The child's stdin has no end while this test runs, so a
 /// stand-in `cp` that reads it to its end runs until it is killed. Each wait of this test is longer
@@ -694,14 +695,26 @@ fn a_copy_ends_or_fails_in_time() {
     assert!(wrote, "cp did not write the child's stderr: {logs}");
     // The guard of the copy whose `cp` the system reaped sent it no signal: a kill of an ID that
     // no process has fails, and the guard writes that kill. No other kill of the child fails. And
-    // that guard, and only it, wrote that its `cp` is not a child of the child.
-    let killed = err.contains("the kill of cp");
-    assert!(
-        !killed,
+    // that guard, and only it, wrote that its `cp` is not a child of the child. Only a whole line
+    // that a guard writes counts, with the ID of `cp` in it: a panic message names paths, which
+    // can hold any text.
+    let id = |cp: &str| !cp.is_empty() && cp.bytes().all(|byte| byte.is_ascii_digit());
+    let killed = err.lines().filter(|line| {
+        let rest = line.strip_prefix("the kill of cp ");
+        rest.and_then(|rest| rest.split_once(": "))
+            .is_some_and(|(cp, _)| id(cp))
+    });
+    assert_eq!(
+        killed.count(),
+        0,
         "a guard sent a signal to a cp that it had lost: {logs}"
     );
-    let lost = err.matches(" is not a child of this process\n").count();
-    assert_eq!(lost, 1, "the guards that lost their cp: {logs}");
+    let lost = err.lines().filter(|line| {
+        let rest = line.strip_prefix("cp ");
+        let cp = rest.and_then(|rest| rest.strip_suffix(" is not a child of this process"));
+        cp.is_some_and(id)
+    });
+    assert_eq!(lost.count(), 1, "the guards that lost their cp: {logs}");
 }
 
 /// The child of `a_copy_ends_or_fails_in_time`.
@@ -737,22 +750,22 @@ fn past_the_bound(dir: &Path) {
     // number. It looks by a copy of each (`9<&n`), as on macOS a look at `/dev/fd/n` failed with
     // `n` open, in 2 of 1333 runs at P=20. It writes the number of each planted file that it holds,
     // by a look at `/dev/fd`: a look that fails there can hide a held file in a run, but cannot
-    // fail a run with no defect. File 3, the first that the start must close, is a marker file,
-    // which the stand-in knows by its identity, as a shell can have a file of its own there; the
-    // others are from 100 up. And SIGPIPE is at its default in `cp`, though this process ignores
-    // it, as std's runtime sets it: a `yes` that the stand-in starts, into a pipe that closes, ends
-    // by that signal (128 + 13).
+    // fail a run with no defect. A marker file is at 3, the first file that the start must close,
+    // when the caller of this test leaves 3 free (below). The stand-in knows it by its identity, as
+    // a shell can have a file of its own there: it compares the marker's `/dev/fd/n` with a file
+    // that it opens on the marker, also through `/dev/fd`, as on macOS a file there has another
+    // device than at its path. The others are from 100 up. And SIGPIPE is at its default in `cp`,
+    // though this process ignores it, as std's runtime sets it: a `yes` that the stand-in starts,
+    // into a pipe that closes, ends by that signal (128 + 13).
     std::fs::create_dir(dir.join("-root")).unwrap();
     std::fs::write(dir.join("-root").join("file"), "dashed").unwrap();
-    // Before the files below, which would take 3 if it is free.
+    // Before the files below, which would take 3 if it is free. An open takes the lowest free
+    // number, so the marker is at 3 when the caller of this test leaves 3 free, as `cargo test`,
+    // `ci/stable.sh` and `ci/linux.sh` do; else it is at the first number after the caller's.
     let marker = dir.join("marker");
     std::fs::write(&marker, "").unwrap();
     let marker = OwnedFd::from(std::fs::File::open(&marker).unwrap());
     let low = marker.as_raw_fd();
-    assert_eq!(
-        low, 3,
-        "the marker's file, which an open gives the lowest free number"
-    );
     // F_SETFD with no flag clears close-on-exec, which std sets on each file that it opens.
     // SAFETY: the file is open while the call runs, and the call takes ints.
     let cleared = unsafe { libc::fcntl(low, libc::F_SETFD, 0) };
@@ -772,7 +785,8 @@ fn past_the_bound(dir: &Path) {
         "lost=; for n in 0 1 2; do true 9<&$n 2>/dev/null || lost=\"$lost $n\"; done; \
          printf %s \"$lost\" > \"${STAND_IN}/stdio\"; \
          : > \"${STAND_IN}/held\"; \
-         [ /dev/fd/{low} -ef \"${STAND_IN}/marker\" ] && echo {low} >> \"${STAND_IN}/held\"; \
+         [ /dev/fd/{low} -ef /dev/fd/8 ] 8< \"${STAND_IN}/marker\" \
+           && echo {low} >> \"${STAND_IN}/held\"; \
          {held}\
          (yes; echo \"$?\" > \"${STAND_IN}/yes\") | head -c 1 > /dev/null; \
          exec /bin/cp \"$@\""
