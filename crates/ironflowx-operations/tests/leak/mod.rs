@@ -172,9 +172,10 @@ pub fn files_timed(
 /// `cp` is still running at the first look at or after `bound`, by `now`, it drops its
 /// [`Copying`], which kills `cp` and tries to reap it, and fails with a message that names `root`
 /// and `bound`. A `cp` that ended before that look, after `bound` or not, is not killed: its copy
-/// is complete, and is used. From its start, `cp` is in a [`Copying`], which also does so when a
-/// look at `cp` fails. `cp` gets this process's stdin, stdout and stderr, and no other file of
-/// this process ([`Copying::start`]).
+/// is complete, and is used. A look at `cp` that fails fails the copy, with a message that names
+/// `root` and the error. From its start, `cp` is in a [`Copying`], which also kills it and tries to
+/// reap it then. `cp` gets this process's stdin, stdout and stderr, and no other file of this
+/// process ([`Copying::start`]).
 fn copy_within(
     root: &Path,
     to: &Path,
@@ -190,15 +191,18 @@ fn copy_within(
         // Read before the look at `cp`: a `cp` is killed only when it was seen running past
         // `bound`. No sum of an `Instant` and `bound`, so a bound up to `Duration::MAX` works.
         let late = now().saturating_duration_since(started) >= bound;
-        if let Some(status) = cp.try_wait().unwrap() {
-            assert!(status.success(), "cp -R -H -- {}: {status}", root.display());
+        let looked = cp.try_wait();
+        let root_shown = root.display();
+        let looked =
+            looked.unwrap_or_else(|error| panic!("a look at cp -R -H -- {root_shown}: {error}"));
+        if let Some(status) = looked {
+            assert!(status.success(), "cp -R -H -- {root_shown}: {status}");
             return;
         }
         if late {
             // The drop kills `cp` and tries to reap it.
             drop(cp);
-            let root = root.display();
-            panic!("the copy of {root} did not end within {bound:?}");
+            panic!("the copy of {root_shown} did not end within {bound:?}");
         }
         sleep(Duration::from_millis(10));
     }
@@ -209,16 +213,33 @@ fn copy_within(
 /// kernel, as on a file system that does not answer, can live on after the kill.
 const REAP_BOUND: Duration = Duration::from_secs(10);
 
-/// The `cp` of [`copy_within`]. Its drop, also in a panic, kills the `cp` if it is not reaped, then
-/// looks at it each 10 ms, for at most [`REAP_BOUND`], until a look reaps it: a look that fails is
-/// tried again. A `cp` that no look reaps within the bound (after a kill that failed or that did
-/// not end it in time, or looks that keep failing) is left, and the drop writes that to stderr, as
-/// it writes a kill that fails. The drop does not panic: a panic in a drop while a panic unwinds
-/// stops the whole process.
+/// The `cp` of [`copy_within`]. Its drop, also in a panic, kills the `cp` if no look found that it
+/// ended, then looks at it each 10 ms, for at most [`REAP_BOUND`], until a look finds that it
+/// ended: a look that fails otherwise is tried again. A `cp` that no look finds ended within the
+/// bound (after a kill that failed or that did not end it in time, or looks that keep failing) is
+/// left, and the drop writes that to stderr, as it writes a kill that fails. The drop does not
+/// panic: a panic in a drop while a panic unwinds stops the whole process.
+///
+/// Once a look finds that `cp` ended, `cp` gets no signal and no other look: its ID can then be
+/// another process's. A look finds that `cp` ended when it reaps `cp`, or when it finds no child
+/// with the ID of `cp` (`ECHILD`): another waiter of this process reaped `cp`, or this process
+/// ignores SIGCHLD, so the system reaped it. A waiter that reaps `cp` after a look and before the
+/// kill is not seen: then the kill goes to an ID that can be another process's, as with
+/// `Child::kill`.
 struct Copying {
     pid: libc::pid_t,
-    /// Its exit status, once a look reaps it: its ID can then be another process's.
-    status: Option<ExitStatus>,
+    state: State,
+}
+
+/// What the looks at a [`Copying`]'s `cp` found.
+#[derive(Clone, Copy)]
+enum State {
+    /// No look found that it ended.
+    Running,
+    /// A look reaped it, with this exit status.
+    Exited(ExitStatus),
+    /// A look found no child with its ID.
+    Lost,
 }
 
 impl Copying {
@@ -260,46 +281,70 @@ impl Copying {
                 envp_list.as_ptr(),
             )
         })?;
-        Ok(Self { pid, status: None })
+        Ok(Self {
+            pid,
+            state: State::Running,
+        })
     }
 
-    /// Its exit status if it has exited, which reaps it, as `Child::try_wait`.
+    /// Its exit status if it has exited, which reaps it, as `Child::try_wait`. Once a look finds no
+    /// child with its ID, each look fails with that error, and makes no call.
     fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        if self.status.is_none() {
-            let mut status = 0;
-            // SAFETY: `status` is an int that the call can set.
-            match unsafe { libc::waitpid(self.pid, &mut status, libc::WNOHANG) } {
-                0 => {}
-                -1 => return Err(io::Error::last_os_error()),
-                _ => self.status = Some(ExitStatus::from_raw(status)),
+        match self.state {
+            State::Exited(status) => return Ok(Some(status)),
+            State::Lost => return Err(io::Error::from_raw_os_error(libc::ECHILD)),
+            State::Running => {}
+        }
+        let mut status = 0;
+        // SAFETY: `status` is an int that the call can set.
+        match unsafe { libc::waitpid(self.pid, &mut status, libc::WNOHANG) } {
+            0 => Ok(None),
+            -1 => {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() == Some(libc::ECHILD) {
+                    self.state = State::Lost;
+                }
+                Err(error)
+            }
+            _ => {
+                let status = ExitStatus::from_raw(status);
+                self.state = State::Exited(status);
+                Ok(Some(status))
             }
         }
-        Ok(self.status)
     }
 
-    /// Sends it SIGKILL, as `Child::kill`: none once it is reaped.
-    fn kill(&mut self) -> io::Result<()> {
-        // SAFETY: a call with two ints.
-        if self.status.is_none() && unsafe { libc::kill(self.pid, libc::SIGKILL) } == -1 {
-            return Err(io::Error::last_os_error());
+    /// Writes to stderr that a look found no child with the ID of `cp`, if one did, and then
+    /// whether it holds.
+    fn lost(&self) -> bool {
+        let lost = matches!(self.state, State::Lost);
+        if lost {
+            let _ = writeln!(
+                io::stderr(),
+                "cp {} is not a child of this process",
+                self.pid
+            );
         }
-        Ok(())
+        lost
     }
 }
 
 impl Drop for Copying {
     fn drop(&mut self) {
-        // A reaped `cp` gives its status again, and gets no signal.
-        if let Ok(Some(_)) = self.try_wait() {
+        // A `cp` that a look found ended gets no signal.
+        let looked = self.try_wait();
+        if matches!(looked, Ok(Some(_))) || self.lost() {
             return;
         }
-        if let Err(error) = self.kill() {
+        // SAFETY: a call with two ints.
+        if unsafe { libc::kill(self.pid, libc::SIGKILL) } == -1 {
+            let error = io::Error::last_os_error();
             let _ = writeln!(io::stderr(), "the kill of cp {}: {error}", self.pid);
         }
         let started = Instant::now();
         loop {
             let looked = self.try_wait();
-            if let Ok(Some(_)) = looked {
+            if matches!(looked, Ok(Some(_))) || self.lost() {
                 return;
             }
             if started.elapsed() >= REAP_BOUND {

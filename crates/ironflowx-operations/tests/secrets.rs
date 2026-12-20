@@ -557,8 +557,9 @@ fn no_secret_is_stored_or_logged() {
 /// the exit status, and one that does not end within its bound names the root and the bound, asks
 /// to sleep 10 ms between two looks at `cp`, ends at the first look at or after the bound, on a
 /// clock and a sleep that the test scripts, and not before the bound on the real clock, and leaves
-/// no `cp`. `cp` gets the stdin, stdout and stderr of its caller, and no other file of its caller,
-/// not even one whose close-on-exec is clear. No file makes `cp -R` wait, and
+/// no `cp`. A copy whose `cp` another waiter reaps fails with the error of its look, and sends no
+/// signal to the ID of `cp`. `cp` gets the stdin, stdout and stderr of its caller, and no other
+/// file of its caller, not even one whose close-on-exec is clear. No file makes `cp -R` wait, and
 /// only `cp` can change the original between the copy and the read, so a child of this test finds
 /// a `cp` of its own first on its `PATH`. The child's stdin has no end while this test runs, so a
 /// stand-in `cp` that reads it to its end runs until it is killed. Each wait of this test is longer
@@ -662,15 +663,15 @@ fn a_copy_ends_or_fails_in_time() {
     // the child's stdin to its end runs until it is killed, or until this test ends.
     let input = child.stdin.as_mut().unwrap();
     input.write_all(format!("{token:x}\n").as_bytes()).unwrap();
-    // The times that the child's waits allow add up to 118.13 s: the bounds of its five copies on
-    // the real clock, 10 s three times, 3 s and 5 s, each with the 10 ms to its next look at `cp`;
-    // and the 10 s of `REAP_BOUND` for the `cp` of each of its seven copies, and 10 s for `ps`,
+    // The times that the child's waits allow add up to 138.15 s: the bounds of its six copies on
+    // the real clock, 10 s four times, 3 s and 5 s, each with the 10 ms to its next look at `cp`;
+    // and the 10 s of `REAP_BOUND` for the `cp` of each of its eight copies, and 10 s for `ps`,
     // each with the 10 ms of its last sleep. Its two copies on a scripted clock do not sleep
-    // between their looks at `cp`. The 11.87 s left are for the child's start and its work between
+    // between their looks at `cp`. The 11.85 s left are for the child's start and its work between
     // its waits. Only this wait stops a copy that hangs. This wait and the kill of `group` after
-    // it, at most 10 s, leave 10 s of the 150 s of the group's leader for the kill of the child to
+    // it, at most 10 s, leave 10 s of the 170 s of the group's leader for the kill of the child to
     // end it, which is at once but for a child that waits in the kernel.
-    let bound = Duration::from_secs(130);
+    let bound = Duration::from_secs(150);
     let status = ended(child, bound);
     // Before a check can fail: what the child left running does not outlive the test.
     drop(group);
@@ -691,6 +692,16 @@ fn a_copy_ends_or_fails_in_time() {
     );
     let wrote = err.contains(&format!("cp wrote {token:x}\n"));
     assert!(wrote, "cp did not write the child's stderr: {logs}");
+    // The guard of the copy whose `cp` the system reaped sent it no signal: a kill of an ID that
+    // no process has fails, and the guard writes that kill. No other kill of the child fails. And
+    // that guard, and only it, wrote that its `cp` is not a child of the child.
+    let killed = err.contains("the kill of cp");
+    assert!(
+        !killed,
+        "a guard sent a signal to a cp that it had lost: {logs}"
+    );
+    let lost = err.matches(" is not a child of this process\n").count();
+    assert_eq!(lost, 1, "the guards that lost their cp: {logs}");
 }
 
 /// The child of `a_copy_ends_or_fails_in_time`.
@@ -723,11 +734,31 @@ fn past_the_bound(dir: &Path) {
     // pipe or a socket whose close-on-exec is clear, as one that another thread makes on macOS is
     // until that thread sets the flag. The stand-in writes the number of each of its stdio that it
     // does not hold, which it looks at before it opens a file, as an open takes the lowest free
-    // number; and the number of each planted file that it holds. And SIGPIPE is at its default in
-    // `cp`, though this process ignores it, as std's runtime sets it: a `yes` that the stand-in
-    // starts, into a pipe that closes, ends by that signal (128 + 13).
+    // number; and the number of each planted file that it holds. File 3, the first that the start
+    // must close, is a marker file, which the stand-in knows by its identity, as a shell can have
+    // a file of its own there; the others are from 100 up. And SIGPIPE is at its default in `cp`,
+    // though this process ignores it, as std's runtime sets it: a `yes` that the stand-in starts,
+    // into a pipe that closes, ends by that signal (128 + 13).
     std::fs::create_dir(dir.join("-root")).unwrap();
     std::fs::write(dir.join("-root").join("file"), "dashed").unwrap();
+    // Before the files below, which would take 3 if it is free.
+    let marker = dir.join("marker");
+    std::fs::write(&marker, "").unwrap();
+    let marker = OwnedFd::from(std::fs::File::open(&marker).unwrap());
+    let low = marker.as_raw_fd();
+    assert_eq!(
+        low, 3,
+        "the marker's file, which an open gives the lowest free number"
+    );
+    // F_SETFD with no flag clears close-on-exec, which std sets on each file that it opens.
+    // SAFETY: the file is open while the call runs, and the call takes ints.
+    let cleared = unsafe { libc::fcntl(low, libc::F_SETFD, 0) };
+    assert_eq!(
+        cleared,
+        0,
+        "close-on-exec on the marker: {}",
+        std::io::Error::last_os_error()
+    );
     let (reader, writer) = std::io::pipe().unwrap();
     let (socket, _peer) = UnixStream::pair().unwrap();
     let planted = planted([reader.as_fd(), writer.as_fd(), socket.as_fd()]);
@@ -737,16 +768,19 @@ fn past_the_bound(dir: &Path) {
     stand_in(&format!(
         "lost=; for n in 0 1 2; do [ -e /dev/fd/$n ] || lost=\"$lost $n\"; done; \
          printf %s \"$lost\" > \"${STAND_IN}/stdio\"; \
-         : > \"${STAND_IN}/held\"; {held}\
+         : > \"${STAND_IN}/held\"; \
+         [ /dev/fd/{low} -ef \"${STAND_IN}/marker\" ] && echo {low} >> \"${STAND_IN}/held\"; \
+         {held}\
          (yes; echo \"$?\" > \"${STAND_IN}/yes\") | head -c 1 > /dev/null; \
          exec /bin/cp \"$@\""
     ));
     let listed = files_within(Path::new("-root"), Duration::from_secs(10));
-    drop(planted);
+    drop((marker, planted));
     assert_eq!(listed, [(PathBuf::from("file"), "dashed".to_owned())]);
     let lost = std::fs::read_to_string(dir.join("stdio")).unwrap();
     assert_eq!(lost, "", "the stdio that cp did not hold");
     let held = std::fs::read_to_string(dir.join("held")).unwrap();
+    let numbers = [&[low][..], &numbers].concat();
     assert_eq!(held, "", "the planted files {numbers:?} that cp held");
     let yes = std::fs::read_to_string(dir.join("yes")).unwrap();
     assert_eq!(
@@ -836,6 +870,29 @@ fn past_the_bound(dir: &Path) {
             "the copy failed after {took:?}, with a bound of {bound:?}"
         );
     }
+    // A `cp` that the system reaps, as this process ignores SIGCHLD while the copy runs: a look at
+    // `cp` finds no child with its ID (`ECHILD`), as when another waiter of this process reaps it.
+    // The copy fails with that error. Its guard sends no signal to that ID, which can be another
+    // process's by then, and writes that `cp` is not a child of this process: the parent checks
+    // its stderr for both. Only this test runs in this process, so the change of SIGCHLD reaches
+    // no other test, and it is undone before `ps`, which this process reaps. A stand-in with no
+    // subshell starts no process.
+    stand_in("exit 0");
+    // SAFETY: SIGCHLD and SIG_IGN are a valid signal and disposition.
+    let before = unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
+    let failed = failure(&|| files_within(&root, Duration::from_secs(10)));
+    // SAFETY: `before` is the disposition that the call above replaced.
+    let undone = unsafe { libc::signal(libc::SIGCHLD, before) };
+    assert!(
+        before != libc::SIG_ERR && undone == libc::SIG_IGN,
+        "the disposition of SIGCHLD"
+    );
+    let echild = std::io::Error::from_raw_os_error(libc::ECHILD);
+    assert_eq!(
+        failed,
+        format!("a look at cp -R -H -- {root_shown}: {echild}"),
+        "the copy of a cp that the system reaped"
+    );
     // No child of this process is left, not even one that has ended and is not reaped: `ps` lists
     // that one too. By its path: macOS's search of `PATH` tries each directory with a new process,
     // and `ps` can list one that failed while the system still ends it.
@@ -886,16 +943,16 @@ fn planted<const N: usize>(files: [BorrowedFd<'_>; N]) -> [OwnedFd; N] {
 
 /// A process group that this test owns, for one process that this test starts: its child, or a
 /// `mkfifo`. That process, and each process that it starts, are in the group. Its leader is a
-/// `sleep` of 150 s that this test starts first and reaps last: while the leader is not reaped, no
+/// `sleep` of 170 s that this test starts first and reaps last: while the leader is not reaped, no
 /// other group can have its ID, so a kill by that ID gets only this group. When it is dropped, also
 /// in a panic, it kills each process in the group, and then reaps the process that it started and
 /// the leader. So no process of the group is left running. A process that the started process did
 /// not reap is a child of PID 1 once the started process ends. Only PID 1 can reap it, and if PID 1
 /// does not, it stays as a zombie, which uses a slot of a limit on processes: in a container, start
 /// an init as PID 1, as `docker run --init` does. If this test is killed from outside, the leader
-/// is left for 150 s at most, a stand-in `cp` until the end of this test closes the child's stdin,
+/// is left for 170 s at most, a stand-in `cp` until the end of this test closes the child's stdin,
 /// and the child until its waits end: with no defect in `files`, the times that they allow add up
-/// to 118.13 s. On macOS, std makes the pipe of the child's stdin and only then sets close-on-exec
+/// to 138.15 s. On macOS, std makes the pipe of the child's stdin and only then sets close-on-exec
 /// on its ends, so a process that the other test of this binary starts in between also holds the
 /// write end: then the stand-in is left until that process ends too.
 struct Group {
@@ -906,7 +963,7 @@ struct Group {
 impl Group {
     fn new() -> Self {
         let leader = Command::new("/bin/sleep")
-            .arg("150")
+            .arg("170")
             .process_group(0)
             .spawn();
         Group {
