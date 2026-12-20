@@ -1,9 +1,15 @@
 //! The search for a key's secret in text and in files (TEN-3). `secrets.rs` tests it.
 
-use std::io::Write as _;
+use std::ffi::{CString, OsStr};
+use std::io::{self, Write as _};
+use std::mem::MaybeUninit;
+use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::ExitStatus;
 use std::time::{Duration, Instant};
+
+use libc::{c_char, c_int};
 
 /// The 256 bits a key's secret part encodes.
 fn bits(secret: &str) -> Vec<u8> {
@@ -165,11 +171,12 @@ pub fn files_timed(
 /// fails if `cp` fails. It looks at `cp` each 10 ms: it gives `sleep` 10 ms between two looks. If
 /// `cp` is still running at the first look at or after `bound`, by `now`, it drops its
 /// [`Copying`], which kills `cp` and tries to reap it, and fails with a message that names `root`
-/// and `bound`. A `cp` that ended before that look, after
-/// `bound` or not, is not killed: its copy is complete, and is used. From its start, `cp` is in a
-/// [`Copying`], which also does so when a look at `cp` fails. `cp` gets this process's stdio, so
-/// its start opens no pipe: on macOS, std makes a pipe and only then sets close-on-exec on its
-/// ends, so a child that another thread starts in between would hold them.
+/// and `bound`. A `cp` that ended before that look, after `bound` or not, is not killed: its copy
+/// is complete, and is used. A look at `cp` that fails fails the copy, with a message that names
+/// `root` and the error. From its start, `cp` is in a [`Copying`], which also kills it and tries to
+/// reap it then, but not a `cp` that a look found ended, as when another waiter reaped it before
+/// the look. `cp` gets this process's stdin, stdout and stderr, and no other file of this process
+/// ([`Copying::start`]).
 fn copy_within(
     root: &Path,
     to: &Path,
@@ -178,27 +185,25 @@ fn copy_within(
     mut sleep: impl FnMut(Duration),
 ) {
     let started = now();
-    let cp = Command::new("cp")
-        .arg("-R")
-        .arg("-H")
-        .arg("--")
-        .arg(root)
-        .arg(to)
-        .spawn();
-    let mut cp = Copying(cp.unwrap());
+    let options = ["-R", "-H", "--"].map(OsStr::new);
+    let args = [options.as_slice(), &[root.as_os_str(), to.as_os_str()]].concat();
+    let mut cp = Copying::start(&args).unwrap();
     loop {
         // Read before the look at `cp`: a `cp` is killed only when it was seen running past
         // `bound`. No sum of an `Instant` and `bound`, so a bound up to `Duration::MAX` works.
         let late = now().saturating_duration_since(started) >= bound;
-        if let Some(status) = cp.0.try_wait().unwrap() {
-            assert!(status.success(), "cp -R -H -- {}: {status}", root.display());
+        let looked = cp.try_wait();
+        let root_shown = root.display();
+        let looked =
+            looked.unwrap_or_else(|error| panic!("a look at cp -R -H -- {root_shown}: {error}"));
+        if let Some(status) = looked {
+            assert!(status.success(), "cp -R -H -- {root_shown}: {status}");
             return;
         }
         if late {
             // The drop kills `cp` and tries to reap it.
             drop(cp);
-            let root = root.display();
-            panic!("the copy of {root} did not end within {bound:?}");
+            panic!("the copy of {root_shown} did not end within {bound:?}");
         }
         sleep(Duration::from_millis(10));
     }
@@ -209,39 +214,254 @@ fn copy_within(
 /// kernel, as on a file system that does not answer, can live on after the kill.
 const REAP_BOUND: Duration = Duration::from_secs(10);
 
-/// The `cp` of [`copy_within`]. Its drop, also in a panic, kills the `cp` if it is not reaped, then
-/// looks at it each 10 ms, for at most [`REAP_BOUND`], until a look reaps it: a look that fails is
-/// tried again. A `cp` that no look reaps within the bound (after a kill that failed or that did
-/// not end it in time, or looks that keep failing) is left, and the drop writes that to stderr, as
-/// it writes a kill that fails. The drop does not panic: a panic in a drop while a panic unwinds
-/// stops the whole process.
-struct Copying(Child);
+/// The `cp` of [`copy_within`]. Its drop, also in a panic, kills the `cp` if no look found that it
+/// ended, then looks at it each 10 ms, for at most [`REAP_BOUND`], until a look finds that it
+/// ended: a look that fails otherwise is tried again. A `cp` that no look finds ended within the
+/// bound (after a kill that failed or that did not end it in time, or looks that keep failing) is
+/// left, and the drop writes that to stderr, as it writes a kill that fails. The drop does not
+/// panic: a panic in a drop while a panic unwinds stops the whole process.
+///
+/// Once a look finds that `cp` ended, `cp` gets no signal and no other look: its ID can then be
+/// another process's. A look finds that `cp` ended when it reaps `cp`, or when it finds no child
+/// with the ID of `cp` (`ECHILD`): another waiter of this process reaped `cp`, or this process
+/// ignores SIGCHLD, so the system reaped it. A waiter that reaps `cp` after a look and before the
+/// kill is not seen: then the kill goes to an ID that can be another process's, as with
+/// `Child::kill`.
+struct Copying {
+    pid: libc::pid_t,
+    state: State,
+}
+
+/// What the looks at a [`Copying`]'s `cp` found.
+#[derive(Clone, Copy)]
+enum State {
+    /// No look found that it ended.
+    Running,
+    /// A look reaped it, with this exit status.
+    Exited(ExitStatus),
+    /// A look found no child with its ID.
+    Lost,
+}
+
+impl Copying {
+    /// Starts `cp` with `args`, with `posix_spawnp`, which std uses too for a command that changes
+    /// no variable: `cp` is looked up in this process's `PATH`, and gets this process's variables
+    /// and its stdin, stdout and stderr. Unlike std's start, this one closes in `cp` each other
+    /// file of this process: `POSIX_SPAWN_CLOEXEC_DEFAULT` on macOS, and
+    /// `posix_spawn_file_actions_addclosefrom_np` on Linux (glibc 2.34 or later). On macOS std
+    /// makes a pipe or a socket and only then sets close-on-exec on it, so a `cp` that std starts
+    /// in between holds it until the copy ends: a connection that another thread opens does not
+    /// close when its owner drops it. A `pre_exec` that closes them would not do: with one, std
+    /// forks, and makes a pipe to send a failed `exec` back. SIGPIPE is set to its default in
+    /// `cp`, as std sets it.
+    fn start(args: &[&OsStr]) -> io::Result<Self> {
+        let text = |text: &OsStr| {
+            CString::new(text.as_bytes())
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+        };
+        let argv = std::iter::once(OsStr::new("cp")).chain(args.iter().copied());
+        let argv = argv.map(text).collect::<io::Result<Vec<_>>>()?;
+        let envp = std::env::vars_os().map(|(mut variable, value)| {
+            variable.push("=");
+            variable.push(value);
+            text(&variable)
+        });
+        let envp = envp.collect::<io::Result<Vec<_>>>()?;
+        let (argv_list, envp_list) = (pointers(&argv), pointers(&envp));
+        let (mut actions, mut attributes) = (Actions::new()?, Attributes::new()?);
+        let mut pid = 0;
+        // SAFETY: each pointer is to a value that lives until the call returns, and the two lists
+        // each end with a null pointer.
+        check(unsafe {
+            libc::posix_spawnp(
+                &mut pid,
+                argv[0].as_ptr(),
+                actions.get(),
+                attributes.get(),
+                argv_list.as_ptr(),
+                envp_list.as_ptr(),
+            )
+        })?;
+        Ok(Self {
+            pid,
+            state: State::Running,
+        })
+    }
+
+    /// Its exit status if it has exited, which reaps it, as `Child::try_wait`. Once a look finds no
+    /// child with its ID, each look fails with that error, and makes no call.
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        match self.state {
+            State::Exited(status) => return Ok(Some(status)),
+            State::Lost => return Err(io::Error::from_raw_os_error(libc::ECHILD)),
+            State::Running => {}
+        }
+        let mut status = 0;
+        // SAFETY: `status` is an int that the call can set.
+        match unsafe { libc::waitpid(self.pid, &mut status, libc::WNOHANG) } {
+            0 => Ok(None),
+            -1 => {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() == Some(libc::ECHILD) {
+                    self.state = State::Lost;
+                }
+                Err(error)
+            }
+            _ => {
+                let status = ExitStatus::from_raw(status);
+                self.state = State::Exited(status);
+                Ok(Some(status))
+            }
+        }
+    }
+
+    /// Writes to stderr that a look found no child with the ID of `cp`, if one did, and then
+    /// whether it holds.
+    fn lost(&self) -> bool {
+        let lost = matches!(self.state, State::Lost);
+        if lost {
+            let _ = writeln!(
+                io::stderr(),
+                "cp {} is not a child of this process",
+                self.pid
+            );
+        }
+        lost
+    }
+}
 
 impl Drop for Copying {
     fn drop(&mut self) {
-        let cp = &mut self.0;
-        // A reaped `cp` gives its status again, and gets no signal.
-        if let Ok(Some(_)) = cp.try_wait() {
+        // A `cp` that a look found ended gets no signal.
+        let looked = self.try_wait();
+        if matches!(looked, Ok(Some(_))) || self.lost() {
             return;
         }
-        if let Err(error) = cp.kill() {
-            let _ = writeln!(std::io::stderr(), "the kill of cp {}: {error}", cp.id());
+        // SAFETY: a call with two ints.
+        if unsafe { libc::kill(self.pid, libc::SIGKILL) } == -1 {
+            let error = io::Error::last_os_error();
+            let _ = writeln!(io::stderr(), "the kill of cp {}: {error}", self.pid);
         }
         let started = Instant::now();
         loop {
-            let looked = cp.try_wait();
-            if let Ok(Some(_)) = looked {
+            let looked = self.try_wait();
+            if matches!(looked, Ok(Some(_))) || self.lost() {
                 return;
             }
             if started.elapsed() >= REAP_BOUND {
-                let id = cp.id();
+                let id = self.pid;
                 let _ = writeln!(
-                    std::io::stderr(),
+                    io::stderr(),
                     "cp {id} was not reaped within {REAP_BOUND:?}: {looked:?}"
                 );
                 return;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+}
+
+/// The list that `posix_spawnp` takes: a pointer to each of `strings`, then a null pointer.
+fn pointers(strings: &[CString]) -> Vec<*mut c_char> {
+    let each = strings.iter().map(|string| string.as_ptr().cast_mut());
+    each.chain([std::ptr::null_mut()]).collect()
+}
+
+/// A `posix_spawn` function's result, which is an error number.
+fn check(result: c_int) -> io::Result<()> {
+    match result {
+        0 => Ok(()),
+        error => Err(io::Error::from_raw_os_error(error)),
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+compile_error!("leak::files starts cp on macOS and Linux only");
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    /// From `<spawn.h>`: keeps `fd` open in a process that `POSIX_SPAWN_CLOEXEC_DEFAULT` starts.
+    /// The libc crate does not declare it.
+    fn posix_spawn_file_actions_addinherit_np(
+        actions: *mut libc::posix_spawn_file_actions_t,
+        fd: c_int,
+    ) -> c_int;
+}
+
+/// What the start of `cp` does to its files: on macOS, it keeps stdin, stdout and stderr open,
+/// and `POSIX_SPAWN_CLOEXEC_DEFAULT` ([`Attributes`]) closes the rest; on Linux, it closes each
+/// file from 3 up. In a box, so it does not move.
+struct Actions(Box<MaybeUninit<libc::posix_spawn_file_actions_t>>);
+
+impl Actions {
+    fn new() -> io::Result<Self> {
+        let mut actions = Box::new(MaybeUninit::uninit());
+        // SAFETY: it sets the value, which the drop destroys. `Self` is made only once it is set.
+        check(unsafe { libc::posix_spawn_file_actions_init(actions.as_mut_ptr()) })?;
+        let mut this = Self(actions);
+        #[cfg(target_os = "macos")]
+        for fd in 0..3 {
+            // SAFETY: the actions are set.
+            check(unsafe { posix_spawn_file_actions_addinherit_np(this.get(), fd) })?;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: the actions are set.
+            check(unsafe { libc::posix_spawn_file_actions_addclosefrom_np(this.get(), 3) })?;
+        }
+        Ok(this)
+    }
+
+    fn get(&mut self) -> *mut libc::posix_spawn_file_actions_t {
+        self.0.as_mut_ptr()
+    }
+}
+
+impl Drop for Actions {
+    fn drop(&mut self) {
+        // SAFETY: the actions are set (`new`), and nothing uses them after this.
+        unsafe { libc::posix_spawn_file_actions_destroy(self.get()) };
+    }
+}
+
+/// How `cp` starts: SIGPIPE at its default, and on macOS with each file closed that [`Actions`]
+/// does not keep open. In a box, so it does not move.
+struct Attributes(Box<MaybeUninit<libc::posix_spawnattr_t>>);
+
+impl Attributes {
+    fn new() -> io::Result<Self> {
+        let mut attributes = Box::new(MaybeUninit::uninit());
+        // SAFETY: it sets the value, which the drop destroys. `Self` is made only once it is set.
+        check(unsafe { libc::posix_spawnattr_init(attributes.as_mut_ptr()) })?;
+        let mut this = Self(attributes);
+        let mut signals = MaybeUninit::<libc::sigset_t>::uninit();
+        // SAFETY: `sigemptyset` sets the set that `sigaddset` and the attributes then read.
+        unsafe {
+            libc::sigemptyset(signals.as_mut_ptr());
+            libc::sigaddset(signals.as_mut_ptr(), libc::SIGPIPE);
+            check(libc::posix_spawnattr_setsigdefault(
+                this.get(),
+                signals.as_ptr(),
+            ))?;
+        }
+        #[cfg(target_os = "macos")]
+        let flags = libc::POSIX_SPAWN_SETSIGDEF | libc::POSIX_SPAWN_CLOEXEC_DEFAULT;
+        #[cfg(target_os = "linux")]
+        let flags = libc::POSIX_SPAWN_SETSIGDEF;
+        let flags = flags.try_into().expect("the flags fit a short");
+        // SAFETY: the attributes are set.
+        check(unsafe { libc::posix_spawnattr_setflags(this.get(), flags) })?;
+        Ok(this)
+    }
+
+    fn get(&mut self) -> *mut libc::posix_spawnattr_t {
+        self.0.as_mut_ptr()
+    }
+}
+
+impl Drop for Attributes {
+    fn drop(&mut self) {
+        // SAFETY: the attributes are set (`new`), and nothing uses them after this.
+        unsafe { libc::posix_spawnattr_destroy(self.get()) };
     }
 }
