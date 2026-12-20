@@ -719,27 +719,33 @@ fn past_the_bound(dir: &Path) {
         "the stand-in did not change the original"
     );
     // A root that starts with `-`, relative to the child's directory: to `cp`, a path and not an
-    // option. And `cp` holds no file of this process but its stdio: not a pipe or a socket whose
-    // close-on-exec is clear, as one that another thread makes on macOS is until that thread sets
-    // the flag. The stand-in writes the number of each planted file that it holds. And SIGPIPE is
-    // at its default in `cp`, though this process ignores it, as std's runtime sets it: a `yes`
-    // that the stand-in starts, into a pipe that closes, ends by that signal (128 + 13).
+    // option. And `cp` holds its stdin, stdout and stderr, and no other file of this process: not a
+    // pipe or a socket whose close-on-exec is clear, as one that another thread makes on macOS is
+    // until that thread sets the flag. The stand-in writes the number of each of its stdio that it
+    // does not hold, which it looks at before it opens a file, as an open takes the lowest free
+    // number; and the number of each planted file that it holds. And SIGPIPE is at its default in
+    // `cp`, though this process ignores it, as std's runtime sets it: a `yes` that the stand-in
+    // starts, into a pipe that closes, ends by that signal (128 + 13).
     std::fs::create_dir(dir.join("-root")).unwrap();
     std::fs::write(dir.join("-root").join("file"), "dashed").unwrap();
     let (reader, writer) = std::io::pipe().unwrap();
     let (socket, _peer) = UnixStream::pair().unwrap();
     let planted = planted([reader.as_fd(), writer.as_fd(), socket.as_fd()]);
     let numbers = planted.each_ref().map(AsRawFd::as_raw_fd);
-    let held = |n: RawFd| format!("[ -e /dev/fd/{n} ] && echo {n}; ");
+    let held = |n: RawFd| format!("[ -e /dev/fd/{n} ] && echo {n} >> \"${STAND_IN}/held\"; ");
     let held: String = numbers.iter().copied().map(held).collect();
     stand_in(&format!(
-        "{{ {held}}} > \"${STAND_IN}/held\"; \
+        "lost=; for n in 0 1 2; do [ -e /dev/fd/$n ] || lost=\"$lost $n\"; done; \
+         printf %s \"$lost\" > \"${STAND_IN}/stdio\"; \
+         : > \"${STAND_IN}/held\"; {held}\
          (yes; echo \"$?\" > \"${STAND_IN}/yes\") | head -c 1 > /dev/null; \
          exec /bin/cp \"$@\""
     ));
     let listed = files_within(Path::new("-root"), Duration::from_secs(10));
     drop(planted);
     assert_eq!(listed, [(PathBuf::from("file"), "dashed".to_owned())]);
+    let lost = std::fs::read_to_string(dir.join("stdio")).unwrap();
+    assert_eq!(lost, "", "the stdio that cp did not hold");
     let held = std::fs::read_to_string(dir.join("held")).unwrap();
     assert_eq!(held, "", "the planted files {numbers:?} that cp held");
     let yes = std::fs::read_to_string(dir.join("yes")).unwrap();
