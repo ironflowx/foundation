@@ -44,5 +44,7 @@ ironflowx-core = { workspace = true, features = ["__fault-points"] }
 ironflowx-cell = { workspace = true, features = ["__fault-points"] }
 ironflowx-store = { workspace = true, features = ["__fault-points"] }
 tempfile = "3.27.0"
+# For tests/leak/mod.rs's start of `cp` with `posix_spawnp`, and tests/secrets.rs's planted files.
+libc = "0.2.191"
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "rt-multi-thread", "macros", "time"] }
 rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"] }
