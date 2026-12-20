@@ -1380,6 +1380,7 @@ dependencies = [
  "ironflowx-operations",
  "ironflowx-proto",
  "ironflowx-store",
+ "libc",
  "rusqlite",
  "tempfile",
  "tokio",

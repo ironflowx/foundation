@@ -11,7 +11,9 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::hash::{BuildHasher, DefaultHasher, Hash, Hasher, RandomState};
 use std::io::Write;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
@@ -555,7 +557,8 @@ fn no_secret_is_stored_or_logged() {
 /// the exit status, and one that does not end within its bound names the root and the bound, asks
 /// to sleep 10 ms between two looks at `cp`, ends at the first look at or after the bound, on a
 /// clock and a sleep that the test scripts, and not before the bound on the real clock, and leaves
-/// no `cp`. `cp` gets the stdin, stdout and stderr of its caller. No file makes `cp -R` wait, and
+/// no `cp`. `cp` gets the stdin, stdout and stderr of its caller, and no other file of its caller,
+/// not even one whose close-on-exec is clear. No file makes `cp -R` wait, and
 /// only `cp` can change the original between the copy and the read, so a child of this test finds
 /// a `cp` of its own first on its `PATH`. The child's stdin has no end while this test runs, so a
 /// stand-in `cp` that reads it to its end runs until it is killed. Each wait of this test is longer
@@ -716,12 +719,25 @@ fn past_the_bound(dir: &Path) {
         "the stand-in did not change the original"
     );
     // A root that starts with `-`, relative to the child's directory: to `cp`, a path and not an
-    // option.
+    // option. And `cp` holds no file of this process but its stdio: not a pipe or a socket whose
+    // close-on-exec is clear, as one that another thread makes on macOS is until that thread sets
+    // the flag. The stand-in writes the number of each planted file that it holds.
     std::fs::create_dir(dir.join("-root")).unwrap();
     std::fs::write(dir.join("-root").join("file"), "dashed").unwrap();
-    stand_in("exec /bin/cp \"$@\"");
+    let (reader, writer) = std::io::pipe().unwrap();
+    let (socket, _peer) = UnixStream::pair().unwrap();
+    let planted = planted([reader.as_fd(), writer.as_fd(), socket.as_fd()]);
+    let numbers = planted.each_ref().map(AsRawFd::as_raw_fd);
+    let held = |n: RawFd| format!("[ -e /dev/fd/{n} ] && echo {n}; ");
+    let held: String = numbers.iter().copied().map(held).collect();
+    stand_in(&format!(
+        "{{ {held}}} > \"${STAND_IN}/held\"; exec /bin/cp \"$@\""
+    ));
     let listed = files_within(Path::new("-root"), Duration::from_secs(10));
+    drop(planted);
     assert_eq!(listed, [(PathBuf::from("file"), "dashed".to_owned())]);
+    let held = std::fs::read_to_string(dir.join("held")).unwrap();
+    assert_eq!(held, "", "the planted files {numbers:?} that cp held");
     let root = dir.join("root");
     let failure = |copy: &dyn Fn() -> Vec<(PathBuf, String)>| {
         let failed = std::panic::catch_unwind(AssertUnwindSafe(copy));
@@ -831,6 +847,22 @@ fn past_the_bound(dir: &Path) {
         "a process that the child started is left"
     );
     std::fs::write(dir.join("done"), "").unwrap();
+}
+
+/// A copy of each of `files`, from file 100 up, with close-on-exec clear: as on a pipe or a socket
+/// that another thread makes on macOS, until that thread sets the flag. A process that this one
+/// starts holds each copy, unless its start closes it. From 100 up: a shell can have a file of its
+/// own open from 3 up.
+fn planted<const N: usize>(files: [BorrowedFd<'_>; N]) -> [OwnedFd; N] {
+    files.map(|file| {
+        // F_DUPFD, unlike F_DUPFD_CLOEXEC, clears close-on-exec on the copy.
+        // SAFETY: `file` is open while the call runs, and the call takes an int.
+        let copy = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, 100) };
+        let error = std::io::Error::last_os_error();
+        assert!(copy >= 100, "the copy of file {}: {error}", file.as_raw_fd());
+        // SAFETY: the copy is a new file, which nothing else owns.
+        unsafe { OwnedFd::from_raw_fd(copy) }
+    })
 }
 
 /// A process group that this test owns, for one process that this test starts: its child, or a
