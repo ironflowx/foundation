@@ -749,16 +749,27 @@ fn past_the_bound(dir: &Path) {
     // does not hold, which it looks at before it opens a file, as an open takes the lowest free
     // number. It looks by a copy of each (`9<&n`), as on macOS a look at `/dev/fd/n` failed with
     // `n` open, in 2 of 1333 runs at P=20. It writes the number of each planted file that it holds,
-    // by a look at `/dev/fd`: a look that fails there can hide a held file in a run, but cannot
-    // fail a run with no defect. A marker file is at 3, the first file that the start must close,
-    // when the caller of this test leaves 3 free (below). The stand-in knows it by its identity, as
-    // a shell can have a file of its own there: it compares the marker's `/dev/fd/n` with a file
-    // that it opens on the marker, also through `/dev/fd`, as on macOS a file there has another
-    // device than at its path. The others are from 100 up. And SIGPIPE is at its default in `cp`,
-    // though this process ignores it, as std's runtime sets it: a `yes` that the stand-in starts,
-    // into a pipe that closes, ends by that signal (128 + 13).
+    // by a look at its type in `/dev/fd`: a look that fails there can hide a held file in a run,
+    // but cannot fail a run with no defect. A marker file is at 3, the first file that the start
+    // must close, when the caller of this test leaves 3 free (below). The stand-in knows it by its
+    // identity, as a shell can have a file of its own there: it compares the marker's `/dev/fd/n`
+    // with a file that it opens on the marker, also through `/dev/fd`, as on macOS a file there has
+    // another device than at its path. The others are from 100 up. And SIGPIPE is at its default in
+    // `cp`, though this process ignores it, as std's runtime sets it: a `yes` that the stand-in
+    // starts, into a pipe that closes, ends by that signal (128 + 13).
     std::fs::create_dir(dir.join("-root")).unwrap();
     std::fs::write(dir.join("-root").join("file"), "dashed").unwrap();
+    // `cp` gets the signal mask of this thread, as with std's start, so SIGPIPE is not blocked here
+    // even if the caller of this test blocks it.
+    let mut pipe_signal = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+    // SAFETY: `sigemptyset` sets the set that `sigaddset` and `pthread_sigmask` then read.
+    let unblocked = unsafe {
+        libc::sigemptyset(pipe_signal.as_mut_ptr());
+        libc::sigaddset(pipe_signal.as_mut_ptr(), libc::SIGPIPE);
+        let set = pipe_signal.as_ptr();
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, set, std::ptr::null_mut())
+    };
+    assert_eq!(unblocked, 0, "the unblock of SIGPIPE");
     // Before the files below, which would take 3 if it is free. An open takes the lowest free
     // number, so the marker is at 3 when the caller of this test leaves 3 free, as `cargo test`,
     // `ci/stable.sh` and `ci/linux.sh` do; else it is at the first number after the caller's.
@@ -779,13 +790,22 @@ fn past_the_bound(dir: &Path) {
     let (socket, _peer) = UnixStream::pair().unwrap();
     let planted = planted([reader.as_fd(), writer.as_fd(), socket.as_fd()]);
     let numbers = planted.each_ref().map(AsRawFd::as_raw_fd);
-    let held = |n: RawFd| format!("[ -e /dev/fd/{n} ] && echo {n} >> \"${STAND_IN}/held\"; ");
-    let held: String = numbers.iter().copied().map(held).collect();
+    // By its type: two ends of a pipe, and a socket.
+    let held = |(n, kind): (RawFd, &str)| {
+        format!("[ {kind} /dev/fd/{n} ] && echo {n} >> \"${STAND_IN}/held\"; ")
+    };
+    let held: String = numbers
+        .into_iter()
+        .zip(["-p", "-p", "-S"])
+        .map(held)
+        .collect();
+    // A file other than the marker's, which the stand-in opens on the marker.
+    let other = if low == 8 { 7 } else { 8 };
     stand_in(&format!(
         "lost=; for n in 0 1 2; do true 9<&$n 2>/dev/null || lost=\"$lost $n\"; done; \
          printf %s \"$lost\" > \"${STAND_IN}/stdio\"; \
          : > \"${STAND_IN}/held\"; \
-         [ /dev/fd/{low} -ef /dev/fd/8 ] 8< \"${STAND_IN}/marker\" \
+         [ /dev/fd/{low} -ef /dev/fd/{other} ] {other}< \"${STAND_IN}/marker\" \
            && echo {low} >> \"${STAND_IN}/held\"; \
          {held}\
          (yes; echo \"$?\" > \"${STAND_IN}/yes\") | head -c 1 > /dev/null; \
@@ -805,8 +825,13 @@ fn past_the_bound(dir: &Path) {
         "the status of a yes that cp started, into a pipe that closed"
     );
     let root = dir.join("root");
+    // The hook does not write a panic that this test catches and checks: its message can name a
+    // path, and a path can hold a line like one that a guard writes, which the parent counts.
     let failure = |copy: &dyn Fn() -> Vec<(PathBuf, String)>| {
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
         let failed = std::panic::catch_unwind(AssertUnwindSafe(copy));
+        std::panic::set_hook(hook);
         let failed = failed.expect_err("the copy ended");
         // A message with arguments is a `String`, and one without a `&str`.
         match failed.downcast::<String>() {
@@ -941,7 +966,8 @@ fn past_the_bound(dir: &Path) {
 /// A copy of each of `files`, from file 100 up, with close-on-exec clear: as on a pipe or a socket
 /// that another thread makes on macOS, until that thread sets the flag. A process that this one
 /// starts holds each copy, unless its start closes it. From 100 up: a shell can have a file of its
-/// own open from 3 up.
+/// own open from 3 up. Bash has its script open at the highest number that the limit on files
+/// allows, which can be 100 or more, so a check of a copy also checks its type.
 fn planted<const N: usize>(files: [BorrowedFd<'_>; N]) -> [OwnedFd; N] {
     files.map(|file| {
         // F_DUPFD, unlike F_DUPFD_CLOEXEC, clears close-on-exec on the copy.
