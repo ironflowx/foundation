@@ -859,7 +859,11 @@ fn planted<const N: usize>(files: [BorrowedFd<'_>; N]) -> [OwnedFd; N] {
         // SAFETY: `file` is open while the call runs, and the call takes an int.
         let copy = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, 100) };
         let error = std::io::Error::last_os_error();
-        assert!(copy >= 100, "the copy of file {}: {error}", file.as_raw_fd());
+        assert!(
+            copy >= 100,
+            "the copy of file {}: {error}",
+            file.as_raw_fd()
+        );
         // SAFETY: the copy is a new file, which nothing else owns.
         unsafe { OwnedFd::from_raw_fd(copy) }
     })
