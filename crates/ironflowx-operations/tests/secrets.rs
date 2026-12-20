@@ -721,7 +721,9 @@ fn past_the_bound(dir: &Path) {
     // A root that starts with `-`, relative to the child's directory: to `cp`, a path and not an
     // option. And `cp` holds no file of this process but its stdio: not a pipe or a socket whose
     // close-on-exec is clear, as one that another thread makes on macOS is until that thread sets
-    // the flag. The stand-in writes the number of each planted file that it holds.
+    // the flag. The stand-in writes the number of each planted file that it holds. And SIGPIPE is
+    // at its default in `cp`, though this process ignores it, as std's runtime sets it: a `yes`
+    // that the stand-in starts, into a pipe that closes, ends by that signal (128 + 13).
     std::fs::create_dir(dir.join("-root")).unwrap();
     std::fs::write(dir.join("-root").join("file"), "dashed").unwrap();
     let (reader, writer) = std::io::pipe().unwrap();
@@ -731,13 +733,20 @@ fn past_the_bound(dir: &Path) {
     let held = |n: RawFd| format!("[ -e /dev/fd/{n} ] && echo {n}; ");
     let held: String = numbers.iter().copied().map(held).collect();
     stand_in(&format!(
-        "{{ {held}}} > \"${STAND_IN}/held\"; exec /bin/cp \"$@\""
+        "{{ {held}}} > \"${STAND_IN}/held\"; \
+         (yes; echo \"$?\" > \"${STAND_IN}/yes\") | head -c 1 > /dev/null; \
+         exec /bin/cp \"$@\""
     ));
     let listed = files_within(Path::new("-root"), Duration::from_secs(10));
     drop(planted);
     assert_eq!(listed, [(PathBuf::from("file"), "dashed".to_owned())]);
     let held = std::fs::read_to_string(dir.join("held")).unwrap();
     assert_eq!(held, "", "the planted files {numbers:?} that cp held");
+    let yes = std::fs::read_to_string(dir.join("yes")).unwrap();
+    assert_eq!(
+        yes, "141\n",
+        "the status of a yes that cp started, into a pipe that closed"
+    );
     let root = dir.join("root");
     let failure = |copy: &dyn Fn() -> Vec<(PathBuf, String)>| {
         let failed = std::panic::catch_unwind(AssertUnwindSafe(copy));
