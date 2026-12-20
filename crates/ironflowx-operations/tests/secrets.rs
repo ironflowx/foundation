@@ -964,12 +964,13 @@ fn past_the_bound(dir: &Path) {
     std::fs::write(dir.join("done"), "").unwrap();
 }
 
-/// A copy of each of `files`, with close-on-exec clear: as on a pipe or a socket that another
-/// thread makes on macOS, until that thread sets the flag. A process that this one starts holds
-/// each copy, unless its start closes it. The copies are from file 100 up, as a shell can have a
-/// file of its own open from 3 up. Bash can have its script open at the highest number that the
-/// limit on files allows, and it then closes a file that is open there. So under a low limit, the
-/// copies are below that number. A check of a copy also checks its type.
+/// A copy of each of `files`, with close-on-exec clear. A pipe or a socket that another thread
+/// makes on macOS is the same until that thread sets the flag. A process that this one starts
+/// holds each copy, unless its start closes it. The copies are from file 100 up, because a shell
+/// can have its own files open from 3 up. Bash puts its script at the highest number below both
+/// the limit on files and 256, and closes a file that is open there. So each copy is below that
+/// number. If a copy is not below it, the copies are made again from a lower number. A check of a
+/// copy also checks its type.
 fn planted<const N: usize>(files: [BorrowedFd<'_>; N]) -> [OwnedFd; N] {
     let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
     // SAFETY: the call sets `limit`, which is read only when the call returns 0.
@@ -977,22 +978,39 @@ fn planted<const N: usize>(files: [BorrowedFd<'_>; N]) -> [OwnedFd; N] {
     let error = std::io::Error::last_os_error();
     assert_eq!(got, 0, "the limit on files: {error}");
     // SAFETY: the call returned 0, so it set `limit`.
-    let highest = unsafe { limit.assume_init() }.rlim_cur.saturating_sub(1);
-    let below = highest.saturating_sub(libc::rlim_t::try_from(N).unwrap());
-    let from = RawFd::try_from(below).map_or(100, |below| below.min(100));
-    files.map(|file| {
-        // F_DUPFD, unlike F_DUPFD_CLOEXEC, clears close-on-exec on the copy.
-        // SAFETY: `file` is open while the call runs, and the call takes ints.
-        let copy = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, from) };
-        let error = std::io::Error::last_os_error();
-        assert!(
-            copy >= from,
-            "the copy of file {}: {error}",
-            file.as_raw_fd()
-        );
-        // SAFETY: the copy is a new file, which nothing else owns.
-        unsafe { OwnedFd::from_raw_fd(copy) }
-    })
+    let script = unsafe { limit.assume_init() }
+        .rlim_cur
+        .min(256)
+        .saturating_sub(1);
+    let script = RawFd::try_from(script).unwrap();
+    let mut from = script.saturating_sub(RawFd::try_from(N).unwrap()).min(100);
+    loop {
+        let copies = files.map(|file| {
+            // F_DUPFD, unlike F_DUPFD_CLOEXEC, clears close-on-exec on the copy. It gives the
+            // lowest free number from `from` up, or EMFILE when no number from there is free.
+            // SAFETY: `file` is open while the call runs, and the call takes ints.
+            let copy = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, from) };
+            let error = std::io::Error::last_os_error();
+            if copy < from {
+                let shown = file.as_raw_fd();
+                assert_eq!(
+                    error.raw_os_error(),
+                    Some(libc::EMFILE),
+                    "the copy of file {shown}: {error}"
+                );
+                return None;
+            }
+            // SAFETY: the copy is a new file, which nothing else owns.
+            Some(unsafe { OwnedFd::from_raw_fd(copy) })
+        });
+        let below =
+            |copy: &Option<OwnedFd>| copy.as_ref().is_some_and(|file| file.as_raw_fd() < script);
+        if copies.iter().all(below) {
+            return copies.map(Option::unwrap);
+        }
+        assert!(from > 3, "no {N} free files below file {script}");
+        from -= 1;
+    }
 }
 
 /// A process group that this test owns, for one process that this test starts: its child, or a
