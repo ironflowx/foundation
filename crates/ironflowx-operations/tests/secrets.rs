@@ -969,8 +969,9 @@ fn past_the_bound(dir: &Path) {
 /// holds each copy, unless its start closes it. A shell can have its own files open from 3 up. So
 /// the copies are made from file 100 up, or lower under a low limit on files. Bash puts its script
 /// at the highest number below both the limit on files and 256, and closes a file that is open
-/// there. If a copy is at that number, or no number is free, the copies are made again from one
-/// number lower. A check of a copy also checks its type.
+/// there. So that number is held while the copies are made, and no copy is there. If no number
+/// from there is free, the copies are made again from one number lower. A check of a copy also
+/// checks its type.
 fn planted<const N: usize>(files: [BorrowedFd<'_>; N]) -> [OwnedFd; N] {
     let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
     // SAFETY: the call sets `limit`, which is read only when the call returns 0.
@@ -983,34 +984,39 @@ fn planted<const N: usize>(files: [BorrowedFd<'_>; N]) -> [OwnedFd; N] {
         .min(256)
         .saturating_sub(1);
     let script = RawFd::try_from(script).unwrap();
+    // A copy that is not at the script's number is closed now. If a file of the caller is at that
+    // number, no copy can be there.
+    let held = copy_from(files[0], script).filter(|held| held.as_raw_fd() == script);
     let mut from = script.saturating_sub(RawFd::try_from(N).unwrap()).min(100);
     loop {
-        let copies = files.map(|file| {
-            // F_DUPFD, unlike F_DUPFD_CLOEXEC, clears close-on-exec on the copy. It gives the
-            // lowest free number from `from` up, or EMFILE when no number from there is free.
-            // SAFETY: `file` is open while the call runs, and the call takes ints.
-            let copy = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, from) };
-            let error = std::io::Error::last_os_error();
-            if copy < from {
-                let shown = file.as_raw_fd();
-                assert_eq!(
-                    error.raw_os_error(),
-                    Some(libc::EMFILE),
-                    "the copy of file {shown}: {error}"
-                );
-                return None;
-            }
-            // SAFETY: the copy is a new file, which nothing else owns.
-            Some(unsafe { OwnedFd::from_raw_fd(copy) })
-        });
-        let usable =
-            |copy: &Option<OwnedFd>| copy.as_ref().is_some_and(|file| file.as_raw_fd() != script);
-        if copies.iter().all(usable) {
+        let copies = files.map(|file| copy_from(file, from));
+        if copies.iter().all(Option::is_some) {
+            drop(held);
             return copies.map(Option::unwrap);
         }
         assert!(from > 3, "no {N} free files other than file {script}");
         from -= 1;
     }
+}
+
+/// A copy of `file` at the lowest free number from `from` up, with close-on-exec clear, or `None`
+/// when no number from there is free.
+fn copy_from(file: BorrowedFd<'_>, from: RawFd) -> Option<OwnedFd> {
+    // F_DUPFD, unlike F_DUPFD_CLOEXEC, clears close-on-exec on the copy.
+    // SAFETY: `file` is open while the call runs, and the call takes ints.
+    let copy = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, from) };
+    let error = std::io::Error::last_os_error();
+    if copy < from {
+        let shown = file.as_raw_fd();
+        assert_eq!(
+            error.raw_os_error(),
+            Some(libc::EMFILE),
+            "the copy of file {shown}: {error}"
+        );
+        return None;
+    }
+    // SAFETY: the copy is a new file, which nothing else owns.
+    Some(unsafe { OwnedFd::from_raw_fd(copy) })
 }
 
 /// A process group that this test owns, for one process that this test starts: its child, or a
