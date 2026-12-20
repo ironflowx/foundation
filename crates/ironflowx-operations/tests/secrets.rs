@@ -734,11 +734,14 @@ fn past_the_bound(dir: &Path) {
     // pipe or a socket whose close-on-exec is clear, as one that another thread makes on macOS is
     // until that thread sets the flag. The stand-in writes the number of each of its stdio that it
     // does not hold, which it looks at before it opens a file, as an open takes the lowest free
-    // number; and the number of each planted file that it holds. File 3, the first that the start
-    // must close, is a marker file, which the stand-in knows by its identity, as a shell can have
-    // a file of its own there; the others are from 100 up. And SIGPIPE is at its default in `cp`,
-    // though this process ignores it, as std's runtime sets it: a `yes` that the stand-in starts,
-    // into a pipe that closes, ends by that signal (128 + 13).
+    // number. It looks by a copy of each (`9<&n`), as on macOS a look at `/dev/fd/n` failed with
+    // `n` open, in 2 of 1333 runs at P=20. It writes the number of each planted file that it holds,
+    // by a look at `/dev/fd`: a look that fails there can hide a held file in a run, but cannot
+    // fail a run with no defect. File 3, the first that the start must close, is a marker file,
+    // which the stand-in knows by its identity, as a shell can have a file of its own there; the
+    // others are from 100 up. And SIGPIPE is at its default in `cp`, though this process ignores
+    // it, as std's runtime sets it: a `yes` that the stand-in starts, into a pipe that closes, ends
+    // by that signal (128 + 13).
     std::fs::create_dir(dir.join("-root")).unwrap();
     std::fs::write(dir.join("-root").join("file"), "dashed").unwrap();
     // Before the files below, which would take 3 if it is free.
@@ -766,7 +769,7 @@ fn past_the_bound(dir: &Path) {
     let held = |n: RawFd| format!("[ -e /dev/fd/{n} ] && echo {n} >> \"${STAND_IN}/held\"; ");
     let held: String = numbers.iter().copied().map(held).collect();
     stand_in(&format!(
-        "lost=; for n in 0 1 2; do [ -e /dev/fd/$n ] || lost=\"$lost $n\"; done; \
+        "lost=; for n in 0 1 2; do true 9<&$n 2>/dev/null || lost=\"$lost $n\"; done; \
          printf %s \"$lost\" > \"${STAND_IN}/stdio\"; \
          : > \"${STAND_IN}/held\"; \
          [ /dev/fd/{low} -ef \"${STAND_IN}/marker\" ] && echo {low} >> \"${STAND_IN}/held\"; \
