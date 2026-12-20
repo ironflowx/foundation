@@ -10,9 +10,11 @@ The engine is a library: a host opens it on a data directory, and every call to 
 
 A host that serves the engine through the HTTP door, as `ironflowx serve` does, is a process. Outside it:
 
-- a client calls the engine over HTTP, by Connect, gRPC or gRPC-Web, with a key, and reaches it no other way;
+- a client, such as a CLI or an executor, calls the engine over HTTP, by Connect, gRPC or gRPC-Web, with a key, and reaches it no other way;
 - an orchestrator watches `/health` and `/ready`, with no key;
-- the operator takes the admin key from the host.
+- the operator takes the admin key from the host, and reaches the data directory on disk, with no key: from it alone a host recovers an admin key ([Engine open](#engine-open), "Recovery"), and in it, with the process stopped, the segment log's own tool, `segment-log-server repair`, checks a ledger's log and repairs what it can ([When open answers `Corrupt`](#when-open-answers-corrupt)).
+
+On disk, an engine's data directory holds the control plane and the environment's ledger. A ledger's directory holds its commit log, a segment log that the ledger appends to and reads through the library `segment-log-core`, and its read store, which the fold builds from that log ([What is stored](#what-is-stored), [Depends on](#depends-on)). Foundation links that library and nothing else of the segment log: its server, `segment-log-server`, appears only as the operator's repair tool.
 
 ## C2: Crates
 
@@ -22,12 +24,13 @@ Event rules, execution rules, credentials and core are pure. Only the ledger, th
 
 `ironflowx-execution`: execution rules, pure, on `ironflowx-core` and `ironflowx-events`; the ledger and the engine depend on it. Published from 0.4.
 
-Around the engine, beyond the interfaces shown in the diagram:
+Around the engine:
 
 - `ironflowx-proto`, with a wire feature on: the proto, its generated messages and their mapping, and the proto client. It links `connectrpc` and `buffa`, and at build time `connectrpc-build`, `protox` and `buffa-codegen`. With none on, it links only `ironflowx-core`.
 - `ironflowx-doors`: the HTTP door, on `ironflowx-proto` and `ironflowx-core`, and no engine crate (SRV-1). Published from 0.4 (D85).
-- `ironflowx-host`: readiness, access logs, the engine's timer driver and a bounded HTTP drain, on the door and the engine (D133, D179).
-- `ironflowx-codegen`: the generator, which a CLI's `build.rs` calls; on no crate of ours. Published from 0.4 (D85).
+- `ironflowx-host`: readiness, access logs, the engine's timer driver and a bounded HTTP drain, on the door, the engine, `ironflowx-proto` and `ironflowx-core`; opt-in (D133, D179). Published from 0.5 (D164).
+- `ironflowx-codegen`: the generator, which a CLI's `build.rs` calls, so it runs at build time and is not in the diagram; on no crate of ours. Published from 0.4 (D85).
+- `ironflowx-behaviors` and `ironflowx-crash-test`: the behavior runner and the crash-test harness. They stay in the workspace for verification, are not published, and are not in the diagram ([Host and CLI](#host-and-cli)).
 
 The `ironflowx` facade lets an embedder opt in to the proto client. The facade's `client` feature enables `ironflowx-proto/client`. Its `client-tls` feature enables `client` and `ironflowx-proto/client-tls`. Both are off by default, so a standalone in-process embedder builds no HTTP stack.
 
@@ -74,8 +77,8 @@ Why a run waits, and moving it: an operator asks for an [explanation](#explain),
 
 | Module | Does | Interface | Crate |
 |---|---|---|---|
-| Ledger | Commits a submission of either rule module as one record of ordered entries; answers reads that see every acknowledged commit; mints event and run IDs and stamps event time; signals each commit; tells a waiting claim when a run of its pairs is due, by the event clock; keeps each run's deadline and its open step's, and names the earliest pending; reports whether it has failed, and signals a ledger fault | `open`, `open_blocking`, `open_existing_blocking`, `submit` (`Submission::{Events, Execution}`), `get_event`, `list_events`, `get_function`, `list_functions`, `get_run`, `list_runs`, `explain`, `changes`, `claimable`, `next_deadline`, `state`, `faulted`, `close`, `HostClock`, `ManualClock` | `ironflowx-cell` |
-| Execution rules | Decides what a function may be, which run a claim takes, who may work on a run (the fence), and what a step call answers; decides a sleep, each deadline, and which timeouts a fire takes and what each writes; makes the engine's events a run's end needs. Pure | `decide`, `trigger`, `fold`, `get_function`, `list_functions`, `get_run`, `run_wait`, `list_runs`, `get_run_journal`, `explain`, `replay`, `claim_pairs`, `due`, `next_due`, `step_due_at`, `ENGINE_RESERVE`, `encode`, `decode` | `ironflowx-execution` |
+| Ledger | Commits a submission of either rule module as one record of ordered entries; answers reads that see every acknowledged commit; mints event and run IDs and stamps event time; signals each commit; tells a waiting claim when a run of its pairs is due, by the event clock; keeps each run's deadline and its open step's, and names the earliest pending; reports whether it has failed, and signals a ledger fault; mints a new environment's ID and incarnation token | `open`, `open_blocking`, `open_existing_blocking`, `submit` (`Submission::{Events, Execution}`), `get_event`, `get_event_by_key`, `list_events`, `get_function`, `list_functions`, `get_run`, `list_runs`, `get_run_journal`, `explain`, `changes`, `claimable`, `next_deadline`, `env`, `state`, `faulted`, `close`, `close_with_state`, `new_env_ref`, `HostClock`, `ManualClock` | `ironflowx-cell` |
+| Execution rules | Decides what a function may be, which run a claim takes, who may work on a run (the fence), and what a step call answers; decides a sleep, each deadline, and which timeouts a fire takes and what each writes; makes the engine's events a run's end needs. Pure | `decide`, `trigger`, `fold`, `get_function`, `list_functions`, `get_run`, `run_wait`, `list_runs`, `get_run_journal`, `explain`, `replay`, `claim_pairs`, `lapses_at`, `due`, `next_due`, `step_due_at`, `companions_paired`, `ENGINE_RESERVE`, `encode`, `decode` | `ironflowx-execution` |
 | Event rules | Decides what an event is and when an emit is refused; makes and sequences the engine's own events, which it refuses from a client; a refusal may carry a hint. Pure | `decide`, `check_emit`, `check_emit_ref`, `check_name`, `check_value`, `check_key`, `engine_event`, `sequence`, `fold`, queries | `ironflowx-events` |
 | `Operations` interface | The operations a client calls, with their request and answer types. Hand-written Rust types, which the wire maps onto (D53) | `Operations` trait and messages | `ironflowx-proto` |
 | Proto | Defines an operation once, on the wire (D49) | `proto/ironflowx/v1/*.proto`: services, messages, the method options `cli`, `summary` and `example`, the field option `json_text` | `ironflowx-proto` (the `.proto` files; compiled, `wire::FILE_DESCRIPTOR_SET`) |
@@ -84,7 +87,7 @@ Why a run waits, and moving it: an operator asks for an [explanation](#explain),
 | HTTP door | Serves `Operations` over Connect, gRPC and gRPC-Web, with `/health` and `/ready`. Holds no rule | `router(slot)`, `rpc_routes(slot)`, `probe_routes(slot)`, `Slot`, `Readiness` | `ironflowx-doors` (`http`) |
 | HTTP host helper | Mounts an open engine with readiness and access logs, runs its timer driver, and closes it after draining HTTP work and ending the driver | `EngineReadiness`, `Logged`, `Mounts`, `serve`, `ServeHandle` | `ironflowx-host` |
 | Generator | Derives a CLI's commands from the proto at build time, and refuses a proto that does not say enough | `generate(descriptor_set, out_dir)`, from `build.rs` | `ironflowx-codegen` |
-| Engine | Reads whether the bootstrap is marked; opens a data directory, bootstrapping it on first open; admits every call (its key parsed, looked up and verified, and its scope checked, or its grant the engine's own embedder grant) before the handler reaches the ledger or the key records; gives the embedding process its own call; lets a claim wait for a due run, and a read wait for a run to change, without appending, and ends waiting claims and reads when the host drains; reports its health and a ledger fault to the host; checks an emit without a submit; commits the timeouts that are due, and drives that on time | `is_bootstrapped`, `Engine::open`, `embedder_call`, `begin_drain`, `health`, `faulted`, `close`, `Operations`, `recover_admin_key`, `check_emit`, `fire_due`, `drive_timers` | `ironflowx-operations` |
+| Engine | Reads whether the bootstrap is marked; opens a data directory, bootstrapping it on first open; admits every call (its key parsed, looked up and verified, and its scope checked, or its grant the engine's own embedder grant) before the handler reaches the ledger or the key records; gives the embedding process its own call; lets a claim wait for a due run, and a read wait for a run to change, without appending, and ends waiting claims and reads when the host drains; reports its health and a ledger fault to the host; checks an emit without a submit; commits the timeouts that are due, and drives that on time; makes a seed for a host to deliver, and reads a key's ID from its text, verifying nothing | `is_bootstrapped`, `Engine::open`, `embedder_call`, `begin_drain`, `health`, `faulted`, `close`, `close_with_state`, `Operations`, `recover_admin_key`, `generate_seed`, `key_id`, `check_emit`, `fire_due`, `drive_timers` | `ironflowx-operations` |
 | Credentials | The key format and its digest; whether a presented key is valid for an environment at a time, whether a grant holds a scope, and what a new key may hold, from a key or from the embedding process. Pure | `parse`, `mint`, `verify`, `recheck`, `verify_seed`, `admit`, `may_create`, `may_create_as_embedder` | `ironflowx-authz` |
 | Control plane | Remembers which tenants, projects, environments and keys exist, in `control.db` | `ControlPlane::open`, `bootstrap_state`, `ensure_bootstrap`, `undo_bootstrap`, `mark_ledger_created`, `finish_bootstrap`, `check_seed`, `apply_seed`, `lookup_key`, `record_expiry`, `insert_key`, `insert_recovered`, `revoke_key`, `list_keys`, `environment` | `ironflowx-store` |
 | Core types | Validated IDs, `EnvRef`, `Emitter`, `SubmitAs`, `Scope`, `KeyOrigin`, `Address`, `Secret`, `Timestamp`, `SequencedTime`, the `Clock` trait, errors; the size limits of what a caller sends; a page's cursor, `<incarnation token>.<last item>`, which every list writes and reads | Types, `limits`, `cursor` (`write`, `read`, `read_sequence`) | `ironflowx-core` |
@@ -118,7 +121,7 @@ Why a run waits, and moving it: an operator asks for an [explanation](#explain),
 | Control plane | SQLite · a shared database for clusters | SQLite only: hypothetical, so no trait |
 | Ledger, event rules, credentials, door, generator | One adapter each | Module interfaces, not seams |
 
-The segment log has a storage seam of its own, private to `segment-log-core`; foundation does not reach it.
+The segment log has a storage seam of its own, inside `segment-log-core`: all its file I/O goes through a storage trait, which is public only behind its `simulation` feature, off by default, so that a simulator can supply the storage ([Simulation](https://github.com/ironflowx/segment-log/blob/v0.4.1/docs/architecture/api.md#simulation)). `ironflowx-cell` does not turn that feature on and names nothing of it, so foundation does not reach the seam.
 
 ## Interfaces
 
@@ -266,6 +269,8 @@ impl Engine {
 // EngineError MalformedSeed | NotAnEngineRoot | Locked | Format | Orphaned | LedgerMissing | SeedConflict
 //             | Ledger(OpenError) | Store(StoreError) | Io(io::Error)
 fn recover_admin_key(root: &Path, clock: impl Clock) -> Result<Secret, RecoverError>; // host-only, blocking; not an operation
+fn generate_seed() -> (KeyId, Secret);   // a seed for a host to deliver: it grants nothing until an engine takes it as a seed; panics if the OS random source fails
+fn key_id(key: &Secret) -> Option<KeyId>;   // the presented key's ID, only if its whole format is valid; the key is not verified against an engine
 
 // ironflowx-authz: pure, depends only on core. The engine passes in the random secret.
 fn parse(raw: &Secret) -> Result<KeyParts, Malformed>;   // KeyParts { id: KeyId, digest: KeyDigest }
@@ -1357,6 +1362,7 @@ runner and crash-test harness stay in the workspace for verification.
 How the ledger uses the log:
 
 - **Options:** `group_byte_cap` 8 MiB (the library's maximum, above the worst case of under 5 MiB, an emit's 100 events and their 2,000 runs with their deadlines), `pending_byte_budget` at least that, `linger` 0, since the writer sends one record at a time.
+- **Threads:** the ledger's writer calls `append` and blocks in `wait`, one record at a time. The library writes and syncs each record on a writer thread of its own, and starts threads for its other work, such as the closing run of a rolled segment ([Components](https://github.com/ironflowx/segment-log/blob/v0.4.1/docs/architecture/overview.md#components), [Roll](https://github.com/ironflowx/segment-log/blob/v0.4.1/docs/architecture/overview.md#roll)).
 - **Records:** one stream, `events`; the genesis record expects `ExpectedRevision::Empty`, each later one `At(last revision)`. No log key: the ledger keeps its own idempotency.
 - **Errors:** `CommitError::Indeterminate` is `Unknown`. `CommitError::Poisoned` and `AppendError::Poisoned` are `Unavailable`. `Sealed` and every other append or commit error cause a fault: `Unavailable` until reopened. The ledger rules out the other errors by construction (`Full`, `TooLarge`, `Invalid`, `WrongRevision`, `KeyConflict`, `PartialRetry`, `Exhausted`).
 - **A sealed log:** the ledger never seals one; only the log's operator repair tool does. The library opens it without an error and cannot say it is sealed until an append, so `open` succeeds, reads work, and the first append is the fault above, after which reads answer `Unavailable` too (D19).
