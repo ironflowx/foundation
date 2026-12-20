@@ -754,13 +754,14 @@ fn past_the_bound(dir: &Path) {
     // must close, when the caller of this test leaves 3 free (below). The stand-in knows it by its
     // identity, as a shell can have a file of its own there: it compares the marker's `/dev/fd/n`
     // with a file that it opens on the marker, also through `/dev/fd`, as on macOS a file there has
-    // another device than at its path. The others are from 100 up. And SIGPIPE is at its default in
-    // `cp`, though this process ignores it, as std's runtime sets it: a `yes` that the stand-in
-    // starts, into a pipe that closes, ends by that signal (128 + 13).
+    // another device than at its path. The others are from 100 up, or lower under a low limit on
+    // files ([`planted`]). And SIGPIPE is at its default in `cp`, though this process ignores it,
+    // as std's runtime sets it: a `yes` that the stand-in starts, into a pipe that closes, ends by
+    // that signal (128 + 13).
     std::fs::create_dir(dir.join("-root")).unwrap();
     std::fs::write(dir.join("-root").join("file"), "dashed").unwrap();
-    // `cp` gets the signal mask of this thread, as with std's start, so SIGPIPE is not blocked here
-    // even if the caller of this test blocks it.
+    // `cp` gets the signal mask of this thread, as with std's start. A caller of this test can
+    // block SIGPIPE. So this thread unblocks it here.
     let mut pipe_signal = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
     // SAFETY: `sigemptyset` sets the set that `sigaddset` and `pthread_sigmask` then read.
     let unblocked = unsafe {
@@ -825,8 +826,8 @@ fn past_the_bound(dir: &Path) {
         "the status of a yes that cp started, into a pipe that closed"
     );
     let root = dir.join("root");
-    // The hook does not write a panic that this test catches and checks: its message can name a
-    // path, and a path can hold a line like one that a guard writes, which the parent counts.
+    // The hook does not write a panic that this test catches and checks. Its message can name a
+    // path. A path can hold a line like one that a guard writes, and the parent counts those lines.
     let failure = |copy: &dyn Fn() -> Vec<(PathBuf, String)>| {
         let hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(|_| {}));
@@ -963,19 +964,29 @@ fn past_the_bound(dir: &Path) {
     std::fs::write(dir.join("done"), "").unwrap();
 }
 
-/// A copy of each of `files`, from file 100 up, with close-on-exec clear: as on a pipe or a socket
-/// that another thread makes on macOS, until that thread sets the flag. A process that this one
-/// starts holds each copy, unless its start closes it. From 100 up: a shell can have a file of its
-/// own open from 3 up. Bash has its script open at the highest number that the limit on files
-/// allows, which can be 100 or more, so a check of a copy also checks its type.
+/// A copy of each of `files`, with close-on-exec clear: as on a pipe or a socket that another
+/// thread makes on macOS, until that thread sets the flag. A process that this one starts holds
+/// each copy, unless its start closes it. The copies are from file 100 up, as a shell can have a
+/// file of its own open from 3 up. Bash can have its script open at the highest number that the
+/// limit on files allows, and it then closes a file that is open there. So under a low limit, the
+/// copies are below that number. A check of a copy also checks its type.
 fn planted<const N: usize>(files: [BorrowedFd<'_>; N]) -> [OwnedFd; N] {
+    let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
+    // SAFETY: the call sets `limit`, which is read only when the call returns 0.
+    let got = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) };
+    let error = std::io::Error::last_os_error();
+    assert_eq!(got, 0, "the limit on files: {error}");
+    // SAFETY: the call returned 0, so it set `limit`.
+    let highest = unsafe { limit.assume_init() }.rlim_cur.saturating_sub(1);
+    let below = highest.saturating_sub(libc::rlim_t::try_from(N).unwrap());
+    let from = RawFd::try_from(below).map_or(100, |below| below.min(100));
     files.map(|file| {
         // F_DUPFD, unlike F_DUPFD_CLOEXEC, clears close-on-exec on the copy.
-        // SAFETY: `file` is open while the call runs, and the call takes an int.
-        let copy = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, 100) };
+        // SAFETY: `file` is open while the call runs, and the call takes ints.
+        let copy = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, from) };
         let error = std::io::Error::last_os_error();
         assert!(
-            copy >= 100,
+            copy >= from,
             "the copy of file {}: {error}",
             file.as_raw_fd()
         );
