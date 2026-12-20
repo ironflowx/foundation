@@ -1,5 +1,5 @@
 <svg width="860" height="830" viewBox="0 0 860 830" role="img" aria-label="Foundation's layers: the engine admits calls using credentials and the control plane, or the app's own embedder grant. The ledger durably commits events and run state. The engine and ledger use the pure execution rules, which depend on event rules and shared core types. An embedder can also call the ledger directly." xmlns="http://www.w3.org/2000/svg" font-family="sans-serif" fill="currentColor">
-  <style>svg{color:#1b1b1b}.bg{fill:#fff}.card{fill:#fff;stroke:#8b95a1}.pure{fill:#e8f1fb;stroke:#2f7fd1}.io{fill:#fbf0df;stroke:#b9772a}.eng{fill:#efeafb;stroke:#7a55c7}.ok{fill:#e3f5e9;stroke:#2c8a4b}.tp{fill:#1c62ab}.ti{fill:#8a5413}.te{fill:#5f3cab}.tk{fill:#1f7039}.sp{stroke:#2f7fd1}.si{stroke:#b9772a}.se{stroke:#7a55c7}.sk{stroke:#2c8a4b}.sn{stroke:#8b95a1}.hp{fill:#2f7fd1}.hi{fill:#b9772a}.he{fill:#7a55c7}.sub{opacity:.75}@media (prefers-color-scheme:dark){svg{color:#e6e6e6}.bg{fill:#16181d}.card{fill:#16181d;stroke:#6b7683}.pure{fill:#18283a;stroke:#4d9be8}.io{fill:#332613;stroke:#d79b52}.eng{fill:#271f3d;stroke:#a88be8}.ok{fill:#14301f;stroke:#4fb873}.tp{fill:#84bdf5}.ti{fill:#eab978}.te{fill:#c3aef4}.tk{fill:#7dd79b}.sp{stroke:#4d9be8}.si{stroke:#d79b52}.se{stroke:#a88be8}.sk{stroke:#4fb873}.sn{stroke:#6b7683}.hp{fill:#4d9be8}.hi{fill:#d79b52}.he{fill:#a88be8}}</style>
+  <style>svg{color:#1b1b1b}.bg{fill:#fff}.card{fill:#fff;stroke:#8b95a1}.pure{fill:#e8f1fb;stroke:#2f7fd1}.io{fill:#fbf0df;stroke:#b9772a}.eng{fill:#efeafb;stroke:#7a55c7}.ok{fill:#e3f5e9;stroke:#2c8a4b}.ex{fill:#fbe9f0;stroke:#c0477b}.tp{fill:#1c62ab}.ti{fill:#8a5413}.te{fill:#5f3cab}.tk{fill:#1f7039}.tx{fill:#96285a}.sp{stroke:#2f7fd1}.si{stroke:#b9772a}.se{stroke:#7a55c7}.sk{stroke:#2c8a4b}.sx{stroke:#c0477b}.sn{stroke:#8b95a1}.hp{fill:#2f7fd1}.hi{fill:#b9772a}.he{fill:#7a55c7}.sub{opacity:.75}@media (prefers-color-scheme:dark){svg{color:#e6e6e6}.bg{fill:#16181d}.card{fill:#16181d;stroke:#6b7683}.pure{fill:#18283a;stroke:#4d9be8}.io{fill:#332613;stroke:#d79b52}.eng{fill:#271f3d;stroke:#a88be8}.ok{fill:#14301f;stroke:#4fb873}.ex{fill:#3a1a29;stroke:#e27fab}.tp{fill:#84bdf5}.ti{fill:#eab978}.te{fill:#c3aef4}.tk{fill:#7dd79b}.tx{fill:#f2a9c8}.sp{stroke:#4d9be8}.si{stroke:#d79b52}.se{stroke:#a88be8}.sk{stroke:#4fb873}.sx{stroke:#e27fab}.sn{stroke:#6b7683}.hp{fill:#4d9be8}.hi{fill:#d79b52}.he{fill:#a88be8}}</style>
   <rect class="bg" width="860" height="830" rx="8"/>
   <defs><marker id="a-layers-p" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="hp" d="M0,0 L8,4 L0,8 z"/></marker><marker id="a-layers-i" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="hi" d="M0,0 L8,4 L0,8 z"/></marker><marker id="a-layers-e" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="he" d="M0,0 L8,4 L0,8 z"/></marker></defs>
   <text x="20" y="30" font-size="16" font-weight="600">What foundation does, layer by layer</text>
@@ -11,14 +11,16 @@
   <text x="740" y="90" font-size="14.5" font-weight="600">Embedder</text>
   <text x="740" y="109" font-size="12">direct, no keys</text>
   <text x="34" y="138"><tspan font-size="12" class="te" font-weight="600">Operations</tspan><tspan font-size="11" class="sub" dx="9">ironflowx-proto · selected operations by scope</tspan></text>
-  <text x="88.3" y="153" font-size="11" class="tk" text-anchor="middle" font-weight="600">write</text>
-  <path class="sk" d="M38,157 H138.6" fill="none" stroke-width="1.2"/>
-  <text x="284.7" y="153" font-size="11" class="tp" text-anchor="middle" font-weight="600">read</text>
-  <path class="sp" d="M154.6,157 H414.8" fill="none" stroke-width="1.2"/>
-  <text x="448.8" y="153" font-size="11" text-anchor="middle" font-weight="600">any valid key</text>
-  <path class="sn" d="M430.8,157 H466.8" fill="none" stroke-width="1.2"/>
-  <text x="587.6" y="153" font-size="11" class="te" text-anchor="middle" font-weight="600">admin</text>
-  <path class="se" d="M482.8,157 H692.4" fill="none" stroke-width="1.2"/>
+  <text x="130.1" y="153" font-size="11" class="tk" text-anchor="middle" font-weight="600">write</text>
+  <path class="sk" d="M38,157 H222.3" fill="none" stroke-width="1.2"/>
+  <text x="313.2" y="153" font-size="11" class="tp" text-anchor="middle" font-weight="600">read</text>
+  <path class="sp" d="M250.3,157 H376.2" fill="none" stroke-width="1.2"/>
+  <text x="422.2" y="153" font-size="11" text-anchor="middle" font-weight="600">any valid key</text>
+  <path class="sn" d="M404.2,157 H440.2" fill="none" stroke-width="1.2"/>
+  <text x="498.8" y="153" font-size="11" class="te" text-anchor="middle" font-weight="600">admin</text>
+  <path class="se" d="M468.2,157 H529.5" fill="none" stroke-width="1.2"/>
+  <text x="623.6" y="153" font-size="11" class="tx" text-anchor="middle" font-weight="600">execute</text>
+  <path class="sx" d="M557.5,157 H689.8" fill="none" stroke-width="1.2"/>
   <path class="se" d="M709,122 V171" fill="none" stroke-width="1.6" marker-end="url(#a-layers-e)"/>
   <rect class="eng" x="20" y="172" width="700" height="90" rx="0" stroke-width="1.4"/>
   <text x="34" y="205"><tspan font-size="14.5" class="te" font-weight="600">Engine</tspan><tspan font-size="11" class="sub" dx="9">ironflowx-operations</tspan></text>
@@ -26,22 +28,22 @@
   <text x="34" y="241" font-size="12">Host entry points include Engine::open, embedder_call, health, drive_timers, begin_drain, faulted, close and recover_admin_key.</text>
   <rect class="ok" x="32" y="161" width="35.3" height="22" rx="11" stroke-width="1.4"/>
   <text x="49.6" y="176" font-size="10.5" class="tk" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">emit</text>
-  <rect class="ok" x="71.3" y="161" width="73.3" height="22" rx="11" stroke-width="1.4"/>
-  <text x="107.9" y="176" font-size="10.5" class="tk" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">emit_batch</text>
-  <rect class="pure" x="148.6" y="161" width="67.0" height="22" rx="11" stroke-width="1.4"/>
-  <text x="182.1" y="176" font-size="10.5" class="tp" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">get_event</text>
-  <rect class="pure" x="219.6" y="161" width="79.6" height="22" rx="11" stroke-width="1.4"/>
-  <text x="259.4" y="176" font-size="10.5" class="tp" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">list_events</text>
-  <rect class="pure" x="303.2" y="161" width="117.6" height="22" rx="11" stroke-width="1.4"/>
-  <text x="362.0" y="176" font-size="10.5" class="tp" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">list_environments</text>
-  <rect class="card" x="424.8" y="161" width="48.0" height="22" rx="11" stroke-width="1.4"/>
-  <text x="448.8" y="176" font-size="10.5" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">whoami</text>
-  <rect class="eng" x="476.8" y="161" width="73.3" height="22" rx="11" stroke-width="1.4"/>
-  <text x="513.4" y="176" font-size="10.5" class="te" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">create_key</text>
-  <rect class="eng" x="554.1" y="161" width="67.0" height="22" rx="11" stroke-width="1.4"/>
-  <text x="587.6" y="176" font-size="10.5" class="te" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">list_keys</text>
-  <rect class="eng" x="625.1" y="161" width="73.3" height="22" rx="11" stroke-width="1.4"/>
-  <text x="661.7" y="176" font-size="10.5" class="te" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">revoke_key</text>
+  <rect class="ok" x="71.3" y="161" width="86.0" height="22" rx="11" stroke-width="1.4"/>
+  <text x="114.3" y="176" font-size="10.5" class="tk" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">put_function</text>
+  <rect class="ok" x="161.3" y="161" width="67.0" height="22" rx="11" stroke-width="1.4"/>
+  <text x="194.8" y="176" font-size="10.5" class="tk" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">start_run</text>
+  <rect class="pure" x="244.3" y="161" width="79.6" height="22" rx="11" stroke-width="1.4"/>
+  <text x="284.1" y="176" font-size="10.5" class="tp" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">list_events</text>
+  <rect class="pure" x="327.9" y="161" width="54.3" height="22" rx="11" stroke-width="1.4"/>
+  <text x="355.0" y="176" font-size="10.5" class="tp" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">get_run</text>
+  <rect class="card" x="398.2" y="161" width="48.0" height="22" rx="11" stroke-width="1.4"/>
+  <text x="422.2" y="176" font-size="10.5" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">whoami</text>
+  <rect class="eng" x="462.2" y="161" width="73.3" height="22" rx="11" stroke-width="1.4"/>
+  <text x="498.8" y="176" font-size="10.5" class="te" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">create_key</text>
+  <rect class="ex" x="551.5" y="161" width="67.0" height="22" rx="11" stroke-width="1.4"/>
+  <text x="585.0" y="176" font-size="10.5" class="tx" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">claim_run</text>
+  <rect class="ex" x="622.5" y="161" width="73.3" height="22" rx="11" stroke-width="1.4"/>
+  <text x="659.1" y="176" font-size="10.5" class="tx" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">begin_step</text>
   <path class="se" d="M390,262 V323" fill="none" stroke-width="1.6" marker-end="url(#a-layers-e)"/>
   <text x="382" y="290" font-size="11" class="sub" text-anchor="end">key lookup and changes</text>
   <path class="se" d="M708,262 V323" fill="none" stroke-width="1.6" marker-end="url(#a-layers-e)"/>
@@ -71,11 +73,11 @@
   <text x="470.2" y="328" font-size="11" class="ti" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">open</text>
   <rect class="io" x="495.5" y="313" width="53.8" height="22" rx="11" stroke-width="1.4"/>
   <text x="522.4" y="328" font-size="11" class="ti" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">submit</text>
-  <rect class="io" x="554.3" y="313" width="73.3" height="22" rx="11" stroke-width="1.4"/>
-  <text x="590.9" y="328" font-size="11" class="ti" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">get_event</text>
-  <rect class="io" x="632.6" y="313" width="47.2" height="22" rx="11" stroke-width="1.4"/>
-  <text x="656.2" y="328" font-size="11" class="ti" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">close</text>
-  <text x="684.8" y="318" font-size="13" class="sub">…</text>
+  <rect class="io" x="554.3" y="313" width="60.4" height="22" rx="11" stroke-width="1.4"/>
+  <text x="584.5" y="328" font-size="11" class="ti" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">get_run</text>
+  <rect class="io" x="619.7" y="313" width="47.2" height="22" rx="11" stroke-width="1.4"/>
+  <text x="643.3" y="328" font-size="11" class="ti" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">close</text>
+  <text x="671.9" y="318" font-size="13" class="sub">…</text>
   <path class="io" stroke-width="1.4" d="M34,407 v36 a62.0,7 0 0 0 124,0 v-36 a62.0,7 0 0 0 -124,0 a62.0,7 0 0 0 124,0"/>
   <text x="96.0" y="430" font-size="12" class="ti" text-anchor="middle" font-weight="600" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">control.db</text>
   <text x="96.0" y="444" font-size="10.5" class="sub" text-anchor="middle">every key&#x27;s digest</text>
@@ -92,10 +94,19 @@
   <path class="se" d="M430,578 H448 V611" fill="none" stroke-width="1.6" marker-end="url(#a-layers-e)"/>
   <text x="452" y="582" font-size="11" class="sub">engine: admission, event types</text>
   <path class="se" d="M430,536 H469" fill="none" stroke-width="1.6" marker-end="url(#a-layers-e)"/>
-  <path class="si" d="M600,458 V499" fill="none" stroke-width="1.6" marker-end="url(#a-layers-i)"/>
+  <path class="si" d="M705,458 V499" fill="none" stroke-width="1.6" marker-end="url(#a-layers-i)"/>
   <rect class="pure" x="470" y="500" width="265" height="70" rx="0" stroke-width="1.4"/>
-  <text x="484" y="528"><tspan font-size="14.5" class="tp" font-weight="600">Execution rules</tspan><tspan font-size="11" class="sub" dx="9">ironflowx-execution</tspan></text>
-  <text x="484" y="548" font-size="12">Functions, triggers, runs, steps, timeouts.</text>
+  <text x="484" y="533"><tspan font-size="14.5" class="tp" font-weight="600">Execution rules</tspan><tspan font-size="11" class="sub" dx="9">ironflowx-execution</tspan></text>
+  <text x="484" y="553" font-size="12">Functions, triggers, runs, steps, timeouts.</text>
+  <rect class="pure" x="482" y="489" width="48.0" height="22" rx="11" stroke-width="1.4"/>
+  <text x="506.0" y="504" font-size="10.5" class="tp" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">decide</text>
+  <rect class="pure" x="534" y="489" width="35.3" height="22" rx="11" stroke-width="1.4"/>
+  <text x="551.6" y="504" font-size="10.5" class="tp" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">fold</text>
+  <rect class="pure" x="573.3" y="489" width="54.3" height="22" rx="11" stroke-width="1.4"/>
+  <text x="600.4" y="504" font-size="10.5" class="tp" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">trigger</text>
+  <rect class="pure" x="631.6" y="489" width="29.0" height="22" rx="11" stroke-width="1.4"/>
+  <text x="646.1" y="504" font-size="10.5" class="tp" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">due</text>
+  <text x="664.6" y="494" font-size="13" class="sub">…</text>
   <path class="sp" d="M730,570 V611" fill="none" stroke-width="1.6" marker-end="url(#a-layers-p)"/>
   <path class="sp" d="M735,535 H755 M765,535 H850 V765 H841" fill="none" stroke-width="1.6" marker-end="url(#a-layers-p)"/>
   <rect class="pure" x="20" y="612" width="402" height="84" rx="0" stroke-width="1.4"/>

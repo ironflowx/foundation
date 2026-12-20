@@ -21,7 +21,7 @@ Every part of the engine writes through one commit path. Foundation is that path
 Library crates: an engine that opens on a data directory and admits calls with a key or the embedding app's own grant, the HTTP door that serves it, and the proto client that calls it. The `ironflowx` binary, which serves an engine over Connect, gRPC and gRPC-Web, and its CLI are built in [`ironflowx/ironflow`](https://github.com/ironflowx/ironflow) from these crates (D85).
 
 - The first open bootstraps the engine: it mints the admin key, or takes the key you supply.
-- Create keys scoped `read`, `write`, `admin` or `execute`, read-only unless asked otherwise, with an optional expiry; list them, by label if asked, and revoke one. With `if_label_absent`, a create is `Conflict` while an unrevoked key with no recorded expiry holds its label.
+- Create keys scoped `read`, `write`, `admin` or `execute`, read-only unless asked otherwise, with an optional expiry; list them, by label if asked, and revoke one. With `if_label_absent`, a create that passes its other checks is `Conflict` while an unrevoked key with no recorded expiry holds its label.
 - Emit an event, or a batch of up to 100, with data (JSON, or `text/event-stream` with its content type), metadata, a version and an idempotency key; each records the key or embedder that emitted it.
 - Repeat an emit with its idempotency key and get the original event's ID back, with nothing new stored.
 - Read an event by ID or idempotency key, or list events newest first, all of them or one exact name, as soon as any emit returns.

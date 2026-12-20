@@ -215,10 +215,10 @@ The run in which a carried step's outcome was first recorded. A fork of a fork n
 _Avoid_: the origin of a run, which is what created it
 
 **Start key**:
-A direct start's or a fork's idempotency key. Start keys are a space of their own, beside events' keys, shared by starts and forks, and each names one run of one function for as long as the run lasts: a start or a fork of that function again with it answers that run as a duplicate, and a start or a fork of another function with it is a conflict (`idempotency_key_other_function`).
+A direct start's or a fork's idempotency key. Start keys are a space of their own, beside events' keys, shared by starts and forks, and each names one run of one function for as long as the run lasts: a start or a fork again with it, once its request passes the checks that come before the key, answers that run as a duplicate if it is of that function, and is a conflict (`idempotency_key_other_function`) if it is of another.
 
 **Run summary**:
-A run as a list shows it: without its input, its output, its error's message, its deadlines, the run's and the open step's, or its journal length.
+A run as `ListRuns` shows it, without the fields that row of [Execution rules](docs/architecture.md#execution-rules) lists: its input and its output among them.
 
 **Executor**:
 Any program that claims runs and performs their code, with a key that holds `execute`.
@@ -227,13 +227,13 @@ Any program that claims runs and performs their code, with a key that holds `exe
 One executor's turn at a run, from its claim until it ends, is released, sleeps, times out, is superseded or its run is relabelled; numbered from 1 per run.
 
 **Lease**:
-An execution's hold on its run, with a deadline after which another claim may take the run; its text is `<run-id>.<execution>`, and every call about the run sends it. An accepted call that appends renews it.
+An execution's hold on its run, with a deadline after which another claim may take the run; its text is `<run-id>.<execution>`, and every execution call after the claim sends it. An accepted call that appends and keeps the execution running renews it.
 
 **Open time**:
 The event time a ledger notes when it opens, the later of its clock and the last record, and keeps in memory only. A claim takes a `running` run only once its lease's deadline, and the open time plus the lease's length, have both been reached, so an open lapses no lease. It is no record's time.
 
 **Lost lease**:
-A lease whose deadline passed and whose run another claim then took. Ten in a row without a step's outcome fail the run with `ironflowx.executor_lost`.
+A lease whose deadline passed and whose run another claim then took. The tenth in a row without progress fails the run instead, with `ironflowx.executor_lost`; [Lost leases](docs/architecture.md#execution-rules) says what sets the count back to 0.
 
 **Heartbeat**:
 A call that renews the leases it names, each answered on its own, in one record.
