@@ -966,11 +966,11 @@ fn past_the_bound(dir: &Path) {
 
 /// A copy of each of `files`, with close-on-exec clear. A pipe or a socket that another thread
 /// makes on macOS is the same until that thread sets the flag. A process that this one starts
-/// holds each copy, unless its start closes it. The copies are from file 100 up, because a shell
-/// can have its own files open from 3 up. Bash puts its script at the highest number below both
-/// the limit on files and 256, and closes a file that is open there. So each copy is below that
-/// number. If a copy is not below it, the copies are made again from a lower number. A check of a
-/// copy also checks its type.
+/// holds each copy, unless its start closes it. A shell can have its own files open from 3 up. So
+/// the copies are made from file 100 up, or lower under a low limit on files. Bash puts its script
+/// at the highest number below both the limit on files and 256, and closes a file that is open
+/// there. If a copy is at that number, or no number is free, the copies are made again from one
+/// number lower. A check of a copy also checks its type.
 fn planted<const N: usize>(files: [BorrowedFd<'_>; N]) -> [OwnedFd; N] {
     let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
     // SAFETY: the call sets `limit`, which is read only when the call returns 0.
@@ -1003,12 +1003,12 @@ fn planted<const N: usize>(files: [BorrowedFd<'_>; N]) -> [OwnedFd; N] {
             // SAFETY: the copy is a new file, which nothing else owns.
             Some(unsafe { OwnedFd::from_raw_fd(copy) })
         });
-        let below =
-            |copy: &Option<OwnedFd>| copy.as_ref().is_some_and(|file| file.as_raw_fd() < script);
-        if copies.iter().all(below) {
+        let usable =
+            |copy: &Option<OwnedFd>| copy.as_ref().is_some_and(|file| file.as_raw_fd() != script);
+        if copies.iter().all(usable) {
             return copies.map(Option::unwrap);
         }
-        assert!(from > 3, "no {N} free files below file {script}");
+        assert!(from > 3, "no {N} free files other than file {script}");
         from -= 1;
     }
 }
