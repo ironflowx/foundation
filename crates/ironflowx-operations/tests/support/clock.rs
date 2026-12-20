@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ironflowx_core::{Clock, Timestamp};
 use tokio::sync::watch;
@@ -19,6 +19,13 @@ pub struct Counted<C> {
     off_writer: Arc<watch::Sender<usize>>,
     on_writer: Arc<AtomicUsize>,
     hold: Arc<Mutex<Option<Hold>>>,
+    marked: Arc<Mutex<Option<Mark>>>,
+}
+
+/// Which reading off the writer's thread to time, and where to send its instant.
+struct Mark {
+    reading: usize,
+    tell: tokio::sync::oneshot::Sender<Instant>,
 }
 
 /// Which reading off the writer's thread to hold; it says it is there, then waits to be let go.
@@ -35,7 +42,16 @@ impl<C> Counted<C> {
             off_writer: Arc::new(watch::channel(0).0),
             on_writer: Arc::default(),
             hold: Arc::default(),
+            marked: Arc::default(),
         }
+    }
+
+    /// The instant of reading `reading` off the writer's thread, taken in that reading, so a
+    /// test that reads it later does not time its own wake.
+    pub fn instant_of(&self, reading: usize) -> tokio::sync::oneshot::Receiver<Instant> {
+        let (tell, told) = tokio::sync::oneshot::channel();
+        *self.marked.lock().unwrap() = Some(Mark { reading, tell });
+        told
     }
 
     /// Holds reading `reading` off the writer's thread: the receiver resolves once it is held, and
@@ -79,8 +95,14 @@ impl<C: Clock> Clock for Counted<C> {
         if std::thread::current().name() == Some("ironflowx-ledger-writer") {
             self.on_writer.fetch_add(1, Ordering::SeqCst);
         } else {
+            let at = Instant::now();
             self.off_writer.send_modify(|n| *n += 1);
             let reading = *self.off_writer.borrow();
+            let mut marked = self.marked.lock().unwrap();
+            if marked.as_ref().is_some_and(|m| m.reading == reading) {
+                let _ = marked.take().unwrap().tell.send(at);
+            }
+            drop(marked);
             let mut hold = self.hold.lock().unwrap();
             if hold.as_ref().is_some_and(|h| h.reading == reading) {
                 let Hold { reached, go, .. } = hold.take().unwrap();
