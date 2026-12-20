@@ -233,7 +233,7 @@ An execution's hold on its run, with a deadline after which another claim may ta
 The event time a ledger notes when it opens, the later of its clock and the last record, and keeps in memory only. A claim takes a `running` run only once its lease's deadline, and the open time plus the lease's length, have both been reached, so an open lapses no lease. It is no record's time.
 
 **Lost lease**:
-A lease whose deadline passed and whose run another claim then took. Ten in a row without a step's outcome fail the run with `ironflowx.executor_lost`.
+A lease whose deadline passed and whose run another claim then took. The tenth in a row without progress fails the run instead, with `ironflowx.executor_lost`; [Lost leases](docs/architecture.md#execution-rules) says what sets the count back to 0.
 
 **Heartbeat**:
 A call that renews the leases it names, each answered on its own, in one record.

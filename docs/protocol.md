@@ -25,11 +25,11 @@ Every operation, the scope its key must hold ([Keys](architecture.md#keys)), and
 | `KeyService` | `CreateKey` | `admin` | No: list the keys first, since it may have stored one whose secret is lost. With a `label` and `if_label_absent`, a repeat is `Conflict` once the first landed (D135) |
 | `KeyService` | `ListKeys` | `admin` | Yes: a read |
 | `KeyService` | `RevokeKey` | `admin` | Yes: revoking a revoked key succeeds |
-| `FunctionService` | `PutFunction` | `write` | Yes: an identical put answers `changed: false` |
+| `FunctionService` | `PutFunction` | `write` | Only if this definition should still replace the current one: another put may have landed since. An identical put answers `changed: false` |
 | `FunctionService` | `GetFunction`, `ListFunctions` | `read` | Yes: reads |
 | `RunService` | `StartRun` | `write` | Only with the same `idempotency_key`; without one, a repeat starts a second run |
-| `RunService` | `ForkRun` | `write` | Only with the same `idempotency_key`; without one, a repeat forks again |
-| `RunService` | `RelabelRun` | `write` | Yes: a run already on the label answers `changed: false` |
+| `RunService` | `ForkRun` | `write` | Only with the same `idempotency_key`, and only where both attempts reach an engine that takes fork keys ([Forking a run](architecture.md#fork-keys)); without one, a repeat forks again |
+| `RunService` | `RelabelRun` | `write` | Only once the run is read: the relabel may have landed, and the run moved again since. A run already on the label answers `changed: false` |
 | `RunService` | `GetRun`, `ListRuns`, `GetRunJournal`, `ExplainRun` | `read` | Yes: reads |
 | `ExecutionService` | `ClaimRun` | `execute` | Not as a resend: sent again, it is a new claim. The run the lost answer took waits until its lease lapses, then any claim may take it, counting one [lost lease](architecture.md#execution-rules) |
 | `ExecutionService` | `BeginStep`, `CompleteStep`, `FailStep`, `CompleteRun`, `FailRun` | `execute` | Yes, with the same lease and the same request: it repeats no work, and answers what the first one did or what has happened since |
@@ -158,7 +158,7 @@ A caller meets these refusals by reason:
 | Call | Answer | Do |
 |---|---|---|
 | <a id="idempotency-key-other-function"></a>`StartRun`, `ForkRun` | `Conflict`, `idempotency_key_other_function` | The key already named a run of another function. Use another key ([Starting a run](architecture.md#starting-a-run)) |
-| <a id="run-ended"></a>`RelabelRun` | `Conflict`, `run_ended` | The run has ended and cannot be relabelled. Fork it instead ([Relabel](architecture.md#relabel)) |
+| <a id="run-ended"></a>`RelabelRun` | `Conflict`, `run_ended` | The run has ended and cannot be relabelled. Fork it instead, while its journal has room for the fork's entry ([Relabel](architecture.md#relabel)) |
 | <a id="run-held"></a>`RelabelRun` with `if_unheld` | `Conflict`, `run_held` | An execution holds the run. Wait, or relabel without `if_unheld` to take it from that execution on purpose |
 
 <a id="idempotency"></a>
